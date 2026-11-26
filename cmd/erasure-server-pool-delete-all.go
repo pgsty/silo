@@ -415,7 +415,7 @@ func (z *erasureServerPools) deleteAllCopies(ctx context.Context, bucket, object
 func (er erasureObjects) purgeVersion(ctx context.Context, bucket, object, versionID string, disks []StorageAPI) error {
 	fi := FileInfo{Name: object, VersionID: versionID}
 	fi.SetSkipTierFreeVersion()
-	err, partial := deleteVersionOnDisks(ctx, disks, bucket, object, fi, false, true, deleteAllRetries)
+	partial, err := deleteVersionOnDisks(ctx, disks, bucket, object, fi, false, true, deleteAllRetries)
 	if err != nil || partial {
 		er.addPartial(bucket, object, versionID)
 	}

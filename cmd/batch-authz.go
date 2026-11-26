@@ -656,7 +656,7 @@ func (sys *IAMSys) batchLocalPolicies(ctx context.Context, p batchJobPrincipal, 
 			return nil, nil, err
 		}
 	}
-	if derived && !(p.service && p.claims[iamPolicyClaimNameSA()] == inheritedPolicyType) {
+	if derived && (!p.service || p.claims[iamPolicyClaimNameSA()] != inheritedPolicyType) {
 		sp, has, perr := parseSessionPolicy(p.claims, p.service)
 		if perr != nil {
 			return nil, nil, fmt.Errorf("%w: %v", errAuthentication, perr)

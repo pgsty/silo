@@ -2312,31 +2312,31 @@ func newTagProxyAuthorizer(ctx context.Context, r *http.Request, action policy.A
 	}
 }
 
-func parseUploadContentLength(r *http.Request, rAuthType authType) (int64, error, APIErrorCode) {
+func parseUploadContentLength(r *http.Request, rAuthType authType) (int64, APIErrorCode, error) {
 	size := r.ContentLength
 	switch rAuthType {
 	case authTypeStreamingSigned, authTypeStreamingSignedTrailer, authTypeStreamingUnsignedTrailer:
 		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
 			if sizeStr[0] == "" {
-				return 0, nil, ErrMissingContentLength
+				return 0, ErrMissingContentLength, nil
 			}
 			var err error
 			size, err = strconv.ParseInt(sizeStr[0], 10, 64)
 			if err != nil {
-				return 0, err, ErrNone
+				return 0, ErrNone, err
 			}
 			if size < 0 {
-				return 0, nil, ErrInvalidArgument
+				return 0, ErrInvalidArgument, nil
 			}
 		}
 	}
 	if size < 0 {
-		return 0, nil, ErrMissingContentLength
+		return 0, ErrMissingContentLength, nil
 	}
 	if isMaxObjectSize(size) {
-		return 0, nil, ErrEntityTooLarge
+		return 0, ErrEntityTooLarge, nil
 	}
-	return size, nil, ErrNone
+	return size, ErrNone, nil
 }
 
 func authenticateUploadBody(r *http.Request, rAuthType authType) (reader io.Reader, sha256hex string, s3Err APIErrorCode) {
@@ -2404,9 +2404,8 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// if Content-Length is unknown/missing, deny the request
-	size := r.ContentLength
 	rAuthType := getRequestAuthType(r)
-	size, sizeErr, sizeS3Err := parseUploadContentLength(r, rAuthType)
+	size, sizeS3Err, sizeErr := parseUploadContentLength(r, rAuthType)
 	if sizeErr != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, sizeErr), r.URL)
 		return
@@ -2823,7 +2822,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	}
 
 	rAuthType := getRequestAuthType(r)
-	size, sizeErr, sizeS3Err := parseUploadContentLength(r, rAuthType)
+	size, sizeS3Err, sizeErr := parseUploadContentLength(r, rAuthType)
 	if sizeErr != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, sizeErr), r.URL)
 		return

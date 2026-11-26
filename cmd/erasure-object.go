@@ -1796,7 +1796,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 }
 
 func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object string, fi FileInfo, forceDelMarker, purge bool) error {
-	err, _ := deleteVersionOnDisks(ctx, er.getDisks(), bucket, object, fi, forceDelMarker, purge, 0)
+	_, err := deleteVersionOnDisks(ctx, er.getDisks(), bucket, object, fi, forceDelMarker, purge, 0)
 	return err
 }
 
@@ -1805,7 +1805,7 @@ func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object
 // purge). When retries > 0 and quorum succeeds with remaining failed drives,
 // those drives are retried up to retries times; partial reports whether any
 // drive remained failed or offline after the final attempt.
-func deleteVersionOnDisks(ctx context.Context, disks []StorageAPI, bucket, object string, fi FileInfo, forceDelMarker, ignoreNotFound bool, retries int) (err error, partial bool) {
+func deleteVersionOnDisks(ctx context.Context, disks []StorageAPI, bucket, object string, fi FileInfo, forceDelMarker, ignoreNotFound bool, retries int) (partial bool, err error) {
 	writeQuorum := len(disks)/2 + 1
 	errs := make([]error, len(disks))
 	for attempt := 0; attempt <= retries; attempt++ {
@@ -1831,7 +1831,7 @@ func deleteVersionOnDisks(ctx context.Context, disks []StorageAPI, bucket, objec
 			}
 		}
 		if err = reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum); err != nil {
-			return err, true
+			return true, err
 		}
 		anyErr, canRetry := false, false
 		for index, derr := range errs {
@@ -1841,13 +1841,13 @@ func deleteVersionOnDisks(ctx context.Context, disks []StorageAPI, bucket, objec
 			}
 		}
 		if !anyErr {
-			return nil, false
+			return false, nil
 		}
 		if !canRetry {
-			return nil, true
+			return true, nil
 		}
 	}
-	return nil, true
+	return true, nil
 }
 
 // DeleteObjects deletes objects/versions in bulk, this function will still automatically split objects list

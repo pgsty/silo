@@ -97,12 +97,6 @@ func iamReplicationTime(ctx context.Context) (time.Time, bool) {
 	return m.at, m.hasTime
 }
 
-func withIAMGroupGrants(ctx context.Context, grants map[string]time.Time) context.Context {
-	return withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
-		m.groupGrants, m.hasGrants = grants, true
-	})
-}
-
 func iamGroupGrants(ctx context.Context) (map[string]time.Time, bool) {
 	m := iamReplicationMetaOf(ctx)
 	return m.groupGrants, m.hasGrants && m.groupGrants != nil
