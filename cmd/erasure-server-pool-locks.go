@@ -50,9 +50,7 @@ import (
 // writes use: in a single pool the object's own erasure set, otherwise the
 // pools lock. Directory objects are named as storage names them.
 func (z *erasureServerPools) NewObjectNSLock(bucket, object string) RWLocker {
-	if z.SinglePool() {
-		object = encodeDirObject(object)
-	}
+	object = encodeDirObject(object)
 	return z.objectNSLock(bucket, object, object)
 }
 

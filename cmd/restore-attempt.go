@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -73,14 +72,6 @@ type restoreResetError struct{ error }
 
 func (e restoreResetError) Unwrap() error { return e.error }
 
-// restoreVersionID is the explicit version ID of a resolved restore target.
-func restoreVersionID(versionID string) string {
-	if versionID == "" {
-		return nullVersionID
-	}
-	return versionID
-}
-
 // restoreAttempt identifies one native restore of one stored version.
 type restoreAttempt struct {
 	ID        string    `json:"id"`
@@ -93,22 +84,17 @@ type restoreAttempt struct {
 func newRestoreAttempt(oi ObjectInfo) *restoreAttempt {
 	return &restoreAttempt{
 		ID:        mustGetUUID(),
-		VersionID: restoreVersionID(oi.VersionID),
+		VersionID: normalizeVersionID(oi.VersionID),
 		ETag:      oi.ETag,
 		Size:      oi.Size,
 		ModTime:   oi.ModTime.UTC(),
 	}
 }
 
-func (a *restoreAttempt) String() string {
-	b, _ := json.Marshal(a)
-	return string(b)
-}
-
 // targets reports whether oi is still the version the attempt was made for.
 // A replacement under the same version ID differs in ETag, size or ModTime.
 func (a *restoreAttempt) targets(oi ObjectInfo) bool {
-	return a != nil && !oi.DeleteMarker && restoreVersionID(oi.VersionID) == a.VersionID &&
+	return a != nil && !oi.DeleteMarker && normalizeVersionID(oi.VersionID) == a.VersionID &&
 		oi.ETag == a.ETag && oi.Size == a.Size && oi.ModTime.Equal(a.ModTime) &&
 		oi.TransitionedObject.Status == lifecycle.TransitionComplete
 }
@@ -237,7 +223,7 @@ func (er erasureObjects) readRestoreGeneration(ctx context.Context, bucket, obje
 		if err != nil {
 			return restoreGeneration{}, err
 		}
-		versionID = restoreVersionID(fi.VersionID)
+		versionID = normalizeVersionID(fi.VersionID)
 	}
 	var uv [16]byte
 	if versionID != nullVersionID {
@@ -473,7 +459,7 @@ type restoreRequestStatus struct {
 // attempt keeps R in the returned status.
 func (z *erasureServerPools) restoreRequest(ctx context.Context, bucket, object string, opts ObjectOptions, target ObjectInfo) (status restoreRequestStatus, err error) {
 	object = encodeDirObject(object)
-	versionID := restoreVersionID(target.VersionID)
+	versionID := normalizeVersionID(target.VersionID)
 	owner, err := z.takeRestoreOwner(ctx, bucket, object, versionID, newDynamicTimeout(restoreTakeoverWait, restoreTakeoverWait))
 	if err != nil {
 		if errors.As(err, &OperationTimedOut{}) && ctx.Err() == nil {

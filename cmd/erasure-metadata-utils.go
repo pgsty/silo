@@ -26,6 +26,14 @@ import (
 	"github.com/pgsty/silo-pkg/v3/sync/errgroup"
 )
 
+// normalizeVersionID returns versionID, or nullVersionID ("null") when empty.
+func normalizeVersionID(versionID string) string {
+	if versionID == "" {
+		return nullVersionID
+	}
+	return versionID
+}
+
 // counterMap type adds GetValueWithQuorum method to a map[T]int used to count occurrences of values of type T.
 type counterMap[T comparable] map[T]int
 

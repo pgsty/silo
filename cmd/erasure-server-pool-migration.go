@@ -25,13 +25,6 @@ import (
 	"github.com/pgsty/silo-pkg/v3/sync/errgroup"
 )
 
-func migrationVersionKey(versionID string) string {
-	if versionID == "" || versionID == nullVersionID {
-		return nullVersionID
-	}
-	return versionID
-}
-
 // migrationReadQuorum requires enough online drives to intersect every
 // committed write quorum. All of those drives must be checked: a minority
 // remnant still prevents progress. Unknown set geometry tolerates no outages.
@@ -56,7 +49,7 @@ func (er erasureObjects) countAbsentMigrationVersions(ctx context.Context, bucke
 	}
 	absent := make(map[string]struct{}, len(versions))
 	for _, version := range versions {
-		absent[migrationVersionKey(version.VersionID)] = struct{}{}
+		absent[normalizeVersionID(version.VersionID)] = struct{}{}
 	}
 	disks := er.getDisks()
 	if len(disks) == 0 {
@@ -119,7 +112,7 @@ func (er erasureObjects) countAbsentMigrationVersions(ctx context.Context, bucke
 			return 0, toObjectErr(err, bucket, object)
 		}
 		for _, version := range stored[i] {
-			delete(absent, migrationVersionKey(version.VersionID))
+			delete(absent, normalizeVersionID(version.VersionID))
 		}
 	}
 	offlineCount := 0

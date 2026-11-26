@@ -89,7 +89,7 @@ func (o *restoreOwner) release() {
 // names hold no slash, object names no ".." element, and the version ID has
 // a fixed form, so the name is unambiguous.
 func restoreOwnerResource(bucket, object, versionID string) string {
-	return pathJoin(restoreOwnerPrefix, bucket, object, restoreVersionID(versionID))
+	return pathJoin(restoreOwnerPrefix, bucket, object, normalizeVersionID(versionID))
 }
 
 // takeRestoreOwner takes the restore lock of a version. With a nil timeout it
@@ -209,7 +209,7 @@ func (er erasureObjects) stageRestore(ctx context.Context, bucket, object string
 	}
 	writeQuorum := fi.WriteQuorum(er.defaultWQuorum())
 	st := &restoreStage{
-		versionID: restoreVersionID(fi.VersionID),
+		versionID: normalizeVersionID(fi.VersionID),
 		fi:        fi,
 		tmpID:     mustGetUUID(),
 		dataDir:   mustGetUUID(),
@@ -889,7 +889,7 @@ func (z *erasureServerPools) RestoreTransitionedObject(ctx context.Context, buck
 			if err != nil {
 				return toObjectErr(err, bucket, object)
 			}
-			opts.VersionID = restoreVersionID(gen.fi.VersionID)
+			opts.VersionID = normalizeVersionID(gen.fi.VersionID)
 		}
 		if owner, err = z.takeRestoreOwner(ctx, bucket, object, opts.VersionID, nil); err != nil {
 			return err

@@ -105,7 +105,7 @@ type deleteAllMatch struct {
 
 // matches reports whether fi is the version m identifies.
 func (m deleteAllMatch) matches(fi FileInfo) bool {
-	return deleteAllVersionID(m.VersionID) == deleteAllVersionID(fi.VersionID) && m.ModTime.Equal(fi.ModTime)
+	return normalizeVersionID(m.VersionID) == normalizeVersionID(fi.VersionID) && m.ModTime.Equal(fi.ModTime)
 }
 
 // deleteAllResult is what a purge of all versions confirmed.
@@ -121,14 +121,6 @@ type deleteAllResult struct {
 	Started bool
 	// Complete: every approved version is gone, the latest included.
 	Complete bool
-}
-
-// deleteAllVersionID returns versionID, "null" for the null version.
-func deleteAllVersionID(versionID string) string {
-	if versionID == "" {
-		return nullVersionID
-	}
-	return versionID
 }
 
 // deleteAllInvalid returns why opts cannot ask for a purge of all versions.
@@ -214,7 +206,7 @@ func (z *erasureServerPools) deleteAllHistory(ctx context.Context, bucket, objec
 	index := make(map[string]int, len(all))
 	var history []deleteAllVersion
 	for _, c := range all {
-		id := deleteAllVersionID(c.fi.VersionID)
+		id := normalizeVersionID(c.fi.VersionID)
 		if i, ok := index[id]; ok {
 			history[i].copies = append(history[i].copies, c)
 			continue
@@ -234,7 +226,7 @@ func deleteAllApproved(history []deleteAllVersion, approved []ObjectInfo) bool {
 	for i, v := range history {
 		got := v.copies[0].fi.ToObjectInfo("", "", false)
 		want := approved[i]
-		if v.id != deleteAllVersionID(want.VersionID) || !got.ModTime.Equal(want.ModTime) ||
+		if v.id != normalizeVersionID(want.VersionID) || !got.ModTime.Equal(want.ModTime) ||
 			got.DeleteMarker != want.DeleteMarker || got.ETag != want.ETag || got.Size != want.Size {
 			return false
 		}
@@ -397,7 +389,7 @@ func (w *deleteAllWrites) add(fi FileInfo) {
 	if w == nil {
 		return
 	}
-	key := [2]string{deleteAllVersionID(fi.VersionID), fi.Metadata[xhttp.AmzObjectTagging]}
+	key := [2]string{normalizeVersionID(fi.VersionID), fi.Metadata[xhttp.AmzObjectTagging]}
 	if w.seen[key] {
 		return
 	}
@@ -433,7 +425,7 @@ func deleteAllRefuses(ctx context.Context, bucket, object string, fi FileInfo, l
 		return errDeleteAllTiered
 	}
 	if lockEnabled && enforceRetentionForDeletion(ctx, fi.ToObjectInfo(bucket, object, true)) {
-		return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: deleteAllVersionID(fi.VersionID)}
+		return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: normalizeVersionID(fi.VersionID)}
 	}
 	return nil
 }
@@ -483,7 +475,7 @@ func (er erasureObjects) deleteAllDrives(ctx context.Context, bucket, object str
 			if tierRefusesDeleteAll(fi.TierFreeVersion(), fi.TransitionStatus, fi.TransitionTier, fi.TransitionedObjName) {
 				return nil, errDeleteAllTiered
 			}
-			if fi.TierFreeVersion() || !ids[deleteAllVersionID(fi.VersionID)] {
+			if fi.TierFreeVersion() || !ids[normalizeVersionID(fi.VersionID)] {
 				continue
 			}
 			if err := deleteAllRefuses(ctx, bucket, object, fi, lockEnabled); err != nil {

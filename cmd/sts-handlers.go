@@ -36,6 +36,7 @@ import (
 	"github.com/minio/minio/internal/auth"
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/config/identity/openid"
+	"github.com/minio/minio/internal/handlers"
 	"github.com/minio/minio/internal/hash/sha256"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
@@ -279,108 +280,81 @@ func getTokenSigningKey() (string, error) {
 // sources (botnets, IPv6 address rotation) or the residual bind-timing side
 // channel; those are accepted limitations of an in-memory, per-source control.
 type stsLDAPLoginRateLimiter struct {
-	source *stsLDAPLoginKeyLimiterSet
-}
-
-type stsLDAPLoginReservation struct {
-	source *stsLDAPLoginKeyReservation
-}
-
-type stsLDAPLoginKeyLimiterSet struct {
 	mu          sync.Mutex
 	refillEvery time.Duration
 	burst       int
 	ttl         time.Duration
 	lastCleanup time.Time
-	entries     map[string]*stsLDAPLoginKeyLimiter
+	entries     map[string]*stsLDAPLoginBucket
 }
 
-type stsLDAPLoginKeyLimiter struct {
+type stsLDAPLoginBucket struct {
 	tokens     float64
 	lastRefill time.Time
 	lastSeen   time.Time
 	inFlight   int
 }
 
-type stsLDAPLoginKeyReservation struct {
-	set       *stsLDAPLoginKeyLimiterSet
-	entry     *stsLDAPLoginKeyLimiter
+type stsLDAPLoginReservation struct {
+	limiter   *stsLDAPLoginRateLimiter
+	entry     *stsLDAPLoginBucket
 	finalized bool
 }
 
 func newSTSLDAPLoginRateLimiter(refillEvery time.Duration, burst int, ttl time.Duration) *stsLDAPLoginRateLimiter {
 	return &stsLDAPLoginRateLimiter{
-		source: newSTSLDAPLoginKeyLimiterSet(refillEvery, burst, ttl),
-	}
-}
-
-func newSTSLDAPLoginKeyLimiterSet(refillEvery time.Duration, burst int, ttl time.Duration) *stsLDAPLoginKeyLimiterSet {
-	return &stsLDAPLoginKeyLimiterSet{
 		refillEvery: refillEvery,
 		burst:       burst,
 		ttl:         ttl,
-		entries:     make(map[string]*stsLDAPLoginKeyLimiter),
+		entries:     make(map[string]*stsLDAPLoginBucket),
 	}
 }
 
 func (l *stsLDAPLoginRateLimiter) Allow(sourceIP string) bool {
-	reservation := l.Reserve(sourceIP)
+	return l.allowAt(UTCNow(), sourceIP)
+}
+
+func (l *stsLDAPLoginRateLimiter) allowAt(now time.Time, sourceIP string) bool {
+	reservation := l.reserveAt(now, sourceIP)
 	if reservation == nil {
 		return false
 	}
-	reservation.Commit()
+	reservation.finalize(now, false)
 	return true
 }
 
 func (l *stsLDAPLoginRateLimiter) Reserve(sourceIP string) *stsLDAPLoginReservation {
+	return l.reserveAt(UTCNow(), sourceIP)
+}
+
+func (l *stsLDAPLoginRateLimiter) reserveAt(now time.Time, sourceIP string) *stsLDAPLoginReservation {
 	// An empty source IP means we could not identify the peer; do not throttle
 	// rather than collapse every such request into one shared bucket.
 	if sourceIP == "" {
 		return &stsLDAPLoginReservation{}
 	}
 
-	source := l.source.Reserve(UTCNow(), sourceIP)
-	if source == nil {
-		return nil
-	}
-	return &stsLDAPLoginReservation{source: source}
-}
-
-func (r *stsLDAPLoginReservation) Commit() {
-	if r == nil || r.source == nil {
-		return
-	}
-	r.source.CommitAt(UTCNow())
-	r.source = nil
-}
-
-func (r *stsLDAPLoginReservation) Cancel() {
-	if r == nil || r.source == nil {
-		return
-	}
-	r.source.CancelAt(UTCNow())
-	r.source = nil
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) Allow(now time.Time, key string) bool {
-	reservation := l.Reserve(now, key)
-	if reservation == nil {
-		return false
-	}
-	reservation.CommitAt(now)
-	return true
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) Reserve(now time.Time, key string) *stsLDAPLoginKeyReservation {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if l.lastCleanup.IsZero() || now.Sub(l.lastCleanup) >= l.ttl {
-		l.cleanup(now)
+		for key, entry := range l.entries {
+			if entry.inFlight == 0 && now.Sub(entry.lastSeen) > l.ttl {
+				delete(l.entries, key)
+			}
+		}
 		l.lastCleanup = now
 	}
 
-	entry := l.getOrCreateLocked(now, key)
+	entry, ok := l.entries[sourceIP]
+	if !ok {
+		entry = &stsLDAPLoginBucket{
+			tokens:     float64(l.burst),
+			lastRefill: now,
+			lastSeen:   now,
+		}
+		l.entries[sourceIP] = entry
+	}
 	l.refillLocked(now, entry)
 	if entry.tokens < 1 {
 		entry.lastSeen = now
@@ -390,35 +364,13 @@ func (l *stsLDAPLoginKeyLimiterSet) Reserve(now time.Time, key string) *stsLDAPL
 	entry.tokens--
 	entry.inFlight++
 	entry.lastSeen = now
-	return &stsLDAPLoginKeyReservation{set: l, entry: entry}
+	return &stsLDAPLoginReservation{limiter: l, entry: entry}
 }
 
-func (l *stsLDAPLoginKeyLimiterSet) cleanup(now time.Time) {
-	for key, entry := range l.entries {
-		if entry.inFlight == 0 && now.Sub(entry.lastSeen) > l.ttl {
-			delete(l.entries, key)
-		}
-	}
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) getOrCreateLocked(now time.Time, key string) *stsLDAPLoginKeyLimiter {
-	entry, ok := l.entries[key]
-	if !ok {
-		entry = &stsLDAPLoginKeyLimiter{
-			tokens:     float64(l.burst),
-			lastRefill: now,
-			lastSeen:   now,
-		}
-		l.entries[key] = entry
-	}
-	return entry
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) refillLocked(now time.Time, entry *stsLDAPLoginKeyLimiter) {
+func (l *stsLDAPLoginRateLimiter) refillLocked(now time.Time, entry *stsLDAPLoginBucket) {
 	if entry.lastRefill.IsZero() {
 		entry.lastRefill = now
 	}
-
 	lastRefill := entry.lastRefill
 	if now.Before(lastRefill) {
 		lastRefill = now
@@ -428,7 +380,6 @@ func (l *stsLDAPLoginKeyLimiterSet) refillLocked(now time.Time, entry *stsLDAPLo
 		entry.tokens = l.maxTokensLocked(entry)
 		return
 	}
-
 	entry.tokens += float64(now.Sub(lastRefill)) / float64(l.refillEvery)
 	if maxTokens := l.maxTokensLocked(entry); entry.tokens > maxTokens {
 		entry.tokens = maxTokens
@@ -436,112 +387,57 @@ func (l *stsLDAPLoginKeyLimiterSet) refillLocked(now time.Time, entry *stsLDAPLo
 	entry.lastRefill = now
 }
 
-func (l *stsLDAPLoginKeyLimiterSet) maxTokensLocked(entry *stsLDAPLoginKeyLimiter) float64 {
-	maxTokens := l.burst - entry.inFlight
-	if maxTokens < 0 {
-		return 0
+func (l *stsLDAPLoginRateLimiter) maxTokensLocked(entry *stsLDAPLoginBucket) float64 {
+	if maxTokens := l.burst - entry.inFlight; maxTokens > 0 {
+		return float64(maxTokens)
 	}
-	return float64(maxTokens)
+	return 0
 }
 
-func (r *stsLDAPLoginKeyReservation) CommitAt(now time.Time) {
-	r.finalize(now, false)
-}
+func (r *stsLDAPLoginReservation) Commit() { r.finalize(UTCNow(), false) }
+func (r *stsLDAPLoginReservation) Cancel() { r.finalize(UTCNow(), true) }
 
-func (r *stsLDAPLoginKeyReservation) CancelAt(now time.Time) {
-	r.finalize(now, true)
-}
-
-func (r *stsLDAPLoginKeyReservation) finalize(now time.Time, refund bool) {
-	if r == nil {
+func (r *stsLDAPLoginReservation) finalize(now time.Time, refund bool) {
+	if r == nil || r.limiter == nil {
 		return
 	}
-
-	r.set.mu.Lock()
-	defer r.set.mu.Unlock()
+	r.limiter.mu.Lock()
+	defer r.limiter.mu.Unlock()
 
 	if r.finalized {
 		return
 	}
-
-	r.set.refillLocked(now, r.entry)
+	r.limiter.refillLocked(now, r.entry)
 	r.entry.lastSeen = now
 	if r.entry.inFlight > 0 {
 		r.entry.inFlight--
 	}
 	if refund {
 		r.entry.tokens++
-		if maxTokens := r.set.maxTokensLocked(r.entry); r.entry.tokens > maxTokens {
+		if maxTokens := r.limiter.maxTokensLocked(r.entry); r.entry.tokens > maxTokens {
 			r.entry.tokens = maxTokens
 		}
 	}
-
 	r.finalized = true
 }
 
 func getSTSLDAPLoginSourceIP(r *http.Request) string {
-	peerIP := getSTSLDAPLoginCanonicalIP(r.RemoteAddr)
+	peerIP := handlers.CanonicalSourceIP(r.RemoteAddr)
 	sourceIP := peerIP
 	if sourceIP == "" {
-		sourceIP = getSTSLDAPLoginPeerAddr(r.RemoteAddr)
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			sourceIP = host
+		} else {
+			sourceIP = r.RemoteAddr
+		}
 	}
 	if peerIP != "" && globalIAMSys != nil && globalIAMSys.LDAPConfig.IsSTSTrustedProxy(peerIP) {
-		if forwardedIP := getSTSLDAPTrustedProxySourceIP(r); forwardedIP != "" {
+		// Prefer X-Real-IP verbatim over right-to-left X-Forwarded-For; ignore RFC 7239 Forwarded.
+		if forwardedIP := handlers.ResolveTrustedProxyIP(r, globalIAMSys.LDAPConfig.IsSTSTrustedProxy, true, true, false); forwardedIP != "" {
 			return forwardedIP
 		}
 	}
 	return sourceIP
-}
-
-// getSTSLDAPTrustedProxySourceIP resolves the client IP for a request whose peer
-// is an allow-listed trusted proxy. A single clean X-Real-IP is preferred; for
-// X-Forwarded-For we walk the chain right-to-left and skip trusted-proxy hops,
-// returning the first untrusted address. The XFF result ignores any client-
-// supplied (left-most) value unless the entire chain to its right is trusted,
-// which an external client cannot forge.
-//
-// X-Real-IP, unlike XFF, is a single value with no chain, so it cannot be
-// validated against the allowlist: it is trusted verbatim. The deployment
-// contract is therefore that the trusted proxy MUST overwrite (not pass through)
-// any client-supplied X-Real-IP; otherwise an attacker can vary it per request
-// to evade per-source throttling. This is the standard reverse-proxy real-IP
-// contract; reordering to prefer XFF would not remove the dependency, only move
-// it (an X-Real-IP-only proxy would then be evaded via an injected XFF header).
-//
-// The RFC 7239 Forwarded header is intentionally not honored here; such
-// deployments fall back to the safe peer-address bucket.
-func getSTSLDAPTrustedProxySourceIP(r *http.Request) string {
-	if realIP := getSTSLDAPLoginCanonicalIP(r.Header.Get("X-Real-IP")); realIP != "" {
-		return realIP
-	}
-
-	forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	for i := len(forwarded) - 1; i >= 0; i-- {
-		ip := getSTSLDAPLoginCanonicalIP(forwarded[i])
-		if ip == "" || globalIAMSys.LDAPConfig.IsSTSTrustedProxy(ip) {
-			continue
-		}
-		return ip
-	}
-	return ""
-}
-
-func getSTSLDAPLoginPeerAddr(remoteAddr string) string {
-	sourceIP, _, err := net.SplitHostPort(remoteAddr)
-	if err == nil {
-		return sourceIP
-	}
-	return remoteAddr
-}
-
-func getSTSLDAPLoginCanonicalIP(addr string) string {
-	addr = strings.TrimSpace(getSTSLDAPLoginPeerAddr(addr))
-	addr = strings.TrimPrefix(addr, "[")
-	addr = strings.TrimSuffix(addr, "]")
-	if ip := net.ParseIP(addr); ip != nil {
-		return ip.String()
-	}
-	return ""
 }
 
 // reserveSTSLDAPLogin acquires an immediate token from the per-source limiter

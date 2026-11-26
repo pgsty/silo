@@ -2260,7 +2260,7 @@ func (a adminAPIHandlers) CancelBatchJob(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if err := globalBatchJobPool.canceler(jobID, true); err != nil {
+	if err := globalBatchJobPool.cancelJob(jobID); err != nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrInvalidRequest, err), r.URL)
 		return
 	}
@@ -2549,15 +2549,12 @@ func (j *BatchJobPool) queueJob(req *BatchJobRequest) error {
 	return nil
 }
 
-func (j *BatchJobPool) canceler(jobID string, cancel bool) error {
+func (j *BatchJobPool) cancelJob(jobID string) error {
 	if j == nil {
 		return errInvalidArgument
 	}
 	j.jmu.Lock()
 	defer j.jmu.Unlock()
-	if !cancel {
-		return nil
-	} // Worker completion uses its generation token.
 	if owner := j.jobOwners[jobID]; owner != nil {
 		if owner.cancel != nil {
 			owner.cancel()

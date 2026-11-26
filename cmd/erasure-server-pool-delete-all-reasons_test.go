@@ -206,7 +206,7 @@ func TestPurgeAllVersionsRefusesCorruptDrive(t *testing.T) {
 	mrfPartialOpHook.Store(previousHook)
 	healMu.Lock()
 	for _, fi := range versions.Versions {
-		if !queued[deleteAllVersionID(fi.VersionID)] {
+		if !queued[normalizeVersionID(fi.VersionID)] {
 			t.Errorf("no MRF heal for %q: %v", fi.VersionID, queued)
 		}
 	}
@@ -315,7 +315,7 @@ func TestPurgeAllVersionsHealsUndecodableHistory(t *testing.T) {
 	}
 	healMu.Lock()
 	for _, fi := range versions.Versions {
-		if !queued[deleteAllVersionID(fi.VersionID)] {
+		if !queued[normalizeVersionID(fi.VersionID)] {
 			t.Errorf("no MRF heal for %q: %v", fi.VersionID, queued)
 		}
 	}
@@ -325,7 +325,7 @@ func TestPurgeAllVersionsHealsUndecodableHistory(t *testing.T) {
 	healMu.Unlock()
 
 	for _, fi := range versions.Versions {
-		id := deleteAllVersionID(fi.VersionID)
+		id := normalizeVersionID(fi.VersionID)
 		if _, err := z.HealObject(ctx, p.bucket, key, id, madmin.HealOpts{}); err != nil {
 			t.Fatalf("heal %s: %v", id, err)
 		}
@@ -394,7 +394,7 @@ func TestScannerSkipsDeleteAllForTieredKey(t *testing.T) {
 		}
 		for _, oi := range p.scanned(0, tc.key) {
 			size, _ := oi.GetActualSize()
-			if got := sizes[deleteAllVersionID(oi.VersionID)]; got != size {
+			if got := sizes[normalizeVersionID(oi.VersionID)]; got != size {
 				t.Errorf("%s: version %s accounted at %d, want its size %d", tc.key, oi.VersionID, got, size)
 			}
 		}

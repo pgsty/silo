@@ -1025,7 +1025,7 @@ func putRestoreOpts(rreq *RestoreObjectRequest, objInfo ObjectInfo, opts ObjectO
 		Versioned:        opts.Versioned,
 		VersionSuspended: opts.VersionSuspended,
 		UserDefined:      meta,
-		VersionID:        restoreVersionID(objInfo.VersionID),
+		VersionID:        normalizeVersionID(objInfo.VersionID),
 		MTime:            objInfo.ModTime,
 		Expires:          objInfo.Expires,
 	}

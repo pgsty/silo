@@ -355,7 +355,7 @@ func TestTrustedProxiesBoundsChainWork(t *testing.T) {
 	// turn one request's header into tens of megabytes of slice headers.
 	huge := []string{strings.Repeat(",", 1<<20)}
 	if allocs := testing.AllocsPerRun(2, func() {
-		untrustedHop(huge, canonicalSourceIP)
+		untrustedHop(huge, CanonicalSourceIP, isTrustedHop)
 	}); allocs > 0 {
 		t.Errorf("walking a chain allocated %v times; it must scan the header in place", allocs)
 	}
@@ -628,8 +628,8 @@ func TestCanonicalSourceIP(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		if got := canonicalSourceIP(tt.in); got != tt.want {
-			t.Errorf("canonicalSourceIP(%q) = %q, want %q", tt.in, got, tt.want)
+		if got := CanonicalSourceIP(tt.in); got != tt.want {
+			t.Errorf("CanonicalSourceIP(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
