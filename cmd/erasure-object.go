@@ -177,15 +177,8 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 		}
 	}
 
-	if !dstOpts.ReplicationRequest && !dstOpts.ReplicaLockReconcile && !dstOpts.DataMovement &&
-		(versionID == "" || versionID == nullVersionID) {
-		getObjectInfo := er.getObjectInfo
-		if dstOpts.replicaObjectInfo != nil {
-			getObjectInfo = dstOpts.replicaObjectInfo
-		}
-		if err := checkObjectLockedForOverwrite(ctx, dstBucket, dstObject, getObjectInfo); err != nil {
-			return oi, toObjectErr(err, dstBucket, dstObject)
-		}
+	if err := checkWriteOverwriteUnderLock(ctx, dstBucket, dstObject, versionID, er.getObjectInfo, dstOpts, false); err != nil {
+		return oi, toObjectErr(err, dstBucket, dstObject)
 	}
 
 	modTime = UTCNow() // We only preserve modTime if dstOpts.MTime is true.
@@ -1732,24 +1725,8 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		defer lk.Unlock(lkctx)
 	}
 
-	if !opts.ReplicationRequest && !opts.ReplicaLockReconcile && !opts.DataMovement &&
-		(fi.VersionID == "" || fi.VersionID == nullVersionID) {
-		getObjectInfo := er.getObjectInfo
-		if opts.replicaObjectInfo != nil {
-			getObjectInfo = opts.replicaObjectInfo
-		}
-		if err := checkObjectLockedForOverwrite(ctx, bucket, object, getObjectInfo); err != nil {
-			return ObjectInfo{}, toObjectErr(err, bucket, object)
-		}
-	}
-	if opts.RefuseLockedOverwrite {
-		getObjectInfo := er.getObjectInfo
-		if opts.replicaObjectInfo != nil {
-			getObjectInfo = opts.replicaObjectInfo
-		}
-		if err := checkVersionLockedForOverwrite(ctx, bucket, object, fi.VersionID, getObjectInfo, opts.Transition); err != nil {
-			return ObjectInfo{}, toObjectErr(err, bucket, object)
-		}
+	if err := checkWriteOverwriteUnderLock(ctx, bucket, object, fi.VersionID, er.getObjectInfo, opts, false); err != nil {
+		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
 
 	// Rename the successfully written temporary object to final location.

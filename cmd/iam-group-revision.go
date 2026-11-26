@@ -13,7 +13,6 @@ import (
 )
 
 type (
-	iamGroupGrantsKey   struct{}
 	iamGroupMutationKey struct{}
 	iamGroupMutation    struct {
 		Members    []string
@@ -62,12 +61,6 @@ func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupI
 	slices.Sort(next.Members)
 }
 
-// A non-nil map is supplied by the versioned peer envelope, including for
-// snapshots. Missing times are unknown, never the snapshot's newer timestamp.
-func withIAMGroupGrants(ctx context.Context, grants map[string]time.Time) context.Context {
-	return context.WithValue(ctx, iamGroupGrantsKey{}, grants)
-}
-
 func (c *iamCache) effectiveGroupMembers(gi GroupInfo) []string {
 	var members []string
 	for _, member := range gi.Members {
@@ -94,8 +87,8 @@ func (c *iamCache) effectiveUserGroups(user string) []string {
 }
 
 func (c *iamCache) addGroupMembers(ctx context.Context, gi GroupInfo, members []string) (GroupInfo, error) {
-	grants, versioned := ctx.Value(iamGroupGrantsKey{}).(map[string]time.Time)
-	if boundary, ok := ctx.Value(iamRecordBoundaryKey{}).(time.Time); ok && boundary.After(gi.RevokedBefore) {
+	grants, versioned := iamGroupGrants(ctx)
+	if boundary, ok := iamRecordBoundary(ctx); ok && boundary.After(gi.RevokedBefore) {
 		gi.RevokedBefore = boundary
 	}
 	origin, replicated := iamReplicationTime(ctx)

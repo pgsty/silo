@@ -477,12 +477,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 				if proxy.Err != nil {
 					readErr = proxy.Err
 				}
-				if getRequestAuthType(r) == authTypeAnonymous && toAPIError(ctx, readErr).Code == "NoSuchKey" &&
-					authorizeBucketRequest(ctx, r, policy.ListBucketAction) == ErrNone {
-					s3Error = ErrNone
-				} else {
-					s3Error = authorizeVersionedRequestWithUnreadTags(ctx, r, policy.GetObjectAction, opts.VersionID, readErr)
-				}
+				s3Error = authorizeReadError(ctx, r, policy.GetObjectAction, opts.VersionID, readErr)
 			}
 			if s3Error != ErrNone {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -980,12 +975,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		if proxy.Err != nil {
 			readErr = proxy.Err
 		}
-		if getRequestAuthType(r) == authTypeAnonymous && toAPIError(ctx, readErr).Code == "NoSuchKey" &&
-			authorizeBucketRequest(ctx, r, policy.ListBucketAction) == ErrNone {
-			s3Error = ErrNone
-		} else {
-			s3Error = authorizeVersionedRequestWithUnreadTags(ctx, r, policy.GetObjectAction, opts.VersionID, readErr)
-		}
+		s3Error = authorizeReadError(ctx, r, policy.GetObjectAction, opts.VersionID, readErr)
 	} else {
 		s3Error = authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, opts.VersionID, objInfo.UserTags)
 	}
@@ -2148,128 +2138,14 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	var objInfo ObjectInfo
 	var os *objSweeper
 	if remoteCallRequired {
-		var dstRecords []dns.SrvRecord
-		dstRecords, err = globalDNSConfig.Get(dstBucket)
-		if err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		var apiErr *APIError
+		objInfo, apiErr = executeFederatedCopy(ctx, lockCtx, r, dstBucket, dstObject, srcInfo, dstOpts, objTags, actualSize, func() {
+			gr.Close()
+			unlockCopy()
+		})
+		if apiErr != nil {
+			writeErrorResponse(ctx, w, *apiErr, r.URL)
 			return
-		}
-
-		// Send PutObject request to appropriate instance (in federated deployment)
-		core, rerr := getRemoteInstanceClient(r, getHostFromSrv(dstRecords))
-		if rerr != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, rerr), r.URL)
-			return
-		}
-		tag, err := tags.ParseObjectTags(objTags)
-		if err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-		// A plain federated PutObject must not carry any internal storage
-		// metadata. The remote rejects every reserved-prefix header as a class
-		// (containsReservedMetadata), so strip the whole class here rather than
-		// an enumerated subset: an inline source object also carries
-		// inline-data, and replication bookkeeping adds still more, so removing
-		// only compression/actual-size just defers the next rejected key. Match
-		// the remote's case-insensitive detection.
-		for k := range srcInfo.UserDefined {
-			if stringsHasPrefixFold(k, ReservedMetadataPrefix) {
-				delete(srcInfo.UserDefined, k)
-			}
-		}
-		// Forward a clone: request-only keys are removed or added below and
-		// srcInfo.UserDefined stays the resolved record for the response.
-		forwardedMeta := cloneMSS(srcInfo.UserDefined)
-		// minio-go prefixes any UserMetadata key it does not recognize with
-		// x-amz-meta-, and it recognizes the retention headers but not
-		// x-amz-object-lock-legal-hold, so a hold left in the map reaches the
-		// remote as user metadata and is silently dropped (#166). Carry it on
-		// the typed option instead. Retention stays in the map: the typed
-		// RetainUntilDate would truncate the date to whole seconds.
-		legalHoldKey := strings.ToLower(xhttp.AmzObjectLockLegalHold)
-		forwardedLegalHold := forwardedMeta[legalHoldKey]
-		delete(forwardedMeta, legalHoldKey)
-		opts := miniogo.PutObjectOptions{
-			UserMetadata:         forwardedMeta,
-			ServerSideEncryption: dstOpts.ServerSideEncryption,
-			UserTags:             tag.ToMap(),
-			LegalHold:            miniogo.LegalHoldStatus(forwardedLegalHold),
-		}
-		// The destination must carry the same checksum the local path would
-		// produce; the federated path has the remote compute, validate, persist
-		// and return it. Without this the federated copy silently returns an
-		// empty checksum (#99).
-		wantChecksumType := dstOpts.WantServerSideChecksumType
-		var checksumHeaderValue string
-		switch {
-		case wantChecksumType.IsSet():
-			if actualSize == 0 {
-				// minio-go streams no trailing checksum for an empty body, so the
-				// remote would compute none, the bind below would fail, and every
-				// empty-object federated copy would 500. Forward the empty-content
-				// digest as an ordinary checksum header instead, so the remote
-				// validates, persists and returns it (parity with the local path,
-				// e.g. CRC32 "AAAAAA==").
-				if empty := hash.NewChecksumFromData(wantChecksumType, nil); empty != nil {
-					checksumHeaderValue = empty.Encoded
-				}
-			} else {
-				// Stream a trailing checksum of the requested type so the remote
-				// computes and persists it over the copied bytes.
-				opts.Checksum = federatedChecksumType(wantChecksumType)
-			}
-		case dstOpts.WantChecksum != nil && dstOpts.WantChecksum.Type.IsSet():
-			// A full-object checksum inherited from a checksum-bearing source: the
-			// local path persists it without recomputation (only multipart
-			// composite sources are promoted to WantServerSideChecksumType above,
-			// so this is never composite). Forward the value as an ordinary
-			// checksum header so the remote validates and persists it, and bind
-			// the returned value below. WantChecksum.Encoded is always a plain
-			// digest, never a "-N" multipart form.
-			wantChecksumType = dstOpts.WantChecksum.Type.Base()
-			checksumHeaderValue = dstOpts.WantChecksum.Encoded
-		}
-		if checksumHeaderValue != "" {
-			opts.UserMetadata[wantChecksumType.Key()] = checksumHeaderValue
-		}
-		// For an ordinary federated copy, actualSize is the logical plaintext
-		// length to declare. srcInfo.Size is not a reliable wire length because
-		// the read path may already have adjusted it.
-		writeCtx, modified := withFederatedWriteTime(lockCtx)
-		remoteObjInfo, rerr := core.PutObject(writeCtx, dstBucket, dstObject, srcInfo.Reader,
-			actualSize, "", "", opts)
-		gr.Close()
-		unlockCopy()
-		if rerr != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, rerr), r.URL)
-			return
-		}
-		// Keep the resolved legal hold in response and event metadata; the
-		// request-only checksum header exists only in the forwarding map.
-		objInfo.UserDefined = cloneMSS(srcInfo.UserDefined)
-		// The response headers and the ObjectCreated:Copy event describe the
-		// object this handler wrote, so name it: without these the response
-		// carries no x-amz-version-id and the event has an empty key and zero
-		// size (#170). Size is the logical size the remote was handed, which is
-		// what it reports back.
-		objInfo.Bucket = dstBucket
-		objInfo.Name = dstObject
-		objInfo.Size = actualSize
-		objInfo.VersionID = remoteObjInfo.VersionID
-		objInfo.ETag = remoteObjInfo.ETag
-		objInfo.ModTime = *modified
-		// Bind the checksum the remote computed for this exact write. A single
-		// forwarded PutObject must yield a full-object digest, so reject a
-		// missing, malformed, or multipart-marked ("-N") value rather than
-		// mislabel the destination as composite.
-		if wantChecksumType.IsSet() {
-			cs := hash.NewChecksumWithType(wantChecksumType, federatedChecksumValue(wantChecksumType, remoteObjInfo))
-			if cs == nil || cs.Type.Is(hash.ChecksumMultipart) {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInternalError), r.URL)
-				return
-			}
-			objInfo.Checksum = cs.AppendTo(nil, nil)
 		}
 	} else {
 		os = newObjSweeper(dstBucket, dstObject).WithVersioning(dstOpts.Versioned, dstOpts.VersionSuspended)
@@ -2338,6 +2214,148 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// executeFederatedCopy forwards a CopyObject write to a remote federated
+// deployment, stripping reserved internal headers and binding the checksum and
+// metadata returned by the remote instance.
+func executeFederatedCopy(ctx, lockCtx context.Context, r *http.Request, dstBucket, dstObject string, srcInfo ObjectInfo, dstOpts ObjectOptions, objTags string, actualSize int64, afterPut func()) (ObjectInfo, *APIError) {
+	dstRecords, err := globalDNSConfig.Get(dstBucket)
+	if err != nil {
+		apiErr := toAPIError(ctx, err)
+		return ObjectInfo{}, &apiErr
+	}
+	core, rerr := getRemoteInstanceClient(r, getHostFromSrv(dstRecords))
+	if rerr != nil {
+		apiErr := toAPIError(ctx, rerr)
+		return ObjectInfo{}, &apiErr
+	}
+	tag, err := tags.ParseObjectTags(objTags)
+	if err != nil {
+		apiErr := toAPIError(ctx, err)
+		return ObjectInfo{}, &apiErr
+	}
+	for k := range srcInfo.UserDefined {
+		if stringsHasPrefixFold(k, ReservedMetadataPrefix) {
+			delete(srcInfo.UserDefined, k)
+		}
+	}
+	forwardedMeta := cloneMSS(srcInfo.UserDefined)
+	legalHoldKey := strings.ToLower(xhttp.AmzObjectLockLegalHold)
+	forwardedLegalHold := forwardedMeta[legalHoldKey]
+	delete(forwardedMeta, legalHoldKey)
+	opts := miniogo.PutObjectOptions{
+		UserMetadata:         forwardedMeta,
+		ServerSideEncryption: dstOpts.ServerSideEncryption,
+		UserTags:             tag.ToMap(),
+		LegalHold:            miniogo.LegalHoldStatus(forwardedLegalHold),
+	}
+	wantChecksumType := dstOpts.WantServerSideChecksumType
+	var checksumHeaderValue string
+	switch {
+	case wantChecksumType.IsSet():
+		if actualSize == 0 {
+			if empty := hash.NewChecksumFromData(wantChecksumType, nil); empty != nil {
+				checksumHeaderValue = empty.Encoded
+			}
+		} else {
+			opts.Checksum = federatedChecksumType(wantChecksumType)
+		}
+	case dstOpts.WantChecksum != nil && dstOpts.WantChecksum.Type.IsSet():
+		wantChecksumType = dstOpts.WantChecksum.Type.Base()
+		checksumHeaderValue = dstOpts.WantChecksum.Encoded
+	}
+	if checksumHeaderValue != "" {
+		opts.UserMetadata[wantChecksumType.Key()] = checksumHeaderValue
+	}
+	writeCtx, modified := withFederatedWriteTime(lockCtx)
+	remoteObjInfo, rerr := core.PutObject(writeCtx, dstBucket, dstObject, srcInfo.Reader, actualSize, "", "", opts)
+	afterPut()
+	if rerr != nil {
+		apiErr := toAPIError(ctx, rerr)
+		return ObjectInfo{}, &apiErr
+	}
+	objInfo := ObjectInfo{
+		Bucket:      dstBucket,
+		Name:        dstObject,
+		Size:        actualSize,
+		VersionID:   remoteObjInfo.VersionID,
+		ETag:        remoteObjInfo.ETag,
+		ModTime:     *modified,
+		UserDefined: cloneMSS(srcInfo.UserDefined),
+	}
+	if wantChecksumType.IsSet() {
+		cs := hash.NewChecksumWithType(wantChecksumType, federatedChecksumValue(wantChecksumType, remoteObjInfo))
+		if cs == nil || cs.Type.Is(hash.ChecksumMultipart) {
+			apiErr := errorCodes.ToAPIErr(ErrInternalError)
+			return ObjectInfo{}, &apiErr
+		}
+		objInfo.Checksum = cs.AppendTo(nil, nil)
+	}
+	return objInfo, nil
+}
+
+// authorizeReadError authorizes a failed object read, honoring the anonymous
+// NoSuchKey + s3:ListBucket rule before falling back to unread-tag authz.
+func authorizeReadError(ctx context.Context, r *http.Request, action policy.Action, versionID string, readErr error) APIErrorCode {
+	if getRequestAuthType(r) == authTypeAnonymous && toAPIError(ctx, readErr).Code == "NoSuchKey" &&
+		authorizeBucketRequest(ctx, r, policy.ListBucketAction) == ErrNone {
+		return ErrNone
+	}
+	return authorizeVersionedRequestWithUnreadTags(ctx, r, action, versionID, readErr)
+}
+
+func newTagProxyAuthorizer(ctx context.Context, r *http.Request, action policy.Action, versionID string) func(string, error) APIErrorCode {
+	return func(existingTags string, readErr error) APIErrorCode {
+		if readErr != nil && !isRemoteTaggingNotFound(readErr) {
+			return authorizeVersionedRequestWithUnreadTags(ctx, r, action, versionID, readErr)
+		}
+		return authorizeVersionedRequestWithExistingTags(ctx, r, action, versionID, existingTags)
+	}
+}
+
+func parseUploadContentLength(r *http.Request, rAuthType authType) (int64, error, APIErrorCode) {
+	size := r.ContentLength
+	switch rAuthType {
+	case authTypeStreamingSigned, authTypeStreamingSignedTrailer, authTypeStreamingUnsignedTrailer:
+		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
+			if sizeStr[0] == "" {
+				return 0, nil, ErrMissingContentLength
+			}
+			var err error
+			size, err = strconv.ParseInt(sizeStr[0], 10, 64)
+			if err != nil {
+				return 0, err, ErrNone
+			}
+			if size < 0 {
+				return 0, nil, ErrInvalidArgument
+			}
+		}
+	}
+	if size < 0 {
+		return 0, nil, ErrMissingContentLength
+	}
+	if isMaxObjectSize(size) {
+		return 0, nil, ErrEntityTooLarge
+	}
+	return size, nil, ErrNone
+}
+
+func authenticateUploadBody(r *http.Request, rAuthType authType) (reader io.Reader, sha256hex string, s3Err APIErrorCode) {
+	reader = r.Body
+	switch rAuthType {
+	case authTypeStreamingSigned, authTypeStreamingSignedTrailer:
+		reader, s3Err = newSignV4ChunkedReader(r, rAuthType == authTypeStreamingSignedTrailer)
+	case authTypeStreamingUnsignedTrailer:
+		reader, s3Err = newUnsignedV4ChunkedReader(r, true)
+	case authTypeSignedV2, authTypePresignedV2:
+		s3Err = isReqAuthenticatedV2(r)
+	case authTypePresigned, authTypeSigned:
+		if s3Err = reqSignatureV4Verify(r, globalSite.Region(), serviceS3); s3Err == ErrNone && !skipContentSha256Cksum(r) {
+			sha256hex = getContentSha256Cksum(r, serviceS3)
+		}
+	}
+	return reader, sha256hex, s3Err
+}
+
 // PutObjectHandler - PUT Object
 // ----------
 // This implementation of the PUT operation adds an object to a bucket.
@@ -2388,33 +2406,13 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	// if Content-Length is unknown/missing, deny the request
 	size := r.ContentLength
 	rAuthType := getRequestAuthType(r)
-	switch rAuthType {
-	// Check signature types that must have content length
-	case authTypeStreamingSigned, authTypeStreamingSignedTrailer, authTypeStreamingUnsignedTrailer:
-		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
-			if sizeStr[0] == "" {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL)
-				return
-			}
-			size, err = strconv.ParseInt(sizeStr[0], 10, 64)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-			if size < 0 {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidArgument), r.URL)
-				return
-			}
-		}
-	}
-	if size < 0 {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL)
+	size, sizeErr, sizeS3Err := parseUploadContentLength(r, rAuthType)
+	if sizeErr != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, sizeErr), r.URL)
 		return
 	}
-
-	// maximum Upload size for objects in a single operation
-	if isMaxObjectSize(size) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
+	if sizeS3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(sizeS3Err), r.URL)
 		return
 	}
 
@@ -2432,10 +2430,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	var (
-		md5hex              = clientETag.String()
-		sha256hex           = ""
-		rd        io.Reader = r.Body
-		s3Err     APIErrorCode
+		md5hex    = clientETag.String()
 		putObject = objectAPI.PutObject
 	)
 
@@ -2445,41 +2440,15 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	if hasRequestTags {
 		requestTagsPtr = &requestTags
 	}
-	if s3Err = isPutActionAllowedWithRequestTags(ctx, rAuthType, bucket, object, r, policy.PutObjectAction, requestTagsPtr); s3Err != ErrNone {
+	if s3Err := isPutActionAllowedWithRequestTags(ctx, rAuthType, bucket, object, r, policy.PutObjectAction, requestTagsPtr); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
 
-	switch rAuthType {
-	case authTypeStreamingSigned, authTypeStreamingSignedTrailer:
-		// Initialize stream signature verifier.
-		rd, s3Err = newSignV4ChunkedReader(r, rAuthType == authTypeStreamingSignedTrailer)
-		if s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-	case authTypeStreamingUnsignedTrailer:
-		// Initialize stream chunked reader with optional trailers.
-		rd, s3Err = newUnsignedV4ChunkedReader(r, true)
-		if s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-	case authTypeSignedV2, authTypePresignedV2:
-		s3Err = isReqAuthenticatedV2(r)
-		if s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-
-	case authTypePresigned, authTypeSigned:
-		if s3Err = reqSignatureV4Verify(r, globalSite.Region(), serviceS3); s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-		if !skipContentSha256Cksum(r) {
-			sha256hex = getContentSha256Cksum(r, serviceS3)
-		}
+	rd, sha256hex, s3Err := authenticateUploadBody(r, rAuthType)
+	if s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
 	}
 
 	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
@@ -2853,43 +2822,19 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// if Content-Length is unknown/missing, deny the request
-	size := r.ContentLength
 	rAuthType := getRequestAuthType(r)
-	if rAuthType == authTypeStreamingSigned || rAuthType == authTypeStreamingSignedTrailer || rAuthType == authTypeStreamingUnsignedTrailer {
-		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
-			if sizeStr[0] == "" {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL)
-				return
-			}
-			size, err = strconv.ParseInt(sizeStr[0], 10, 64)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-			if size < 0 {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidArgument), r.URL)
-				return
-			}
-		}
-	}
-
-	if size < 0 {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL)
+	size, sizeErr, sizeS3Err := parseUploadContentLength(r, rAuthType)
+	if sizeErr != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, sizeErr), r.URL)
 		return
 	}
-
-	// maximum Upload size for objects in a single operation
-	if isMaxObjectSize(size) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
+	if sizeS3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(sizeS3Err), r.URL)
 		return
 	}
 
 	var (
-		md5hex              = clientETag.String()
-		sha256hex           = ""
-		reader    io.Reader = r.Body
-		s3Err     APIErrorCode
+		md5hex    = clientETag.String()
 		putObject = objectAPI.PutObject
 	)
 
@@ -2901,41 +2846,15 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.prefixAll = trimLeadingSlash(pathJoin(opts.prefixAll, slashSeparator))
 	}
 	// Check if put is allow for specified prefix.
-	if s3Err = isPutActionAllowed(ctx, rAuthType, bucket, opts.prefixAll, r, policy.PutObjectAction); s3Err != ErrNone {
+	if s3Err := isPutActionAllowed(ctx, rAuthType, bucket, opts.prefixAll, r, policy.PutObjectAction); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
 
-	switch rAuthType {
-	case authTypeStreamingSigned, authTypeStreamingSignedTrailer:
-		// Initialize stream signature verifier.
-		reader, s3Err = newSignV4ChunkedReader(r, rAuthType == authTypeStreamingSignedTrailer)
-		if s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-	case authTypeStreamingUnsignedTrailer:
-		// Initialize stream chunked reader with optional trailers.
-		reader, s3Err = newUnsignedV4ChunkedReader(r, true)
-		if s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-	case authTypeSignedV2, authTypePresignedV2:
-		s3Err = isReqAuthenticatedV2(r)
-		if s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-
-	case authTypePresigned, authTypeSigned:
-		if s3Err = reqSignatureV4Verify(r, globalSite.Region(), serviceS3); s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
-		if !skipContentSha256Cksum(r) {
-			sha256hex = getContentSha256Cksum(r, serviceS3)
-		}
+	reader, sha256hex, s3Err := authenticateUploadBody(r, rAuthType)
+	if s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
 	}
 	hreader, err := hash.NewReader(ctx, reader, size, md5hex, sha256hex, size)
 	if err != nil {
@@ -3877,12 +3796,8 @@ func (api objectAPIHandlers) GetObjectTaggingHandler(w http.ResponseWriter, r *h
 				}
 				globalReplicationStats.Load().incProxy(bucket, getObjectTaggingAPI, false)
 				// proxy to replication target if site replication is in place.
-				tags, gerr, s3Error := proxyGetTaggingToRepTarget(ctx, bucket, object, opts, proxytgts, func(existingTags string, readErr error) APIErrorCode {
-					if readErr != nil && !isRemoteTaggingNotFound(readErr) {
-						return authorizeVersionedRequestWithUnreadTags(ctx, r, policy.GetObjectTaggingAction, opts.VersionID, readErr)
-					}
-					return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectTaggingAction, opts.VersionID, existingTags)
-				})
+				tags, gerr, s3Error := proxyGetTaggingToRepTarget(ctx, bucket, object, opts, proxytgts,
+					newTagProxyAuthorizer(ctx, r, policy.GetObjectTaggingAction, opts.VersionID))
 				if s3Error != ErrNone {
 					writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 					return
@@ -4143,12 +4058,8 @@ func (api objectAPIHandlers) DeleteObjectTaggingHandler(w http.ResponseWriter, r
 					writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 					return
 				}
-				perr, s3Error := proxyTaggingToRepTarget(ctx, bucket, object, nil, opts, proxytgts, func(existingTags string, readErr error) APIErrorCode {
-					if readErr != nil && !isRemoteTaggingNotFound(readErr) {
-						return authorizeVersionedRequestWithUnreadTags(ctx, r, policy.DeleteObjectTaggingAction, opts.VersionID, readErr)
-					}
-					return authorizeVersionedRequestWithExistingTags(ctx, r, policy.DeleteObjectTaggingAction, opts.VersionID, existingTags)
-				})
+				perr, s3Error := proxyTaggingToRepTarget(ctx, bucket, object, nil, opts, proxytgts,
+					newTagProxyAuthorizer(ctx, r, policy.DeleteObjectTaggingAction, opts.VersionID))
 				if s3Error != ErrNone {
 					writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 					return
