@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/minio/minio/internal/auth"
 	objectreplication "github.com/minio/minio/internal/bucket/replication"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
@@ -92,16 +93,31 @@ func replicationHeadersSigned(r *http.Request) bool {
 }
 
 // evaluateReplicationTrust decides whether a request may carry replication
-// semantics for the given action. A request that declares itself a replica
-// without holding the replication permission is rejected. trusted reports that
-// the exact marker came from a permitted principal; replica additionally
-// requires the request to declare REPLICA status.
+// semantics for the given action. A request declaring REPLICA without holding
+// the replication permission is rejected with ErrAccessDenied.
 func evaluateReplicationTrust(ctx context.Context, r *http.Request, bucket, object string, action policy.Action) (trusted, replica bool, s3Err APIErrorCode) {
+	return evaluateReplicationTrustFn(r, func() bool {
+		return replicationPermissionAllowed(ctx, r, bucket, object, action)
+	})
+}
+
+// evaluateReplicationTrustWithCred evaluates replication trust using a
+// pre-captured credential snapshot (e.g., per-entry Snowball extraction) while
+// enforcing the same SigV4 signed-header guard.
+func evaluateReplicationTrustWithCred(r *http.Request, bucket, object string, cred auth.Credentials, owner bool, action policy.Action) (trusted, replica bool, s3Err APIErrorCode) {
+	return evaluateReplicationTrustFn(r, func() bool {
+		return cred.AccessKey != "" &&
+			replicationHeadersSigned(r) &&
+			isPutActionAllowedWithCred(bucket, object, r, action, nil, cred, owner) == ErrNone
+	})
+}
+
+func evaluateReplicationTrustFn(r *http.Request, allowed func() bool) (trusted, replica bool, s3Err APIErrorCode) {
 	rawReplica := hasReplicaStatus(r.Header)
 	markerExact := hasReplicationMarker(r.Header)
 	permitted := false
 	if rawReplica || markerExact {
-		permitted = replicationPermissionAllowed(ctx, r, bucket, object, action)
+		permitted = allowed()
 	}
 	if rawReplica && !permitted {
 		return false, false, ErrAccessDenied
@@ -110,41 +126,128 @@ func evaluateReplicationTrust(ctx context.Context, r *http.Request, bucket, obje
 	return trusted, trusted && rawReplica, ErrNone
 }
 
-// replicationRequestHeaders are internal request controls. They are removed
-// only after signature verification when a request has not earned replication
-// trust. Public S3/SSE/checksum headers, proxy loop guards, and replication
-// validity/readiness probes are intentionally not listed here.
-var replicationRequestHeaders = []string{
-	xhttp.MinIOSourceReplicationRequest,
-	xhttp.MinIOSourceETag,
-	xhttp.MinIOSourceMTime,
-	xhttp.MinIOSourceDeleteMarker,
-	xhttp.MinIOSourceDeleteMarkerDelete,
-	xhttp.MinIOSourceTaggingTimestamp,
-	xhttp.MinIOSourceObjectRetentionTimestamp,
-	xhttp.MinIOSourceObjectLegalHoldTimestamp,
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Iv",
-	"X-Minio-Replication-Encrypted-Multipart",
-	xhttp.MinIOReplicationActualObjectSize,
-	ReplicationSsecChecksumHeader,
-	xhttp.AmzBucketReplicationStatus,
+// resolveWriteReplicationTrust evaluates replication trust for a write handler
+// and applies or strips internal headers when any are present.
+func resolveWriteReplicationTrust(ctx context.Context, r *http.Request, bucket, object string, action policy.Action) (context.Context, *http.Request, bool, bool, APIErrorCode) {
+	trusted, replica, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, action)
+	if trustErr != ErrNone {
+		return ctx, r, false, false, trustErr
+	}
+	if hasReplicationRequestHeaders(r.Header) {
+		ctx, r = applyReplicationTrust(ctx, r, trusted, replica)
+	}
+	return ctx, r, trusted, replica, ErrNone
 }
 
-// ssecReplicaSealHeaders are the internal headers a source site attaches to a
-// raw SSE-C replica write. Their presence means the body is source ciphertext
-// that the destination can neither decrypt nor re-frame.
-var ssecReplicaSealHeaders = []string{
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Iv",
+// resolveReadReplicationTrust evaluates the replication marker on read handlers
+// (GET, HEAD, GetObjectAttributes) and applies/strips trust when the marker header is present.
+func resolveReadReplicationTrust(ctx context.Context, r *http.Request, bucket, object string) (context.Context, *http.Request, bool) {
+	if !hasReplicationMarkerHeader(r.Header) {
+		return ctx, r, false
+	}
+	trusted := hasReplicationMarker(r.Header) &&
+		replicationPermissionAllowed(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r = applyReplicationTrust(ctx, r, trusted, trusted)
+	return ctx, r, trusted
 }
 
-// isRawSSECReplica reports whether a request is a replica write carrying a
-// source SSE-C seal. replicaTrusted must be the value evaluateReplicationTrust
-// returned for this request: the headers alone are client controlled and are
-// never a trust signal on their own.
+// ssecReplicationHeaderSpecs is the single canonical registry mapping internal
+// SSE-C/multipart replication metadata keys to their wire replication headers.
+type ssecReplicationHeaderSpec struct {
+	internal string
+	wire     string
+	isSeal   bool
+	include  bool // include in validSSEReplicationHeaders (internal->wire)
+}
+
+var ssecReplicationHeaderSpecs = []ssecReplicationHeaderSpec{
+	{
+		internal: "X-Minio-Internal-Server-Side-Encryption-Sealed-Key",
+		wire:     "X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
+		isSeal:   true,
+		include:  true,
+	},
+	{
+		internal: "X-Minio-Internal-Server-Side-Encryption-Seal-Algorithm",
+		wire:     "X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
+		isSeal:   true,
+		include:  true,
+	},
+	{
+		internal: "X-Minio-Internal-Server-Side-Encryption-Iv",
+		wire:     "X-Minio-Replication-Server-Side-Encryption-Iv",
+		isSeal:   true,
+		include:  true,
+	},
+	{
+		internal: "X-Minio-Internal-Encrypted-Multipart",
+		wire:     "X-Minio-Replication-Encrypted-Multipart",
+		include:  true,
+	},
+	{
+		internal: "X-Minio-Internal-Actual-Object-Size",
+		wire:     "X-Minio-Replication-Actual-Object-Size",
+		include:  true,
+	},
+	{
+		internal: ReplicationSsecChecksumHeader,
+		wire:     ReplicationSsecChecksumHeader,
+	},
+}
+
+// validSSEReplicationHeaders maps internal metadata keys to wire replication headers.
+var validSSEReplicationHeaders = func() map[string]string {
+	m := make(map[string]string, len(ssecReplicationHeaderSpecs))
+	for _, s := range ssecReplicationHeaderSpecs {
+		if s.include {
+			m[s.internal] = s.wire
+		}
+	}
+	return m
+}()
+
+// replicationToInternalHeaders maps wire replication headers back to internal metadata keys.
+var replicationToInternalHeaders = func() map[string]string {
+	m := make(map[string]string, len(ssecReplicationHeaderSpecs))
+	for _, s := range ssecReplicationHeaderSpecs {
+		m[s.wire] = s.internal
+	}
+	return m
+}()
+
+// ssecReplicaSealHeaders identify a raw SSE-C ciphertext replica write.
+var ssecReplicaSealHeaders = func() []string {
+	var out []string
+	for _, s := range ssecReplicationHeaderSpecs {
+		if s.isSeal {
+			out = append(out, s.wire)
+		}
+	}
+	return out
+}()
+
+// replicationRequestHeaders are internal request controls removed after
+// signature verification when a request has not earned replication trust.
+var replicationRequestHeaders = func() []string {
+	headers := []string{
+		xhttp.MinIOSourceReplicationRequest,
+		xhttp.MinIOSourceETag,
+		xhttp.MinIOSourceMTime,
+		xhttp.MinIOSourceDeleteMarker,
+		xhttp.MinIOSourceDeleteMarkerDelete,
+		xhttp.MinIOSourceTaggingTimestamp,
+		xhttp.MinIOSourceObjectRetentionTimestamp,
+		xhttp.MinIOSourceObjectLegalHoldTimestamp,
+		xhttp.AmzBucketReplicationStatus,
+	}
+	for _, s := range ssecReplicationHeaderSpecs {
+		headers = append(headers, s.wire)
+	}
+	return headers
+}()
+
+// isRawSSECReplica reports whether a request is a trusted replica write
+// carrying a source SSE-C seal.
 func isRawSSECReplica(h http.Header, replicaTrusted bool) bool {
 	if !replicaTrusted {
 		return false
@@ -175,15 +278,12 @@ func hasReplicationRequestHeaders(h http.Header) bool {
 func cloneRequestWithoutReplicationHeaders(ctx context.Context, r *http.Request) *http.Request {
 	clone := r.Clone(ctx)
 	stripReplicationRequestHeaders(clone.Header)
-	// A streaming body reader built from the original request fills r.Trailer
-	// as the body is consumed; the checksum reader must observe that same map.
+	// Preserve shared trailer map for streaming checksum readers.
 	clone.Trailer = r.Trailer
 	return clone
 }
 
 // applyReplicationTrust binds the handler context to the effective request.
-// The context marker is the authorization source of truth; header removal is
-// defense in depth for option builders and future call sites.
 func applyReplicationTrust(ctx context.Context, r *http.Request, trusted, replicaTrusted bool) (context.Context, *http.Request) {
 	ctx = withReplicationTrust(ctx, trusted, replicaTrusted)
 	if trusted {

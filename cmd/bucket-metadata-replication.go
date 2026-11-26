@@ -22,22 +22,33 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
 	"github.com/minio/minio-go/v7/pkg/tags"
+	"github.com/minio/minio/internal/bucket/cors"
 	bucketsse "github.com/minio/minio/internal/bucket/encryption"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/bucket/versioning"
+	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
-// Only these fields share the site-replication source-time ordering contract.
-// Bulk apply/import process Object Lock before Versioning, whose effective
-// document depends on it. Periodic heal retains its existing type order.
+// replicatedBucketConfigs are the six legacy fields whose untouched baseline
+// uses meta.Created as their timestamp floor. Bulk apply/import process Object
+// Lock before Versioning, whose effective document depends on it.
 var replicatedBucketConfigs = [...]string{
 	objectLockConfig, bucketVersioningConfig, bucketPolicyConfig,
 	bucketTaggingConfig, bucketSSEConfig, bucketQuotaConfigFile,
+}
+
+// allReplicatedBucketConfigs adds CORS, which shares the same LWW ordering and
+// persistence path but uses a zero timestamp as its untouched baseline.
+var allReplicatedBucketConfigs = [...]string{
+	objectLockConfig, bucketVersioningConfig, bucketPolicyConfig,
+	bucketTaggingConfig, bucketSSEConfig, bucketQuotaConfigFile,
+	bucketCorsConfig,
 }
 
 func replicatedBucketConfig(meta *BucketMetadata, file string) (*[]byte, *time.Time) {
@@ -54,14 +65,14 @@ func replicatedBucketConfig(meta *BucketMetadata, file string) (*[]byte, *time.T
 		return &meta.VersioningConfigXML, &meta.VersioningConfigUpdatedAt
 	case objectLockConfig:
 		return &meta.ObjectLockConfigXML, &meta.ObjectLockConfigUpdatedAt
+	case bucketCorsConfig:
+		return &meta.CorsConfigXML, &meta.CorsConfigUpdatedAt
 	}
 	return nil, nil
 }
 
-// Callers that only need to know whether a file is under the contract must not
-// probe replicatedBucketConfig with a throwaway BucketMetadata.
 func isReplicatedBucketConfig(file string) bool {
-	for _, replicated := range replicatedBucketConfigs {
+	for _, replicated := range allReplicatedBucketConfigs {
 		if replicated == file {
 			return true
 		}
@@ -71,6 +82,24 @@ func isReplicatedBucketConfig(file string) bool {
 
 func bucketConfigUpdateOnly(file string) bool {
 	return file == bucketVersioningConfig || file == objectLockConfig
+}
+
+func bucketConfigZeroBaseline(file string) bool {
+	return file == bucketCorsConfig
+}
+
+func validateCORSReplicationPayload(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	cfg, err := cors.ParseBucketCorsConfig(bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("invalid CORS replication payload: %w", errInvalidArgument)
+	}
+	if err = cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid CORS replication payload: %w: %v", errInvalidArgument, err)
+	}
+	return nil
 }
 
 // Reuse the persistence rule before comparison, so an accepted Versioning
@@ -182,8 +211,6 @@ func bucketConfigPayload(bucket, file string, data []byte, lockEnabled bool) ([]
 	key := data
 	switch file {
 	case bucketPolicyConfig:
-		// Replication uses explicit null as a tombstone; ordinary policy PUTs
-		// validate their JSON before entering this metadata path.
 		if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 			return nil, nil, nil
 		}
@@ -211,6 +238,8 @@ func bucketConfigPayload(bucket, file string, data []byte, lockEnabled bool) ([]
 		data = effectiveBucketVersioning(data, lockEnabled)
 		key = data
 		_, err = versioning.ParseConfig(bytes.NewReader(data))
+	case bucketCorsConfig:
+		err = validateCORSReplicationPayload(data)
 	}
 	return data, key, err
 }
@@ -225,6 +254,14 @@ func newBucketConfigState(bucket, file string, data []byte, at, created time.Tim
 	data, key, err := bucketConfigPayload(bucket, file, data, lockEnabled)
 	if err != nil {
 		return bucketConfigState{}, err
+	}
+	if bucketConfigZeroBaseline(file) {
+		at = at.UTC()
+		if at.IsZero() {
+			return bucketConfigState{data: data, key: key, valid: len(data) == 0}, nil
+		}
+		valid := created.IsZero() || !at.Before(created)
+		return bucketConfigState{data: data, key: key, at: at, real: valid, valid: valid}, nil
 	}
 	if at.IsZero() {
 		at = created
@@ -311,7 +348,13 @@ func applyBucketConfig(meta *BucketMetadata, file string, data []byte, at time.T
 	}
 	local, err := newBucketConfigState(meta.Name, file, *current, *currentAt, meta.Created, lockEnabled)
 	if err != nil {
-		return false, err
+		if file == bucketCorsConfig {
+			// Allow a valid incoming CORS write or tombstone to replace a legacy
+			// corrupt stored CORS document.
+			local = bucketConfigState{at: *currentAt}
+		} else {
+			return false, err
+		}
 	}
 	if compareBucketConfigStates(incoming, local) <= 0 {
 		return false, nil
@@ -324,12 +367,22 @@ func rebaseBucketConfigDefaults(meta *BucketMetadata, oldCreated time.Time) {
 	if meta.Created.Equal(oldCreated) {
 		return
 	}
-	// These six fields alone use Created to distinguish a baseline from a
-	// tombstone. Preserve actual source times when adopting an existing bucket.
+	// Only the six legacy fields use Created as their untouched baseline.
+	// CORS keeps zero UpdatedAt until explicitly modified.
 	for _, file := range replicatedBucketConfigs {
 		_, at := replicatedBucketConfig(meta, file)
 		if at.IsZero() || at.Equal(oldCreated) {
 			*at = meta.Created
 		}
 	}
+}
+
+func logBucketConfigReplication(ctx context.Context, bucket, file, reason string, at, created time.Time, detail string) {
+	req := &logger.ReqInfo{API: "SiteReplicationMetadata", BucketName: bucket}
+	req.AppendTags("field", file)
+	req.AppendTags("sourceTime", at.UTC().Format(time.RFC3339Nano))
+	req.AppendTags("created", created.UTC().Format(time.RFC3339Nano))
+	req.AppendTags("detail", detail)
+	replLogOnceIf(logger.SetReqInfo(ctx, req), errors.New("bucket metadata replication: "+reason),
+		"bucket-metadata/"+bucket+"/"+file+"/"+reason, logger.WarningKind)
 }

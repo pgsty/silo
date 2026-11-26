@@ -383,16 +383,12 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	if hasReplicationMarkerHeader(r.Header) {
-		trusted := hasReplicationMarker(r.Header) &&
-			replicationPermissionAllowed(ctx, r, bucket, object, policy.ReplicateObjectAction)
-		ctx, r = applyReplicationTrust(ctx, r, trusted, trusted)
-		if trusted {
-			opts, err = getOpts(ctx, r, bucket, object)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
+	var trustedRead bool
+	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object); trustedRead {
+		opts, err = getOpts(ctx, r, bucket, object)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
 		}
 	}
 
@@ -658,12 +654,7 @@ func (api objectAPIHandlers) getObjectAttributesHandler(ctx context.Context, obj
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	if hasReplicationMarkerHeader(r.Header) {
-		trusted := hasReplicationMarker(r.Header) &&
-			replicationPermissionAllowed(ctx, r, bucket, object, policy.ReplicateObjectAction)
-		ctx, r = applyReplicationTrust(ctx, r, trusted, trusted)
-		opts.ReplicationRequest = trusted
-	}
+	ctx, r, opts.ReplicationRequest = resolveReadReplicationTrust(ctx, r, bucket, object)
 
 	objInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, opts)
 	// Both actions must be authorized with the stored tags. Authorizing first
@@ -928,16 +919,12 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		writeErrorResponseHeadersOnly(w, errorCodes.ToAPIErr(s3Error))
 		return
 	}
-	if hasReplicationMarkerHeader(r.Header) {
-		trusted := hasReplicationMarker(r.Header) &&
-			replicationPermissionAllowed(ctx, r, bucket, object, policy.ReplicateObjectAction)
-		ctx, r = applyReplicationTrust(ctx, r, trusted, trusted)
-		if trusted {
-			opts, err = getOpts(ctx, r, bucket, object)
-			if err != nil {
-				writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
-				return
-			}
+	var trustedRead bool
+	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object); trustedRead {
+		opts, err = getOpts(ctx, r, bucket, object)
+		if err != nil {
+			writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
+			return
 		}
 	}
 
@@ -1500,13 +1487,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
 		return
 	}
-	trustedReplication, replicaTrusted, trustErr := evaluateReplicationTrust(ctx, r, dstBucket, dstObject, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, dstBucket, dstObject, policy.ReplicateObjectAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
-	}
-	if hasReplicationRequestHeaders(r.Header) {
-		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
 	}
 	allowReplicationMetadata := replicaTrusted
 
@@ -2498,7 +2482,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	trustedReplication, replicaTrusted, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -2512,9 +2496,6 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	if err := enforceBucketQuotaHard(ctx, bucket, size); err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
-	}
-	if hasReplicationRequestHeaders(r.Header) {
-		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
 	}
 	if replicaTrusted {
 		if err = extractReplicationMetadataFromMime(ctx, textproto.MIMEHeader(r.Header), metadata); err != nil {
@@ -2983,7 +2964,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	// after applying bucket defaults so extracted objects retain encryption.
 	entryRequestBase.Trailer = nil
 	rawReplica := hasReplicaStatus(r.Header)
-	markerExact := hasReplicationMarker(r.Header)
 	trustedRequestCtx := withReplicationTrust(ctx, true, rawReplica)
 	trustedRequest := entryRequestBase.WithContext(trustedRequestCtx)
 	cleanRequestCtx := withReplicationTrust(ctx, false, false)
@@ -3026,16 +3006,11 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			setTarS3Err(entryS3Err)
 			return errors.New(errorCodes.ToAPIErr(entryS3Err).Code)
 		}
-		replicationPermitted := false
-		if tarCred.AccessKey != "" && (rawReplica || markerExact) {
-			replicationPermitted = isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.ReplicateObjectAction, nil, tarCred, tarOwner) == ErrNone
+		entryTrusted, replicaTrusted, trustErr := evaluateReplicationTrustWithCred(entryAuthReq, bucket, object, tarCred, tarOwner, policy.ReplicateObjectAction)
+		if trustErr != ErrNone {
+			setTarS3Err(trustErr)
+			return errors.New(errorCodes.ToAPIErr(trustErr).Code)
 		}
-		if rawReplica && !replicationPermitted {
-			setTarS3Err(ErrAccessDenied)
-			return errors.New(errorCodes.ToAPIErr(ErrAccessDenied).Code)
-		}
-		entryTrusted := markerExact && replicationPermitted
-		replicaTrusted := entryTrusted && rawReplica
 		entryCtx := cleanRequestCtx
 		entryReq := cloneRequestWithoutReplicationHeaders(cleanRequestCtx, entryAuthReq)
 		reqParams := cleanReqParams
@@ -3297,7 +3272,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	trustedReplication, replica, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateDeleteAction)
+	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateDeleteAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -3316,9 +3291,6 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		// requests to just validate replication settings and permissions are not allowed to delete data
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrReplicationPermissionCheckError), r.URL)
 		return
-	}
-	if hasReplicationRequestHeaders(r.Header) {
-		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replica)
 	}
 
 	if globalDNSConfig != nil {

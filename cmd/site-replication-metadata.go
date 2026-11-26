@@ -20,26 +20,27 @@ package cmd
 import (
 	"context"
 	"encoding/base64"
-	"errors"
+	"fmt"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/logger"
 )
 
 // Read once at startup. Enable only after every participating node is fixed.
 var globalSiteReplicationMetadataTombstones bool
 
-func logBucketConfigReplication(ctx context.Context, bucket, file, reason string, at, created time.Time, detail string) {
-	// LogOnceIf compares error text as well as its key. Keep both stable; changing
-	// times and peer errors belong in ReqInfo, not in the error's message.
-	req := &logger.ReqInfo{API: "SiteReplicationMetadata", BucketName: bucket}
-	req.AppendTags("field", file)
-	req.AppendTags("sourceTime", at.UTC().Format(time.RFC3339Nano))
-	req.AppendTags("created", created.UTC().Format(time.RFC3339Nano))
-	req.AppendTags("detail", detail)
-	replLogOnceIf(logger.SetReqInfo(ctx, req), errors.New("bucket metadata replication: "+reason),
-		"bucket-metadata/"+bucket+"/"+file+"/"+reason, logger.WarningKind)
+func decodeStrictBase64(encoded *string) ([]byte, error) {
+	if encoded == nil {
+		return nil, nil
+	}
+	payload, err := base64.StdEncoding.Strict().DecodeString(*encoded)
+	if err != nil {
+		return nil, fmt.Errorf("invalid CORS replication payload: %w", err)
+	}
+	if len(payload) == 0 || base64.StdEncoding.EncodeToString(payload) != *encoded {
+		return nil, fmt.Errorf("invalid CORS replication payload: %w", errInvalidArgument)
+	}
+	return payload, nil
 }
 
 func initialBucketConfigReplicationEvent(meta BucketMetadata, file string) (madmin.SRBucketMeta, bool, error) {
@@ -48,7 +49,7 @@ func initialBucketConfigReplicationEvent(meta BucketMetadata, file string) (madm
 	if err != nil {
 		return madmin.SRBucketMeta{}, false, err
 	}
-	if !state.candidate() || (len(state.data) == 0 && !globalSiteReplicationMetadataTombstones) {
+	if !state.candidate() || (len(state.data) == 0 && file != bucketCorsConfig && !globalSiteReplicationMetadataTombstones) {
 		return madmin.SRBucketMeta{}, false, nil
 	}
 	return newBucketConfigReplicationEvent(meta.Name, file, state), true, nil
@@ -70,6 +71,18 @@ func bucketConfigStateFromInfo(bucket, file string, meta madmin.SRBucketInfo) (b
 		payload, at = meta.Versioning, meta.VersioningConfigUpdatedAt
 	case objectLockConfig:
 		payload, at = meta.ObjectLockConfig, meta.ObjectLockConfigUpdatedAt
+	case bucketCorsConfig:
+		data, err := decodeStrictBase64(meta.CorsConfig)
+		if err != nil {
+			return bucketConfigState{}, err
+		}
+		if err := validateCORSReplicationPayload(data); err != nil {
+			return bucketConfigState{}, err
+		}
+		if meta.CorsConfig != nil && meta.CorsConfigUpdatedAt.IsZero() {
+			return bucketConfigState{}, fmt.Errorf("live CORS replication payload has no source timestamp: %w", errInvalidArgument)
+		}
+		return newBucketConfigState(bucket, file, data, meta.CorsConfigUpdatedAt, meta.CreatedAt, false)
 	}
 	var data []byte
 	if payload != nil {
@@ -103,8 +116,56 @@ func newBucketConfigReplicationEvent(bucket, file string, state bucketConfigStat
 		event.Type, event.Versioning = madmin.SRBucketMetaTypeVersionConfig, payload
 	case objectLockConfig:
 		event.Type, event.ObjectLockConfig = madmin.SRBucketMetaTypeObjectLockConfig, payload
+	case bucketCorsConfig:
+		event.Type, event.Cors = madmin.SRBucketMetaTypeCorsConfig, payload
 	}
 	return event
+}
+
+// exportBucketConfigsToSRInfo populates all site-replicated config fields of
+// SRBucketInfo from disk metadata, honoring the rolling-upgrade tombstone gate.
+func exportBucketConfigsToSRInfo(meta BucketMetadata, bms *madmin.SRBucketInfo) {
+	bms.Policy = meta.PolicyConfigJSON
+	bms.PolicyUpdatedAt = meta.PolicyConfigUpdatedAt
+
+	exportB64 := func(data []byte, at time.Time, dst **string, dstAt *time.Time, gateTombstone bool) {
+		if len(data) > 0 {
+			encoded := base64.StdEncoding.EncodeToString(data)
+			*dst = &encoded
+			*dstAt = at
+		} else if gateTombstone && globalSiteReplicationMetadataTombstones && !meta.Created.IsZero() && at.After(meta.Created) {
+			*dstAt = at
+		}
+	}
+
+	exportB64(meta.TaggingConfigXML, meta.TaggingConfigUpdatedAt, &bms.Tags, &bms.TagConfigUpdatedAt, true)
+	exportB64(meta.VersioningConfigXML, meta.VersioningConfigUpdatedAt, &bms.Versioning, &bms.VersioningConfigUpdatedAt, false)
+	exportB64(meta.ObjectLockConfigXML, meta.ObjectLockConfigUpdatedAt, &bms.ObjectLockConfig, &bms.ObjectLockConfigUpdatedAt, false)
+	exportB64(meta.QuotaConfigJSON, meta.QuotaConfigUpdatedAt, &bms.QuotaConfig, &bms.QuotaConfigUpdatedAt, true)
+	exportB64(meta.EncryptionConfigXML, meta.EncryptionConfigUpdatedAt, &bms.SSEConfig, &bms.SSEConfigUpdatedAt, true)
+
+	bms.CorsConfigUpdatedAt = meta.CorsConfigUpdatedAt
+	if len(meta.CorsConfigXML) > 0 {
+		encoded := base64.StdEncoding.EncodeToString(meta.CorsConfigXML)
+		bms.CorsConfig = &encoded
+	}
+}
+
+func areCORSReplicationStatesEqual(sites []srBucketMetaInfo) bool {
+	if len(sites) == 0 {
+		return true
+	}
+	reference, err := bucketConfigStateFromInfo(sites[0].Bucket, bucketCorsConfig, sites[0].SRBucketInfo)
+	if err != nil {
+		return false
+	}
+	for _, site := range sites[1:] {
+		state, err := bucketConfigStateFromInfo(site.Bucket, bucketCorsConfig, site.SRBucketInfo)
+		if err != nil || compareBucketConfigStates(reference, state) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func latestBucketConfig(bucket, file string, info srStatusInfo) (bucketConfigState, bool) {
@@ -131,9 +192,6 @@ func (c *SiteReplicationSys) healBucketConfig(ctx context.Context, bucket, file 
 		return nil
 	}
 	latest, found := latestBucketConfig(bucket, file, info)
-	// Every reason keeps its own log key, so a site that did not report cannot
-	// deduplicate away an unusable peer state or a real heal RPC failure for
-	// the same bucket and field.
 	if found {
 		for id := range info.Sites {
 			if _, present := info.BucketStats[bucket][id]; !present {
@@ -147,14 +205,9 @@ func (c *SiteReplicationSys) healBucketConfig(ctx context.Context, bucket, file 
 		}
 		target := status.meta.SRBucketInfo
 		current, currentErr := bucketConfigStateFromInfo(bucket, file, target)
-		// A peer without the bucket reports neither a field nor a creation
-		// time; bucket healing covers that normal transient. Report only a
-		// state that exists and still cannot be ordered.
 		if currentErr != nil || (!current.valid && (len(current.data) != 0 || !current.at.IsZero())) {
 			logBucketConfigReplication(ctx, bucket, file, "indeterminate", current.at, target.CreatedAt, "unusable peer "+id)
 		}
-		// Invalid existing state still needs a diagnosis when no source can
-		// be selected. Only propagation depends on having a valid source.
 		if !found || target.CreatedAt.IsZero() {
 			continue
 		}
@@ -162,8 +215,6 @@ func (c *SiteReplicationSys) healBucketConfig(ctx context.Context, bucket, file 
 			logBucketConfigReplication(ctx, bucket, file, "before-created", latest.at, target.CreatedAt, "peer "+id)
 			continue
 		}
-		// Versioning can be normalized differently until Object Lock itself has
-		// converged. Compare what this target would actually persist.
 		incoming, err := newBucketConfigState(bucket, file, latest.data, latest.at, target.CreatedAt,
 			target.ObjectLockConfig != nil && len(*target.ObjectLockConfig) != 0)
 		if err != nil || !incoming.candidate() {
@@ -182,8 +233,6 @@ func (c *SiteReplicationSys) healBucketConfig(ctx context.Context, bucket, file 
 			}
 		}
 		if err != nil {
-			// A missing credential or unreachable peer must not abandon the other
-			// targets simply because it happened to be visited first in this map.
 			logBucketConfigReplication(ctx, bucket, file, "peer-error", latest.at, target.CreatedAt, "peer "+id+": "+err.Error())
 		}
 	}
