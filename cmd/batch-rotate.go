@@ -302,7 +302,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	}
 	// Authorize the copy that is read and rewritten, and the version as all
 	// its copies describe it.
-	for _, v := range []ObjectInfo{obj, logical} {
+	for _, v := range batchUniqueVersions(obj, logical) {
 		for _, req := range r.rotateAuthzRequests(v) {
 			if err := p.authorize(req); err != nil {
 				return err

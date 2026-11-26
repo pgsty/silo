@@ -421,10 +421,7 @@ func authorizeBucketRequest(ctx context.Context, r *http.Request, action policy.
 	if reqInfo == nil {
 		return ErrAccessDenied
 	}
-	objectName := reqInfo.ObjectName
-	reqInfo.ObjectName = ""
-	defer func() { reqInfo.ObjectName = objectName }()
-	return authorizeRequest(ctx, r, action)
+	return authorizeTargetWithTags(ctx, r, action, reqInfo.BucketName, "", reqInfo.VersionID, "", nil)
 }
 
 func deleteObjectAction(versionID string) policy.Action {
@@ -449,6 +446,18 @@ func actionUsesObjectVersion(action policy.Action) bool {
 	}
 }
 
+func buildAuthConditionValues(r *http.Request, action policy.Action, versionID, locationConstraint string, credentials auth.Credentials, existingTags string, requestTags *string) map[string][]string {
+	values := getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
+	if actionUsesObjectVersion(action) {
+		if versionID == "" {
+			delete(values, "versionid")
+		} else {
+			values["versionid"] = []string{versionID}
+		}
+	}
+	return values
+}
+
 func authorizeRequestWithExistingTags(ctx context.Context, r *http.Request, action policy.Action, existingTags string) (s3Err APIErrorCode) {
 	return authorizeRequestWithTags(ctx, r, action, existingTags, nil)
 }
@@ -458,25 +467,20 @@ func authorizeRequestWithTags(ctx context.Context, r *http.Request, action polic
 	if reqInfo == nil {
 		return ErrAccessDenied
 	}
+	return authorizeTargetWithTags(ctx, r, action, reqInfo.BucketName, reqInfo.ObjectName, reqInfo.VersionID, existingTags, requestTags)
+}
+
+func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy.Action, bucket, object, versionID, existingTags string, requestTags *string) (s3Err APIErrorCode) {
+	reqInfo := logger.GetReqInfo(ctx)
+	if reqInfo == nil {
+		return ErrAccessDenied
+	}
 
 	cred := reqInfo.Cred
 	owner := reqInfo.Owner
 	region := reqInfo.Region
-	bucket := reqInfo.BucketName
-	object := reqInfo.ObjectName
-	versionID := reqInfo.VersionID
 	conditionValuesForAuth := func(locationConstraint string, credentials auth.Credentials) map[string][]string {
-		values := getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
-		if actionUsesObjectVersion(action) {
-			// DeleteObjects carries the effective version ID in each XML object,
-			// not in the request query. Keep authorization scoped to that entry.
-			if versionID == "" {
-				delete(values, "versionid")
-			} else {
-				values["versionid"] = []string{versionID}
-			}
-		}
-		return values
+		return buildAuthConditionValues(r, action, versionID, locationConstraint, credentials, existingTags, requestTags)
 	}
 
 	if action != policy.ListAllMyBucketsAction && cred.AccessKey == "" {

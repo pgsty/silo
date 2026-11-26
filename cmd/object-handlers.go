@@ -671,7 +671,7 @@ func (api objectAPIHandlers) getObjectAttributesHandler(ctx context.Context, obj
 	for _, action := range actions {
 		var s3Error APIErrorCode
 		if err != nil {
-			s3Error = authorizeRequestWithUnreadTags(ctx, r, action, err)
+			s3Error = authorizeVersionedRequestWithUnreadTags(ctx, r, action, opts.VersionID, err)
 		} else {
 			s3Error = authorizeRequestWithExistingTags(ctx, r, action, objInfo.UserTags)
 		}
