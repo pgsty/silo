@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
 	"net/http"
@@ -33,10 +32,6 @@ import (
 	"github.com/lithammer/shortuuid/v4"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/lifecycle"
-	objectlock "github.com/minio/minio/internal/bucket/object/lock"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/bucket/versioning"
-	"github.com/minio/minio/internal/hash"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/env"
@@ -550,33 +545,9 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 	}
 	ctx = logger.SetReqInfo(ctx, &logger.ReqInfo{})
 
-	var vc *versioning.Versioning
-	var lc *lifecycle.Lifecycle
-	var lifecycleUpdatedAt time.Time
-	var lr objectlock.Retention
-	var rcfg *replication.Config
-	if bucket != minioMetaBucket {
-		vc, err = globalBucketVersioningSys.Get(bucket)
-		if err != nil {
-			return err
-		}
-
-		// Check if the current bucket has a configured lifecycle policy
-		lc, lifecycleUpdatedAt, err = globalBucketMetadataSys.GetLifecycleConfig(bucket)
-		if err != nil && !errors.Is(err, BucketLifecycleNotFound{Bucket: bucket}) {
-			return err
-		}
-
-		// Check if bucket is object locked.
-		lr, err = globalBucketObjectLockSys.Get(bucket)
-		if err != nil {
-			return err
-		}
-
-		rcfg, err = getReplicationConfig(ctx, bucket)
-		if err != nil {
-			return err
-		}
+	bpolicy, err := loadMigrationBucketPolicy(ctx, bucket)
+	if err != nil {
+		return err
 	}
 
 	pool := z.serverPools[poolIdx]
@@ -598,40 +569,6 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 	}
 
 	for setIdx, set := range pool.sets {
-		// filterLifecycle returns an ILM deletion that migration must handle
-		// before retiring the source copy, or NoneAction.
-		filterLifecycle := func(bucket, object string, fi FileInfo, history *migrationHistory) lifecycle.Action {
-			if lc == nil {
-				return lifecycle.NoneAction
-			}
-			history.loadTier(ctx, z, bucket, object)
-			versioned := vc != nil && vc.Versioned(object)
-			objInfo := fi.ToObjectInfo(bucket, object, versioned)
-
-			evt := evalActionFromLifecycle(ctx, *lc, lr, rcfg, objInfo)
-			switch {
-			case evt.Action.DeleteRestored():
-				// A restored copy expires by its own deadline, in the pool
-				// that holds the version; a rebalance does not remove it.
-				// Such a version reads as remote and the walk leaves it, as
-				// the decommission walk moves it: neither counts it as deleted.
-				return lifecycle.NoneAction
-			case evt.Action == lifecycle.DeleteAction && versioned:
-				// Expiring the latest version of a versioned bucket only puts
-				// a delete marker on top of it. The version itself survives as
-				// a noncurrent version and has to be moved like any other. The
-				// scanner applies the expiry once it lives in another pool.
-				return lifecycle.NoneAction
-			case evt.Action.Delete() && !z.migrationExpiryApplies(ctx, objInfo, evt, history):
-				// Another pool holds versions with which the rule does not
-				// apply. The version moves like any other.
-				return lifecycle.NoneAction
-			case evt.Action.Delete():
-				return evt.Action
-			}
-			return lifecycle.NoneAction
-		}
-
 		rebalanceEntry := func(entry metaCacheEntry) {
 			defer wk.Give()
 
@@ -667,13 +604,13 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 				}
 
 				// Apply lifecycle rules on the objects that are expired.
-				if action := filterLifecycle(bucket, version.Name, version, &history); action.Delete() {
+				if action := bpolicy.filterLifecycle(ctx, z, bucket, version.Name, version, &history, false); action.Delete() {
 					if ilmDeletesVersionOnly(action) || action.DeleteAll() {
 						candidates = append(candidates, version)
 						expired = append(expired, migrationExpiredVersion{
 							version:            version,
 							event:              lifecycle.Event{Action: action},
-							lifecycleUpdatedAt: lifecycleUpdatedAt,
+							lifecycleUpdatedAt: bpolicy.lifecycleUpdatedAt,
 							source:             lcEventSrc_Rebal,
 						})
 					}
@@ -682,10 +619,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 				}
 
 				// Preserve every marker: older versions may live in another pool.
-				versionID := version.VersionID
-				if versionID == "" {
-					versionID = nullVersionID
-				}
+				versionID := normalizeVersionID(version.VersionID)
 
 				var failure, ignore bool
 				if version.Deleted {
@@ -880,100 +814,8 @@ func auditLogRebalance(ctx context.Context, apiName, bucket, object, versionID s
 	})
 }
 
-func (z *erasureServerPools) rebalanceObject(ctx context.Context, poolIdx int, bucket string, gr *GetObjectReader) (err error) {
-	oi := gr.ObjInfo
-
-	defer func() {
-		gr.Close()
-		auditLogRebalance(ctx, "RebalanceCopyData", oi.Bucket, oi.Name, oi.VersionID, err)
-	}()
-
-	actualSize, err := oi.GetActualSize()
-	if err != nil {
-		return err
-	}
-
-	if oi.isMultipart() {
-		// Completion repeats this check under the object write lock.
-		if _, err := z.checkDataMovementCopies(ctx, bucket, encodeDirObject(oi.Name), ObjectOptions{
-			VersionID: oi.VersionID, MTime: oi.ModTime, SrcPoolIdx: poolIdx,
-		}); err != nil {
-			return err
-		}
-		res, err := z.NewMultipartUpload(ctx, bucket, oi.Name, ObjectOptions{
-			VersionID:    oi.VersionID,
-			UserDefined:  migrationObjectMetadata(oi),
-			NoAuditLog:   true,
-			DataMovement: true,
-			SrcPoolIdx:   poolIdx,
-		})
-		if err != nil {
-			return fmt.Errorf("rebalanceObject: NewMultipartUpload() %w", err)
-		}
-		defer z.AbortMultipartUpload(ctx, bucket, oi.Name, res.UploadID, ObjectOptions{NoAuditLog: true})
-
-		parts := make([]CompletePart, len(oi.Parts))
-		for i, part := range oi.Parts {
-			hr, err := hash.NewReader(ctx, io.LimitReader(gr, part.Size), part.Size, "", "", part.ActualSize)
-			if err != nil {
-				return fmt.Errorf("rebalanceObject: hash.NewReader() %w", err)
-			}
-			pi, err := z.PutObjectPart(ctx, bucket, oi.Name, res.UploadID,
-				part.Number,
-				NewPutObjReader(hr),
-				ObjectOptions{
-					PreserveETag: part.ETag, // Preserve original ETag to ensure same metadata.
-					IndexCB: func() []byte {
-						return part.Index // Preserve part Index to ensure decompression works.
-					},
-					NoAuditLog: true,
-				})
-			if err != nil {
-				return fmt.Errorf("rebalanceObject: PutObjectPart() %w", err)
-			}
-			parts[i] = CompletePart{
-				ETag:       pi.ETag,
-				PartNumber: pi.PartNumber,
-			}
-		}
-		_, err = z.CompleteMultipartUpload(ctx, bucket, oi.Name, res.UploadID, parts, ObjectOptions{
-			VersionID:    oi.VersionID,
-			SrcPoolIdx:   poolIdx,
-			DataMovement: true,
-			MTime:        oi.ModTime,
-			NoAuditLog:   true,
-		})
-		if err != nil {
-			err = fmt.Errorf("rebalanceObject: CompleteMultipartUpload() %w", err)
-		}
-		return err
-	}
-
-	hr, err := hash.NewReader(ctx, gr, oi.Size, "", "", actualSize)
-	if err != nil {
-		return fmt.Errorf("rebalanceObject: hash.NewReader() %w", err)
-	}
-
-	_, err = z.PutObject(ctx,
-		bucket,
-		oi.Name,
-		NewPutObjReader(hr),
-		ObjectOptions{
-			SrcPoolIdx:   poolIdx,
-			DataMovement: true,
-			VersionID:    oi.VersionID,
-			MTime:        oi.ModTime,
-			UserDefined:  migrationObjectMetadata(oi),
-			PreserveETag: oi.ETag, // Preserve original ETag to ensure same metadata.
-			IndexCB: func() []byte {
-				return oi.Parts[0].Index // Preserve part Index to ensure decompression works.
-			},
-			NoAuditLog: true,
-		})
-	if err != nil {
-		err = fmt.Errorf("rebalanceObject: PutObject() %w", err)
-	}
-	return err
+func (z *erasureServerPools) rebalanceObject(ctx context.Context, poolIdx int, bucket string, gr *GetObjectReader) error {
+	return z.moveObjectData(ctx, poolIdx, bucket, gr, "rebalanceObject", "RebalanceCopyData", auditLogRebalance)
 }
 
 func (z *erasureServerPools) StartRebalance() {

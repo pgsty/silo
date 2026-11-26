@@ -168,8 +168,8 @@ func TestPurgeAllVersionsMarkerFailureFailsJob(t *testing.T) {
 	}
 }
 
-// purgeSwapDisk replaces itself in its slot once the purge has read it
-// twice, for the history and for the drive check, as a reconnect does.
+// purgeSwapDisk replaces itself in its slot once the purge snapshot has read
+// it, as a reconnect does.
 type purgeSwapDisk struct {
 	StorageAPI
 	bucket, object string
@@ -179,7 +179,7 @@ type purgeSwapDisk struct {
 
 func (d purgeSwapDisk) ReadXL(ctx context.Context, bucket, object string, data bool) (RawFileInfo, error) {
 	rf, err := d.StorageAPI.ReadXL(ctx, bucket, object, data)
-	if bucket == d.bucket && object == d.object && d.reads.Add(1) == 2 {
+	if bucket == d.bucket && object == d.object && d.reads.Add(1) == 1 {
 		d.swap()
 	}
 	return rf, err
@@ -229,7 +229,7 @@ func TestPurgeAllVersionsDeletesOnCheckedDrives(t *testing.T) {
 	}); err != nil || !res.Complete {
 		t.Fatalf("purge: %v %+v", err, res)
 	}
-	if reads.Load() != 2 || deletes.Load() != 0 {
+	if reads.Load() != 1 || deletes.Load() != 0 {
 		t.Errorf("reads=%d deletes on the replacement handle=%d", reads.Load(), deletes.Load())
 	}
 }

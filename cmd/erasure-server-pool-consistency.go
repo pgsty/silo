@@ -21,25 +21,47 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	madmin "github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/bucket/lifecycle"
+	"github.com/minio/minio/internal/bucket/replication"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/sync/errgroup"
 )
 
-// objectPoolInfos reads the addressed version in every pool, including pools
-// draining their contents. The caller must hold the pools-layer object lock.
-// An unreadable pool may contain a newer version or metadata; it is not absence.
+// objectPoolInfos reads the addressed version in every pool in parallel,
+// including pools draining their contents. The caller must hold the
+// pools-layer object lock.
 func (z *erasureServerPools) objectPoolInfos(ctx context.Context, bucket, object string, opts ObjectOptions) ([]PoolObjInfo, error) {
 	opts.NoLock = true
 	opts.CheckPrecondFn = nil
+	n := len(z.serverPools)
+	infos := make([]ObjectInfo, n)
+	errs := make([]error, n)
+	if n == 1 {
+		infos[0], errs[0] = z.serverPools[0].GetObjectInfo(ctx, bucket, object, opts)
+	} else {
+		var wg sync.WaitGroup
+		for i, pool := range z.serverPools {
+			wg.Add(1)
+			go func(i int, pool *erasureSets) {
+				defer wg.Done()
+				infos[i], errs[i] = pool.GetObjectInfo(ctx, bucket, object, opts)
+			}(i, pool)
+		}
+		wg.Wait()
+	}
 	var copies []PoolObjInfo
-	for i, pool := range z.serverPools {
-		oi, err := pool.GetObjectInfo(ctx, bucket, object, opts)
+	for i := range n {
+		oi, err := infos[i], errs[i]
 		if err == nil || (oi.DeleteMarker && (isErrObjectNotFound(err) || isErrMethodNotAllowed(err))) {
 			copies = append(copies, PoolObjInfo{Index: i, ObjInfo: oi})
 			continue
@@ -97,280 +119,6 @@ func (z *erasureServerPools) checkCurrentPreconditions(ctx context.Context, buck
 	default:
 		return nil
 	}
-}
-
-// checkDataMovementCopies rejects moving a version when another pool holds a
-// newer copy of it, which reads return instead. A cross-pool overwrite can
-// leave such a copy, and a client write can add one while the move copies.
-// Equal timestamps normally identify an interrupted move. Conflicting ties
-// retain the same pool-order winner as reads. While the caller holds the
-// pools-layer object lock, the returned resolver serves the set layer's
-// reconciliation of this version from the same reads. Without opts.NoLock
-// it takes the read lock itself.
-func (z *erasureServerPools) checkDataMovementCopies(ctx context.Context, bucket, object string, opts ObjectOptions) (GetObjectInfoFn, error) {
-	if opts.MTime.IsZero() {
-		// The set layer would stamp the moved copy as the newest one.
-		return nil, errInvalidArgument
-	}
-	if !opts.NoLock {
-		lk := z.NewNSLock(bucket, object)
-		lkctx, err := lk.GetRLock(ctx, globalOperationTimeout)
-		if err != nil {
-			return nil, err
-		}
-		ctx = lkctx.Context()
-		defer lk.RUnlock(lkctx)
-	}
-	versionID := opts.VersionID
-	if versionID == "" {
-		versionID = nullVersionID
-	}
-	copies, err := z.objectPoolInfos(ctx, bucket, object, ObjectOptions{VersionID: versionID, NoAuditLog: true})
-	if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
-		return nil, err
-	}
-	// The snapshot may have been purged or replaced after the reader opened.
-	// In that case the walker must leave the current source state alone.
-	sourcePresent := false
-	for _, copy := range copies {
-		if copy.Index == opts.SrcPoolIdx && copy.ObjInfo.ModTime.Equal(opts.MTime) && copy.ObjInfo.DeleteMarker == opts.DeleteMarker {
-			sourcePresent = true
-		}
-	}
-	if !sourcePresent {
-		return nil, VersionNotFound{Bucket: bucket, Object: decodeDirObject(object), VersionID: versionID}
-	}
-	for _, copy := range copies {
-		if copy.Index != opts.SrcPoolIdx && copy.ObjInfo.ModTime.After(opts.MTime) {
-			return nil, DataMovementOverwriteErr{Bucket: bucket, Object: object, VersionID: opts.VersionID, Err: errDataMovementSuperseded}
-		}
-	}
-	if winner := copies[0]; winner.Index != opts.SrcPoolIdx && winner.ObjInfo.ModTime.Equal(opts.MTime) {
-		for _, copy := range copies {
-			if copy.Index == opts.SrcPoolIdx && (copy.ObjInfo.ETag != winner.ObjInfo.ETag || copy.ObjInfo.DeleteMarker != winner.ObjInfo.DeleteMarker || copy.ObjInfo.Size != winner.ObjInfo.Size) {
-				return nil, DataMovementOverwriteErr{Bucket: bucket, Object: object, VersionID: opts.VersionID, Err: errDataMovementSuperseded}
-			}
-		}
-	}
-	return func(ctx context.Context, b, o string, ropts ObjectOptions) (ObjectInfo, error) {
-		if ropts.VersionID == "" {
-			ropts.VersionID = nullVersionID
-		}
-		if b != bucket || o != object || ropts.VersionID != versionID {
-			return z.replicaObjectInfo(ctx, b, o, ropts)
-		}
-		return replicaCopiesInfo(copies, err, bucket, object, versionID)
-	}, nil
-}
-
-type migrationExpiredVersion struct {
-	version            FileInfo
-	event              lifecycle.Event
-	lifecycleUpdatedAt time.Time
-	source             lcEventSrc
-}
-
-// applyMigrationExpiry runs the logical expiry path before migration retires
-// any remaining source copies. This keeps replication and tier cleanup under
-// their normal ownership and makes lifecycle configuration changes fail safe.
-func (z *erasureServerPools) applyMigrationExpiry(ctx context.Context, bucket, object string, source int, expired []migrationExpiredVersion) error {
-	if len(expired) == 0 {
-		return nil
-	}
-
-	lc, lifecycleUpdatedAt, err := globalBucketMetadataSys.GetLifecycleConfig(bucket)
-	if err != nil {
-		return PreConditionFailed{}
-	}
-	for _, pending := range expired {
-		if !pending.lifecycleUpdatedAt.Equal(lifecycleUpdatedAt) {
-			return PreConditionFailed{}
-		}
-	}
-	lr, err := globalBucketObjectLockSys.Get(bucket)
-	if err != nil {
-		return err
-	}
-	rcfg, err := getReplicationConfig(ctx, bucket)
-	if err != nil {
-		return err
-	}
-	encodedObject := encodeDirObject(object)
-	seenDeleteAll := false
-	eventSource := lcEventSrc_Decom
-	for _, pending := range expired {
-		if pending.source != lcEventSrc_None {
-			eventSource = pending.source
-			break
-		}
-	}
-
-	for _, pending := range expired {
-		if pending.event.Action.DeleteAll() {
-			if seenDeleteAll {
-				continue
-			}
-			seenDeleteAll = true
-		}
-
-		versionID := pending.version.VersionID
-		if versionID == "" {
-			versionID = nullVersionID
-		}
-		copies, err := z.objectPoolInfos(ctx, bucket, encodedObject, ObjectOptions{
-			VersionID:  versionID,
-			NoAuditLog: true,
-		})
-		if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-
-		current := copies[0].ObjInfo
-		for _, copy := range copies {
-			if copy.Index == source {
-				current = copy.ObjInfo
-				break
-			}
-		}
-		current.Bucket = bucket
-		current.Name = object
-		currentEvent := evalActionFromLifecycle(ctx, *lc, lr, rcfg, current)
-		if currentEvent.Action != pending.event.Action {
-			return PreConditionFailed{}
-		}
-
-		var ok bool
-		if current.TransitionedObject.Status != "" && !pending.event.Action.DeleteAll() {
-			ok = applyExpiryOnTransitionedObject(ctx, z, current, pending.event, eventSource)
-		} else {
-			ok = applyExpiryOnNonTransitionedObjects(ctx, z, current, pending.event, eventSource)
-		}
-		if ok {
-			continue
-		}
-
-		// A concurrent expiry may have removed the addressed version after
-		// the first lookup. Anything still present means the logical delete
-		// was not committed and migration must stop before purging its source.
-		if _, err := z.objectPoolInfos(ctx, bucket, encodedObject, ObjectOptions{VersionID: versionID, NoAuditLog: true}); err == nil {
-			return PreConditionFailed{}
-		} else if !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
-			return err
-		}
-	}
-	return nil
-}
-
-// removeMovedVersions retires only the source versions in the walker's
-// snapshot. A concurrent delete can create a new marker in the source pool;
-// deleting the whole prefix would remove that marker and expose moved data.
-// Versions in expired were not moved because ILM deletes them. They must stay
-// in the source until the ordinary expiry path has deleted them: that path
-// owns replication state and tier cleanup, and it re-evaluates the current
-// lifecycle rule. A migration cleanup must never turn an asynchronous ILM
-// decision into an unconditional physical purge. It returns how many source
-// versions were removed, including versions deleted by ILM before cleanup.
-func (z *erasureServerPools) removeMovedVersions(ctx context.Context, bucket, object string, source int, versions []FileInfo, expired []migrationExpiredVersion) (int, error) {
-	err := z.retireMovedVersions(ctx, bucket, object, source, versions, expired)
-	removed, countErr := z.countAbsentMigrationVersions(ctx, bucket, object, source, versions)
-	if ctx.Err() != nil {
-		return 0, ctx.Err()
-	}
-	if err != nil {
-		return removed, err
-	}
-	return removed, countErr
-}
-
-// retireMovedVersions does not infer physical progress from a pool-level read
-// or delete result. Decommission verifies the entire walk snapshot once after
-// this cleanup and tier GC, including versions concurrently deleted by clients.
-func (z *erasureServerPools) retireMovedVersions(ctx context.Context, bucket, object string, source int, versions []FileInfo, expired []migrationExpiredVersion) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := z.applyMigrationExpiry(ctx, bucket, object, source, expired); err != nil {
-		return err
-	}
-	if len(versions) == 0 {
-		return nil
-	}
-	object = encodeDirObject(object)
-	lk := z.NewNSLock(bucket, object)
-	lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
-	if err != nil {
-		return err
-	}
-	ctx = lkctx.Context()
-	defer lk.Unlock(lkctx)
-	for _, version := range versions {
-		vid := version.VersionID
-		if vid == "" {
-			vid = nullVersionID
-		}
-		expiredVersion := isExpiredVersion(expired, version)
-		copies, err := z.objectPoolInfos(ctx, bucket, object, ObjectOptions{VersionID: vid, NoAuditLog: true})
-		if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		var src *ObjectInfo
-		var retained []PoolObjInfo
-		for _, copy := range copies {
-			if copy.Index == source {
-				src = &copy.ObjInfo
-			} else {
-				retained = append(retained, copy)
-			}
-		}
-		if src == nil {
-			continue
-		}
-		if !src.ModTime.Equal(version.ModTime) || src.DeleteMarker != version.Deleted {
-			return PreConditionFailed{}
-		}
-		if expiredVersion {
-			// The logical expiry path owns this version. Keeping the source is
-			// also the retry point if that path failed or the pool check races it.
-			continue
-		}
-		// Successful movement is not enough if the destination changed again.
-		// Keep the source unless another copy still preserves its read result.
-		if len(retained) == 0 || retained[0].ObjInfo.ModTime.Before(src.ModTime) {
-			return PreConditionFailed{}
-		}
-		_, err = z.serverPools[source].DeleteObject(ctx, bucket, object, ObjectOptions{
-			VersionID: vid, NoLock: true, NoAuditLog: true,
-			SkipFreeVersion: true, // preserve the old prefix cleanup's tier-GC behavior
-		})
-		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
-			return err
-		}
-	}
-	return nil
-}
-
-// ilmDeletesVersionOnly reports whether the ILM action queued for a version
-// that data movement skipped deletes that version and nothing else, rather
-// than every version of the object or only the restored copy of a
-// transitioned version. Such a version is passed to removeMovedVersions.
-func ilmDeletesVersionOnly(action lifecycle.Action) bool {
-	return action == lifecycle.DeleteAction || action == lifecycle.DeleteVersionAction
-}
-
-func isExpiredVersion(expired []migrationExpiredVersion, version FileInfo) bool {
-	for _, pending := range expired {
-		fi := pending.version
-		if fi.VersionID == version.VersionID && fi.ModTime.Equal(version.ModTime) && fi.Deleted == version.Deleted {
-			return true
-		}
-	}
-	return false
 }
 
 // Healing also commits object metadata. Both queued healing and drive healing
@@ -576,14 +324,28 @@ func sharesTierObject(oi ObjectInfo, copies []PoolObjInfo) bool {
 	return false
 }
 
+// deleteNonKeptCopies removes every copy in copies other than keepPool while
+// suppressing premature tier GC whenever kept or any remaining copy still
+// references the same remote tier object.
+func (z *erasureServerPools) deleteNonKeptCopies(ctx context.Context, bucket, object string, copies, kept []PoolObjInfo, keepPool int, opts ObjectOptions) error {
+	for i, copy := range copies {
+		if copy.Index == keepPool {
+			continue
+		}
+		deleteOpts := opts
+		deleteOpts.SkipFreeVersion = opts.SkipFreeVersion || sharesTierObject(copy.ObjInfo, kept) || sharesTierObject(copy.ObjInfo, copies[i+1:])
+		if _, err := z.serverPools[copy.Index].DeleteObject(ctx, bucket, object, deleteOpts); err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 // retireReplicaCopies runs only after committing a replacement. Failures are
 // returned to the caller, so a stale copy cannot be hidden behind a successful
 // response. Data movement owns its source cleanup and does not use this helper.
 func (z *erasureServerPools) retireReplicaCopies(ctx context.Context, bucket, object string, keep int, oi ObjectInfo) error {
-	versionID := oi.VersionID
-	if versionID == "" {
-		versionID = nullVersionID
-	}
+	versionID := normalizeVersionID(oi.VersionID)
 	copies, err := z.objectPoolInfos(ctx, bucket, object, ObjectOptions{VersionID: versionID})
 	if err != nil {
 		return err
@@ -598,20 +360,9 @@ func (z *erasureServerPools) retireReplicaCopies(ctx context.Context, bucket, ob
 	if len(retained) == 0 {
 		return VersionNotFound{Bucket: bucket, Object: decodeDirObject(object), VersionID: versionID}
 	}
-	for i, copy := range copies {
-		if copy.Index == keep {
-			continue
-		}
-		_, err := z.serverPools[copy.Index].DeleteObject(ctx, bucket, object,
-			ObjectOptions{
-				VersionID: versionID, NoLock: true, NoAuditLog: true,
-				SkipFreeVersion: sharesTierObject(copy.ObjInfo, retained) || sharesTierObject(copy.ObjInfo, copies[i+1:]),
-			})
-		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
-			return err
-		}
-	}
-	return nil
+	return z.deleteNonKeptCopies(ctx, bucket, object, copies, retained, keep, ObjectOptions{
+		VersionID: versionID, NoLock: true, NoAuditLog: true,
+	})
 }
 
 // deleteObjectReconciled evaluates any condition once against the logical
@@ -724,17 +475,10 @@ func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket,
 		oi.replicationDecision = opts.DeleteReplication.ReplicateDecisionStr
 		return oi, err
 	}
-	// Retire non-authoritative copies first. If cleanup fails, retain the
-	// authoritative version and report the error instead of acknowledging a
-	// deletion that would expose an older copy.
-	for i := 1; i < len(copies); i++ {
-		candidate := copies[i]
-		deleteOpts := opts
-		deleteOpts.SkipFreeVersion = opts.SkipFreeVersion || sharesTierObject(candidate.ObjInfo, copies[:1]) || sharesTierObject(candidate.ObjInfo, copies[i+1:])
-		_, err := z.serverPools[candidate.Index].DeleteObject(ctx, bucket, object, deleteOpts)
-		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
-			return ObjectInfo{}, err
-		}
+	// Retire non-authoritative copies first so a failure keeps the
+	// authoritative version in place instead of exposing an older copy.
+	if err := z.deleteNonKeptCopies(ctx, bucket, object, copies[1:], copies[:1], primary.Index, opts); err != nil {
+		return ObjectInfo{}, err
 	}
 	oi, err := z.serverPools[primary.Index].DeleteObject(ctx, bucket, object, opts)
 	oi.Name = decodeDirObject(object)
@@ -861,4 +605,149 @@ func (z *erasureServerPools) deleteObjectsReconciled(ctx context.Context, bucket
 		}
 	}
 	return deleted, errs
+}
+
+// isVersionPurge distinguishes physical removal from marker creation and
+// replication-state updates. Call again after metadata callbacks.
+func (o ObjectOptions) isVersionPurge() bool {
+	if o.VersionID == "" || o.VersionID == nullVersionID || o.DeleteMarker ||
+		o.DeletePrefix || o.DataMovement || o.InclFreeVersions || o.Expiration.Expire ||
+		o.Transition != (TransitionOptions{}) {
+		return false
+	}
+	id, err := uuid.Parse(o.VersionID)
+	if err != nil || id == uuid.Nil {
+		return false
+	}
+	purge := o.VersionPurgeStatus()
+	if purge == replication.VersionPurgeComplete {
+		return true
+	}
+	if !purge.Empty() || o.DeleteReplication.VersionPurgeStatusInternal != "" {
+		return false
+	}
+	status := o.DeleteMarkerReplicationStatus()
+	return (status.Empty() && o.DeleteReplication.ReplicationStatusInternal == "") ||
+		(status == replication.Replica && o.ReplicationRequest)
+}
+
+// confirmVersionAbsent is a read-only proof for an already-missing purge.
+func (er erasureObjects) confirmVersionAbsent(ctx context.Context, bucket, object, versionID string) (allAbsent bool, err error) {
+	disks := er.getDisks()
+	_, errs := readAllFileInfo(ctx, disks, "", bucket, object, versionID, false, false)
+	absent := 0
+	for _, err := range errs {
+		if err == errFileNotFound || err == errFileVersionNotFound {
+			absent++
+		}
+	}
+	if absent < len(disks)/2+1 {
+		return false, InsufficientWriteQuorum{}
+	}
+	return absent == len(disks), nil
+}
+
+func (er erasureObjects) checkPurgeAbsent(ctx context.Context, bucket, object, versionID string) error {
+	allAbsent, err := er.confirmVersionAbsent(ctx, bucket, object, versionID)
+	if !allAbsent {
+		er.addPartial(bucket, object, versionID)
+	}
+	return err
+}
+
+func (z *erasureServerPools) checkPurgeAbsent(ctx context.Context, bucket, object, versionID string) error {
+	for _, pool := range z.serverPools {
+		if err := pool.getHashedSet(object).checkPurgeAbsent(ctx, bucket, object, versionID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const deleteSetGroupsDefault = 16
+
+var deleteSetGroupsLimit atomic.Int32
+
+func deleteSetGroupsLimitValue() int {
+	if n := int(deleteSetGroupsLimit.Load()); n > 0 {
+		return n
+	}
+	return deleteSetGroupsDefault
+}
+
+type setDeleteBatch struct {
+	bucket   string
+	objects  []ObjectToDelete
+	opts     ObjectOptions
+	dobjects []DeletedObject
+	derrs    []error
+	timeout  *dynamicTimeout
+}
+
+// deleteObjectsInSets runs a single-pool bulk delete per set so each set
+// acquires only its own lock domain concurrently (up to deleteSetGroupsLimit).
+func (z *erasureServerPools) deleteObjectsInSets(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions, dobjects []DeletedObject, derrs []error, timeout *dynamicTimeout) {
+	pool := z.serverPools[0]
+	groups := make(map[int][]int)
+	for i, obj := range objects {
+		idx := pool.getHashedSetIndex(obj.ObjectName)
+		groups[idx] = append(groups[idx], i)
+	}
+	order := slices.Sorted(maps.Keys(groups))
+	b := setDeleteBatch{
+		bucket: bucket, objects: objects, opts: opts,
+		dobjects: dobjects, derrs: derrs, timeout: timeout,
+	}
+	sem := make(chan struct{}, min(len(order), deleteSetGroupsLimitValue()))
+	var wg sync.WaitGroup
+	for _, idx := range order {
+		members := groups[idx]
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			b.runOnSet(ctx, pool.sets[idx], members)
+		}()
+	}
+	wg.Wait()
+}
+
+func (b setDeleteBatch) runOnSet(ctx context.Context, er *erasureObjects, members []int) {
+	fail := func(err error) {
+		for _, i := range members {
+			b.derrs[i] = err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		fail(err)
+		return
+	}
+	names := set.NewStringSet()
+	batch := make([]ObjectToDelete, len(members))
+	for j, i := range members {
+		names.Add(b.objects[i].ObjectName)
+		batch[j] = b.objects[i]
+	}
+	resources := names.ToSlice()
+	lkctx, unlock, err := getNSLocks(ctx, []nsLockRequest{{
+		newLock: func() RWLocker { return er.NewNSLock(b.bucket, resources...) },
+		write:   true,
+		atomic:  er.nsMutex.isDistErasure || len(resources) == 1,
+	}}, b.timeout)
+	if err != nil {
+		fail(err)
+		return
+	}
+	deleted, errs := er.DeleteObjects(lkctx.Context(), b.bucket, batch, b.opts)
+	unlock()
+	for j, i := range members {
+		if errs[j] == nil && deleted[j].found {
+			b.dobjects[i], b.derrs[i] = deleted[j], nil
+			continue
+		}
+		if b.derrs[i] == nil {
+			b.dobjects[i], b.derrs[i] = deleted[j], errs[j]
+		}
+	}
 }

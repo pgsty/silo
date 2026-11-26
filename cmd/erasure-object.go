@@ -1819,32 +1819,58 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 }
 
 func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object string, fi FileInfo, forceDelMarker, purge bool) error {
-	disks := er.getDisks()
-	// Assume (N/2 + 1) quorum for Delete()
-	// this is a theoretical assumption such that
-	// for delete's we do not need to honor storage
-	// class for objects that have reduced quorum
-	// due to storage class - this only needs to be honored
-	// for Read() requests alone that we already do.
-	writeQuorum := len(disks)/2 + 1
+	err, _ := deleteVersionOnDisks(ctx, er.getDisks(), bucket, object, fi, forceDelMarker, purge, 0)
+	return err
+}
 
-	g := errgroup.WithNErrs(len(disks))
-	for index := range disks {
-		g.Go(func() error {
-			if disks[index] == nil {
-				return errDiskNotFound
+// deleteVersionOnDisks removes fi from disks with N/2+1 write quorum. When
+// ignoreNotFound is true, already-absent replies count as done (idempotent
+// purge). When retries > 0 and quorum succeeds with remaining failed drives,
+// those drives are retried up to retries times; partial reports whether any
+// drive remained failed or offline after the final attempt.
+func deleteVersionOnDisks(ctx context.Context, disks []StorageAPI, bucket, object string, fi FileInfo, forceDelMarker, ignoreNotFound bool, retries int) (err error, partial bool) {
+	writeQuorum := len(disks)/2 + 1
+	errs := make([]error, len(disks))
+	for attempt := 0; attempt <= retries; attempt++ {
+		g := errgroup.WithNErrs(len(disks))
+		for index := range disks {
+			if attempt > 0 && (errs[index] == nil || disks[index] == nil) {
+				continue
 			}
-			err := disks[index].DeleteVersion(ctx, bucket, object, fi, forceDelMarker, DeleteOptions{})
-			// Physical removal and reliable already-absent replies are the same
-			// outcome. Creation and metadata updates must not use this quorum.
-			if purge && (err == errFileNotFound || err == errFileVersionNotFound) {
-				return nil
+			g.Go(func() error {
+				if disks[index] == nil {
+					return errDiskNotFound
+				}
+				derr := disks[index].DeleteVersion(ctx, bucket, object, fi, forceDelMarker, DeleteOptions{})
+				if ignoreNotFound && (errors.Is(derr, errFileNotFound) || errors.Is(derr, errFileVersionNotFound)) {
+					return nil
+				}
+				return derr
+			}, index)
+		}
+		for index, derr := range g.Wait() {
+			if attempt == 0 || (errs[index] != nil && disks[index] != nil) {
+				errs[index] = derr
 			}
-			return err
-		}, index)
+		}
+		if err = reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum); err != nil {
+			return err, true
+		}
+		anyErr, canRetry := false, false
+		for index, derr := range errs {
+			if derr != nil {
+				anyErr = true
+				canRetry = canRetry || disks[index] != nil
+			}
+		}
+		if !anyErr {
+			return nil, false
+		}
+		if !canRetry {
+			return nil, true
+		}
 	}
-	// return errors if any during deletion
-	return reduceWriteQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, writeQuorum)
+	return nil, true
 }
 
 // DeleteObjects deletes objects/versions in bulk, this function will still automatically split objects list
