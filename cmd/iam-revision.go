@@ -99,7 +99,9 @@ func iamReplicationTime(ctx context.Context) (time.Time, bool) {
 
 func iamGroupGrants(ctx context.Context) (map[string]time.Time, bool) {
 	m := iamReplicationMetaOf(ctx)
-	return m.groupGrants, m.hasGrants && m.groupGrants != nil
+	// A replicated group item always carries versioned grants; a nil map
+	// means legacy grants of unknown age, which never outrank a revocation.
+	return m.groupGrants, m.hasGrants
 }
 
 func iamRecordBoundary(ctx context.Context) (time.Time, bool) {

@@ -2449,6 +2449,12 @@ func (sys *IAMSys) resolveDerivedParentPolicy(args policy.Args, parentUser strin
 	if parentUser == globalActiveCred.AccessKey {
 		return true, policy.Policy{}, true
 	}
+	// A derived credential without a parent has no mappings to inherit:
+	// refuse it rather than grant it the policies of its groups or claims.
+	// A role ARN names its policies itself and never consults the parent.
+	if parentUser == "" && args.GetRoleArn() == "" {
+		return false, policy.Policy{}, false
+	}
 	cache := sys.store.rlock()
 	policies, err := sys.resolveMappedPolicyNames(cache, sys.store, parentUser, true, args.Groups, args.Claims, requireClaimFallback)
 	sys.store.runlock()

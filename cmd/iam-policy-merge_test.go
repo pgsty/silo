@@ -235,3 +235,41 @@ func TestIAMPolicyMergeSlowLoadKeepsCachedAuthorizationAvailable(t *testing.T) {
 		t.Fatal("slow policy did not load after recovery")
 	}
 }
+
+// A derived credential whose stored parent is empty inherits nothing: neither
+// the policies of its groups nor a policy claim may authorize it.
+func TestIAMDerivedCredentialWithoutParentIsDenied(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "orphan-allow", `{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::orphan-bucket/*"]}`)
+	member := iamAdminUser(ctx, t, sys, "orphan-member", "")
+	_, err := sys.AddUsersToGroup(ctx, "orphan-group", []string{member.AccessKey})
+	mustIAM(t, err)
+	_, err = sys.PolicyDBSet(ctx, "orphan-group", "orphan-allow", regUser, true)
+	mustIAM(t, err)
+	for _, tc := range []struct {
+		name   string
+		groups []string
+		claims func() map[string]any
+	}{
+		{"group", []string{"orphan-group"}, func() map[string]any { return map[string]any{} }},
+		{"claim", nil, func() map[string]any { return map[string]any{iamPolicyClaimNameOpenID(): "orphan-allow"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed := func(parent string) (sts, sa bool) {
+				args := policy.Args{AccountName: "orphan-derived", Groups: tc.groups, Claims: tc.claims(), Action: policy.GetObjectAction, BucketName: "orphan-bucket", ObjectName: "object"}
+				sts = sys.IsAllowedSTS(args, parent)
+				args.Claims = tc.claims()
+				args.Claims[parentClaim] = parent
+				args.Claims[iamPolicyClaimNameSA()] = inheritedPolicyType
+				return sts, sys.IsAllowedServiceAccount(args, parent)
+			}
+			// Control: with a parent the same mappings authorize.
+			if sts, sa := allowed(member.AccessKey); !sts || !sa {
+				t.Fatalf("with a parent: sts=%v service-account=%v, want both allowed", sts, sa)
+			}
+			if sts, sa := allowed(""); sts || sa {
+				t.Fatalf("without a parent: sts=%v service-account=%v, want both denied", sts, sa)
+			}
+		})
+	}
+}

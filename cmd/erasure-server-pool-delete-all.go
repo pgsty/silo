@@ -90,10 +90,10 @@ var deleteAllBudget = struct {
 // quorum is repeated on the drives that failed it.
 const deleteAllRetries = 2
 
-// deleteAllBeforePlacement, when a test sets it, runs after a purge approved
-// the versions of a key and before it reads their placement, with the bucket
-// and the encoded key: a write that reaches the key then, as one that
-// bypasses the object lock would, must refuse the purge.
+// deleteAllBeforePlacement, when a test sets it, runs after an expiry purge
+// approved the versions of a key and before it reads their placement, with
+// the bucket and the encoded key: a write that reaches the key then, as one
+// that bypasses the object lock would, must refuse the purge.
 var deleteAllBeforePlacement func(bucket, object string)
 
 // deleteAllMatch identifies the latest version that a batch expiry matched.
@@ -241,11 +241,8 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 		}
 	}
 
-	// Capture every drive of every pool once and derive ILM approval,
-	// ordered version history, and per-drive revision checks from the same
-	// snapshot. When the test hook deleteAllBeforePlacement is installed,
-	// re-read after the hook to verify that a rogue lock-bypassing write
-	// refuses the purge.
+	// Capture every drive of every pool and derive the version history and
+	// the per-drive revision checks from that one snapshot.
 	snap := z.readMultiPoolSnapshot(ctx, bucket, object)
 
 	var approved []ObjectInfo
@@ -261,9 +258,13 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 			}
 		}
 		approved = all.versions
-	}
-	if f := deleteAllBeforePlacement; f != nil {
-		f(bucket, object)
+		// The lifecycle approved the first snapshot; read the placement
+		// again, which may only confirm it. A write that reached the key in
+		// between, as one that bypasses the object lock would, refuses the
+		// purge in deleteAllApproved below.
+		if f := deleteAllBeforePlacement; f != nil {
+			f(bucket, object)
+		}
 		snap = z.readMultiPoolSnapshot(ctx, bucket, object)
 	}
 	history, err := snap.deleteAllHistory(ctx)

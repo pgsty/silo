@@ -225,6 +225,39 @@ func TestIAMGroupGrantVersionsSurviveSnapshotsAndRecreation(t *testing.T) {
 	}
 }
 
+// A replicated group item without grant versions is a legacy snapshot: its
+// members get no grant time, so a user revocation that arrives after it, even
+// one older than the item, still removes them from the group.
+func TestIAMGroupItemWithoutGrantsYieldsToLaterRevocation(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	origin := UTCNow().Add(-time.Hour)
+	const user, group = "legacy-grant-user", "legacy-grant-group"
+	req := madmin.AddOrUpdateUserReq{SecretKey: "valid-test-password", Status: madmin.AccountEnabled}
+	_, err := sys.CreateUser(withIAMReplicationTime(ctx, origin), user, req)
+	mustIAM(t, err)
+	item := iamReplicationItem{SRIAMItem: madmin.SRIAMItem{Type: madmin.SRIAMItemGroupInfo, UpdatedAt: origin.Add(5 * time.Minute), GroupInfo: &madmin.SRGroupInfo{UpdateReq: madmin.GroupAddRemove{Group: group, Members: []string{user}}}}}
+	mustIAM(t, applyIAMReplicationItem(ctx, item))
+	_, err = sys.PolicyDBSet(ctx, group, "readwrite", regUser, true)
+	mustIAM(t, err)
+	args := policy.Args{AccountName: user, Action: policy.GetObjectAction, BucketName: "bucket", ObjectName: "object"}
+	if !sys.IsAllowed(args) {
+		t.Fatal("the legacy snapshot did not add the member")
+	}
+	// The older deletion arrives late; the user is then recreated.
+	mustIAM(t, sys.DeleteUser(withIAMReplicationTime(ctx, origin.Add(2*time.Minute)), user, false))
+	_, err = sys.CreateUser(withIAMReplicationTime(ctx, origin.Add(3*time.Minute)), user, req)
+	mustIAM(t, err)
+	mustIAM(t, sys.store.LoadIAMCache(ctx, false))
+	if sys.IsAllowed(args) {
+		t.Fatal("a legacy grant outranked a later-arriving revocation")
+	}
+	var gi GroupInfo
+	mustIAM(t, sys.store.loadIAMConfig(ctx, &gi, getGroupInfoPath(group)))
+	if at, ok := gi.MemberGrants[user]; !ok || !at.IsZero() {
+		t.Fatalf("legacy member grant = %v (recorded %v), want the zero time", at, ok)
+	}
+}
+
 func TestIAMGroupRevocationCommitAndRecreation(t *testing.T) {
 	for _, backend := range []string{"object", "etcd"} {
 		t.Run(backend, func(t *testing.T) { testIAMGroupRevocationCommitAndRecreation(t, backend) })
