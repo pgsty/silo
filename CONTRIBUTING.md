@@ -93,13 +93,14 @@ documentation is owned by the separate
 
 ## Contributor recognition
 
-Every human issue or pull-request author is recognized in [CONTRIBUTORS.md](CONTRIBUTORS.md),
-including open issues, draft PRs, and PRs closed without merging. Merged fixes,
-adopted proposals, and reports that lead to fixes receive greater prominence;
-first participation guides the remaining order. Work incorporated through a
-later PR retains credit without changing the original PR's recorded status.
-Security disclosures are credited with the reporter's agreement. DCO sign-off
-applies to code commits, not to opening an issue.
+The [community roll](CONTRIBUTORS.md) recognizes commits and co-authorship,
+issues, PRs in every state, reviews, discussions, and security disclosures
+credited with the reporter's agreement. Private PRs count towards the same
+roll. The public record keeps private collaboration details confidential.
+Work adopted later retains its authorship and the original PR status.
+Each contributor can find, claim and download their numbered card on the
+[contributor page](https://silo.pgsty.com/about/contributors/).
+DCO sign-off applies to code commits.
 
 ## Licensing of Contributions
 

@@ -75,7 +75,7 @@ def heading(parts, t, eyebrow, title, subtitle, value, value_label):
 
 
 def contributors(theme, people, snapshot, emblem_body):
-    height = 206 + 76 * math.ceil(len(people) / 10)
+    height = 215 + 82 * math.ceil(len(people) / 10)
     t = themes[theme]
     parts = start(height, theme, f'SILO community — {len(people)} contributors',
                   f'The existing SILO community roll, including code, proposals and reports across related projects. '
@@ -87,10 +87,12 @@ def contributors(theme, people, snapshot, emblem_body):
         row_width = len(group) * 91
         for col, person in enumerate(group):
             x = (1000 - row_width) / 2 + col * 91 + 45.5
-            y = 199 + row * 76
+            y = 199 + row * 82
             identifier = f'avatar-{row}-{col}'
             featured = bool(person.get('featured'))
-            parts.append(f'<g><title>@{escape(person["handle"])} — {escape(person["what"])}</title>')
+            number = person.get('cardNumber')
+            credit = (f'#{number} ' if number else '') + f'@{person["handle"]} — {person["what"]}'
+            parts.append(f'<g><title>{escape(credit)}</title>')
             parts.append(f'<defs><clipPath id="{identifier}"><circle cx="{x}" cy="{y}" r="29"/></clipPath></defs>')
             if featured:
                 parts.append(f'<circle cx="{x}" cy="{y}" r="34" fill="{t["copper"]}" opacity=".09"/>')
@@ -101,7 +103,10 @@ def contributors(theme, people, snapshot, emblem_body):
                 parts.append(f'<circle cx="{x}" cy="{y}" r="29" fill="{t["ring"]}"/>')
                 parts.append(txt(x, y + 9, person['handle'][0].upper(), 26, t['ink'], 700, 'middle'))
             parts.append(f'<circle cx="{x}" cy="{y}" r="30.5" fill="none" '
-                         f'stroke="{t["copper"] if featured else t["ring"]}" stroke-width="{2 if featured else 1.25}"/></g>')
+                         f'stroke="{t["copper"] if featured else t["ring"]}" stroke-width="{2 if featured else 1.25}"/>')
+            if number:
+                parts.append(txt(x, y + 44, number, 10, t['label'], 500, 'middle', mono=True, spacing=1))
+            parts.append('</g>')
     parts.extend([
         f'<path d="M40 {height-42} H960" stroke="{t["edge"]}"/>',
         f'<circle cx="47" cy="{height-21}" r="4" fill="none" stroke="{t["copper"]}" stroke-width="1.5"/>',
