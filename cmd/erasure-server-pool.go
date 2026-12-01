@@ -1762,6 +1762,14 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		dstOpts.NoLock = true
 	}
 
+	// Evaluate destination conditions once, under the destination lock.
+	if dstOpts.CheckPrecondFn != nil {
+		if err := z.checkCurrentPreconditions(ctx, dstBucket, dstObject, dstOpts); err != nil {
+			return ObjectInfo{}, err
+		}
+		dstOpts.CheckPrecondFn = nil
+	}
+
 	if dstOpts.copyPlan == nil {
 		plan, err := z.prepareCopyObject(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
 		if err != nil {
