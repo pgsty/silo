@@ -1,6 +1,6 @@
 {
-  "updated": "2026-11-12T04:24:00+00:00",
-  "revision": "8366ce933dfb61ec236d8a6b69a9dfd1181d91a6",
+  "updated": "2026-12-01T10:13:14+00:00",
+  "revision": "9e309b2d01d6a8024e9b3d48e6e8c6c8546ab929",
   "repositories": [
     "pgsty/silo",
     "pgsty/silo-console",
@@ -21,567 +21,826 @@
       "group": "code",
       "featured": true,
       "what": "Maintains SILO, Console, mcli, shared packages, releases, and documentation",
-      "firstContribution": "2026-04-14"
+      "firstContribution": "2025-12-15T08:39:39Z"
     },
     {
       "handle": "ZouhairCharef",
       "group": "code",
       "featured": true,
       "what": "Patched CVE-2026-34986 in go-jose",
-      "firstContribution": "2026-04-06"
+      "firstContribution": "2026-04-06T19:40:24Z"
     },
     {
       "handle": "mfredenhagen",
       "group": "code",
       "featured": true,
       "what": "Patched CVE-2026-39883 in OpenTelemetry",
-      "firstContribution": "2026-04-10"
+      "firstContribution": "2026-04-10T12:37:41Z"
     },
     {
       "handle": "cbornet",
       "group": "code",
       "featured": true,
       "what": "Reported checksum and missing-bucket defects and aligned S3 checksum error messages",
-      "firstContribution": "2026-04-24"
+      "firstContribution": "2026-04-24T15:34:58Z"
     },
     {
       "handle": "pinginfo",
       "group": "code",
       "featured": true,
       "what": "Repaired bucket notification streaming",
-      "firstContribution": "2026-05-02"
+      "firstContribution": "2026-05-02T08:09:24Z"
     },
     {
       "handle": "ycjlin",
       "group": "code",
       "featured": true,
       "what": "Fixed missing-bucket ListObjects semantics",
-      "firstContribution": "2026-06-28"
+      "firstContribution": "2026-06-28T02:53:51Z"
     },
     {
       "handle": "waterkip",
       "group": "code",
       "featured": true,
       "what": "Repointed documentation links to the SILO portal",
-      "firstContribution": "2026-07-16"
+      "firstContribution": "2026-07-16T22:06:28Z"
     },
     {
       "handle": "Dansyuqri",
       "group": "code",
       "featured": true,
       "what": "Added ChecksumType to multipart completion responses",
-      "firstContribution": "2026-08-09"
+      "firstContribution": "2026-08-09T08:17:40Z"
     },
     {
       "handle": "mrjavadseydi",
       "group": "code",
       "featured": true,
       "what": "Fixed bucket quota metrics and mcli alias regions; contributed access-frequency ILM and S3-compatible multipart listing proposals",
-      "firstContribution": "2026-08-15"
+      "firstContribution": "2026-08-15T10:15:22Z"
+    },
+    {
+      "handle": "bagutzu",
+      "group": "code",
+      "featured": true,
+      "what": "Contributed KES builds, container updates and KMS integration tests, and requested OpenBao support",
+      "firstContribution": "2026-08-17T10:13:11Z"
     },
     {
       "handle": "h5vx",
       "group": "code",
       "featured": true,
       "what": "Implemented per-bucket CORS configuration and enforcement",
-      "firstContribution": "2026-08-25"
+      "firstContribution": "2026-08-25T14:41:47Z"
     },
     {
       "handle": "nikitapogromsky",
       "group": "code",
       "featured": true,
       "what": "Fixed duplicate logger targets that broke Metrics V3 collection",
-      "firstContribution": "2026-09-07"
+      "firstContribution": "2026-09-07T08:41:38Z"
     },
     {
       "handle": "julienlau",
       "group": "code",
       "featured": true,
       "what": "Fixed missing-commit-metadata error handling and stale metadata reuse; contributed replication reports and proposals",
-      "firstContribution": "2026-09-07"
+      "firstContribution": "2026-09-07T12:57:34Z"
     },
     {
       "handle": "Aeirx",
       "group": "code",
       "featured": true,
       "what": "Preserved Object Lock legal-hold headers in federated CopyObject",
-      "firstContribution": "2026-09-09"
+      "firstContribution": "2026-09-09T13:12:54Z"
+    },
+    {
+      "handle": "chodorenko",
+      "group": "code",
+      "featured": true,
+      "what": "Reported and contributed the fix for aws-chunked leaking into replica metadata",
+      "firstContribution": "2026-09-14T15:11:21Z"
     },
     {
       "handle": "AleksaMCode",
       "group": "code",
       "featured": true,
       "what": "Fixed the Lambda target-set emptiness check and added a regression test",
-      "firstContribution": "2026-09-17"
+      "firstContribution": "2026-09-17T20:10:55Z"
     },
     {
       "handle": "yupoet",
       "group": "code",
       "featured": true,
       "what": "Improved checksum mismatch messages, verified erasure-coding documentation, and contributed a single-node migration case",
-      "firstContribution": "2026-09-26"
+      "firstContribution": "2026-09-26T11:42:10Z"
     },
     {
       "handle": "clown15",
       "group": "code",
       "featured": true,
       "what": "Fixed native multipart-upload timestamp parsing during stale-upload cleanup",
-      "firstContribution": "2026-10-15"
+      "firstContribution": "2026-10-15T01:31:13Z"
     },
     {
       "handle": "botdeniska",
       "group": "code",
       "featured": true,
       "what": "Contributed multi-pool migration and decommission rescans, deletion and lifecycle safety, conditional multipart checks, native restore reports and verification, LDAP login and storage cleanup fixes, replication checksum and tag-read error repairs, faster policy evaluation, and private security disclosures",
-      "firstContribution": "2026-10-17"
+      "firstContribution": "2026-10-17T16:54:32Z"
     },
     {
       "handle": "910patin",
       "group": "code",
       "featured": true,
       "what": "Fixed long-DN LDAP login while preserving IAM revocation-record errors",
-      "firstContribution": "2026-10-19"
+      "firstContribution": "2026-10-19T15:55:44Z"
     },
     {
       "handle": "cyberbret",
       "group": "code",
       "featured": true,
       "what": "Contributed on-demand folder and bucket usage scans and the optional persistent usage worker",
-      "firstContribution": "2026-10-26"
+      "firstContribution": "2026-10-26T22:37:14Z"
+    },
+    {
+      "handle": "dihmandrake",
+      "group": "code",
+      "featured": true,
+      "what": "Reported dry-run healing safety issues and proposed parallel deep verification and Helm configuration options",
+      "firstContribution": "2026-11-02T21:02:55Z"
     },
     {
       "handle": "EduardoAndradeMachado",
       "group": "code",
       "featured": true,
-      "what": "Contributed Brazilian Portuguese translations to Console and privately reported a security issue",
+      "what": "Contributed Brazilian Portuguese translations to Console, a private pull request, and a security report",
       "firstContribution": "2026-11-06"
+    },
+    {
+      "handle": "treydock",
+      "group": "code",
+      "featured": true,
+      "what": "Improved the SILO Helm chart",
+      "firstContribution": "2026-11-14T20:01:39Z"
+    },
+    {
+      "handle": "m-aziz-algullu",
+      "group": "code",
+      "featured": true,
+      "what": "Fixed Console downloads for long object paths on Windows",
+      "firstContribution": "2026-11-17T11:54:08Z"
+    },
+    {
+      "handle": "chenshi5012",
+      "group": "code",
+      "featured": true,
+      "what": "Reported and fixed empty-directory loss in mcli mirror",
+      "firstContribution": "2026-11-19T03:41:29Z"
+    },
+    {
+      "handle": "iTrooz",
+      "group": "code",
+      "featured": true,
+      "what": "Added object size sorting to mcli ls",
+      "firstContribution": "2026-11-21T12:08:21Z"
+    },
+    {
+      "handle": "klauspost",
+      "group": "code",
+      "featured": false,
+      "what": "Co-authored policy evaluation changes in the shared package",
+      "firstContribution": "2026-09-08T00:12:46Z"
+    },
+    {
+      "handle": "jakub-zeman-scala",
+      "group": "code",
+      "featured": false,
+      "what": "Updated UBI 9 base-image digests for mcli and proposed the same update for the server",
+      "firstContribution": "2026-11-14T22:01:14Z"
     },
     {
       "handle": "magicxor",
       "group": "proposed",
       "featured": true,
       "what": "Reported and proposed conditional DELETE support for If-Match",
-      "firstContribution": "2026-03-21"
+      "firstContribution": "2026-03-21T04:31:48Z"
     },
     {
       "handle": "davinkevin",
       "group": "proposed",
       "featured": true,
       "what": "Proposed the distroless container image and dependency automation",
-      "firstContribution": "2026-04-10"
+      "firstContribution": "2026-04-10T12:07:53Z"
     },
     {
       "handle": "metaneutrons",
       "group": "proposed",
       "featured": true,
       "what": "Reported and proposed explicit-version delete authorization",
-      "firstContribution": "2026-08-15"
+      "firstContribution": "2026-08-15T08:51:13Z"
     },
     {
       "handle": "mikemikimike",
       "group": "proposed",
       "featured": true,
       "what": "Contributed the replicated SSE-C plaintext part-size fix",
-      "firstContribution": "2026-09-05"
-    },
-    {
-      "handle": "chodorenko",
-      "group": "proposed",
-      "featured": true,
-      "what": "Reported and contributed the fix for aws-chunked leaking into replica metadata",
-      "firstContribution": "2026-09-14"
-    },
-    {
-      "handle": "dihmandrake",
-      "group": "proposed",
-      "featured": true,
-      "what": "Reported dry-run healing safety issues and proposed parallel deep verification and Helm configuration options",
-      "firstContribution": "2026-11-02"
+      "firstContribution": "2026-09-05T07:51:44Z"
     },
     {
       "handle": "sulin37392",
       "group": "proposed",
       "featured": false,
       "what": "Proposed dependency updates",
-      "firstContribution": "2026-03-17"
+      "firstContribution": "2026-03-17T14:06:51Z"
     },
     {
       "handle": "lem21h",
       "group": "proposed",
       "featured": false,
       "what": "Proposed robustness and goroutine improvements",
-      "firstContribution": "2026-06-24"
+      "firstContribution": "2026-06-24T17:39:11Z"
     },
     {
       "handle": "liubin07",
       "group": "proposed",
       "featured": false,
       "what": "Proposed an opt-in object naming mode for coexisting object and prefix names",
-      "firstContribution": "2026-10-30"
+      "firstContribution": "2026-10-30T14:09:41Z"
     },
     {
       "handle": "HaveFun83",
       "group": "proposed",
       "featured": false,
       "what": "Proposed configurable Kubernetes health probes in the Helm chart",
-      "firstContribution": "2026-11-06"
+      "firstContribution": "2026-11-06T15:52:44Z"
     },
     {
-      "handle": "kh0mka",
-      "group": "reports",
-      "featured": true,
-      "what": "Reported inter-node I/O timeouts, OIDC configuration-fetch failures, and lost Console bucket quotas",
-      "firstContribution": "2026-08-03"
+      "handle": "lroehrs",
+      "group": "proposed",
+      "featured": false,
+      "what": "Proposed a fix for a panic during healing and reported failures when listing overwritten objects",
+      "firstContribution": "2026-11-25T12:12:42Z"
     },
     {
-      "handle": "MikeVL",
-      "group": "reports",
-      "featured": true,
-      "what": "Reported resync throughput overflow and missing JSON status, both fixed in mcli 20261026",
-      "firstContribution": "2026-10-25"
+      "handle": "agonizerq",
+      "group": "proposed",
+      "featured": false,
+      "what": "Proposed persisting inline-data cleanup when removing abandoned data",
+      "firstContribution": "2026-11-25T17:57:35Z"
+    },
+    {
+      "handle": "lingyicute",
+      "group": "proposed",
+      "featured": false,
+      "what": "Proposed handling whitespace and letter case in the aws-chunked encoding",
+      "firstContribution": "2026-11-28T09:55:36Z"
     },
     {
       "handle": "vampywiz17",
       "group": "reports",
       "featured": true,
       "what": "Reported LDAP TLS and Console login regressions",
-      "firstContribution": "2026-03-23"
+      "firstContribution": "2026-03-23T14:49:40Z"
     },
     {
-      "handle": "jiri-pejchal",
+      "handle": "kh0mka",
       "group": "reports",
       "featured": true,
-      "what": "Reported the RabbitMQ client vulnerability and the Console share proxy's exposure of internal metrics",
-      "firstContribution": "2026-09-10"
-    },
-    {
-      "handle": "AEGEGE",
-      "group": "reports",
-      "featured": true,
-      "what": "Reported the slow-HTTP denial-of-service vulnerability",
-      "firstContribution": "2026-09-14"
-    },
-    {
-      "handle": "naiveHobo",
-      "group": "reports",
-      "featured": true,
-      "what": "Reported an IAM admin API access-control issue and the unavailable private reporting channel",
-      "firstContribution": "2026-09-22"
+      "what": "Reported inter-node I/O timeouts, OIDC configuration-fetch failures, and lost Console bucket quotas",
+      "firstContribution": "2026-08-03T13:54:33Z"
     },
     {
       "handle": "orenyomtov",
       "group": "reports",
       "featured": true,
       "what": "Reported the unsigned-header CopyObject cross-object read (SN-2026-011)",
-      "firstContribution": "9999-12-31"
+      "firstContribution": "2026-09-10T03:24:12Z"
     },
     {
-      "handle": "nik0xFF",
+      "handle": "jiri-pejchal",
       "group": "reports",
       "featured": true,
-      "what": "Reported a security issue privately by email",
-      "firstContribution": "9999-12-31"
+      "what": "Reported the RabbitMQ client vulnerability and the Console share proxy's exposure of internal metrics",
+      "firstContribution": "2026-09-10T20:06:22Z"
+    },
+    {
+      "handle": "AEGEGE",
+      "group": "reports",
+      "featured": true,
+      "what": "Reported the slow-HTTP denial-of-service vulnerability",
+      "firstContribution": "2026-09-14T07:31:21Z"
+    },
+    {
+      "handle": "naiveHobo",
+      "group": "reports",
+      "featured": true,
+      "what": "Reported an IAM admin API access-control issue and the unavailable private reporting channel",
+      "firstContribution": "2026-09-22T06:41:15Z"
     },
     {
       "handle": "szopi00",
       "group": "reports",
       "featured": true,
       "what": "Reported the Object Lock GOVERNANCE retention authorization bypass",
-      "firstContribution": "9999-12-31"
+      "firstContribution": "2026-09-27T23:36:44Z"
+    },
+    {
+      "handle": "nik0xFF",
+      "group": "reports",
+      "featured": true,
+      "what": "Reported a security issue privately by email",
+      "firstContribution": "2026-10-18T23:52:26Z"
     },
     {
       "handle": "GhaziTriki",
       "group": "reports",
       "featured": true,
       "what": "Investigated policy-query and Console slowdown and identified overlapping client mirror jobs",
-      "firstContribution": "2026-10-20"
+      "firstContribution": "2026-10-20T17:26:18Z"
+    },
+    {
+      "handle": "MikeVL",
+      "group": "reports",
+      "featured": true,
+      "what": "Reported resync throughput overflow and missing JSON status, both fixed in mcli 20261026",
+      "firstContribution": "2026-10-25T13:10:50Z"
     },
     {
       "handle": "haf",
       "group": "reports",
       "featured": true,
       "what": "Reported audit and logger webhook delivery stopping on peer nodes after configuration reload",
-      "firstContribution": "2026-10-26"
+      "firstContribution": "2026-10-26T21:53:54Z"
     },
     {
       "handle": "sun1024",
       "group": "reports",
       "featured": true,
       "what": "Privately reported a security issue in SILO",
-      "firstContribution": "9999-12-31"
-    },
-    {
-      "handle": "SimeonPoot",
-      "group": "reports",
-      "featured": true,
-      "what": "Discovered the session-policy privilege escalation in service accounts and STS (CVE-2025-62506)",
-      "firstContribution": "9999-12-31"
-    },
-    {
-      "handle": "KoreaSecurity",
-      "group": "reports",
-      "featured": true,
-      "what": "Discovered the OIDC JWT algorithm confusion vulnerability (CVE-2026-33322)",
-      "firstContribution": "9999-12-31"
-    },
-    {
-      "handle": "XlabAITeam",
-      "group": "reports",
-      "featured": true,
-      "what": "Discovered the S3 Select oversized record memory exhaustion vulnerability (CVE-2026-39414)",
-      "firstContribution": "9999-12-31"
-    },
-    {
-      "handle": "ddd",
-      "group": "reports",
-      "featured": true,
-      "what": "Discovered the Snowball auto-extract and unsigned-trailer query authentication bypasses (CVE-2026-40344, CVE-2026-41145)",
-      "firstContribution": "9999-12-31"
+      "firstContribution": "2026-11-01"
     },
     {
       "handle": "adrian-doyensec",
       "group": "reports",
       "featured": true,
       "what": "Reported the internode ReadMultiple msgpack path traversal (CVE-2026-42600)",
-      "firstContribution": "9999-12-31"
+      "firstContribution": "2026-11-10T08:55:17Z"
+    },
+    {
+      "handle": "ddd",
+      "group": "reports",
+      "featured": true,
+      "what": "Discovered the Snowball auto-extract and unsigned-trailer query authentication bypasses (CVE-2026-40344, CVE-2026-41145)",
+      "firstContribution": "2026-11-10T08:55:17Z"
+    },
+    {
+      "handle": "KoreaSecurity",
+      "group": "reports",
+      "featured": true,
+      "what": "Discovered the OIDC JWT algorithm confusion vulnerability (CVE-2026-33322)",
+      "firstContribution": "2026-11-10T08:55:17Z"
+    },
+    {
+      "handle": "SimeonPoot",
+      "group": "reports",
+      "featured": true,
+      "what": "Discovered the session-policy privilege escalation in service accounts and STS (CVE-2025-62506)",
+      "firstContribution": "2026-11-10T08:55:17Z"
+    },
+    {
+      "handle": "XlabAITeam",
+      "group": "reports",
+      "featured": true,
+      "what": "Discovered the S3 Select oversized record memory exhaustion vulnerability (CVE-2026-39414)",
+      "firstContribution": "2026-11-10T08:55:17Z"
     },
     {
       "handle": "mosesdd",
       "group": "reports",
       "featured": false,
       "what": "Requested a maintained Helm chart",
-      "firstContribution": "2026-03-03"
+      "firstContribution": "2026-03-03T15:45:51Z"
     },
     {
       "handle": "Xavier-777",
       "group": "reports",
       "featured": false,
       "what": "Reported Console lifecycle management and file preview gaps",
-      "firstContribution": "2026-03-04"
+      "firstContribution": "2026-03-04T06:33:36Z"
     },
     {
       "handle": "jiadzh",
       "group": "reports",
       "featured": false,
       "what": "Requested Windows build guidance",
-      "firstContribution": "2026-03-05"
+      "firstContribution": "2026-03-05T06:04:58Z"
     },
     {
-      "handle": "AntonOfTheWoods",
+      "handle": "codedoga",
       "group": "reports",
       "featured": false,
-      "what": "Asked for clarity on Helm chart and operator options",
-      "firstContribution": "2026-03-10"
+      "what": "Requested lifecycle controls and confirmed a container health-check limitation",
+      "firstContribution": "2026-03-05T14:08:52Z"
+    },
+    {
+      "handle": "DinGood",
+      "group": "reports",
+      "featured": false,
+      "what": "Helped users locate the Windows binaries",
+      "firstContribution": "2026-03-06T16:15:09Z"
+    },
+    {
+      "handle": "yeli19950109",
+      "group": "reports",
+      "featured": false,
+      "what": "Shared a screenshot to clarify the Windows download",
+      "firstContribution": "2026-03-10T01:15:00Z"
     },
     {
       "handle": "TLINDEN",
       "group": "reports",
       "featured": false,
       "what": "Reported the missing client in release tarballs",
-      "firstContribution": "2026-03-10"
+      "firstContribution": "2026-03-10T10:38:06Z"
+    },
+    {
+      "handle": "AntonOfTheWoods",
+      "group": "reports",
+      "featured": false,
+      "what": "Asked for clarity on Helm chart and operator options",
+      "firstContribution": "2026-03-10T13:23:31Z"
+    },
+    {
+      "handle": "pol73",
+      "group": "reports",
+      "featured": false,
+      "what": "Requested the client in the server image for health checks",
+      "firstContribution": "2026-03-11T03:35:29Z"
     },
     {
       "handle": "zylpsrs",
       "group": "reports",
       "featured": false,
       "what": "Reported missing Console tiering and site replication",
-      "firstContribution": "2026-03-12"
+      "firstContribution": "2026-03-12T06:25:41Z"
     },
     {
       "handle": "nsanitate",
       "group": "reports",
       "featured": false,
       "what": "Proposed CNCF Sandbox governance",
-      "firstContribution": "2026-03-13"
+      "firstContribution": "2026-03-13T11:45:41Z"
+    },
+    {
+      "handle": "huangsijun17",
+      "group": "reports",
+      "featured": false,
+      "what": "Pointed users to the maintainer’s explanation of the fork",
+      "firstContribution": "2026-03-18T03:41:44Z"
+    },
+    {
+      "handle": "turboRails",
+      "group": "reports",
+      "featured": false,
+      "what": "Participated in the project naming discussion",
+      "firstContribution": "2026-03-20T00:20:18Z"
+    },
+    {
+      "handle": "skissane-medallia",
+      "group": "reports",
+      "featured": false,
+      "what": "Documented earlier community Console forks in the project discussion",
+      "firstContribution": "2026-03-20T02:13:31Z"
     },
     {
       "handle": "makinikm",
       "group": "reports",
       "featured": false,
       "what": "Reported the missing client in the container image",
-      "firstContribution": "2026-03-20"
+      "firstContribution": "2026-03-20T14:39:35Z"
     },
     {
       "handle": "spaceg00se-r",
       "group": "reports",
       "featured": false,
       "what": "Requested cpuv1 support and reported a workflow token failure",
-      "firstContribution": "2026-03-21"
+      "firstContribution": "2026-03-21T12:43:35Z"
     },
     {
       "handle": "heroes1412",
       "group": "reports",
       "featured": false,
       "what": "Reported the unusable profiling option",
-      "firstContribution": "2026-03-22"
+      "firstContribution": "2026-03-22T16:46:42Z"
+    },
+    {
+      "handle": "int3cd",
+      "group": "reports",
+      "featured": false,
+      "what": "Raised the question of Helm chart configuration for the fork",
+      "firstContribution": "2026-03-22T21:23:59Z"
+    },
+    {
+      "handle": "adminkk",
+      "group": "reports",
+      "featured": false,
+      "what": "Added user feedback to a feature request",
+      "firstContribution": "2026-04-03T03:39:42Z"
+    },
+    {
+      "handle": "11notes",
+      "group": "reports",
+      "featured": false,
+      "what": "Advised on distroless images and diagnosed CPU requirements",
+      "firstContribution": "2026-04-13T23:41:02Z"
     },
     {
       "handle": "chalukyaj",
       "group": "reports",
       "featured": false,
       "what": "Proposed making the SILO Operator easier to discover",
-      "firstContribution": "2026-04-19"
+      "firstContribution": "2026-04-19T22:28:33Z"
+    },
+    {
+      "handle": "ddhh8023",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported missing JSON previews and supplied a version comparison",
+      "firstContribution": "2026-04-24T08:04:28Z"
     },
     {
       "handle": "jvasile",
       "group": "reports",
       "featured": false,
       "what": "Reported missing user, group, and defaults in Debian packages",
-      "firstContribution": "2026-04-27"
+      "firstContribution": "2026-04-27T04:29:40Z"
     },
     {
       "handle": "Kesavaambati",
       "group": "reports",
       "featured": false,
       "what": "Asked about community support and image maintenance",
-      "firstContribution": "2026-05-21"
+      "firstContribution": "2026-05-21T10:26:18Z"
+    },
+    {
+      "handle": "Regenhardt",
+      "group": "reports",
+      "featured": false,
+      "what": "Suggested repository and chart naming changes for SILO",
+      "firstContribution": "2026-05-25T12:21:44Z"
+    },
+    {
+      "handle": "teian",
+      "group": "reports",
+      "featured": false,
+      "what": "Discussed container image choices and contribution licensing",
+      "firstContribution": "2026-06-12T08:42:06Z"
+    },
+    {
+      "handle": "shishantbiswas",
+      "group": "reports",
+      "featured": false,
+      "what": "Discussed container health checks and image choices",
+      "firstContribution": "2026-06-22T13:04:49Z"
     },
     {
       "handle": "redfoxfox",
       "group": "reports",
       "featured": false,
       "what": "Reported Chinese documentation availability",
-      "firstContribution": "2026-07-06"
+      "firstContribution": "2026-07-06T16:01:45Z"
     },
     {
       "handle": "kuldeep-link11",
       "group": "reports",
       "featured": false,
       "what": "Reported NATS JWT credentials and target reload issues",
-      "firstContribution": "2026-07-08"
+      "firstContribution": "2026-07-08T11:25:43Z"
     },
     {
       "handle": "meesudzu",
       "group": "reports",
       "featured": false,
       "what": "Requested the migration guide from upstream MinIO",
-      "firstContribution": "2026-07-21"
+      "firstContribution": "2026-07-21T03:02:39Z"
     },
     {
       "handle": "pmezhuev",
       "group": "reports",
       "featured": false,
       "what": "Reported missing RPM package signatures",
-      "firstContribution": "2026-07-21"
+      "firstContribution": "2026-07-21T11:28:14Z"
     },
     {
-      "handle": "bagutzu",
+      "handle": "dekonnection",
       "group": "reports",
       "featured": false,
-      "what": "Requested KES-compatible external KMS and OpenBao support",
-      "firstContribution": "2026-08-17"
+      "what": "Requested an update on the SILO Kubernetes operator",
+      "firstContribution": "2026-08-12T08:49:22Z"
     },
     {
       "handle": "liuhaodongliu990-cmyk",
       "group": "reports",
       "featured": false,
       "what": "Reported indeterminate progress for prefix downloads",
-      "firstContribution": "2026-08-21"
+      "firstContribution": "2026-08-21T03:30:22Z"
     },
     {
       "handle": "DestroyLee",
       "group": "reports",
       "featured": false,
       "what": "Reported the missing documentation navigation",
-      "firstContribution": "2026-08-26"
+      "firstContribution": "2026-08-26T06:45:04Z"
     },
     {
       "handle": "sargarass",
       "group": "reports",
       "featured": false,
       "what": "Reported ListMultipartUploads prefix and pagination semantics",
-      "firstContribution": "2026-08-28"
+      "firstContribution": "2026-08-28T22:42:16Z"
     },
     {
       "handle": "mumu-lab",
       "group": "reports",
       "featured": false,
       "what": "Reported bucket quota metrics reading a deprecated field",
-      "firstContribution": "2026-09-03"
+      "firstContribution": "2026-09-03T02:33:06Z"
     },
     {
       "handle": "haiming236",
       "group": "reports",
       "featured": false,
       "what": "Proposed a built-in image processing pipeline",
-      "firstContribution": "2026-09-08"
+      "firstContribution": "2026-09-08T09:01:27Z"
+    },
+    {
+      "handle": "sigmonsays",
+      "group": "reports",
+      "featured": false,
+      "what": "Suggested using an S3-backed image processing service",
+      "firstContribution": "2026-09-15T18:58:17Z"
     },
     {
       "handle": "tiredenzo",
       "group": "reports",
       "featured": false,
       "what": "Reported inconsistent documentation for two-drive EC:1 support",
-      "firstContribution": "2026-09-15"
+      "firstContribution": "2026-09-15T19:43:21Z"
     },
     {
       "handle": "aschyolkin",
       "group": "reports",
       "featured": false,
       "what": "Reported a data race in CPU metrics collection",
-      "firstContribution": "2026-09-16"
+      "firstContribution": "2026-09-16T07:26:59Z"
     },
     {
       "handle": "0mp",
       "group": "reports",
       "featured": false,
       "what": "Requested and discussed FreeBSD support",
-      "firstContribution": "2026-09-17"
+      "firstContribution": "2026-09-17T10:02:33Z"
     },
     {
       "handle": "ztarbug",
       "group": "reports",
       "featured": false,
       "what": "Requested publication of the Helm chart",
-      "firstContribution": "2026-09-22"
+      "firstContribution": "2026-09-22T14:05:14Z"
     },
     {
       "handle": "zmstone",
       "group": "reports",
       "featured": false,
       "what": "Requested a GitHub Container Registry mirror",
-      "firstContribution": "2026-09-24"
+      "firstContribution": "2026-09-24T14:36:53Z"
     },
     {
       "handle": "Crowley723",
       "group": "reports",
       "featured": false,
       "what": "Requested friendly names for users",
-      "firstContribution": "2026-09-25"
+      "firstContribution": "2026-09-25T21:05:55Z"
     },
     {
       "handle": "geraldcombs",
       "group": "reports",
       "featured": false,
       "what": "Suggested Windows ZIP packaging, adopted across the maintained release tools",
-      "firstContribution": "2026-09-30"
+      "firstContribution": "2026-09-30T19:13:39Z"
+    },
+    {
+      "handle": "graemechristie",
+      "group": "reports",
+      "featured": false,
+      "what": "Confirmed a successful Kubernetes operator migration",
+      "firstContribution": "2026-10-02T06:31:53Z"
     },
     {
       "handle": "devTeam-AiReg",
       "group": "reports",
       "featured": false,
       "what": "Asked about availability of the release containing IAM security fixes",
-      "firstContribution": "2026-10-18"
+      "firstContribution": "2026-10-18T09:25:53Z"
     },
     {
       "handle": "azataiot",
       "group": "reports",
       "featured": false,
       "what": "Reported and analyzed high-latency Console health-report truncation during WebSocket close",
-      "firstContribution": "2026-10-19"
+      "firstContribution": "2026-10-19T12:34:35Z"
     },
     {
       "handle": "siyahkut",
       "group": "reports",
       "featured": false,
       "what": "Requested Turkish language support",
-      "firstContribution": "2026-11-02"
+      "firstContribution": "2026-11-02T13:37:56Z"
     },
     {
       "handle": "seumasdunlop",
       "group": "reports",
       "featured": false,
       "what": "Reported the outdated default server image tag in the Helm chart",
-      "firstContribution": "2026-11-09"
+      "firstContribution": "2026-11-09T01:49:51Z"
+    },
+    {
+      "handle": "alirezatsh",
+      "group": "reports",
+      "featured": false,
+      "what": "Requested on-demand scanning for individual buckets",
+      "firstContribution": "2026-11-12T09:45:49Z"
+    },
+    {
+      "handle": "RodrigoAS28",
+      "group": "reports",
+      "featured": false,
+      "what": "Traced blank Console deep links to the relative asset base path",
+      "firstContribution": "2026-11-12T13:56:34Z"
+    },
+    {
+      "handle": "bjarnoldus",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported a login redirect loop when opening a bucket link",
+      "firstContribution": "2026-11-17T17:54:04Z"
+    },
+    {
+      "handle": "michael-p-exn",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported a bucket metadata failure after a cluster restart",
+      "firstContribution": "2026-11-20T10:20:06Z"
+    },
+    {
+      "handle": "abjoseph",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported broken layout in the Console LDAP configuration table",
+      "firstContribution": "2026-11-21T11:04:23Z"
+    },
+    {
+      "handle": "luckcolors",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported build failures on 32-bit x86",
+      "firstContribution": "2026-11-24T05:29:57Z"
+    },
+    {
+      "handle": "sagiba",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported premature end-of-list responses when resuming S3 listings",
+      "firstContribution": "2026-11-25T15:47:46Z"
+    },
+    {
+      "handle": "Kinny2000",
+      "group": "reports",
+      "featured": false,
+      "what": "Requested CORS support",
+      "firstContribution": "2026-11-29T04:39:40Z"
+    },
+    {
+      "handle": "cod3mas0n",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported overflowing object names in the object details sidebar",
+      "firstContribution": "2026-11-30T09:19:35Z"
+    },
+    {
+      "handle": "andrey-embarklabs",
+      "group": "reports",
+      "featured": false,
+      "what": "Offered a tested shutdown patch for the operator sidecar",
+      "firstContribution": "2026-11-30T19:15:06Z"
+    },
+    {
+      "handle": "mixer904",
+      "group": "reports",
+      "featured": false,
+      "what": "Requested support for reading parts of in-progress multipart uploads",
+      "firstContribution": "2026-11-30T20:46:31Z"
     }
   ]
 }
