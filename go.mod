@@ -21,8 +21,8 @@ tool (
 
 require (
 	aead.dev/mtls v0.4.1-0.20261124050041-993cb4330d09
-	cloud.google.com/go/storage v1.71.0
-	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
+	cloud.google.com/go/storage v1.71.1
+	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1-0.20261130183420-9408f7b8a23f
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.3
 	github.com/IBM/sarama v1.62.0
@@ -41,7 +41,7 @@ require (
 	github.com/fatih/color v1.19.0
 	github.com/felixge/fgprof v0.9.5
 	github.com/fraugster/parquet-go v0.12.0
-	github.com/go-ldap/ldap/v3 v3.4.15
+	github.com/go-ldap/ldap/v3 v3.4.16-0.20261126181651-596b9ca7dc3e
 	github.com/go-openapi/loads v0.25.4
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/gobwas/ws v1.5.0
@@ -66,9 +66,9 @@ require (
 	github.com/minio/dperf v0.7.1
 	github.com/minio/highwayhash v1.0.4
 	github.com/minio/kms-go/kes v0.3.1
-	github.com/minio/kms-go/kms v0.7.0
+	github.com/minio/kms-go/kms v0.7.1-0.20260916110123-d6877299b57c
 	github.com/minio/madmin-go/v3 v3.0.110
-	github.com/minio/minio-go/v7 v7.4.2-0.20261025165926-320af050c445
+	github.com/minio/minio-go/v7 v7.4.2-0.20261123092914-d33b8ad6db6b
 	github.com/minio/mux v1.10.1
 	github.com/minio/selfupdate v0.6.0
 	github.com/minio/simdjson-go v0.4.5
@@ -304,7 +304,7 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
 	google.golang.org/genproto v0.0.0-20261019180522-ce908d29299b // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261110000943-09e21b237f2c // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261118221215-c8830f628b3f // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261118221215-c8830f628b3f // indirect
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
