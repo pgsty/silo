@@ -2320,6 +2320,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		gr.Close()
 		unlockCopy()
 		if err != nil {
+			// A failed destination condition has already written its 412.
+			if isErrPreconditionFailed(err) {
+				return
+			}
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}

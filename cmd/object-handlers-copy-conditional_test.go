@@ -171,6 +171,9 @@ func testAPICopyObjectHandlerDestinationConditions(obj ObjectLayer, instanceType
 			dstETag = put(tc.dst, dstData)
 		}
 		rec := copyTo(tc.dst, tc.hdrs(dstETag))
+		if n := strings.Count(rec.Body.String(), "<Error>"); n > 1 {
+			t.Errorf("%s: %s: got %d error responses, want at most one, body: %s", instanceType, tc.name, n, rec.Body.String())
+		}
 		if rec.Code != tc.wantStatus {
 			t.Errorf("%s: %s: got status %d, want %d, body: %s", instanceType, tc.name, rec.Code, tc.wantStatus, rec.Body.String())
 			continue
