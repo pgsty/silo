@@ -120,6 +120,59 @@ func TestWalkDirForwardTo(t *testing.T) {
 	})
 }
 
+func TestWalkDirLimit(t *testing.T) {
+	disk, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	const bucket = "limit-test"
+	s := disk.storage
+	if err := s.MakeVol(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	// In walk order. "p-q/" and "p/" are on the directory stack together.
+	keys := []string{
+		"d/1", "d/2", "d/3", "d/4", "e", "f", "g/h/1", "g/h/2", "g/i", "g/j/1",
+		"k/", "k/1", "p-q/1", "p-q/2", "p/1", "p/2", "z",
+	}
+	for _, key := range keys {
+		fi := newFileInfo(key, 2, 2)
+		fi.ModTime, fi.Erasure.Index, fi.Fresh = UTCNow(), 1, true
+		if err := s.WriteMetadata(t.Context(), "", bucket, encodeDirObject(key), fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A drive that stops at its limit must return a prefix of the full walk:
+	// the merge across drives treats every name it skipped as missing there.
+	for _, marker := range []string{"", "d/2", "d/5", "g/h/2", "k/", "p-q/2", "p/2"} {
+		first, _ := slices.BinarySearch(keys, marker)
+		for limit := 0; limit <= len(keys)-first; limit++ {
+			var stream bytes.Buffer
+			opts := WalkDirOptions{Bucket: bucket, ForwardTo: marker, Limit: limit, Recursive: true}
+			if err := s.WalkDir(t.Context(), opts, &stream); err != nil {
+				t.Fatal(err)
+			}
+			r := newMetacacheReader(&stream)
+			var got []string
+			err := r.readFn(func(e metaCacheEntry) bool {
+				if e.isObject() {
+					got = append(got, e.name)
+				}
+				return true
+			})
+			r.Close()
+			want := keys[first:]
+			if limit > 0 {
+				want = want[:limit]
+			}
+			if err != io.EOF || !slices.Equal(got, want) {
+				t.Errorf("marker %q, limit %d: got %q (%v), want %q", marker, limit, got, err, want)
+			}
+		}
+	}
+}
+
 func TestListObjectsForwardPagination(t *testing.T) {
 	z, bucket, router := nullQuorumBackend(t)
 	tail := []string{"a/1", "a/2", "a/3", "a/sub/1", "a0/1", "b-end", "z/1"}

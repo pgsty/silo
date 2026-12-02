@@ -318,6 +318,11 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 					}
 				}
 				dirStack = dirStack[:len(dirStack)-1]
+				if opts.Limit > 0 && objsReturned >= opts.Limit {
+					// The scan stopped at the limit. Any later entry
+					// would skip the rest of that directory.
+					return nil
+				}
 			}
 
 			// All objects will be returned as directories, there has been no object check yet.
