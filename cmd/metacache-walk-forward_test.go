@@ -150,6 +150,18 @@ func TestListObjectsForwardPagination(t *testing.T) {
 		}
 		return p
 	}
+	advance := func(t *testing.T, q url.Values, p page) {
+		t.Helper()
+		param, next := "marker", p.NextMarker
+		if q.Has("list-type") {
+			param, next = "continuation-token", p.NextContinuationToken
+			q.Del("start-after")
+		}
+		if next == "" || next == q.Get(param) {
+			t.Fatalf("list %v: cursor did not advance: %+v", q, p)
+		}
+		q.Set(param, next)
+	}
 	for _, marker := range []string{"marker", "start-after"} {
 		for _, tc := range []struct {
 			after, prefix, delimiter, limit string
@@ -217,15 +229,36 @@ func TestListObjectsForwardPagination(t *testing.T) {
 						t.Fatalf("list %v: got %+v, want keys %q, prefixes %q, truncated %t", q, p, keys, prefixes, more)
 					}
 					if more {
-						param, next := "marker", p.NextMarker
-						if marker == "start-after" {
-							param, next = "continuation-token", p.NextContinuationToken
-						}
-						if next == "" || next == q.Get(param) {
-							t.Fatalf("list %v: cursor did not advance: %+v", q, p)
-						}
-						q.Del(marker)
-						q.Set(param, next)
+						advance(t, q, p)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("prefix is also an object", func(t *testing.T) {
+		for _, key := range []string{"exact/k", "exact/k.more", "exact/d/", "exact/d/child", "exact/only"} {
+			nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
+		}
+		for _, tc := range []struct{ prefix, delimiter, next string }{
+			{"exact/k", "", "exact/k.more"},
+			{"exact/d/", "/", "exact/d/child"},
+			{"exact/only", "", ""},
+		} {
+			for _, version := range []int{1, 2} {
+				q := url.Values{"prefix": {tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {"1"}}
+				if version == 2 {
+					q.Set("list-type", "2")
+				}
+				p := list(t, q)
+				if !slices.Equal(p.Keys, []string{tc.prefix}) || len(p.Prefixes) != 0 || p.IsTruncated != (tc.next != "") {
+					t.Fatalf("list %v: got %+v, want object %q, next %q", q, p, tc.prefix, tc.next)
+				}
+				if tc.next != "" {
+					advance(t, q, p)
+					p = list(t, q)
+					if !slices.Equal(p.Keys, []string{tc.next}) || len(p.Prefixes) != 0 || p.IsTruncated {
+						t.Fatalf("list %v: got %+v, want final object %q", q, p, tc.next)
 					}
 				}
 			}
