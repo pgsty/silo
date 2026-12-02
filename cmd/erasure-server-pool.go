@@ -1886,11 +1886,15 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		Bucket:      bucket,
 		Prefix:      prefix,
 		Separator:   delimiter,
-		Limit:       maxKeysPlusOne(maxKeys, marker != ""),
+		Limit:       clampListLimit(maxKeys),
 		Marker:      marker,
 		InclDeleted: true,
 		AskDisks:    globalAPIConfig.getListQuorum(),
 		Versioned:   true,
+	}
+	if marker != "" {
+		// The marker key can still have versions to return.
+		opts.Limit++
 	}
 
 	// Shortcut for APN/1.0 Veeam/1.0 Backup/10.0
@@ -1959,12 +1963,9 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 	return loi, nil
 }
 
-func maxKeysPlusOne(maxKeys int, addOne bool) int {
+func clampListLimit(maxKeys int) int {
 	if maxKeys < 0 || maxKeys > maxObjectList {
-		maxKeys = maxObjectList
-	}
-	if addOne {
-		maxKeys++
+		return maxObjectList
 	}
 	return maxKeys
 }
@@ -1975,7 +1976,7 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		Bucket:      bucket,
 		Prefix:      prefix,
 		Separator:   delimiter,
-		Limit:       maxKeysPlusOne(maxKeys, marker != ""),
+		Limit:       clampListLimit(maxKeys),
 		Marker:      marker,
 		InclDeleted: false,
 		AskDisks:    globalAPIConfig.getListQuorum(),
@@ -1990,7 +1991,6 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 			}
 			return loi, toObjectErr(err, bucket)
 		}
-		merged.forwardPast(opts.Marker)
 		defer merged.truncate(0) // Release when returning
 
 		if contextCanceled(ctx) {

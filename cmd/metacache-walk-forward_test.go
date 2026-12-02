@@ -135,6 +135,7 @@ func TestListObjectsForwardPagination(t *testing.T) {
 		Prefixes              []string `xml:"CommonPrefixes>Prefix"`
 		IsTruncated           bool
 		KeyCount              int
+		NextMarker            string
 		NextContinuationToken string
 	}
 	list := func(t *testing.T, query url.Values) page {
@@ -161,6 +162,7 @@ func TestListObjectsForwardPagination(t *testing.T) {
 			{"a/11", "", "", "5", tail[1:6], nil, true},
 			{"a/1", "", "/", "3", []string{"b-end"}, []string{"a0/", "z/"}, false},
 			{"a/1", "a/", "/", "5", []string{"a/2", "a/3"}, []string{"a/sub/"}, false},
+			{"a/1", "", "", "0", nil, nil, false},
 			{"z/1", "", "", "2", nil, nil, false},
 		} {
 			q := url.Values{marker: {tc.after}, "prefix": {tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {tc.limit}}
@@ -186,6 +188,49 @@ func TestListObjectsForwardPagination(t *testing.T) {
 		}
 		q.Set("continuation-token", p.NextContinuationToken)
 	}
+
+	t.Run("directory object and implicit prefix share a marker", func(t *testing.T) {
+		const prefix = "overlap/"
+		for _, key := range []string{"a/", "a/1", "b/", "b/1", "c/", "c/1", "z"} {
+			nullQuorumPut(t, z, bucket, prefix+key, nil, ObjectOptions{})
+		}
+		want := []string{prefix + "a/", prefix + "b/", prefix + "c/", prefix + "z"}
+		for _, marker := range []string{"marker", "start-after"} {
+			for _, start := range []int{0, 1} {
+				q := url.Values{"prefix": {prefix}, "delimiter": {"/"}, "max-keys": {"1"}}
+				if marker == "start-after" {
+					q.Set("list-type", "2")
+				}
+				if start > 0 {
+					q.Set(marker, want[start-1])
+				}
+				for i := start; i < len(want); i++ {
+					p := list(t, q)
+					var keys, prefixes []string
+					more := i < len(want)-1
+					if more {
+						prefixes = want[i : i+1]
+					} else {
+						keys = want[i : i+1]
+					}
+					if !slices.Equal(p.Keys, keys) || !slices.Equal(p.Prefixes, prefixes) || p.IsTruncated != more {
+						t.Fatalf("list %v: got %+v, want keys %q, prefixes %q, truncated %t", q, p, keys, prefixes, more)
+					}
+					if more {
+						param, next := "marker", p.NextMarker
+						if marker == "start-after" {
+							param, next = "continuation-token", p.NextContinuationToken
+						}
+						if next == "" || next == q.Get(param) {
+							t.Fatalf("list %v: cursor did not advance: %+v", q, p)
+						}
+						q.Del(marker)
+						q.Set(param, next)
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestListObjectVersionsForwardIncludesMarker(t *testing.T) {
