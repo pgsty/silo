@@ -121,6 +121,10 @@ type listPathOptions struct {
 
 	// pool and set of where the cache is located.
 	pool, set int
+
+	// markerInclusive keeps the marker key in the listing. A versioned listing
+	// that resumes after a version marker needs the remaining versions of it.
+	markerInclusive bool
 }
 
 func init() {

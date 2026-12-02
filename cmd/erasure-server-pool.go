@@ -1892,8 +1892,9 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		AskDisks:    globalAPIConfig.getListQuorum(),
 		Versioned:   true,
 	}
-	if marker != "" {
+	if marker != "" && versionMarker != "" {
 		// The marker key can still have versions to return.
+		opts.markerInclusive = true
 		opts.Limit++
 	}
 

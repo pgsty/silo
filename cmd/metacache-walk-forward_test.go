@@ -287,3 +287,79 @@ func TestListObjectVersionsForwardIncludesMarker(t *testing.T) {
 		t.Fatalf("resume after %s: got %+v (%v), want %s version %s", newer, page, err, key, older)
 	}
 }
+
+func TestListObjectVersionsForwardPagination(t *testing.T) {
+	z, _, router := nullQuorumBackend(t)
+	const bucket, overlap, multi = "versioned-paging", "overlap/", "multi/"
+	if err := z.MakeBucket(t.Context(), bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(key string) string {
+		t.Helper()
+		info, err := z.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{Versioned: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.VersionID == "" {
+			return key + "@" + nullVersionID
+		}
+		return key + "@" + info.VersionID
+	}
+	// Each directory object shares its name with the prefix of its child.
+	var overlapping []string
+	for _, key := range []string{"a/", "a/1", "b/", "b/1", "c/", "c/1", "z"} {
+		overlapping = append(overlapping, put(overlap+key))
+	}
+	dir, child := put(multi+"d/"), put(multi+"d/1")
+	oldest, older, newest := put(multi+"k"), put(multi+"k"), put(multi+"k")
+	last := put(multi + "l")
+
+	type page struct {
+		Versions []struct {
+			Key       string
+			VersionID string `xml:"VersionId"`
+		} `xml:"Version"`
+		Prefixes            []string `xml:"CommonPrefixes>Prefix"`
+		IsTruncated         bool
+		NextKeyMarker       string
+		NextVersionIDMarker string `xml:"NextVersionIdMarker"`
+	}
+	for _, tc := range []struct {
+		prefix, delimiter  string
+		prefixes, versions []string
+	}{
+		{overlap, "/", []string{overlap + "a/", overlap + "b/", overlap + "c/"}, overlapping[6:]},
+		{overlap, "", nil, overlapping},
+		// Pages that end inside multi/k resume with its version-id-marker.
+		{multi, "/", []string{multi + "d/"}, []string{newest, older, oldest, last}},
+		{multi, "", nil, []string{dir, child, newest, older, oldest, last}},
+	} {
+		for _, maxKeys := range []int{1, 2} {
+			q := url.Values{"versions": {""}, "prefix": {tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {fmt.Sprint(maxKeys)}}
+			var prefixes, versions []string
+			for pages := 0; ; pages++ {
+				rec := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, "", q))
+				var p page
+				if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &p) != nil {
+					t.Fatalf("list %v: HTTP %d: %s", q, rec.Code, rec.Body.String())
+				}
+				n := len(p.Prefixes) + len(p.Versions)
+				if n > maxKeys || pages > len(tc.prefixes)+len(tc.versions) || p.IsTruncated && (n == 0 || p.NextKeyMarker == "") {
+					t.Fatalf("list %v: page %d: unexpected %+v", q, pages, p)
+				}
+				prefixes = append(prefixes, p.Prefixes...)
+				for _, v := range p.Versions {
+					versions = append(versions, v.Key+"@"+v.VersionID)
+				}
+				if !p.IsTruncated {
+					break
+				}
+				q.Set("key-marker", p.NextKeyMarker)
+				q.Set("version-id-marker", p.NextVersionIDMarker)
+			}
+			if !slices.Equal(prefixes, tc.prefixes) || !slices.Equal(versions, tc.versions) {
+				t.Errorf("list %v:\ngot  prefixes %q, versions %q\nwant prefixes %q, versions %q", q, prefixes, versions, tc.prefixes, tc.versions)
+			}
+		}
+	}
+}
