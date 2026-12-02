@@ -1,0 +1,211 @@
+// Copyright (c) 2026 Feng Ruohang
+//
+// This file is part of Silo Object Storage stack
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/minio/madmin-go/v3"
+)
+
+func TestWalkDirForwardTo(t *testing.T) {
+	disk, root, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	const bucket = "forward-test"
+	s := disk.storage
+	if err := s.MakeVol(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	put := func(key string) {
+		t.Helper()
+		fi := newFileInfo(key, 2, 2)
+		fi.ModTime, fi.Erasure.Index, fi.Fresh = UTCNow(), 1, true
+		if err := s.WriteMetadata(t.Context(), "", bucket, encodeDirObject(key), fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"tree/a/", "tree/a/1", "tree/a/2", "tree/a0/1", "punct/a-5", "punct/a/1", "file.blk/!", "dash/z"} {
+		put(key)
+	}
+	for i := range 10 {
+		put("dash/" + strings.Repeat("-", i+1))
+		put(fmt.Sprintf("tree/a.x/nested/%02d", i))
+	}
+	walk := func(t *testing.T, base, marker string, limit int, want ...string) {
+		t.Helper()
+		var stream bytes.Buffer
+		opts := WalkDirOptions{Bucket: bucket, BaseDir: base, ForwardTo: marker, Limit: limit, Recursive: true}
+		if err := s.WalkDir(t.Context(), opts, &stream); err != nil {
+			t.Fatal(err)
+		}
+		r := newMetacacheReader(&stream)
+		defer r.Close()
+		var got []string
+		err := r.readFn(func(e metaCacheEntry) bool {
+			if e.isObject() {
+				got = append(got, e.name)
+			}
+			return true
+		})
+		if err != io.EOF || !slices.Equal(got, want) {
+			t.Errorf("base %q, marker %q: got %q (%v), want %q", base, marker, got, err, want)
+		}
+	}
+
+	t.Run("prune before reading metadata", func(t *testing.T) {
+		earlyDir := filepath.Join(root, bucket, "tree", "a.x")
+		earlyObject := filepath.Join(root, bucket, encodeDirObject("tree/a/"), xlStorageFormatFile)
+		firstObject := filepath.Join(root, bucket, "tree", "a", "1", xlStorageFormatFile)
+		var visitedFirst atomic.Bool
+		traceOSCalls(t, func(tr madmin.TraceInfo) {
+			path := filepath.Clean(tr.Path)
+			if path == earlyDir || strings.HasPrefix(path, earlyDir+string(filepath.Separator)) || path == earlyObject {
+				t.Errorf("walk visited earlier entry: %s %s", tr.FuncName, tr.Path)
+			}
+			if path == firstObject {
+				visitedFirst.Store(true)
+			}
+		})
+		walk(t, "tree/", "tree/a/1", 0, "tree/a/1", "tree/a/2", "tree/a0/1")
+		walk(t, "tree", "z", 0)
+		if !visitedFirst.Load() {
+			t.Fatal("did not observe the first eligible object's metadata read")
+		}
+	})
+	walk(t, "punct/", "punct/a-5", 0, "punct/a-5", "punct/a/1")
+	walk(t, "file.blk", "file.blk-2", 0, "file.blk/!")
+	walk(t, "tree/a/", "tree/a/2", 1, "tree/a/2")
+	walk(t, "tree/", "tree/a/", 0, "tree/a/", "tree/a/1", "tree/a/2", "tree/a0/1")
+	walk(t, "dash/", "dash/"+strings.Repeat("-", 11), 10, "dash/z")
+
+	t.Run("legacy directory object", func(t *testing.T) {
+		const key = "legacy/dir/"
+		dir := encodeDirObject(key)
+		if err := s.WriteAll(t.Context(), bucket, pathJoin(dir, xlStorageFormatFileV1), getXLMetaBytes(1)); err != nil {
+			t.Fatal(err)
+		}
+		s.Lock()
+		s.formatLegacy = true
+		s.Unlock()
+		walk(t, "legacy/", key, 0, key)
+		walk(t, dir, key, 0, key)
+	})
+}
+
+func TestListObjectsForwardPagination(t *testing.T) {
+	z, bucket, router := nullQuorumBackend(t)
+	tail := []string{"a/1", "a/2", "a/3", "a/sub/1", "a0/1", "b-end", "z/1"}
+	keys := append([]string{
+		"a-00", "a-01", "a-02", "a-03", "a-04", "a-05", "a-06", "a-07",
+		"a.x/01", "a.x/02", "a.x/03", "a.x/04",
+	}, tail...)
+	for _, key := range keys {
+		nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
+	}
+	type page struct {
+		Keys                  []string `xml:"Contents>Key"`
+		Prefixes              []string `xml:"CommonPrefixes>Prefix"`
+		IsTruncated           bool
+		KeyCount              int
+		NextContinuationToken string
+	}
+	list := func(t *testing.T, query url.Values) page {
+		t.Helper()
+		rec := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, "", query))
+		var p page
+		if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &p) != nil {
+			t.Fatalf("list %v: HTTP %d: %s", query, rec.Code, rec.Body.String())
+		}
+		if query.Has("list-type") && p.KeyCount != len(p.Keys)+len(p.Prefixes) {
+			t.Fatalf("list %v: incorrect KeyCount in %+v", query, p)
+		}
+		return p
+	}
+	for _, marker := range []string{"marker", "start-after"} {
+		for _, tc := range []struct {
+			after, prefix, delimiter, limit string
+			keys, prefixes                  []string
+			more                            bool
+		}{
+			{"a/", "", "", "5", tail[:5], nil, true},
+			{"a/", "", "", "10", tail, nil, false},
+			{"a/1", "", "", "5", tail[1:6], nil, true},
+			{"a/11", "", "", "5", tail[1:6], nil, true},
+			{"a/1", "", "/", "3", []string{"b-end"}, []string{"a0/", "z/"}, false},
+			{"a/1", "a/", "/", "5", []string{"a/2", "a/3"}, []string{"a/sub/"}, false},
+			{"z/1", "", "", "2", nil, nil, false},
+		} {
+			q := url.Values{marker: {tc.after}, "prefix": {tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {tc.limit}}
+			if marker == "start-after" {
+				q.Set("list-type", "2")
+			}
+			p := list(t, q)
+			if !slices.Equal(p.Keys, tc.keys) || !slices.Equal(p.Prefixes, tc.prefixes) || p.IsTruncated != tc.more {
+				t.Errorf("list %v: got %+v, want keys %q, prefixes %q, truncated %t", q, p, tc.keys, tc.prefixes, tc.more)
+			}
+		}
+	}
+
+	q := url.Values{"list-type": {"2"}, "max-keys": {"5"}}
+	for start := 0; start < len(keys); start += 5 {
+		end := min(start+5, len(keys))
+		p := list(t, q)
+		if !slices.Equal(p.Keys, keys[start:end]) || len(p.Prefixes) != 0 || p.IsTruncated != (end < len(keys)) {
+			t.Fatalf("continuation at %d: got %+v, want %q", start, p, keys[start:end])
+		}
+		if p.IsTruncated && (p.NextContinuationToken == "" || p.NextContinuationToken == q.Get("continuation-token")) {
+			t.Fatal("continuation token did not advance")
+		}
+		q.Set("continuation-token", p.NextContinuationToken)
+	}
+}
+
+func TestListObjectVersionsForwardIncludesMarker(t *testing.T) {
+	z, _, _ := nullQuorumBackend(t)
+	const bucket, key = "versioned-forward", "a/1"
+	if err := z.MakeBucket(t.Context(), bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	put := func() string {
+		t.Helper()
+		info, err := z.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{Versioned: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.VersionID
+	}
+	older := put()
+	newer := put()
+	page, err := z.ListObjectVersions(t.Context(), bucket, "", key, newer, "", 1)
+	if err != nil || page.IsTruncated || len(page.Objects) != 1 || page.Objects[0].Name != key || page.Objects[0].VersionID != older {
+		t.Fatalf("resume after %s: got %+v (%v), want %s version %s", newer, page, err, key, older)
+	}
+}
