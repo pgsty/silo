@@ -282,3 +282,25 @@ otherwise it generates a random value.
   value: {{ $oidc.displayName | quote }}
 {{- end }}
 {{- end -}}
+
+{{/* Old releases can lack all probe settings on helm upgrade --reuse-values. */}}
+{{- define "silo.probes" -}}
+{{- range $name, $period := dict "startupProbe" 5 "livenessProbe" 30 "readinessProbe" 15 }}
+{{- $settings := index $.Values $name | default dict }}
+{{- $custom := index $.Values (printf "custom%s" (title $name)) }}
+{{- if $custom }}
+{{ $name }}: {{- toYaml $custom | nindent 2 }}
+{{- else if $settings.enabled }}
+{{ $name }}:
+  httpGet:
+    path: {{ ternary "/minio/health/ready" "/minio/health/live" (eq $name "readinessProbe") }}
+    port: {{ $.Values.minioAPIPort }}
+    scheme: {{ ternary "HTTPS" "HTTP" $.Values.tls.enabled }}
+  initialDelaySeconds: {{ $settings.initialDelaySeconds | default 0 | toJson }}
+  periodSeconds: {{ $settings.periodSeconds | default $period | toJson }}
+  timeoutSeconds: {{ $settings.timeoutSeconds | default 5 | toJson }}
+  successThreshold: {{ $settings.successThreshold | default 1 | toJson }}
+  failureThreshold: {{ $settings.failureThreshold | default (ternary 60 3 (eq $name "startupProbe")) | toJson }}
+{{- end }}
+{{- end }}
+{{- end -}}
