@@ -127,6 +127,13 @@ func TestHealSplitObject(t *testing.T) {
 		{name: "empty", size: 0},
 		{name: "external", size: large},
 		{name: "six-shards", size: small, keep: seven[:6]},
+		{name: "all-readable-split", size: large, keep: []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, adjust: func(m *FileInfo) {
+			if m.Erasure.Index <= 5 {
+				m.ModTime = a
+			} else {
+				m.ModTime = b
+			}
+		}},
 		{name: "full-object-checksum", size: large, adjust: func(m *FileInfo) {
 			m.Checksum = hash.NewChecksumFromData(hash.ChecksumCRC32C|hash.ChecksumFullObject|hash.ChecksumTrailing, body).AppendTo(nil, nil)
 		}},
@@ -210,7 +217,7 @@ func TestHealSplitObject(t *testing.T) {
 						t.Fatal("did not reach the destination rename with missing staging data")
 					}
 				}
-				_, err := z.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
+				item, err := z.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
 				if tc.reject {
 					var q InsufficientReadQuorum
 					if !errors.As(err, &q) || q.Type != RQInconsistentMeta {
@@ -218,6 +225,11 @@ func TestHealSplitObject(t *testing.T) {
 					}
 				} else if err != nil {
 					t.Fatalf("dry=%v: %v", dry, err)
+				} else if dry {
+					before, after := item.GetOnlineCounts()
+					if before != len(tc.keep) || after != before || !strings.Contains(item.Detail, "metadata repair required") {
+						t.Fatalf("expected %d verified sources still needing repair: %+v", len(tc.keep), item)
+					}
 				}
 				if (dry || tc.reject) && !slices.Equal(splitHealSnapshot(t, disks, bucket, key, dirs), before) {
 					t.Fatalf("dry=%v: original metadata or shard changed", dry)
@@ -321,8 +333,10 @@ func TestSplitHealMixedStorageMetadata(t *testing.T) {
 	ref := FileInfo{
 		ModTime: when, Metadata: map[string]string{"etag": etag},
 		Parts: []ObjectPartInfo{{Number: 1, ModTime: when}},
-		Erasure: ErasureInfo{Algorithm: ReedSolomon.String(), BlockSize: 1 << 20,
-			DataBlocks: 2, ParityBlocks: 2, Distribution: []int{1, 2, 3, 4}, Index: 1},
+		Erasure: ErasureInfo{
+			Algorithm: ReedSolomon.String(), BlockSize: 1 << 20,
+			DataBlocks: 2, ParityBlocks: 2, Distribution: []int{1, 2, 3, 4}, Index: 1,
+		},
 	}
 	metas := make([]FileInfo, len(ref.Erasure.Distribution))
 	for i := range metas {

@@ -635,6 +635,21 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 			err = erasure.heal(ctx, writers, readers, partSize, prefer, digests)
 			closeBitrotReaders(readers)
 			closeErrs := closeBitrotWriters(writers)
+			if err == nil && len(digests) != 0 {
+				// A verified source can still need new metadata. Report the
+				// available shards in storage order, independently of write targets.
+				verified := 0
+				for i, status := range dataErrsByPart[partIndex] {
+					if status == checkPartSuccess {
+						result.Before.Drives[i].State = madmin.DriveStateOk
+						result.After.Drives[i].State = madmin.DriveStateOk
+						verified++
+					}
+				}
+				if dryRun {
+					result.Detail = fmt.Sprintf("verified %d source shards across different write times, metadata repair required", verified)
+				}
+			}
 			if err != nil || dryRun {
 				// Only the single-part ETag fallback reaches here in dry-run.
 				return result, err
