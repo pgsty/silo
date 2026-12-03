@@ -218,14 +218,15 @@ func TestHealSplitObject(t *testing.T) {
 					}
 				}
 				item, err := z.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
-				if tc.reject {
+				switch {
+				case tc.reject:
 					var q InsufficientReadQuorum
 					if !errors.As(err, &q) || q.Type != RQInconsistentMeta {
 						t.Fatalf("dry=%v: expected inconsistent metadata, got %v", dry, err)
 					}
-				} else if err != nil {
+				case err != nil:
 					t.Fatalf("dry=%v: %v", dry, err)
-				} else if dry {
+				case dry:
 					before, after := item.GetOnlineCounts()
 					if before != len(tc.keep) || after != before || !strings.Contains(item.Detail, "metadata repair required") {
 						t.Fatalf("expected %d verified sources still needing repair: %+v", len(tc.keep), item)
