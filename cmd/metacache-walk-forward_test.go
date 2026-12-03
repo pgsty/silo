@@ -289,6 +289,51 @@ func TestListObjectsForwardPagination(t *testing.T) {
 		}
 	})
 
+	t.Run("folder marker pages", func(t *testing.T) {
+		const root = "marker-pages/"
+		for _, k := range []string{"d/", "d/0", "d/1", "e/x", "e/y", "f", "g/a/b", "h", "i/", "j"} {
+			nullQuorumPut(t, z, bucket, root+k, nil, ObjectOptions{})
+		}
+		for _, tc := range []struct {
+			prefix, delimiter string
+			want              []string
+		}{
+			{"d/", "", []string{"d/", "d/0", "d/1"}},
+			{"d/", "/", []string{"d/", "d/0", "d/1"}},
+			{"", "/", []string{"d/", "e/", "f", "g/", "h", "i/", "j"}},
+			{"d", "/", []string{"d/"}},
+		} {
+			for _, v := range []int{1, 2} {
+				for _, size := range []int{1, 2, 3} {
+					t.Run(fmt.Sprintf("v%d/%q/%q/%d", v, tc.prefix, tc.delimiter, size), func(t *testing.T) {
+						q := url.Values{"prefix": {root + tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {fmt.Sprint(size)}}
+						if v == 2 {
+							q.Set("list-type", "2")
+						}
+						for start := 0; start < len(tc.want); start += size {
+							end := min(start+size, len(tc.want))
+							var keys, prefixes []string
+							for _, name := range tc.want[start:end] {
+								if tc.delimiter == "/" && strings.Contains(strings.TrimPrefix(name, tc.prefix), "/") {
+									prefixes = append(prefixes, root+name)
+								} else {
+									keys = append(keys, root+name)
+								}
+							}
+							p := list(t, q)
+							if !slices.Equal(p.Keys, keys) || !slices.Equal(p.Prefixes, prefixes) || p.IsTruncated != (end < len(tc.want)) {
+								t.Fatalf("page at %d: got %+v, want keys %q, prefixes %q, truncated %t", start, p, keys, prefixes, end < len(tc.want))
+							}
+							if p.IsTruncated {
+								advance(t, q, p)
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
 	t.Run("prefix is also an object", func(t *testing.T) {
 		for _, key := range []string{"exact/k", "exact/k.more", "exact/d/", "exact/d/child", "exact/only"} {
 			nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
@@ -335,6 +380,10 @@ func TestListObjectVersionsForwardIncludesMarker(t *testing.T) {
 	}
 	older := put()
 	newer := put()
+	empty, err := z.ListObjectVersions(t.Context(), bucket, "", key, newer, "", 0)
+	if err != nil || empty.IsTruncated || len(empty.Objects) != 0 {
+		t.Fatalf("zero-size page after %s: got %+v (%v)", newer, empty, err)
+	}
 	page, err := z.ListObjectVersions(t.Context(), bucket, "", key, newer, "", 1)
 	if err != nil || page.IsTruncated || len(page.Objects) != 1 || page.Objects[0].Name != key || page.Objects[0].VersionID != older {
 		t.Fatalf("resume after %s: got %+v (%v), want %s version %s", newer, page, err, key, older)

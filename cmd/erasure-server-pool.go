@@ -1892,7 +1892,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		AskDisks:    globalAPIConfig.getListQuorum(),
 		Versioned:   true,
 	}
-	if marker != "" && versionMarker != "" {
+	if opts.Limit > 0 && versionMarker != "" {
 		// The marker key can still have versions to return.
 		opts.markerInclusive = true
 		opts.Limit++
@@ -1923,13 +1923,6 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		return ListObjectVersionsInfo{}, ctx.Err()
 	}
 
-	if versionMarker == "" {
-		o := listPathOptions{Marker: marker}
-		// If we are not looking for a specific version skip it.
-
-		o.parseMarker()
-		merged.forwardPast(o.Marker)
-	}
 	objects := merged.fileInfoVersions(bucket, prefix, delimiter, versionMarker)
 	loi.IsTruncated = err == nil && len(objects) > 0
 	if maxKeys > 0 && len(objects) > maxKeys {
