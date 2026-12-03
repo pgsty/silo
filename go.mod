@@ -20,7 +20,7 @@ tool (
 )
 
 require (
-	aead.dev/mtls v0.4.0
+	aead.dev/mtls v0.4.1-0.20261124050041-993cb4330d09
 	cloud.google.com/go/storage v1.71.0
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
