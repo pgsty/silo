@@ -37,6 +37,9 @@ additionalLabels: {}
 ## Additional annotations to include with deployment or statefulset
 additionalAnnotations: {}
 
+## Common labels applied to all resources
+commonLabels: {}
+
 ## Typically the deployment/statefulset includes checksums of secrets/config,
 ## So that when these change on a subsequent helm install, the deployment/statefulset
 ## is restarted. This can result in unnecessary restarts under GitOps tooling such as
@@ -92,6 +95,8 @@ runtimeClassName: ""
 ##
 rootUser: ""
 rootPassword: ""
+## Evaluate rootUser and rootPassword as Helm templates when explicitly enabled.
+tplRootCredentials: false
 
 ## Use existing Secret that store following variables:
 ##
@@ -157,8 +162,8 @@ persistence:
   ##   set, choosing the default provisioner.  (gp2 on AWS, standard on
   ##   GKE, AWS & OpenStack)
   ##
-  ## Storage class of PV to bind. By default it looks for standard storage class.
-  ## If the PV uses a different storage class, specify that here.
+  ## An unset value inherits global.storageClass for new claims. During upgrade,
+  ## existing claims retain their provisioned class.
   storageClass: ""
   volumeName: ""
   accessMode: ReadWriteOnce
@@ -358,6 +363,7 @@ makePolicyJob:
     enabled: false
     runAsUser: 1000
     runAsGroup: 1000
+  containerSecurityContext: {}
   resources:
     requests:
       memory: 128Mi
@@ -388,6 +394,7 @@ makeUserJob:
     enabled: false
     runAsUser: 1000
     runAsGroup: 1000
+  containerSecurityContext: {}
   resources:
     requests:
       memory: 128Mi
@@ -428,6 +435,7 @@ makeServiceAccountJob:
     enabled: false
     runAsUser: 1000
     runAsGroup: 1000
+  containerSecurityContext: {}
   resources:
     requests:
       memory: 128Mi
@@ -465,6 +473,7 @@ makeBucketJob:
     enabled: false
     runAsUser: 1000
     runAsGroup: 1000
+  containerSecurityContext: {}
   resources:
     requests:
       memory: 128Mi
@@ -483,6 +492,7 @@ customCommandJob:
     enabled: false
     runAsUser: 1000
     runAsGroup: 1000
+  containerSecurityContext: {}
   resources:
     requests:
       memory: 128Mi
@@ -510,6 +520,7 @@ postJob:
     runAsUser: 1000
     runAsGroup: 1000
     fsGroup: 1000
+  containerSecurityContext: {}
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -532,6 +543,9 @@ extraSecret: ~
 oidc:
   enabled: false
   configUrl: "https://identity-provider-url/.well-known/openid-configuration"
+  # Provide existing ConfigMap for the Config URL
+  existingConfigMapName: ""
+  existingConfigUrlKey: ""
   clientId: "silo"
   clientSecret: ""
   # Provide existing client secret from the Kubernetes Secret resource, existing secret will have priority over `clientId` and/or `clientSecret``
@@ -540,7 +554,10 @@ oidc:
   existingClientSecretKey: ""
   claimName: "policy"
   scopes: "openid,profile,email"
-  redirectUri: "https://console-endpoint-url/oauth_callback"
+  # Legacy callback URL, including /oauth_callback, for existing installations.
+  redirectUri: ""
+  # Public Console base URL. An explicit environment.MINIO_BROWSER_REDIRECT_URL takes priority.
+  redirectUrl: ""
   # Can leave empty
   claimPrefix: ""
   comment: ""
@@ -553,6 +570,12 @@ networkPolicy:
   flavor: kubernetes
   # Allow external access to the Silo API.
   allowExternal: true
+  # Additional from values to add to the Ingress
+  allowFrom: []
+  ## E.X.
+  # - namespaceSelector:
+  #     matchLabels:
+  #       kubernetes.io/metadata.name: prometheus
   ## @params networkPolicy.egress configuration of the egress traffic
   egress:
     ## @param networkPolicy.egress.enabled When enabled, an egress network policy will be
@@ -604,6 +627,8 @@ metrics:
     public: true
     additionalLabels: {}
     annotations: {}
+    # targetLabels for the ServiceMonitor
+    targetLabels: []
     # for node metrics
     relabelConfigs: {}
     # for cluster metrics
@@ -612,6 +637,8 @@ metrics:
       # metricRelabelings:
       #   - regex: (server|pod)
       #     action: labeldrop
+    # Probe relabelingConfigs added to the probe target
+    probeRelabelingConfigs: []
     namespace: ~
     # Scrape interval, for example `interval: 30s`
     interval: ~

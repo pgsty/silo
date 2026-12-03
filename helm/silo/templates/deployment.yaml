@@ -10,11 +10,15 @@ metadata:
     chart: {{ template "silo.chart" . }}
     release: {{ .Release.Name }}
     heritage: {{ .Release.Service }}
-    {{- if .Values.additionalLabels }}
-      {{- toYaml .Values.additionalLabels | nindent 4 }}
+    {{- with .Values.additionalLabels }}
+      {{- tpl (toYaml .) $ | nindent 4 }}
     {{- end }}
-  {{- if .Values.additionalAnnotations }}
-  annotations: {{- toYaml .Values.additionalAnnotations | nindent 4 }}
+    {{- with .Values.commonLabels }}
+      {{- tpl (toYaml .) $ | nindent 4 }}
+    {{- end }}
+  {{- with .Values.additionalAnnotations }}
+  annotations:
+    {{- tpl (toYaml .) $ | nindent 4 }}
   {{- end }}
 spec:
   strategy:
@@ -35,8 +39,11 @@ spec:
       labels:
         app: {{ template "silo.name" . }}
         release: {{ .Release.Name }}
-        {{- if .Values.podLabels }}
-          {{- toYaml .Values.podLabels | nindent 8 }}
+        {{- with .Values.podLabels }}
+          {{- tpl (toYaml .) $ | nindent 8 }}
+        {{- end }}
+        {{- with .Values.commonLabels }}
+          {{- tpl (toYaml .) $ | nindent 8 }}
         {{- end }}
       annotations:
         {{- if not .Values.ignoreChartChecksums }}
@@ -62,7 +69,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ include "silo.name" . }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ tpl .Values.image.repository . }}:{{ tpl (.Values.image.tag | toString) . }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - "/bin/sh"
@@ -109,40 +116,7 @@ spec:
             - name: MINIO_PROMETHEUS_AUTH_TYPE
               value: "public"
             {{- end }}
-            {{- if .Values.oidc.enabled }}
-            - name: MINIO_IDENTITY_OPENID_CONFIG_URL
-              value: {{ .Values.oidc.configUrl }}
-            - name: MINIO_IDENTITY_OPENID_CLIENT_ID
-            {{- if and .Values.oidc.existingClientSecretName .Values.oidc.existingClientIdKey }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.oidc.existingClientSecretName }}
-                  key: {{ .Values.oidc.existingClientIdKey }}
-            {{- else }}
-              value: {{ .Values.oidc.clientId }}
-            {{- end }}
-            - name: MINIO_IDENTITY_OPENID_CLIENT_SECRET
-            {{- if and .Values.oidc.existingClientSecretName .Values.oidc.existingClientSecretKey }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.oidc.existingClientSecretName }}
-                  key: {{ .Values.oidc.existingClientSecretKey }}
-            {{- else }}
-              value: {{ .Values.oidc.clientSecret }}
-            {{- end }}
-            - name: MINIO_IDENTITY_OPENID_CLAIM_NAME
-              value: {{ .Values.oidc.claimName }}
-            - name: MINIO_IDENTITY_OPENID_CLAIM_PREFIX
-              value: {{ .Values.oidc.claimPrefix }}
-            - name: MINIO_IDENTITY_OPENID_SCOPES
-              value: {{ .Values.oidc.scopes }}
-            - name: MINIO_IDENTITY_OPENID_COMMENT
-              value: {{ .Values.oidc.comment }}
-            - name: MINIO_IDENTITY_OPENID_REDIRECT_URI
-              value: {{ .Values.oidc.redirectUri }}
-            - name: MINIO_IDENTITY_OPENID_DISPLAY_NAME
-              value: {{ .Values.oidc.displayName }}
-            {{- end }}
+            {{- include "silo.oidcEnv" . | nindent 12 }}
             {{- if .Values.etcd.endpoints }}
             - name: MINIO_ETCD_ENDPOINTS
               value: {{ join "," .Values.etcd.endpoints | quote }}
@@ -181,7 +155,7 @@ spec:
           {{- end }}
         {{- end }}
       {{- with .Values.nodeSelector }}
-      nodeSelector: {{- toYaml . | nindent 8 }}
+      nodeSelector: {{- tpl (toYaml .) $ | nindent 8 }}
       {{- end }}
       {{- include "silo.imagePullSecrets" . | indent 6 }}
       {{- with .Values.affinity }}
