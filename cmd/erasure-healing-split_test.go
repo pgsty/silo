@@ -70,6 +70,7 @@ type splitHealCase struct {
 	interruptAfter int32
 	sharedDataDir  bool
 	loseStaging    bool
+	offlineIndex   int
 }
 
 func TestHealSplitObject(t *testing.T) {
@@ -140,6 +141,12 @@ func TestHealSplitObject(t *testing.T) {
 		{name: "retry-before-time-quorum", size: large, interruptAfter: 2},
 		{name: "retry-after-time-quorum", size: large, interruptAfter: 5},
 		{name: "lost-staging-at-read-quorum", size: large, keep: seven[:6], sharedDataDir: true, loseStaging: true},
+		{name: "returning-source", size: large, offlineIndex: 4},
+		{name: "returning-conflict", size: large, offlineIndex: 4, reject: true, adjust: func(m *FileInfo) {
+			if m.Erasure.Index == 4 {
+				m.Metadata["content-type"] = "text/plain"
+			}
+		}},
 		{name: "five-shards", size: small, keep: seven[:5], reject: true},
 		{name: "five-readable-parts", size: large, missingParts: []int{8, 10}, reject: true},
 		{name: "different-content-type", size: small, reject: true, adjust: func(m *FileInfo) {
@@ -193,6 +200,29 @@ func TestHealSplitObject(t *testing.T) {
 			dirs := tc.splitCopies(t, disks, bucket, a, b, tc.size <= small)
 
 			before := splitHealSnapshot(t, disks, bucket, key, dirs)
+			if tc.offlineIndex != 0 {
+				// Six readable shards remain. The absent drive's attributes
+				// are unknown until it answers the metadata read.
+				metas, _ := readAllFileInfo(ctx, disks, "", bucket, key, nullVersionID, false, true)
+				slot := slices.IndexFunc(metas, func(m FileInfo) bool { return m.Erasure.Index == tc.offlineIndex })
+				if slot < 0 {
+					t.Fatal("missing test source")
+				}
+				offline := slices.Clone(disks)
+				offline[slot] = nil
+				degraded := *set
+				degraded.getDisks = func() []StorageAPI { return offline }
+				for _, dry := range []bool{true, false} {
+					_, err := degraded.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
+					var q InsufficientReadQuorum
+					if !errors.As(err, &q) || q.Type != RQInsufficientOnlineDrives {
+						t.Fatalf("dry=%v: expected unavailable drive, got %v", dry, err)
+					}
+					if !slices.Equal(splitHealSnapshot(t, disks, bucket, key, dirs), before) {
+						t.Fatalf("dry=%v: unavailable drive allowed the object to change", dry)
+					}
+				}
+			}
 			for _, dry := range []bool{true, false} {
 				if !dry && (tc.interruptAfter > 0 || tc.loseStaging) {
 					var remaining atomic.Int32

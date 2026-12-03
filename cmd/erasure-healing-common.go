@@ -23,6 +23,7 @@ import (
 	"crypto/fips140"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"reflect"
 	"slices"
 	"time"
@@ -105,7 +106,12 @@ func healETagQuorum(ref FileInfo, metas []FileInfo, errs []error) (FileInfo, []h
 			return FileInfo{}, nil, errHealInconsistent
 		}
 		seen[index-1] = true
-		if IsErr(errs[i], errFileNotFound, errFileVersionNotFound, errDiskNotFound) {
+		// A missing version casts no vote. An unreachable drive may hold
+		// a conflicting copy that a new commit-time quorum would supersede.
+		if errors.Is(errs[i], errDiskNotFound) {
+			return FileInfo{}, nil, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
+		}
+		if IsErr(errs[i], errFileNotFound, errFileVersionNotFound) {
 			continue
 		}
 		m := metas[i]
