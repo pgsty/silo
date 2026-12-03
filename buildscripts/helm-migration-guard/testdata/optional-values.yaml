@@ -30,3 +30,9 @@ oidc:
 imagePullSecrets:
   - name: primary-pull
   - name: '{{ .Release.Name }}-pull'
+startupProbe:
+  enabled: true
+livenessProbe:
+  enabled: true
+readinessProbe:
+  enabled: true

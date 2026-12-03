@@ -301,6 +301,28 @@ resources:
   requests:
     memory: 16Gi
 
+## Each built-in probe uses the S3 API port and follows tls.enabled.
+## All three accept initialDelaySeconds (default 0), timeoutSeconds (5),
+## successThreshold (1), periodSeconds and failureThreshold.
+startupProbe:
+  enabled: false
+  periodSeconds: 5
+  failureThreshold: 60
+livenessProbe:
+  enabled: false
+  periodSeconds: 30
+  failureThreshold: 3
+readinessProbe:
+  enabled: false
+  periodSeconds: 15
+  failureThreshold: 3
+
+## A nonempty custom probe supplies the complete Kubernetes Probe and takes
+## precedence over the corresponding built-in, including its enabled flag.
+customStartupProbe: {}
+customLivenessProbe: {}
+customReadinessProbe: {}
+
 ## Policies to create after installing Silo.
 ##
 ## In addition to default policies [readonly|readwrite|writeonly|consoleAdmin|diagnostics]

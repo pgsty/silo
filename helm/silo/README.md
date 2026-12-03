@@ -146,6 +146,44 @@ helm upgrade --install silo ./helm/silo \
 
 Additional trusted CAs can be supplied through `trustedCertsSecret`.
 
+## Kubernetes health probes
+
+Enable each probe independently for the server container in either mode.
+
+```yaml
+startupProbe:
+  enabled: true
+livenessProbe:
+  enabled: true
+readinessProbe:
+  enabled: true
+```
+
+| Probe | Pod endpoint | Default action after consecutive failures |
+| --- | --- | --- |
+| Startup | `/minio/health/live` | Restart after 60 checks at 5-second intervals. The first success releases the liveness and readiness checks. |
+| Liveness | `/minio/health/live` | Restart after 3 checks at 30-second intervals. A saturated request queue can fail this check. |
+| Readiness | `/minio/health/ready` | Stop routing new Service traffic to the Pod after 3 checks at 15-second intervals. Resume traffic on recovery. |
+
+Enable startup alongside liveness when a cold start may exceed the liveness
+failure window. Built-in probes use `minioAPIPort` and switch to HTTPS with
+`tls.enabled`.
+Kubelet skips certificate verification for HTTPS probes. Readiness includes
+configured KMS and etcd checks. Both endpoints can succeed while storage or IAM
+is loading. The distributed headless Service publishes peer addresses during
+bootstrap. Use cluster quorum checks for monitoring and a signed S3 write and
+readback when an application needs to verify object access.
+[Health check guide](https://silo.pgsty.com/operations/monitoring/healthcheck-probe/)
+
+All three probes default to disabled, including on upgrades with `--reuse-values`
+from charts that predate these settings. A chart version change updates the
+Pod template checksums for the ConfigMap and Secret by default and can trigger
+a rollout even with all probes disabled. Set timing fields on each probe, for
+example `--set startupProbe.failureThreshold=120` for a ten-minute startup budget.
+A nonempty `customStartupProbe`, `customLivenessProbe`, or `customReadinessProbe`
+supplies the complete Kubernetes probe even when its built-in is disabled.
+Custom probe fields are passed through literally.
+
 ## Existing Secrets and post-install resources
 
 The chart treats `rootUser` and `rootPassword` as literal values. A parent chart

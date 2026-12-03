@@ -55,14 +55,23 @@ helm_run lint "${new_chart}"
 helm_run template silo "${new_chart}" \
 	--namespace silo \
 	--set rootUser=silo-admin \
-	--set rootPassword=test-password-123456 >/dev/null
+	--set rootPassword=test-password-123456 >"${work_dir}/default-distributed.yaml"
 helm_run template silo "${new_chart}" \
 	--namespace silo \
 	--set mode=standalone \
 	--set replicas=1 \
 	--set persistence.enabled=false \
 	--set rootUser=silo-admin \
-	--set rootPassword=test-password-123456 >/dev/null
+	--set rootPassword=test-password-123456 >"${work_dir}/default-standalone.yaml"
+if grep -Eq '^[[:space:]]+(liveness|readiness|startup)Probe:' "${work_dir}"/default-*.yaml; then
+	echo "default workload unexpectedly enables a server probe" >&2
+	exit 1
+fi
+
+# --reuse-values renders new templates with the old release's coalesced defaults.
+# Passing -f old/values.yaml alone would fill missing keys with new defaults.
+cp -R helm/silo "${work_dir}/reuse"
+git show RELEASE.2026-11-12T00-00-00Z:helm/silo/values.yaml >"${work_dir}/reuse/values.yaml"
 
 # Exercise the persisted standalone PVC, optional legacy values, and OIDC in both workloads.
 cp buildscripts/helm-migration-guard/testdata/optional-values.yaml "${work_dir}/optional-values.yaml"
@@ -72,12 +81,32 @@ for mode in standalone distributed; do
 		-f "${output_dir}/optional-values.yaml" --set "mode=${mode}" >"${render}"
 	expect_rendered "${render}" \
 		'createBucket chart-test "none" false "" false' \
+		'startupProbe:' 'livenessProbe:' 'readinessProbe:' \
+		'path: /minio/health/live' \
+		'path: /minio/health/ready' \
+		'scheme: HTTPS' \
+		'periodSeconds: 30' \
+		'failureThreshold: 60' \
 		'name: "chart-oidc"' \
 		'key: "discovery"' \
 		'value: "https://console.example.test/oauth_callback"' \
 		"rootPassword: \"$(printf '%s' 'literal-{{ .Release.Name }}' | base64)\""
 	if grep -F -- 'name: MINIO_BROWSER_REDIRECT_URL' "${render}" >/dev/null; then
 		echo "${mode} sets a browser redirect without a configured URL" >&2
+		exit 1
+	fi
+
+	render="${work_dir}/${mode}-reuse.yaml"
+	helm_run template silo-reuse "${output_dir}/reuse" --is-upgrade \
+		--set "mode=${mode}" --set minioAPIPort=9443 \
+		--set readinessProbe.enabled=true,startupProbe.enabled=true \
+		--set customStartupProbe.tcpSocket.port=9444 >"${render}"
+	expect_rendered "${render}" \
+		'path: /minio/health/ready' 'port: 9443' 'scheme: HTTP' \
+		'periodSeconds: 15' 'failureThreshold: 3' 'timeoutSeconds: 5' \
+		'startupProbe:' 'tcpSocket:' 'port: 9444'
+	if grep -Eq 'livenessProbe:|path: /minio/health/live' "${render}"; then
+		echo "${mode} rendered a disabled or overridden built-in probe" >&2
 		exit 1
 	fi
 done
