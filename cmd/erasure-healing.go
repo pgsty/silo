@@ -390,6 +390,12 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		if err != nil {
 			return result, err
 		}
+		if !latestMeta.InlineData() {
+			// RenameData replaces the destination data directory before
+			// committing xl.meta. Keep every live source intact if that rename
+			// fails, including when exactly a read quorum remains.
+			latestMeta.DataDir = mustGetUUID()
+		}
 	}
 	// The restore fields fence native restores and restored-copy cleanup.
 	// Heal copies them only as a quorum of the drives holds them; while the
@@ -557,8 +563,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		partsMetadata[i] = cleanFileInfo(latestMeta)
 	}
 
-	// Each source retains its own directory. Repaired shards share the
-	// reference directory (or a new XLv2 directory when migrating XLv1).
+	// Read from each source's original directory and publish to one directory.
 	dstDataDir := latestMeta.DataDir
 	if latestMeta.XLV1 {
 		dstDataDir = mustGetUUID()

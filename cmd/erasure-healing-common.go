@@ -32,8 +32,17 @@ import (
 	"github.com/minio/minio/internal/hash"
 )
 
+// MessagePack can decode an empty map as allocated on a remote drive.
+func healMetadataMap[V any](m map[string]V) map[string]V {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
 // Without a commit-time quorum, every object attribute we publish must agree.
-// Strip only the commit time and fields local to the copy on one drive.
+// Ignore drive-local fields and compare timestamps and empty collections the
+// same way whether the FileInfo came from local storage or a storage RPC.
 func healObjectIdentity(fi FileInfo) FileInfo {
 	fi.ModTime = time.Time{}
 	fi.DataDir = ""
@@ -41,6 +50,18 @@ func healObjectIdentity(fi FileInfo) FileInfo {
 	fi.Data = nil
 	fi.Erasure.Index = 0
 	fi.Erasure.Checksums = nil
+	fi.SuccessorModTime = fi.SuccessorModTime.UTC()
+	fi.Metadata = healMetadataMap(fi.Metadata)
+	fi.ReplicationState.ReplicaTimeStamp = fi.ReplicationState.ReplicaTimeStamp.UTC()
+	fi.ReplicationState.ReplicationTimeStamp = fi.ReplicationState.ReplicationTimeStamp.UTC()
+	fi.ReplicationState.Targets = healMetadataMap(fi.ReplicationState.Targets)
+	fi.ReplicationState.PurgeTargets = healMetadataMap(fi.ReplicationState.PurgeTargets)
+	fi.ReplicationState.ResetStatusesMap = healMetadataMap(fi.ReplicationState.ResetStatusesMap)
+	fi.Parts = slices.Clone(fi.Parts)
+	for i := range fi.Parts {
+		fi.Parts[i].ModTime = fi.Parts[i].ModTime.UTC()
+		fi.Parts[i].Checksums = healMetadataMap(fi.Parts[i].Checksums)
+	}
 	return fi
 }
 

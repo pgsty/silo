@@ -23,6 +23,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -37,12 +38,24 @@ import (
 
 type interruptHealRename struct {
 	StorageAPI
-	remaining *atomic.Int32
+	remaining      *atomic.Int32
+	stagingRemoved *atomic.Bool
 }
 
 func (d interruptHealRename) RenameData(ctx context.Context, sv, sp string, fi FileInfo, dv, dp string, opts RenameOptions) (RenameDataResp, error) {
 	if d.remaining.Add(-1) < 0 {
-		return RenameDataResp{}, errDiskFull
+		if d.stagingRemoved == nil {
+			return RenameDataResp{}, errDiskFull
+		}
+		// Exercise the real destination-side rename when its staged data
+		// directory disappeared. Only discard the test's temporary output.
+		if sv != minioMetaTmpBucket || fi.DataDir == "" {
+			return RenameDataResp{}, errInvalidArgument
+		}
+		if err := d.Delete(ctx, sv, pathJoin(sp, fi.DataDir), DeleteOptions{Recursive: true, Immediate: true}); err != nil {
+			return RenameDataResp{}, err
+		}
+		d.stagingRemoved.Store(true)
 	}
 	return d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
 }
@@ -55,6 +68,8 @@ type splitHealCase struct {
 	adjust         func(*FileInfo)
 	reject         bool
 	interruptAfter int32
+	sharedDataDir  bool
+	loseStaging    bool
 }
 
 func TestHealSplitObject(t *testing.T) {
@@ -117,6 +132,7 @@ func TestHealSplitObject(t *testing.T) {
 		}},
 		{name: "retry-before-time-quorum", size: large, interruptAfter: 2},
 		{name: "retry-after-time-quorum", size: large, interruptAfter: 5},
+		{name: "lost-staging-at-read-quorum", size: large, keep: seven[:6], sharedDataDir: true, loseStaging: true},
 		{name: "five-shards", size: small, keep: seven[:5], reject: true},
 		{name: "five-readable-parts", size: large, missingParts: []int{8, 10}, reject: true},
 		{name: "different-content-type", size: small, reject: true, adjust: func(m *FileInfo) {
@@ -171,17 +187,27 @@ func TestHealSplitObject(t *testing.T) {
 
 			before := splitHealSnapshot(t, disks, bucket, key, dirs)
 			for _, dry := range []bool{true, false} {
-				if !dry && tc.interruptAfter > 0 {
+				if !dry && (tc.interruptAfter > 0 || tc.loseStaging) {
 					var remaining atomic.Int32
 					remaining.Store(tc.interruptAfter)
+					var stagingRemoved *atomic.Bool
+					if tc.loseStaging {
+						stagingRemoved = new(atomic.Bool)
+					}
 					failing := slices.Clone(disks)
 					for i := range failing {
-						failing[i] = interruptHealRename{disks[i], &remaining}
+						failing[i] = interruptHealRename{StorageAPI: disks[i], remaining: &remaining, stagingRemoved: stagingRemoved}
 					}
 					interrupted := *set
 					interrupted.getDisks = func() []StorageAPI { return failing }
 					if _, err := interrupted.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{}); err == nil || remaining.Load() != -1 {
 						t.Fatalf("expected a partial commit: remaining=%d, err=%v", remaining.Load(), err)
+					}
+					if tc.loseStaging && !slices.Equal(splitHealSnapshot(t, disks, bucket, key, dirs), before) {
+						t.Fatal("failed first publication changed a live source")
+					}
+					if stagingRemoved != nil && !stagingRemoved.Load() {
+						t.Fatal("did not reach the destination rename with missing staging data")
 					}
 				}
 				_, err := z.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
@@ -263,8 +289,11 @@ func (tc splitHealCase) splitCopies(t *testing.T, disks []StorageAPI, bucket str
 		case 1, 8, 10:
 			m.ModTime = a
 		}
-		dirs[i] = mustGetUUID()
-		if !m.InlineData() {
+		dirs[i] = m.DataDir
+		if !tc.sharedDataDir {
+			dirs[i] = mustGetUUID()
+		}
+		if !m.InlineData() && dirs[i] != m.DataDir {
 			if err := d.RenameFile(ctx, bucket, pathJoin(key, m.DataDir, "part.1"), bucket, pathJoin(key, dirs[i], "part.1")); err != nil {
 				t.Fatal(err)
 			}
@@ -284,4 +313,55 @@ func (tc splitHealCase) splitCopies(t *testing.T, disks []StorageAPI, bucket str
 	}
 
 	return dirs
+}
+
+func TestSplitHealMixedStorageMetadata(t *testing.T) {
+	const etag = "d41d8cd98f00b204e9800998ecf8427e"
+	when := time.Unix(1700000000, 0).UTC()
+	ref := FileInfo{
+		ModTime: when, Metadata: map[string]string{"etag": etag},
+		Parts: []ObjectPartInfo{{Number: 1, ModTime: when}},
+		Erasure: ErasureInfo{Algorithm: ReedSolomon.String(), BlockSize: 1 << 20,
+			DataBlocks: 2, ParityBlocks: 2, Distribution: []int{1, 2, 3, 4}, Index: 1},
+	}
+	metas := make([]FileInfo, len(ref.Erasure.Distribution))
+	for i := range metas {
+		m := ref
+		m.ModTime = when.Add(time.Duration(i) * time.Minute)
+		m.Erasure.Index = i + 1
+		if i%2 == 0 {
+			metas[i] = m
+			continue
+		}
+		// A storage RPC returns this MessagePack representation. Local
+		// storage returns m directly, even on the same server.
+		buf, err := m.MarshalMsg(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := metas[i].UnmarshalMsg(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	errs := make([]error, len(metas))
+	selected, _, err := healETagQuorum(ref, metas, errs)
+	if err != nil || !selected.ModTime.Equal(metas[3].ModTime) {
+		t.Fatalf("mixed storage: selected %v, err %v", selected.ModTime, err)
+	}
+	for _, change := range []func(*FileInfo){
+		func(m *FileInfo) { m.Parts[0].ModTime = m.Parts[0].ModTime.Add(time.Second) },
+		func(m *FileInfo) { m.ReplicationState.ResetStatusesMap["target"] = "reset" },
+		func(m *FileInfo) { m.Metadata["x-amz-object-lock-legal-hold"] = "ON" },
+	} {
+		m := metas[1]
+		m.Parts = slices.Clone(m.Parts)
+		m.Metadata = maps.Clone(m.Metadata)
+		m.ReplicationState.ResetStatusesMap = map[string]string{}
+		change(&m)
+		conflict := slices.Clone(metas)
+		conflict[1] = m
+		if _, _, err := healETagQuorum(ref, conflict, errs); !errors.Is(err, errHealInconsistent) {
+			t.Fatalf("conflicting metadata accepted: %v", err)
+		}
+	}
 }
