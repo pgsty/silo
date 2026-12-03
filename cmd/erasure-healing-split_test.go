@@ -60,18 +60,32 @@ func (d interruptHealRename) RenameData(ctx context.Context, sv, sp string, fi F
 	return d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
 }
 
+type emptyCheckPartsDisk struct {
+	StorageAPI
+}
+
+func (d emptyCheckPartsDisk) CheckParts(context.Context, string, string, FileInfo) (*CheckPartsResp, error) {
+	return &CheckPartsResp{}, nil
+}
+
+func (d emptyCheckPartsDisk) VerifyFile(context.Context, string, string, FileInfo) (*CheckPartsResp, error) {
+	return &CheckPartsResp{}, nil
+}
+
 type splitHealCase struct {
-	name           string
-	size           int
-	externalSmall  bool
-	keep           []int
-	missingParts   []int
-	adjust         func(*FileInfo)
-	reject         bool
-	interruptAfter int32
-	sharedDataDir  bool
-	loseStaging    bool
-	offlineIndex   int
+	name                   string
+	size                   int
+	externalSmall          bool
+	keep                   []int
+	missingParts           []int
+	corruptPartIndex       int
+	adjust                 func(*FileInfo)
+	reject                 bool
+	interruptAfter         int32
+	sharedDataDir          bool
+	loseStaging            bool
+	offlineIndex           int
+	checkPartsOfflineIndex int
 }
 
 func TestHealSplitObject(t *testing.T) {
@@ -144,11 +158,19 @@ func TestHealSplitObject(t *testing.T) {
 		{name: "small-external-missing-source-part", size: medium, externalSmall: true, missingParts: []int{4}, interruptAfter: 5},
 		{name: "lost-staging-at-read-quorum", size: large, keep: seven[:6], sharedDataDir: true, loseStaging: true},
 		{name: "returning-source", size: large, offlineIndex: 4},
+		{name: "six-shards-returning-source", size: small, keep: seven[:6], offlineIndex: 4},
 		{name: "returning-conflict", size: large, offlineIndex: 4, reject: true, adjust: func(m *FileInfo) {
 			if m.Erasure.Index == 4 {
 				m.Metadata["content-type"] = "text/plain"
 			}
 		}},
+		{name: "returning-conflict-other-slot", size: large, offlineIndex: 9, reject: true, adjust: func(m *FileInfo) {
+			if m.Erasure.Index == 1 {
+				m.Metadata["content-type"] = "text/plain"
+			}
+		}},
+		{name: "checkparts-unavailable-drive", size: large, checkPartsOfflineIndex: 4},
+		{name: "external-bitrot-shard", size: large, corruptPartIndex: 10, reject: true},
 		{name: "small-external-missing-part-conflict", size: medium, externalSmall: true, missingParts: []int{4}, reject: true, adjust: func(m *FileInfo) {
 			if m.Erasure.Index == 4 {
 				m.Metadata["x-amz-object-lock-legal-hold"] = "ON"
@@ -219,23 +241,33 @@ func TestHealSplitObject(t *testing.T) {
 			dirs := tc.splitCopies(t, disks, bucket, a, b, !tc.externalSmall && tc.size <= small)
 
 			before := splitHealSnapshot(t, disks, bucket, key, dirs)
-			if tc.offlineIndex != 0 {
-				// Six readable shards remain. The absent drive's attributes
-				// are unknown until it answers the metadata read.
+			if tc.offlineIndex != 0 || tc.checkPartsOfflineIndex != 0 {
+				// An absent or non-answering drive must pause split heal and report
+				// the offline drive count rather than claim a permanent conflict.
+				targetIdx := max(tc.offlineIndex, tc.checkPartsOfflineIndex)
 				metas, _ := readAllFileInfo(ctx, disks, "", bucket, key, nullVersionID, false, true)
-				slot := slices.IndexFunc(metas, func(m FileInfo) bool { return m.Erasure.Index == tc.offlineIndex })
+				slot := slices.IndexFunc(metas, func(m FileInfo) bool { return m.Erasure.Index == targetIdx })
 				if slot < 0 {
 					t.Fatal("missing test source")
 				}
 				offline := slices.Clone(disks)
-				offline[slot] = nil
+				if tc.offlineIndex != 0 {
+					offline[slot] = nil
+				} else {
+					offline[slot] = emptyCheckPartsDisk{StorageAPI: disks[slot]}
+				}
 				degraded := *set
 				degraded.getDisks = func() []StorageAPI { return offline }
 				for _, dry := range []bool{true, false} {
-					_, err := degraded.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
+					item, err := degraded.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
 					var q InsufficientReadQuorum
 					if !errors.As(err, &q) || q.Type != RQInsufficientOnlineDrives {
 						t.Fatalf("dry=%v: expected unavailable drive, got %v", dry, err)
+					}
+					offBefore, offAfter := item.GetOfflineCounts()
+					corBefore, corAfter := item.GetCorruptedCounts()
+					if len(item.Before.Drives) != len(disks) || offBefore != 1 || offAfter != 1 || corBefore != 0 || corAfter != 0 {
+						t.Fatalf("dry=%v: unexpected degraded drive counts: %+v", dry, item)
 					}
 					if !slices.Equal(splitHealSnapshot(t, disks, bucket, key, dirs), before) {
 						t.Fatalf("dry=%v: unavailable drive allowed the object to change", dry)
@@ -272,6 +304,11 @@ func TestHealSplitObject(t *testing.T) {
 					var q InsufficientReadQuorum
 					if !errors.As(err, &q) || q.Type != RQInconsistentMeta {
 						t.Fatalf("dry=%v: expected inconsistent metadata, got %v", dry, err)
+					}
+					offBefore, offAfter := item.GetOfflineCounts()
+					corBefore, corAfter := item.GetCorruptedCounts()
+					if len(item.Before.Drives) != len(disks) || offBefore != 0 || offAfter != 0 || corBefore == 0 || corAfter != corBefore {
+						t.Fatalf("dry=%v: expected answered conflict drive states, got %+v", dry, item)
 					}
 				case err != nil:
 					t.Fatalf("dry=%v: %v", dry, err)
@@ -367,10 +404,15 @@ func TestHealSplitObject(t *testing.T) {
 
 		before := splitHealSnapshot(t, disks, bucket, mpKey, dirs)
 		for _, dry := range []bool{true, false} {
-			_, err := z.HealObject(ctx, bucket, mpKey, nullVersionID, madmin.HealOpts{DryRun: dry})
+			item, err := z.HealObject(ctx, bucket, mpKey, nullVersionID, madmin.HealOpts{DryRun: dry})
 			var q InsufficientReadQuorum
 			if !errors.As(err, &q) || q.Type != RQInconsistentMeta {
 				t.Fatalf("dry=%v: expected inconsistent metadata, got %v", dry, err)
+			}
+			offBefore, offAfter := item.GetOfflineCounts()
+			corBefore, corAfter := item.GetCorruptedCounts()
+			if len(item.Before.Drives) != len(disks) || offBefore != 0 || offAfter != 0 || corBefore != 7 || corAfter != 7 {
+				t.Fatalf("dry=%v: unexpected competing multipart drive states: %+v", dry, item)
 			}
 			if !slices.Equal(splitHealSnapshot(t, disks, bucket, mpKey, dirs), before) {
 				t.Fatalf("dry=%v: competing copies changed or were deleted as dangling", dry)
@@ -435,6 +477,17 @@ func (tc splitHealCase) splitCopies(t *testing.T, disks []StorageAPI, bucket str
 		}
 		if slices.Contains(tc.missingParts, m.Erasure.Index) {
 			if err := d.Delete(ctx, bucket, pathJoin(key, dirs[i], "part.1"), DeleteOptions{Immediate: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.corruptPartIndex == m.Erasure.Index {
+			partPath := pathJoin(key, dirs[i], "part.1")
+			raw, err := d.ReadAll(ctx, bucket, partPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw[len(raw)/2] ^= 0xff
+			if err := d.WriteAll(ctx, bucket, partPath, raw); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -503,5 +556,17 @@ func TestSplitHealMixedStorageMetadata(t *testing.T) {
 		if _, _, err := healETagQuorum(ref, conflict, errs); !errors.Is(err, errHealInconsistent) {
 			t.Fatalf("conflicting metadata accepted: %v", err)
 		}
+		unanswered := slices.Clone(errs)
+		unanswered[len(unanswered)-1] = errFaultyDisk
+		mpRef := ref
+		mpRef.Metadata = map[string]string{"etag": etag + "-1"}
+		if _, _, err := healETagQuorum(mpRef, conflict, unanswered); !errors.Is(err, errHealUnavailableDrives) {
+			t.Fatalf("unanswered drive masked by earlier conflict or non-MD5 ETag: %v", err)
+		}
+	}
+	missingVol := slices.Clone(errs)
+	missingVol[0] = errVolumeNotFound
+	if selected, _, err := healETagQuorum(ref, metas, missingVol); err != nil || !selected.ModTime.Equal(metas[3].ModTime) {
+		t.Fatalf("missing volume should cast no vote: selected %v, err %v", selected.ModTime, err)
 	}
 }

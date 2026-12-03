@@ -23,7 +23,6 @@ import (
 	"crypto/fips140"
 	"crypto/md5"
 	"encoding/hex"
-	"errors"
 	"reflect"
 	"slices"
 	"time"
@@ -66,7 +65,7 @@ func healObjectIdentity(fi FileInfo) FileInfo {
 	return fi
 }
 
-func conflictingHealCopies(metas []FileInfo, errs []error) bool {
+func splitHealQuorumErr(metas []FileInfo, errs []error) error {
 	var first *FileInfo
 	for i := range metas {
 		if errs[i] != nil || !metas[i].IsValid() {
@@ -77,16 +76,28 @@ func conflictingHealCopies(metas []FileInfo, errs []error) bool {
 			continue
 		}
 		if !first.ModTime.Equal(metas[i].ModTime) || !reflect.DeepEqual(healObjectIdentity(*first), healObjectIdentity(metas[i])) {
-			return true
+			if !allDrivesAnswered(errs) {
+				return errHealUnavailableDrives
+			}
+			return errHealInconsistent
 		}
 	}
-	return false
+	return nil
 }
 
 // healETagQuorum prepares the checks for combining shards across commit times.
 // A plain, single-part PUT has a content MD5 that we can verify over the
 // reconstruction. A multipart, encrypted or compressed ETag has other semantics.
 func healETagQuorum(ref FileInfo, metas []FileInfo, errs []error) (FileInfo, []healDigest, error) {
+	if len(errs) != len(metas) {
+		return FileInfo{}, nil, errHealInconsistent
+	}
+	// Every drive must answer before evaluating conflicts or format: an
+	// unreachable drive may complete a commit-time quorum that supersedes
+	// stale copies or uses a non-MD5 ETag.
+	if !allDrivesAnswered(errs) {
+		return FileInfo{}, nil, errHealUnavailableDrives
+	}
 	_, encrypted := crypto.IsEncrypted(ref.Metadata)
 	etag, err := hex.DecodeString(ref.Metadata["etag"])
 	if err != nil || len(etag) != md5.Size || fips140.Enforced() || encrypted || ref.IsCompressed() || ref.XLV1 || ref.Deleted ||
@@ -106,12 +117,8 @@ func healETagQuorum(ref FileInfo, metas []FileInfo, errs []error) (FileInfo, []h
 			return FileInfo{}, nil, errHealInconsistent
 		}
 		seen[index-1] = true
-		// A missing version casts no vote. An unreachable drive may hold
-		// a conflicting copy that a new commit-time quorum would supersede.
-		if errors.Is(errs[i], errDiskNotFound) {
-			return FileInfo{}, nil, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
-		}
-		if IsErr(errs[i], errFileNotFound, errFileVersionNotFound) {
+		// A missing version casts no vote.
+		if IsErr(errs[i], errFileNotFound, errFileVersionNotFound, errVolumeNotFound) {
 			continue
 		}
 		m := metas[i]
@@ -395,6 +402,15 @@ func countPartNotSuccess(partErrs []int) (c int) {
 		}
 	}
 	return c
+}
+
+func partDriveAnswered(partErr int) bool {
+	switch partErr {
+	case checkPartSuccess, checkPartFileNotFound, checkPartFileCorrupt, checkPartVolumeNotFound:
+		return true
+	default:
+		return false
+	}
 }
 
 // checkObjectWithAllParts sets partsMetadata and onlineDisks when xl.meta is inexistant/corrupted or outdated

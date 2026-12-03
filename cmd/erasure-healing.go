@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -168,11 +169,12 @@ func listAllBuckets(ctx context.Context, storageDisks []StorageAPI, healBuckets 
 }
 
 var (
-	errLegacyXLMeta     = errors.New("legacy XL meta")
-	errOutdatedXLMeta   = errors.New("outdated XL meta")
-	errPartCorrupt      = errors.New("part corrupt")
-	errPartMissing      = errors.New("part missing")
-	errHealInconsistent = InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
+	errLegacyXLMeta          = errors.New("legacy XL meta")
+	errOutdatedXLMeta        = errors.New("outdated XL meta")
+	errPartCorrupt           = errors.New("part corrupt")
+	errPartMissing           = errors.New("part missing")
+	errHealInconsistent      = InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
+	errHealUnavailableDrives = InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
 )
 
 // Only heal on disks where we are sure that healing is needed. We can expand
@@ -345,9 +347,8 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	readQuorum, _, err := objectQuorumFromMeta(ctx, partsMetadata, errs, er.defaultParityCount)
 	if err != nil {
-		if conflictingHealCopies(partsMetadata, errs) {
-			return er.defaultHealResult(FileInfo{}, storageDisks, storageEndpoints, errs, bucket, object, versionID),
-				errHealInconsistent
+		if sErr := splitHealQuorumErr(partsMetadata, errs); sErr != nil {
+			return er.failHealResult(FileInfo{}, storageDisks, storageEndpoints, errs, nil, sErr, bucket, object, versionID), sErr
 		}
 		if dryRun {
 			// A metadata quorum failure must not delete dangling data in dry-run.
@@ -382,13 +383,17 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	// present, it is as good as object not found.
 	latestMeta, err := pickValidFileInfo(ctx, partsMetadata, quorumModTime, quorumETag, readQuorum)
 	if err != nil {
-		return result, err
+		if !allDrivesAnswered(errs) {
+			err = errHealUnavailableDrives
+		}
+		return er.failHealResult(FileInfo{}, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
 	}
 	var digests []healDigest
 	if quorumETag != "" {
-		latestMeta, digests, err = healETagQuorum(latestMeta, partsMetadata, errs)
+		refMeta := latestMeta
+		latestMeta, digests, err = healETagQuorum(refMeta, partsMetadata, errs)
 		if err != nil {
-			return result, err
+			return er.failHealResult(refMeta, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
 		}
 		if !latestMeta.InlineData() {
 			// RenameData replaces the destination data directory before
@@ -402,7 +407,8 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	// drives disagree, it waits rather than create a quorum for one side.
 	latestMeta, err = restoreHealMeta(partsMetadata, latestMeta, max(len(storageDisks)/2+1, readQuorum))
 	if err != nil {
-		return result, toObjectErr(err, bucket, object, versionID)
+		return er.failHealResult(latestMeta, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID),
+			toObjectErr(err, bucket, object, versionID)
 	}
 
 	// No modtime quorum
@@ -479,7 +485,14 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	if cannotHeal {
 		if quorumETag != "" {
-			return result, errHealInconsistent
+			err := errHealInconsistent
+			for _, partErrs := range dataErrsByPart {
+				if slices.ContainsFunc(partErrs, func(pe int) bool { return !partDriveAnswered(pe) }) {
+					err = errHealUnavailableDrives
+					break
+				}
+			}
+			return er.failHealResult(latestMeta, storageDisks, storageEndpoints, errs, dataErrsByPart, err, bucket, object, versionID), err
 		}
 		// Allow for dangling deletes, on versions that have DataDir missing etc.
 		// this would end up restoring the correct readable versions.
@@ -595,8 +608,12 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 					continue
 				}
 				if thisPartErrs[i] != checkPartSuccess {
-					if quorumETag != "" && thisPartErrs[i] != checkPartFileNotFound {
-						return result, errHealInconsistent
+					if quorumETag != "" && thisPartErrs[i] != checkPartFileNotFound && thisPartErrs[i] != checkPartVolumeNotFound {
+						err := errHealInconsistent
+						if slices.ContainsFunc(thisPartErrs, func(pe int) bool { return !partDriveAnswered(pe) }) {
+							err = errHealUnavailableDrives
+						}
+						return er.failHealResult(latestMeta, storageDisks, storageEndpoints, errs, dataErrsByPart, err, bucket, object, versionID), err
 					}
 					continue
 				}
@@ -649,6 +666,16 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 				if dryRun {
 					result.Detail = fmt.Sprintf("verified %d source shards across different write times, metadata repair required", verified)
 				}
+			}
+			if err != nil && len(digests) != 0 {
+				if errors.Is(err, errHealUnavailableDrives) {
+					for i, status := range dataErrsByPart[partIndex] {
+						if status == checkPartSuccess && readers[latestMeta.Erasure.Distribution[i]-1] == nil {
+							dataErrsByPart[partIndex][i] = checkPartDiskNotFound
+						}
+					}
+				}
+				return er.failHealResult(latestMeta, storageDisks, storageEndpoints, errs, dataErrsByPart, err, bucket, object, versionID), err
 			}
 			if err != nil || dryRun {
 				// Only the single-part ETag fallback reaches here in dry-run.
@@ -916,6 +943,46 @@ func (er *erasureObjects) defaultHealResult(lfi FileInfo, storageDisks []Storage
 	}
 
 	return result
+}
+
+func (er *erasureObjects) failHealResult(lfi FileInfo, storageDisks []StorageAPI, storageEndpoints []Endpoint, errs []error, dataErrsByPart map[int][]int, ferr error, bucket, object, versionID string) madmin.HealResultItem {
+	reasons := make([]error, len(storageDisks))
+	inconsistent := errors.Is(ferr, errHealInconsistent)
+	checkParts := len(dataErrsByPart) > 0 && !lfi.Deleted && !lfi.IsRemote()
+	for i, disk := range storageDisks {
+		err := errs[i]
+		if disk == nil || (err != nil && !IsErr(err, errFileNotFound, errFileVersionNotFound, errFileCorrupt, errVolumeNotFound)) {
+			reasons[i] = errDiskNotFound
+			continue
+		}
+		if err == nil && checkParts {
+			var partReason error
+			for _, partErrs := range dataErrsByPart {
+				switch partErrs[i] {
+				case checkPartSuccess:
+				case checkPartFileNotFound, checkPartVolumeNotFound:
+					if partReason == nil {
+						partReason = errPartMissing
+					}
+				case checkPartFileCorrupt:
+					err = errPartCorrupt
+				default:
+					err = errDiskNotFound
+				}
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = partReason
+			}
+		}
+		if inconsistent && err == nil {
+			err = errFileCorrupt
+		}
+		reasons[i] = err
+	}
+	return er.defaultHealResult(lfi, storageDisks, storageEndpoints, reasons, bucket, object, versionID)
 }
 
 // Stat all directories.

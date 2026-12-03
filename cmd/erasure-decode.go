@@ -41,6 +41,7 @@ type parallelReader struct {
 	buf           [][]byte
 	readerToBuf   []int
 	stashBuffer   []byte
+	unanswered    atomic.Int32
 }
 
 // newParallelReader returns parallelReader.
@@ -198,6 +199,9 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 					atomic.StoreInt32(&bitrotHeal, 1)
 				case errors.Is(err, errDiskNotFound):
 					atomic.AddInt32(&disksNotFound, 1)
+				}
+				if !IsErr(err, errFileNotFound, errFileVersionNotFound, errFileCorrupt, errVolumeNotFound) {
+					p.unanswered.Add(1)
 				}
 
 				// This will be communicated upstream.
@@ -366,6 +370,12 @@ func (e Erasure) heal(ctx context.Context, writers []io.Writer, readers []io.Rea
 				}
 			}
 		} else if err != nil {
+			if len(digests) != 0 {
+				if reader.unanswered.Load() > 0 {
+					return errHealUnavailableDrives
+				}
+				return errHealInconsistent
+			}
 			return err
 		}
 
