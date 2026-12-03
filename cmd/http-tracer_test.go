@@ -25,6 +25,33 @@ import (
 	xhttp "github.com/minio/minio/internal/http"
 )
 
+func TestHTTPStatsCounterSnapshots(t *testing.T) {
+	// Exercise the counters as fields of another struct, including on 32-bit builds.
+	var stats struct {
+		_    uint32
+		conn connStats
+		http HTTPStats
+	}
+	const bytes = 1<<32 + 7
+	stats.conn.incS3InputBytes(bytes)
+	stats.conn.incS3OutputBytes(3)
+	stats.conn.incInternodeInputBytes(5)
+	stats.conn.incInternodeOutputBytes(9)
+	want := serverConnStats{internodeInputBytes: 5, internodeOutputBytes: 9, s3InputBytes: bytes, s3OutputBytes: 3}
+	if got := stats.conn.toServerConnStats(); got != want {
+		t.Fatalf("connection counters: got %+v, want %+v", got, want)
+	}
+
+	stats.http.addRequestsInQueue(2)
+	stats.http.incS3RequestsIncoming()
+	first := stats.http.toServerHTTPStats(false)
+	second := stats.http.toServerHTTPStats(false)
+	if first.S3RequestsIncoming != 1 || second.S3RequestsIncoming != 0 || first.S3RequestsInQueue != 2 || second.S3RequestsInQueue != 2 {
+		t.Fatalf("successive snapshots: incoming = %d, %d; queued = %d, %d",
+			first.S3RequestsIncoming, second.S3RequestsIncoming, first.S3RequestsInQueue, second.S3RequestsInQueue)
+	}
+}
+
 // Test redactLDAPPwd()
 func TestRedactLDAPPwd(t *testing.T) {
 	testCases := []struct {

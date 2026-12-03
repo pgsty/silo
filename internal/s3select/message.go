@@ -24,7 +24,6 @@ import (
 	"hash/crc32"
 	"net/http"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	xhttp "github.com/minio/minio/internal/http"
@@ -247,10 +246,10 @@ func NewErrorMessage(errorCode, errorMessage string) []byte {
 type messageWriter struct {
 	writer          http.ResponseWriter
 	getProgressFunc func() (int64, int64)
-	bytesReturned   int64
 
 	payloadBuffer      []byte
 	payloadBufferIndex int
+	bytesReturned      int64 // Record payload bytes flushed by the writer goroutine.
 	payloadCh          chan *bytes.Buffer
 
 	finBytesScanned, finBytesProcessed int64
@@ -319,8 +318,7 @@ func (writer *messageWriter) start() {
 					break
 				}
 				// Write Stats message, then End message
-				bytesReturned := atomic.LoadInt64(&writer.bytesReturned)
-				if !writer.write(newStatsMessage(writer.finBytesScanned, writer.finBytesProcessed, bytesReturned)) {
+				if !writer.write(newStatsMessage(writer.finBytesScanned, writer.finBytesProcessed, writer.bytesReturned)) {
 					break
 				}
 				writer.write(endMessage)
@@ -340,8 +338,7 @@ func (writer *messageWriter) start() {
 
 		case <-progressTickerC:
 			bytesScanned, bytesProcessed := writer.getProgressFunc()
-			bytesReturned := atomic.LoadInt64(&writer.bytesReturned)
-			if !writer.write(newProgressMessage(bytesScanned, bytesProcessed, bytesReturned)) {
+			if !writer.write(newProgressMessage(bytesScanned, bytesProcessed, writer.bytesReturned)) {
 				quitFlag = true
 			}
 		}
@@ -397,7 +394,7 @@ func (writer *messageWriter) flushRecords() bool {
 	}
 	result := writer.write(newRecordsMessage(writer.payloadBuffer[0:writer.payloadBufferIndex]))
 	if result {
-		atomic.AddInt64(&writer.bytesReturned, int64(writer.payloadBufferIndex))
+		writer.bytesReturned += int64(writer.payloadBufferIndex)
 		writer.payloadBufferIndex = 0
 	}
 	return result

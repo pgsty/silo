@@ -25,7 +25,6 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -130,7 +129,7 @@ func setRequestLimitMiddleware(h http.Handler) http.Handler {
 
 			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 			writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrMetadataTooLarge), r.URL)
-			atomic.AddUint64(&globalHTTPStats.rejectedRequestsHeader, 1)
+			globalHTTPStats.rejectedRequestsHeader.Add(1)
 			return
 		}
 		// Restricting read data to a given maximum length
@@ -376,7 +375,7 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			invalidReq := errorCodes.ToAPIErr(ErrInvalidRequest)
 			invalidReq.Description = fmt.Sprintf("%s (%s)", invalidReq.Description, err)
 			writeErrorResponse(r.Context(), w, invalidReq, r.URL)
-			atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+			globalHTTPStats.rejectedRequestsInvalid.Add(1)
 			return
 		}
 
@@ -389,7 +388,7 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 
 			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 			writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrInvalidResourceName), r.URL)
-			atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+			globalHTTPStats.rejectedRequestsInvalid.Add(1)
 			return
 		}
 		// Check for bad components in URL query values.
@@ -405,7 +404,7 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 
 				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrInvalidResourceName), r.URL)
-				atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+				globalHTTPStats.rejectedRequestsInvalid.Add(1)
 				return
 			}
 		}
@@ -419,7 +418,7 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			invalidReq := errorCodes.ToAPIErr(ErrInvalidRequest)
 			invalidReq.Description = fmt.Sprintf("%s (request has multiple authentication types, please use one)", invalidReq.Description)
 			writeErrorResponse(r.Context(), w, invalidReq, r.URL)
-			atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+			globalHTTPStats.rejectedRequestsInvalid.Add(1)
 			return
 		}
 		// For all other requests reject access to reserved buckets

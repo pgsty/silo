@@ -31,50 +31,50 @@ import (
 // Count total input/output transferred bytes during
 // the server's life.
 type connStats struct {
-	internodeInputBytes  uint64
-	internodeOutputBytes uint64
-	s3InputBytes         uint64
-	s3OutputBytes        uint64
+	internodeInputBytes  atomic.Uint64
+	internodeOutputBytes atomic.Uint64
+	s3InputBytes         atomic.Uint64
+	s3OutputBytes        atomic.Uint64
 }
 
 // Increase internode total input bytes
 func (s *connStats) incInternodeInputBytes(n int64) {
-	atomic.AddUint64(&s.internodeInputBytes, uint64(n))
+	s.internodeInputBytes.Add(uint64(n))
 }
 
 // Increase internode total output bytes
 func (s *connStats) incInternodeOutputBytes(n int64) {
-	atomic.AddUint64(&s.internodeOutputBytes, uint64(n))
+	s.internodeOutputBytes.Add(uint64(n))
 }
 
 // Return internode total input bytes
 func (s *connStats) getInternodeInputBytes() uint64 {
-	return atomic.LoadUint64(&s.internodeInputBytes)
+	return s.internodeInputBytes.Load()
 }
 
 // Return total output bytes
 func (s *connStats) getInternodeOutputBytes() uint64 {
-	return atomic.LoadUint64(&s.internodeOutputBytes)
+	return s.internodeOutputBytes.Load()
 }
 
 // Increase S3 total input bytes
 func (s *connStats) incS3InputBytes(n int64) {
-	atomic.AddUint64(&s.s3InputBytes, uint64(n))
+	s.s3InputBytes.Add(uint64(n))
 }
 
 // Increase S3 total output bytes
 func (s *connStats) incS3OutputBytes(n int64) {
-	atomic.AddUint64(&s.s3OutputBytes, uint64(n))
+	s.s3OutputBytes.Add(uint64(n))
 }
 
 // Return S3 total input bytes
 func (s *connStats) getS3InputBytes() uint64 {
-	return atomic.LoadUint64(&s.s3InputBytes)
+	return s.s3InputBytes.Load()
 }
 
 // Return S3 total output bytes
 func (s *connStats) getS3OutputBytes() uint64 {
-	return atomic.LoadUint64(&s.s3OutputBytes)
+	return s.s3OutputBytes.Load()
 }
 
 // Return connection stats (total input/output bytes and total s3 input/output bytes)
@@ -370,13 +370,12 @@ func (stats *HTTPAPIStats) Load(toLower bool) map[string]int {
 // HTTPStats holds statistics information about
 // HTTP requests made by all clients
 type HTTPStats struct {
-	s3RequestsInQueue       int32 // ref: https://golang.org/pkg/sync/atomic/#pkg-note-BUG
-	_                       int32 // For 64 bits alignment
-	s3RequestsIncoming      uint64
-	rejectedRequestsAuth    uint64
-	rejectedRequestsTime    uint64
-	rejectedRequestsHeader  uint64
-	rejectedRequestsInvalid uint64
+	s3RequestsInQueue       atomic.Int32
+	s3RequestsIncoming      atomic.Uint64
+	rejectedRequestsAuth    atomic.Uint64
+	rejectedRequestsTime    atomic.Uint64
+	rejectedRequestsHeader  atomic.Uint64
+	rejectedRequestsInvalid atomic.Uint64
 	currentS3Requests       HTTPAPIStats
 	totalS3Requests         HTTPAPIStats
 	totalS3Errors           HTTPAPIStats
@@ -386,27 +385,27 @@ type HTTPStats struct {
 }
 
 func (st *HTTPStats) loadRequestsInQueue() int32 {
-	return atomic.LoadInt32(&st.s3RequestsInQueue)
+	return st.s3RequestsInQueue.Load()
 }
 
 func (st *HTTPStats) addRequestsInQueue(i int32) {
-	atomic.AddInt32(&st.s3RequestsInQueue, i)
+	st.s3RequestsInQueue.Add(i)
 }
 
 func (st *HTTPStats) incS3RequestsIncoming() {
 	// Golang automatically resets to zero if this overflows
-	atomic.AddUint64(&st.s3RequestsIncoming, 1)
+	st.s3RequestsIncoming.Add(1)
 }
 
 // Converts http stats into struct to be sent back to the client.
 func (st *HTTPStats) toServerHTTPStats(toLowerKeys bool) ServerHTTPStats {
 	serverStats := ServerHTTPStats{}
-	serverStats.S3RequestsIncoming = atomic.SwapUint64(&st.s3RequestsIncoming, 0)
-	serverStats.S3RequestsInQueue = atomic.LoadInt32(&st.s3RequestsInQueue)
-	serverStats.TotalS3RejectedAuth = atomic.LoadUint64(&st.rejectedRequestsAuth)
-	serverStats.TotalS3RejectedTime = atomic.LoadUint64(&st.rejectedRequestsTime)
-	serverStats.TotalS3RejectedHeader = atomic.LoadUint64(&st.rejectedRequestsHeader)
-	serverStats.TotalS3RejectedInvalid = atomic.LoadUint64(&st.rejectedRequestsInvalid)
+	serverStats.S3RequestsIncoming = st.s3RequestsIncoming.Swap(0)
+	serverStats.S3RequestsInQueue = st.s3RequestsInQueue.Load()
+	serverStats.TotalS3RejectedAuth = st.rejectedRequestsAuth.Load()
+	serverStats.TotalS3RejectedTime = st.rejectedRequestsTime.Load()
+	serverStats.TotalS3RejectedHeader = st.rejectedRequestsHeader.Load()
+	serverStats.TotalS3RejectedInvalid = st.rejectedRequestsInvalid.Load()
 	serverStats.CurrentS3Requests = ServerHTTPAPIStats{
 		APIStats: st.currentS3Requests.Load(toLowerKeys),
 	}

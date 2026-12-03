@@ -167,6 +167,9 @@ func TestMessageWriterStagesRecordsLargerThanTheBuffer(t *testing.T) {
 		if !withError && err != nil {
 			t.Fatalf("unexpected error on the success path: %v", err)
 		}
+		if !withError && !bytes.Contains(w.response, newStatsMessage(10, 10, int64(len(want)))) {
+			t.Fatalf("final Stats event did not report %d returned bytes", len(want))
+		}
 	}
 }
 
