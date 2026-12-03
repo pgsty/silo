@@ -19,7 +19,9 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,7 +31,115 @@ import (
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	xhttp "github.com/minio/minio/internal/http"
 )
+
+func TestCreateBucketObjectLockRetry(t *testing.T) {
+	ctx := t.Context()
+	z, ordinary := bulkDeletePools(t, 1)
+	locked, router, err := initAPIHandlerTest(ctx, z, nil, MakeBucketOptions{LockEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withLock := map[string]string{xhttp.AmzObjectLockEnabled: "true"}
+	checkRetry := func(t *testing.T, bucket string, headers map[string]string, status int, code string) {
+		t.Helper()
+		req, err := newTestSignedRequestV4(http.MethodPut, "/"+bucket, 0, nil, globalActiveCred.AccessKey, globalActiveCred.SecretKey, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if got := apiErrorCode(t, rec); rec.Code != status || got != code {
+			t.Fatalf("duplicate create for %s: got %d %s, want %d %s", bucket, rec.Code, got, status, code)
+		}
+	}
+	checkRetry(t, locked, withLock, http.StatusConflict, "BucketAlreadyOwnedByYou")
+	checkRetry(t, ordinary, nil, http.StatusConflict, "BucketAlreadyOwnedByYou")
+	t.Run("ordinary bucket with site replication", func(t *testing.T) {
+		peerEvents := recordBucketConfigPeer(t, globalActiveCred)
+		key := pathJoin(bucketMetaPrefix, ordinary, bucketMetadataFile)
+		before, err := readConfig(ctx, z, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRetry(t, ordinary, withLock, http.StatusConflict, "InvalidBucketState")
+		if len(peerEvents()) != 0 {
+			t.Fatal("duplicate create sent a configuration update to the peer")
+		}
+		if after, err := readConfig(ctx, z, key); err != nil || !bytes.Equal(after, before) {
+			t.Fatalf("ordinary bucket metadata changed: %v", err)
+		}
+	})
+	t.Run("metadata temporarily unreadable", func(t *testing.T) {
+		// Volume peers still see the bucket and its configuration is cached locally.
+		pool := z.serverPools[0]
+		key := pathJoin(bucketMetaPrefix, locked, bucketMetadataFile)
+		online := pool.getHashedSet(key).getDisks()[0]
+		t.Cleanup(conditionalPutSwapDisks(pool, key, func(disk StorageAPI) StorageAPI {
+			if disk == online {
+				return disk
+			}
+			return OfflineDisk
+		}))
+		checkRetry(t, locked, withLock, http.StatusServiceUnavailable, "SlowDownRead")
+	})
+	t.Run("bare volume and standalone legacy config", func(t *testing.T) {
+		bucket := getRandomBucketName()
+		if err := z.s3Peer.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		checkRetry(t, bucket, withLock, http.StatusConflict, "InvalidBucketState")
+		key := pathJoin(bucketMetaPrefix, bucket, legacyBucketObjectLockEnabledConfigFile)
+		if err := saveConfig(ctx, z, key, []byte(legacyBucketObjectLockEnabledConfig)); err != nil {
+			t.Fatal(err)
+		}
+		checkRetry(t, bucket, withLock, http.StatusConflict, "BucketAlreadyOwnedByYou")
+		if _, err := readBucketMetadata(ctx, z, bucket); !errors.Is(err, errConfigNotFound) {
+			t.Fatalf("expected no consolidated metadata after retry, got %v", err)
+		}
+		if data, err := readConfig(ctx, z, key); err != nil || string(data) != legacyBucketObjectLockEnabledConfig {
+			t.Fatalf("legacy file changed: %v", err)
+		}
+	})
+
+	meta, err := readBucketMetadata(ctx, z, locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const lockRule = `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>`
+	for _, tc := range []struct {
+		name, lockXML, versionsXML, code string
+		legacyFlag                       bool
+	}{
+		{"legacy lock XML", lockRule, "", "BucketAlreadyOwnedByYou", false},
+		{"legacy flag alone", "", "", "InvalidBucketState", true},
+		{"explicitly suspended", lockRule, `<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`, "InvalidBucketState", false},
+		{"excluded folders", lockRule, `<VersioningConfiguration><Status>Enabled</Status><ExcludeFolders>true</ExcludeFolders></VersioningConfiguration>`, "InvalidBucketState", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Save would normalize versioning. Store the original on-disk representation.
+			stored := meta
+			stored.ObjectLockConfigXML = []byte(tc.lockXML)
+			stored.VersioningConfigXML = []byte(tc.versionsXML)
+			stored.LockEnabled = tc.legacyFlag
+			header := binary.LittleEndian.AppendUint16(nil, bucketMetadataFormat)
+			header = binary.LittleEndian.AppendUint16(header, bucketMetadataVersion)
+			raw, err := stored.MarshalMsg(header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := pathJoin(bucketMetaPrefix, locked, bucketMetadataFile)
+			if err := saveConfig(ctx, z, key, raw); err != nil {
+				t.Fatal(err)
+			}
+			checkRetry(t, locked, withLock, http.StatusConflict, tc.code)
+			if after, err := readConfig(ctx, z, key); err != nil || !bytes.Equal(after, raw) {
+				t.Fatalf("persisted metadata changed: %v", err)
+			}
+		})
+	}
+}
 
 func TestListObjectsNonExistentBucketHandler(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testListObjectsNonExistentBucketHandler})
