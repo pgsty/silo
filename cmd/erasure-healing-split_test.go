@@ -1,0 +1,287 @@
+// Copyright (c) 2026 Feng Ruohang
+//
+// This file is part of Silo Object Storage.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/crypto"
+	"github.com/minio/minio/internal/hash"
+)
+
+type interruptHealRename struct {
+	StorageAPI
+	remaining *atomic.Int32
+}
+
+func (d interruptHealRename) RenameData(ctx context.Context, sv, sp string, fi FileInfo, dv, dp string, opts RenameOptions) (RenameDataResp, error) {
+	if d.remaining.Add(-1) < 0 {
+		return RenameDataResp{}, errDiskFull
+	}
+	return d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
+}
+
+type splitHealCase struct {
+	name           string
+	size           int
+	keep           []int
+	missingParts   []int
+	adjust         func(*FileInfo)
+	reject         bool
+	interruptAfter int32
+}
+
+func TestHealSplitObject(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	layer, roots, err := prepareErasure(ctx, 10)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	z := layer.(*erasureServerPools)
+	previous := newObjectLayerFn()
+	setObjectLayer(z)
+	t.Cleanup(func() {
+		cancel()
+		z.Shutdown(context.Background())
+		removeRoots(roots)
+		setObjectLayer(previous)
+	})
+	bucket, router, err := initAPIHandlerTest(ctx, z, nil, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := z.serverPools[0].sets[0]
+	disks := set.getDisks()
+	a := time.Unix(1700000000, 0).UTC()
+	b := a.Add(61 * time.Second)
+	const small, large = 733, 2<<20 + 17
+	body := make([]byte, large)
+	if _, err := rand.Read(body); err != nil {
+		t.Fatal(err)
+	}
+
+	// The seventh source can pass its own bitrot check yet belong to another
+	// PUT. Use its actual encoded shard to exercise that case.
+	nullQuorumPut(t, z, bucket, "other", bytes.Repeat([]byte("x"), small), ObjectOptions{})
+	other, errs := readAllFileInfo(ctx, disks, "", bucket, "other", nullVersionID, true, true)
+	var otherShard []byte
+	for i, m := range other {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if m.Erasure.Index == 10 {
+			otherShard = m.Data
+		}
+	}
+	if len(otherShard) == 0 {
+		t.Fatal("missing inline control shard")
+	}
+
+	// EC 6+4: A has indices 1,8,10 and B has 4,5,6,9. The other three
+	// drives have no copy. Give every survivor its own physical directory.
+	seven := []int{1, 4, 5, 6, 8, 9, 10}
+	for _, tc := range []splitHealCase{
+		{name: "inline", size: small},
+		{name: "empty", size: 0},
+		{name: "external", size: large},
+		{name: "six-shards", size: small, keep: seven[:6]},
+		{name: "full-object-checksum", size: large, adjust: func(m *FileInfo) {
+			m.Checksum = hash.NewChecksumFromData(hash.ChecksumCRC32C|hash.ChecksumFullObject|hash.ChecksumTrailing, body).AppendTo(nil, nil)
+		}},
+		{name: "retry-before-time-quorum", size: large, interruptAfter: 2},
+		{name: "retry-after-time-quorum", size: large, interruptAfter: 5},
+		{name: "five-shards", size: small, keep: seven[:5], reject: true},
+		{name: "five-readable-parts", size: large, missingParts: []int{8, 10}, reject: true},
+		{name: "different-content-type", size: small, reject: true, adjust: func(m *FileInfo) {
+			if m.ModTime.Equal(a) {
+				m.Metadata["content-type"] = "text/plain"
+			}
+		}},
+		{name: "multipart-etag", size: small, reject: true, adjust: func(m *FileInfo) {
+			m.Metadata["etag"] += "-1"
+		}},
+		{name: "encrypted", size: small, reject: true, adjust: func(m *FileInfo) {
+			m.Metadata[crypto.MetaIV] = "opaque"
+		}},
+		{name: "compressed", size: small, reject: true, adjust: func(m *FileInfo) {
+			m.Metadata[ReservedMetadataPrefix+"compression"] = compressionAlgorithmV2
+		}},
+		{name: "different-block-size", size: small, reject: true, adjust: func(m *FileInfo) {
+			if m.Erasure.Index == 10 {
+				m.Erasure.BlockSize *= 2
+			}
+		}},
+		{name: "different-etag", size: small, reject: true, adjust: func(m *FileInfo) {
+			if m.ModTime.Equal(b) {
+				m.Metadata["etag"] = other[0].Metadata["etag"]
+			}
+		}},
+		{name: "wrong-redundant-shard", size: small, reject: true, adjust: func(m *FileInfo) {
+			if m.Erasure.Index == 10 {
+				m.Data = otherShard
+			}
+		}},
+		{name: "wrong-object-md5", size: large, reject: true, adjust: func(m *FileInfo) {
+			m.Metadata["etag"] = strings.Repeat("0", 32)
+		}},
+		{name: "wrong-upload-checksum", size: large, reject: true, adjust: func(m *FileInfo) {
+			m.Checksum = hash.NewChecksumFromData(hash.ChecksumSHA256, otherShard).AppendTo(nil, nil)
+		}},
+		{name: "misplaced-index", size: small, reject: true, adjust: func(m *FileInfo) {
+			if m.Erasure.Index == 10 {
+				m.Erasure.Index = 9
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			key := tc.name
+			nullQuorumPut(t, z, bucket, key, body[:tc.size], ObjectOptions{})
+			if tc.keep == nil {
+				tc.keep = seven
+			}
+			dirs := tc.splitCopies(t, disks, bucket, a, b, tc.size <= small)
+
+			before := splitHealSnapshot(t, disks, bucket, key, dirs)
+			for _, dry := range []bool{true, false} {
+				if !dry && tc.interruptAfter > 0 {
+					var remaining atomic.Int32
+					remaining.Store(tc.interruptAfter)
+					failing := slices.Clone(disks)
+					for i := range failing {
+						failing[i] = interruptHealRename{disks[i], &remaining}
+					}
+					interrupted := *set
+					interrupted.getDisks = func() []StorageAPI { return failing }
+					if _, err := interrupted.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{}); err == nil || remaining.Load() != -1 {
+						t.Fatalf("expected a partial commit: remaining=%d, err=%v", remaining.Load(), err)
+					}
+				}
+				_, err := z.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: dry})
+				if tc.reject {
+					var q InsufficientReadQuorum
+					if !errors.As(err, &q) || q.Type != RQInconsistentMeta {
+						t.Fatalf("dry=%v: expected inconsistent metadata, got %v", dry, err)
+					}
+				} else if err != nil {
+					t.Fatalf("dry=%v: %v", dry, err)
+				}
+				if (dry || tc.reject) && !slices.Equal(splitHealSnapshot(t, disks, bucket, key, dirs), before) {
+					t.Fatalf("dry=%v: original metadata or shard changed", dry)
+				}
+			}
+			if tc.reject {
+				return
+			}
+			checked, err := z.HealObject(ctx, bucket, key, nullVersionID, madmin.HealOpts{DryRun: true, ScanMode: madmin.HealDeepScan})
+			if err != nil || len(checked.Before.Drives) != len(disks) {
+				t.Fatalf("fresh audit: %v, %v", checked.Before, err)
+			}
+			for i, d := range checked.Before.Drives {
+				m, err := disks[i].ReadVersion(ctx, "", bucket, key, nullVersionID, ReadOptions{})
+				if err != nil || !m.ModTime.Equal(b) || d.State != madmin.DriveStateOk {
+					t.Fatalf("drive %d: state=%s time=%v err=%v", i, d.State, m.ModTime, err)
+				}
+			}
+			r := nullQuorumRequest(t, router, http.MethodGet, getGetObjectURL("", bucket, key))
+			if r.Code != http.StatusOK || !bytes.Equal(r.Body.Bytes(), body[:tc.size]) {
+				t.Fatalf("GET: %d, original bytes match=%v", r.Code, bytes.Equal(r.Body.Bytes(), body[:tc.size]))
+			}
+		})
+	}
+}
+
+// Compare the raw metadata (including inline bytes) and each external
+// source before and after dry-run or a refused repair.
+func splitHealSnapshot(t *testing.T, disks []StorageAPI, bucket, key string, dirs []string) [][sha256.Size]byte {
+	t.Helper()
+	var sums [][sha256.Size]byte
+	for i, d := range disks {
+		for _, name := range []string{pathJoin(key, xlStorageFormatFile), pathJoin(key, dirs[i], "part.1")} {
+			buf, err := d.ReadAll(t.Context(), bucket, name)
+			if errors.Is(err, errFileNotFound) {
+				sums = append(sums, [sha256.Size]byte{})
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			sums = append(sums, sha256.Sum256(buf))
+		}
+	}
+	return sums
+}
+
+func (tc splitHealCase) splitCopies(t *testing.T, disks []StorageAPI, bucket string, a, b time.Time, inline bool) []string {
+	t.Helper()
+	ctx := t.Context()
+	key := tc.name
+	dirs := make([]string, len(disks))
+	for i, d := range disks {
+		m, err := d.ReadVersion(ctx, "", bucket, key, nullVersionID, ReadOptions{ReadData: true, Healing: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Erasure.DataBlocks != 6 || m.Erasure.ParityBlocks != 4 || m.InlineData() != inline {
+			t.Fatal("unexpected storage layout")
+		}
+		if !slices.Contains(tc.keep, m.Erasure.Index) {
+			if err := d.Delete(ctx, bucket, key, DeleteOptions{Recursive: true, Immediate: true}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		m.ModTime = b
+		switch m.Erasure.Index {
+		case 1, 8, 10:
+			m.ModTime = a
+		}
+		dirs[i] = mustGetUUID()
+		if !m.InlineData() {
+			if err := d.RenameFile(ctx, bucket, pathJoin(key, m.DataDir, "part.1"), bucket, pathJoin(key, dirs[i], "part.1")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if slices.Contains(tc.missingParts, m.Erasure.Index) {
+			if err := d.Delete(ctx, bucket, pathJoin(key, dirs[i], "part.1"), DeleteOptions{Immediate: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.DataDir = dirs[i]
+		if tc.adjust != nil {
+			tc.adjust(&m)
+		}
+		if err := d.WriteMetadata(ctx, "", bucket, key, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return dirs
+}

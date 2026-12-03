@@ -18,9 +18,11 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -32,7 +34,7 @@ import (
 type parallelReader struct {
 	readers       []io.ReaderAt
 	orgReaders    []io.ReaderAt
-	dataBlocks    int
+	readQuorum    int
 	offset        int64
 	shardSize     int64
 	shardFileSize int64
@@ -65,7 +67,7 @@ func newParallelReader(readers []io.ReaderAt, e Erasure, offset, totalLength int
 	return &parallelReader{
 		readers:       readers,
 		orgReaders:    readers,
-		dataBlocks:    e.dataBlocks,
+		readQuorum:    e.dataBlocks,
 		offset:        (offset / e.blockSize) * e.ShardSize(),
 		shardSize:     e.ShardSize(),
 		shardFileSize: e.ShardFileSize(totalLength),
@@ -119,10 +121,10 @@ func (p *parallelReader) canDecode(buf [][]byte) bool {
 			bufCount++
 		}
 	}
-	return bufCount >= p.dataBlocks
+	return bufCount >= p.readQuorum
 }
 
-// Read reads from readers in parallel. Returns p.dataBlocks number of bufs.
+// Read reads a quorum of shards in parallel.
 func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 	newBuf := dst
 	if len(dst) != len(p.readers) {
@@ -144,8 +146,7 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 	readTriggerCh := make(chan bool, len(p.readers))
 	defer xioutil.SafeClose(readTriggerCh) // close the channel upon return
 
-	for i := 0; i < p.dataBlocks; i++ {
-		// Setup read triggers for p.dataBlocks number of reads so that it reads in parallel.
+	for i := 0; i < p.readQuorum; i++ {
 		readTriggerCh <- true
 	}
 
@@ -312,8 +313,19 @@ func (e Erasure) Decode(ctx context.Context, writer io.Writer, readers []io.Read
 	return bytesWritten, derr
 }
 
-// Heal reads from readers, reconstruct shards and writes the data to the writers.
-func (e Erasure) Heal(ctx context.Context, writers []io.Writer, readers []io.ReaderAt, totalLength int64, prefer []bool) (derr error) {
+type healDigest struct {
+	hash.Hash
+	want []byte
+}
+
+// Heal reconstructs shards and writes them to the supplied writers.
+func (e Erasure) Heal(ctx context.Context, writers []io.Writer, readers []io.ReaderAt, totalLength int64, prefer []bool) error {
+	return e.heal(ctx, writers, readers, totalLength, prefer, nil)
+}
+
+// Across commit times, check all surviving shards against the same codeword and
+// verify the reconstructed object against its recorded digests before commit.
+func (e Erasure) heal(ctx context.Context, writers []io.Writer, readers []io.ReaderAt, totalLength int64, prefer []bool, digests []healDigest) (derr error) {
 	if len(writers) != e.parityBlocks+e.dataBlocks {
 		return errInvalidArgument
 	}
@@ -323,6 +335,19 @@ func (e Erasure) Heal(ctx context.Context, writers []io.Writer, readers []io.Rea
 		reader.preferReaders(prefer)
 	}
 	defer reader.Done()
+
+	if len(digests) != 0 {
+		available := 0
+		for _, r := range readers {
+			if r != nil {
+				available++
+			}
+		}
+		if available < e.dataBlocks {
+			return errHealInconsistent
+		}
+		reader.readQuorum = available
+	}
 
 	startBlock := int64(0)
 	endBlock := totalLength / e.blockSize
@@ -348,6 +373,19 @@ func (e Erasure) Heal(ctx context.Context, writers []io.Writer, readers []io.Rea
 			return err
 		}
 
+		if len(digests) != 0 {
+			ok, err := e.encoder().Verify(bufs)
+			if err != nil || !ok {
+				return errHealInconsistent
+			}
+			length := min(e.blockSize, totalLength-block*e.blockSize)
+			for _, d := range digests {
+				if _, err := writeDataBlocks(ctx, d.Hash, bufs, e.dataBlocks, 0, length); err != nil {
+					return err
+				}
+			}
+		}
+
 		w := multiWriter{
 			writers:     writers,
 			writeQuorum: 1,
@@ -359,5 +397,10 @@ func (e Erasure) Heal(ctx context.Context, writers []io.Writer, readers []io.Rea
 		}
 	}
 
+	for _, d := range digests {
+		if !bytes.Equal(d.Sum(nil), d.want) {
+			return errHealInconsistent
+		}
+	}
 	return derr
 }

@@ -20,11 +20,95 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
+	"crypto/md5"
+	"encoding/hex"
+	"reflect"
 	"slices"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/crypto"
+	"github.com/minio/minio/internal/hash"
 )
+
+// Without a commit-time quorum, every object attribute we publish must agree.
+// Strip only the commit time and fields local to the copy on one drive.
+func healObjectIdentity(fi FileInfo) FileInfo {
+	fi.ModTime = time.Time{}
+	fi.DataDir = ""
+	fi.WrittenByVersion = 0
+	fi.Data = nil
+	fi.Erasure.Index = 0
+	fi.Erasure.Checksums = nil
+	return fi
+}
+
+func conflictingHealCopies(metas []FileInfo, errs []error) bool {
+	var first *FileInfo
+	for i := range metas {
+		if errs[i] != nil || !metas[i].IsValid() {
+			continue
+		}
+		if first == nil {
+			first = &metas[i]
+			continue
+		}
+		if !first.ModTime.Equal(metas[i].ModTime) || !reflect.DeepEqual(healObjectIdentity(*first), healObjectIdentity(metas[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+// healETagQuorum prepares the checks for combining shards across commit times.
+// A plain, single-part PUT has a content MD5 that we can verify over the
+// reconstruction. A multipart, encrypted or compressed ETag has other semantics.
+func healETagQuorum(ref FileInfo, metas []FileInfo, errs []error) (FileInfo, []healDigest, error) {
+	_, encrypted := crypto.IsEncrypted(ref.Metadata)
+	etag, err := hex.DecodeString(ref.Metadata["etag"])
+	if err != nil || len(etag) != md5.Size || fips140.Enforced() || encrypted || ref.IsCompressed() || ref.XLV1 || ref.Deleted ||
+		ref.TransitionStatus != "" || len(ref.Parts) != 1 || ref.Size < 0 ||
+		ref.Erasure.Algorithm != ReedSolomon.String() || ref.Erasure.BlockSize <= 0 || len(ref.Erasure.Distribution) != len(metas) {
+		return FileInfo{}, nil, errHealInconsistent
+	}
+	part := ref.Parts[0]
+	if part.Number != 1 || part.Size != ref.Size || part.ActualSize != ref.Size || part.ETag != "" || len(part.Index) != 0 {
+		return FileInfo{}, nil, errHealInconsistent
+	}
+
+	seen := make([]bool, len(metas))
+	identity := healObjectIdentity(ref)
+	for i, index := range ref.Erasure.Distribution {
+		if index < 1 || index > len(seen) || seen[index-1] {
+			return FileInfo{}, nil, errHealInconsistent
+		}
+		seen[index-1] = true
+		if IsErr(errs[i], errFileNotFound, errFileVersionNotFound, errDiskNotFound) {
+			continue
+		}
+		m := metas[i]
+		if errs[i] != nil || !m.IsValid() || m.Erasure.Index != index || m.ModTime.IsZero() || m.ModTime.Equal(timeSentinel) ||
+			!reflect.DeepEqual(identity, healObjectIdentity(m)) {
+			return FileInfo{}, nil, errHealInconsistent
+		}
+		// Use an observed timestamp and directory consistently across retries.
+		if m.ModTime.After(ref.ModTime) || (m.ModTime.Equal(ref.ModTime) && m.DataDir < ref.DataDir) {
+			ref = m
+		}
+	}
+
+	digests := []healDigest{{Hash: md5.New(), want: etag}}
+	if len(ref.Checksum) != 0 {
+		cs := hash.ChecksumFromBytes(ref.Checksum)
+		if cs == nil || !slices.Contains(hash.BaseChecksumTypes, cs.Type&^(hash.ChecksumFullObject|hash.ChecksumTrailing)) ||
+			!bytes.Equal(cs.AppendTo(nil, nil), ref.Checksum) {
+			return FileInfo{}, nil, errHealInconsistent
+		}
+		digests = append(digests, healDigest{Hash: cs.Type.Hasher(), want: cs.Raw})
+	}
+	return ref, digests, nil
+}
 
 func commonETags(etags []string) (etag string, maxima int) {
 	etagOccurrenceMap := make(map[string]int, len(etags))

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,10 +168,11 @@ func listAllBuckets(ctx context.Context, storageDisks []StorageAPI, healBuckets 
 }
 
 var (
-	errLegacyXLMeta   = errors.New("legacy XL meta")
-	errOutdatedXLMeta = errors.New("outdated XL meta")
-	errPartCorrupt    = errors.New("part corrupt")
-	errPartMissing    = errors.New("part missing")
+	errLegacyXLMeta     = errors.New("legacy XL meta")
+	errOutdatedXLMeta   = errors.New("outdated XL meta")
+	errPartCorrupt      = errors.New("part corrupt")
+	errPartMissing      = errors.New("part missing")
+	errHealInconsistent = InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
 )
 
 // Only heal on disks where we are sure that healing is needed. We can expand
@@ -185,7 +187,7 @@ func shouldHealObjectOnDisk(erErr error, partsErrs []int, meta FileInfo, latestM
 			// always check first.
 			return true, true, errLegacyXLMeta
 		}
-		if !latestMeta.Equals(meta) {
+		if !latestMeta.Equals(meta) || latestMeta.DataDir != meta.DataDir {
 			return true, true, errOutdatedXLMeta
 		}
 		if !meta.Deleted && !meta.IsRemote() {
@@ -343,6 +345,10 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	readQuorum, _, err := objectQuorumFromMeta(ctx, partsMetadata, errs, er.defaultParityCount)
 	if err != nil {
+		if conflictingHealCopies(partsMetadata, errs) {
+			return er.defaultHealResult(FileInfo{}, storageDisks, storageEndpoints, errs, bucket, object, versionID),
+				errHealInconsistent
+		}
 		if dryRun {
 			// A metadata quorum failure must not delete dangling data in dry-run.
 			return er.defaultHealResult(FileInfo{}, storageDisks, storageEndpoints,
@@ -377,6 +383,13 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	latestMeta, err := pickValidFileInfo(ctx, partsMetadata, quorumModTime, quorumETag, readQuorum)
 	if err != nil {
 		return result, err
+	}
+	var digests []healDigest
+	if quorumETag != "" {
+		latestMeta, digests, err = healETagQuorum(latestMeta, partsMetadata, errs)
+		if err != nil {
+			return result, err
+		}
 	}
 	// The restore fields fence native restores and restored-copy cleanup.
 	// Heal copies them only as a quorum of the drives holds them; while the
@@ -441,18 +454,12 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		return result, nil
 	}
 
-	// After this point, only have to repair data on disk - so
-	// return if it is a dry-run
-	if dryRun {
+	// Cross-time recovery also verifies the bytes in dry-run.
+	if dryRun && len(digests) == 0 {
 		return result, nil
 	}
 
-	cannotHeal := !latestMeta.XLV1 && !latestMeta.Deleted && xlMetaToHealCount > latestMeta.Erasure.ParityBlocks
-	if cannotHeal && quorumETag != "" {
-		// This is an object that is supposed to be removed by the dangling code
-		// but we noticed that ETag is the same for all objects, let's give it a shot
-		cannotHeal = false
-	}
+	cannotHeal := quorumETag == "" && !latestMeta.XLV1 && !latestMeta.Deleted && xlMetaToHealCount > latestMeta.Erasure.ParityBlocks
 
 	if !latestMeta.Deleted && !latestMeta.IsRemote() {
 		// check if there is a part that lost its quorum
@@ -465,6 +472,9 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	}
 
 	if cannotHeal {
+		if quorumETag != "" {
+			return result, errHealInconsistent
+		}
 		// Allow for dangling deletes, on versions that have DataDir missing etc.
 		// this would end up restoring the correct readable versions.
 		m, err := er.deleteIfDangling(ctx, bucket, object, partsMetadata, errs, dataErrsByPart, ObjectOptions{
@@ -497,10 +507,6 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 		return nfi
 	}
-
-	// We write at temporary location and then rename to final location.
-	tmpID := mustGetUUID()
-	migrateDataDir := mustGetUUID()
 
 	if !latestMeta.Deleted && len(latestMeta.Erasure.Distribution) != len(onlineDisks) {
 		err := fmt.Errorf("unexpected file distribution (%v) from online disks (%v), looks like backend disks have been manually modified refusing to heal %s/%s(%s)",
@@ -540,23 +546,26 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		copyPartsMetadata[i] = partsMetadata[i]
 	}
 
+	commitOrder := make([]int, 0, disksToHealCount)
 	for i := range outDatedDisks {
 		if outDatedDisks[i] == nil {
 			continue
 		}
+		commitOrder = append(commitOrder, i)
 		// Make sure to write the FileInfo information
 		// that is expected to be in quorum.
 		partsMetadata[i] = cleanFileInfo(latestMeta)
 	}
 
-	// source data dir shall be empty in case of XLV1
-	// differentiate it with dstDataDir for readability
-	// srcDataDir is the one used with newBitrotReader()
-	// to read existing content.
-	srcDataDir := latestMeta.DataDir
+	// Each source retains its own directory. Repaired shards share the
+	// reference directory (or a new XLv2 directory when migrating XLv1).
 	dstDataDir := latestMeta.DataDir
 	if latestMeta.XLV1 {
-		dstDataDir = migrateDataDir
+		dstDataDir = mustGetUUID()
+	}
+	tmpID := mustGetUUID()
+	if !dryRun {
+		defer er.deleteAll(context.Background(), minioMetaTmpBucket, tmpID)
 	}
 
 	var inlineBuffers []*bytes.Buffer
@@ -565,7 +574,6 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 			inlineBuffers = make([]*bytes.Buffer, len(outDatedDisks))
 		}
 
-		erasureInfo := latestMeta.Erasure
 		for partIndex := 0; partIndex < len(latestMeta.Parts); partIndex++ {
 			partSize := latestMeta.Parts[partIndex].Size
 			partActualSize := latestMeta.Parts[partIndex].ActualSize
@@ -576,24 +584,31 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 			tillOffset := erasure.ShardFileOffset(0, partSize, partSize)
 			readers := make([]io.ReaderAt, len(latestDisks))
 			prefer := make([]bool, len(latestDisks))
-			checksumAlgo := erasureInfo.GetChecksumInfo(partNumber).Algorithm
+			thisPartErrs := shuffleCheckParts(dataErrsByPart[partIndex], latestMeta.Erasure.Distribution)
 			for i, disk := range latestDisks {
 				if disk == OfflineDisk {
 					continue
 				}
-				thisPartErrs := shuffleCheckParts(dataErrsByPart[partIndex], latestMeta.Erasure.Distribution)
 				if thisPartErrs[i] != checkPartSuccess {
+					if quorumETag != "" && thisPartErrs[i] != checkPartFileNotFound {
+						return result, errHealInconsistent
+					}
 					continue
 				}
-				checksumInfo := copyPartsMetadata[i].Erasure.GetChecksumInfo(partNumber)
-				partPath := pathJoin(object, srcDataDir, fmt.Sprintf("part.%d", partNumber))
-				readers[i] = newBitrotReader(disk, copyPartsMetadata[i].Data, bucket, partPath, tillOffset, checksumAlgo,
+				source := copyPartsMetadata[i]
+				checksumInfo := source.Erasure.GetChecksumInfo(partNumber)
+				partPath := pathJoin(object, source.DataDir, fmt.Sprintf("part.%d", partNumber))
+				readers[i] = newBitrotReader(disk, source.Data, bucket, partPath, tillOffset, checksumInfo.Algorithm,
 					checksumInfo.Hash, erasure.ShardSize())
 				prefer[i] = disk.Hostname() == ""
 			}
 			writers := make([]io.Writer, len(outDatedDisks))
 			for i, disk := range outDatedDisks {
 				if disk == OfflineDisk {
+					continue
+				}
+				if dryRun {
+					writers[i] = io.Discard
 					continue
 				}
 				partPath := pathJoin(tmpID, dstDataDir, fmt.Sprintf("part.%d", partNumber))
@@ -612,10 +627,11 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 			// Heal each part. erasure.Heal() will write the healed
 			// part to .minio/tmp/uuid/ which needs to be renamed
 			// later to the final location.
-			err = erasure.Heal(ctx, writers, readers, partSize, prefer)
+			err = erasure.heal(ctx, writers, readers, partSize, prefer, digests)
 			closeBitrotReaders(readers)
 			closeErrs := closeBitrotWriters(writers)
-			if err != nil {
+			if err != nil || dryRun {
+				// Only the single-part ETag fallback reaches here in dry-run.
 				return result, err
 			}
 
@@ -658,10 +674,20 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 	}
 
-	defer er.deleteAll(context.Background(), minioMetaTmpBucket, tmpID)
-
+	if len(digests) != 0 {
+		if disksToHealCount != len(commitOrder) {
+			return result, errErasureWriteQuorum
+		}
+		// If a rename fails midway, a newly established ModTime quorum must
+		// already have a quorum in the same directory for ordinary heal to use.
+		sort.SliceStable(commitOrder, func(i, j int) bool {
+			return copyPartsMetadata[commitOrder[i]].ModTime.Equal(latestMeta.ModTime) &&
+				!copyPartsMetadata[commitOrder[j]].ModTime.Equal(latestMeta.ModTime)
+		})
+	}
 	// Rename from tmp location to the actual location.
-	for i, disk := range outDatedDisks {
+	for _, i := range commitOrder {
+		disk := outDatedDisks[i]
 		if disk == OfflineDisk {
 			continue
 		}
