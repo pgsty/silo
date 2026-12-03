@@ -659,23 +659,6 @@ func (m *metaCacheEntriesSorted) forwardTo(s string) {
 	m.o = m.o[idx:]
 }
 
-// forwardPast will truncate m so only entries that are after s is in the list.
-func (m *metaCacheEntriesSorted) forwardPast(s string) {
-	if s == "" {
-		return
-	}
-	idx := sort.Search(len(m.o), func(i int) bool {
-		return m.o[i].name > s
-	})
-	if m.reuse {
-		for i, entry := range m.o[:idx] {
-			metaDataPoolPut(entry.metadata)
-			m.o[i].metadata = nil
-		}
-	}
-	m.o = m.o[idx:]
-}
-
 // mergeEntryChannels will merge entries from in and return them sorted on out.
 // To signify no more results are on an input channel, close it.
 // The output channel will be closed when all inputs are emptied.

@@ -49,7 +49,7 @@ type WalkDirOptions struct {
 	// Should never contain a slash.
 	FilterPrefix string
 
-	// ForwardTo will forward to the given object path.
+	// ForwardTo is an inclusive lower bound on object names.
 	ForwardTo string
 
 	// Limit the number of returned objects if > 0.
@@ -110,6 +110,12 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 		}
 	}
 	send := func(entry metaCacheEntry) error {
+		// A candidate directory can resolve to a leaf before the marker.
+		// Only objects at or after it may consume the disk's listing budget.
+		if entry.name < opts.ForwardTo {
+			metaDataPoolPut(entry.metadata)
+			return ctx.Err()
+		}
 		objReturned(entry.metadata)
 		select {
 		case <-ctx.Done():
@@ -155,21 +161,11 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			return nil
 		}
 
-		// Skip forward, if requested...
 		sb := bytebufferpool.Get()
 		defer func() {
 			sb.Reset()
 			bytebufferpool.Put(sb)
 		}()
-
-		forward := ""
-		if len(opts.ForwardTo) > 0 && strings.HasPrefix(opts.ForwardTo, current) {
-			forward = strings.TrimPrefix(opts.ForwardTo, current)
-			// Trim further directories and trailing slash.
-			if idx := strings.IndexByte(forward, '/'); idx > 0 {
-				forward = forward[:idx]
-			}
-		}
 
 		if s.walkMu != nil {
 			s.walkMu.Lock()
@@ -195,10 +191,19 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 		if len(entries) == 0 {
 			return nil
 		}
-		dirObjects := make(map[string]struct{})
-
-		// Avoid a bunch of cleanup when joining.
 		current = strings.Trim(current, SlashSeparator)
+		var forward string
+		if opts.ForwardTo != "" {
+			dir := retainSlash(current)
+			if suffix, ok := strings.CutPrefix(opts.ForwardTo, dir); ok {
+				// Keep the entire relative marker, including slashes.
+				forward = suffix
+			} else if dir < opts.ForwardTo {
+				// An explicitly requested BaseDir can itself precede the marker.
+				return nil
+			}
+		}
+
 		for i, entry := range entries {
 			if contextCanceled(ctx) {
 				return ctx.Err()
@@ -206,32 +211,26 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			if opts.Limit > 0 && objsReturned >= opts.Limit {
 				return nil
 			}
+			entries[i] = ""
 			if len(prefix) > 0 && !strings.HasPrefix(entry, prefix) {
-				// Do not retain the file, since it doesn't
-				// match the prefix.
-				entries[i] = ""
-				continue
-			}
-			if len(forward) > 0 && entry < forward {
-				// Do not retain the file, since its
-				// lexially smaller than 'forward'
-				entries[i] = ""
 				continue
 			}
 			if hasSuffixByte(entry, SlashSeparatorChar) {
 				if strings.HasSuffix(entry, globalDirSuffixWithSlash) {
-					// Add without extension so it is sorted correctly.
-					entry = strings.TrimSuffix(entry, globalDirSuffixWithSlash) + slashSeparator
-					dirObjects[entry] = struct{}{}
-					entries[i] = entry
+					// An explicit directory object has a known logical name.
+					name := strings.TrimSuffix(entry, globalDirSuffixWithSlash) + slashSeparator
+					if name >= forward {
+						entries[i] = name
+					}
 					continue
 				}
-				// Trim slash, since we don't know if this is folder or object.
-				entries[i] = entries[i][:len(entry)-1]
+				// The disk directory may be a leaf object or contain children.
+				// Keep ancestors of the marker even though they compare smaller.
+				if entry >= forward || strings.HasPrefix(forward, entry) {
+					entries[i] = entry[:len(entry)-1]
+				}
 				continue
 			}
-			// Do not retain the file.
-			entries[i] = ""
 
 			if contextCanceled(ctx) {
 				return ctx.Err()
@@ -276,7 +275,7 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				}
 				meta.name = strings.TrimSuffix(entry, xlStorageFormatFileV1)
 				meta.name = strings.TrimSuffix(meta.name, SlashSeparator)
-				meta.name = pathJoinBuf(sb, current, meta.name)
+				meta.name = decodeDirObject(pathJoinBuf(sb, current, meta.name))
 
 				return send(meta)
 			}
@@ -287,15 +286,6 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 		sort.Strings(entries)
 		dirStack := make([]string, 0, 5)
 		prefix = "" // Remove prefix after first level as we have already filtered the list.
-		if len(forward) > 0 {
-			// Conservative forwarding. Entries may be either objects or prefixes.
-			for i, entry := range entries {
-				if entry >= forward || strings.HasPrefix(forward, entry) {
-					entries = entries[i:]
-					break
-				}
-			}
-		}
 
 		for _, entry := range entries {
 			if contextCanceled(ctx) {
@@ -328,19 +318,21 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 					}
 				}
 				dirStack = dirStack[:len(dirStack)-1]
+				if opts.Limit > 0 && objsReturned >= opts.Limit {
+					// The scan stopped at the limit. Any later entry
+					// would skip the rest of that directory.
+					return nil
+				}
 			}
 
 			// All objects will be returned as directories, there has been no object check yet.
 			// Check it by attempting to read metadata.
-			_, isDirObj := dirObjects[entry]
-			if isDirObj {
-				meta.name = meta.name[:len(meta.name)-1] + globalDirSuffixWithSlash
-			}
+			diskName := encodeDirObject(meta.name)
 
 			if s.walkReadMu != nil {
 				s.walkReadMu.Lock()
 			}
-			meta.metadata, err = s.readMetadata(ctx, pathJoinBuf(sb, volumeDir, meta.name, xlStorageFormatFile))
+			meta.metadata, err = s.readMetadata(ctx, pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFile))
 			if s.walkReadMu != nil {
 				s.walkReadMu.Unlock()
 			}
@@ -348,15 +340,12 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			switch {
 			case err == nil:
 				// It was an object
-				if isDirObj {
-					meta.name = strings.TrimSuffix(meta.name, globalDirSuffixWithSlash) + slashSeparator
-				}
 				if err := send(meta); err != nil {
 					return err
 				}
 			case osIsNotExist(err), isSysErrIsDir(err):
 				if legacy {
-					meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, meta.name, xlStorageFormatFileV1))
+					meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFileV1))
 					diskHealthCheckOK(ctx, err)
 					if err == nil {
 						// It was an object
@@ -369,7 +358,7 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 
 				// NOT an object, append to stack (with slash)
 				// If dirObject, but no metadata (which is unexpected) we skip it.
-				if !isDirObj {
+				if !hasSuffixByte(entry, SlashSeparatorChar) {
 					if !isDirEmpty(pathJoinBuf(sb, volumeDir, meta.name), legacyFS) {
 						dirStack = append(dirStack, meta.name+slashSeparator)
 					}

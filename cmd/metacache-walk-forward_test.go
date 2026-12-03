@@ -1,0 +1,467 @@
+// Copyright (c) 2026 Feng Ruohang
+//
+// This file is part of Silo Object Storage stack
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/minio/madmin-go/v3"
+)
+
+func TestWalkDirForwardTo(t *testing.T) {
+	disk, root, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	const bucket = "forward-test"
+	s := disk.storage
+	if err := s.MakeVol(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	put := func(key string) {
+		t.Helper()
+		fi := newFileInfo(key, 2, 2)
+		fi.ModTime, fi.Erasure.Index, fi.Fresh = UTCNow(), 1, true
+		if err := s.WriteMetadata(t.Context(), "", bucket, encodeDirObject(key), fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"tree/a/", "tree/a/1", "tree/a/2", "tree/a0/1", "punct/a-5", "punct/a/1", "file.blk/!", "dash/z"} {
+		put(key)
+	}
+	for i := range 10 {
+		put("dash/" + strings.Repeat("-", i+1))
+		put(fmt.Sprintf("tree/a.x/nested/%02d", i))
+	}
+	walk := func(t *testing.T, base, marker string, limit int, want ...string) {
+		t.Helper()
+		var stream bytes.Buffer
+		opts := WalkDirOptions{Bucket: bucket, BaseDir: base, ForwardTo: marker, Limit: limit, Recursive: true}
+		if err := s.WalkDir(t.Context(), opts, &stream); err != nil {
+			t.Fatal(err)
+		}
+		r := newMetacacheReader(&stream)
+		defer r.Close()
+		var got []string
+		err := r.readFn(func(e metaCacheEntry) bool {
+			if e.isObject() {
+				got = append(got, e.name)
+			}
+			return true
+		})
+		if err != io.EOF || !slices.Equal(got, want) {
+			t.Errorf("base %q, marker %q: got %q (%v), want %q", base, marker, got, err, want)
+		}
+	}
+
+	t.Run("prune before reading metadata", func(t *testing.T) {
+		earlyDir := filepath.Join(root, bucket, "tree", "a.x")
+		earlyObject := filepath.Join(root, bucket, encodeDirObject("tree/a/"), xlStorageFormatFile)
+		firstObject := filepath.Join(root, bucket, "tree", "a", "1", xlStorageFormatFile)
+		var visitedFirst atomic.Bool
+		traceOSCalls(t, func(tr madmin.TraceInfo) {
+			path := filepath.Clean(tr.Path)
+			if path == earlyDir || strings.HasPrefix(path, earlyDir+string(filepath.Separator)) || path == earlyObject {
+				t.Errorf("walk visited earlier entry: %s %s", tr.FuncName, tr.Path)
+			}
+			if path == firstObject {
+				visitedFirst.Store(true)
+			}
+		})
+		walk(t, "tree/", "tree/a/1", 0, "tree/a/1", "tree/a/2", "tree/a0/1")
+		walk(t, "tree", "z", 0)
+		if !visitedFirst.Load() {
+			t.Fatal("did not observe the first eligible object's metadata read")
+		}
+	})
+	walk(t, "punct/", "punct/a-5", 0, "punct/a-5", "punct/a/1")
+	walk(t, "file.blk", "file.blk-2", 0, "file.blk/!")
+	walk(t, "tree/a/", "tree/a/2", 1, "tree/a/2")
+	walk(t, "tree/", "tree/a/", 0, "tree/a/", "tree/a/1", "tree/a/2", "tree/a0/1")
+	walk(t, "dash/", "dash/"+strings.Repeat("-", 11), 10, "dash/z")
+
+	t.Run("legacy directory object", func(t *testing.T) {
+		const key = "legacy/dir/"
+		dir := encodeDirObject(key)
+		if err := s.WriteAll(t.Context(), bucket, pathJoin(dir, xlStorageFormatFileV1), getXLMetaBytes(1)); err != nil {
+			t.Fatal(err)
+		}
+		s.Lock()
+		s.formatLegacy = true
+		s.Unlock()
+		walk(t, "legacy/", key, 0, key)
+		walk(t, dir, key, 0, key)
+	})
+}
+
+func TestWalkDirLimit(t *testing.T) {
+	disk, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	const bucket = "limit-test"
+	s := disk.storage
+	if err := s.MakeVol(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	// In walk order. "p-q/" and "p/" are on the directory stack together.
+	keys := []string{
+		"d/1", "d/2", "d/3", "d/4", "e", "f", "g/h/1", "g/h/2", "g/i", "g/j/1",
+		"k/", "k/1", "p-q/1", "p-q/2", "p/1", "p/2", "z",
+	}
+	for _, key := range keys {
+		fi := newFileInfo(key, 2, 2)
+		fi.ModTime, fi.Erasure.Index, fi.Fresh = UTCNow(), 1, true
+		if err := s.WriteMetadata(t.Context(), "", bucket, encodeDirObject(key), fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A drive that stops at its limit must return a prefix of the full walk:
+	// the merge across drives treats every name it skipped as missing there.
+	for _, marker := range []string{"", "d/2", "d/5", "g/h/2", "k/", "p-q/2", "p/2"} {
+		first, _ := slices.BinarySearch(keys, marker)
+		for limit := 0; limit <= len(keys)-first; limit++ {
+			var stream bytes.Buffer
+			opts := WalkDirOptions{Bucket: bucket, ForwardTo: marker, Limit: limit, Recursive: true}
+			if err := s.WalkDir(t.Context(), opts, &stream); err != nil {
+				t.Fatal(err)
+			}
+			r := newMetacacheReader(&stream)
+			var got []string
+			err := r.readFn(func(e metaCacheEntry) bool {
+				if e.isObject() {
+					got = append(got, e.name)
+				}
+				return true
+			})
+			r.Close()
+			want := keys[first:]
+			if limit > 0 {
+				want = want[:limit]
+			}
+			if err != io.EOF || !slices.Equal(got, want) {
+				t.Errorf("marker %q, limit %d: got %q (%v), want %q", marker, limit, got, err, want)
+			}
+		}
+	}
+}
+
+func TestListObjectsForwardPagination(t *testing.T) {
+	z, bucket, router := nullQuorumBackend(t)
+	tail := []string{"a/1", "a/2", "a/3", "a/sub/1", "a0/1", "b-end", "z/1"}
+	keys := append([]string{
+		"a-00", "a-01", "a-02", "a-03", "a-04", "a-05", "a-06", "a-07",
+		"a.x/01", "a.x/02", "a.x/03", "a.x/04",
+	}, tail...)
+	for _, key := range keys {
+		nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
+	}
+	type page struct {
+		Keys                  []string `xml:"Contents>Key"`
+		Prefixes              []string `xml:"CommonPrefixes>Prefix"`
+		IsTruncated           bool
+		KeyCount              int
+		NextMarker            string
+		NextContinuationToken string
+	}
+	list := func(t *testing.T, query url.Values) page {
+		t.Helper()
+		rec := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, "", query))
+		var p page
+		if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &p) != nil {
+			t.Fatalf("list %v: HTTP %d: %s", query, rec.Code, rec.Body.String())
+		}
+		if query.Has("list-type") && p.KeyCount != len(p.Keys)+len(p.Prefixes) {
+			t.Fatalf("list %v: incorrect KeyCount in %+v", query, p)
+		}
+		return p
+	}
+	advance := func(t *testing.T, q url.Values, p page) {
+		t.Helper()
+		param, next := "marker", p.NextMarker
+		if q.Has("list-type") {
+			param, next = "continuation-token", p.NextContinuationToken
+			q.Del("start-after")
+		}
+		if next == "" || next == q.Get(param) {
+			t.Fatalf("list %v: cursor did not advance: %+v", q, p)
+		}
+		q.Set(param, next)
+	}
+	for _, marker := range []string{"marker", "start-after"} {
+		for _, tc := range []struct {
+			after, prefix, delimiter, limit string
+			keys, prefixes                  []string
+			more                            bool
+		}{
+			{"a/", "", "", "5", tail[:5], nil, true},
+			{"a/", "", "", "10", tail, nil, false},
+			{"a/1", "", "", "5", tail[1:6], nil, true},
+			{"a/11", "", "", "5", tail[1:6], nil, true},
+			{"a/1", "", "/", "3", []string{"b-end"}, []string{"a0/", "z/"}, false},
+			{"a/1", "a/", "/", "5", []string{"a/2", "a/3"}, []string{"a/sub/"}, false},
+			{"a/1", "", "", "0", nil, nil, false},
+			{"z/1", "", "", "2", nil, nil, false},
+		} {
+			q := url.Values{marker: {tc.after}, "prefix": {tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {tc.limit}}
+			if marker == "start-after" {
+				q.Set("list-type", "2")
+			}
+			p := list(t, q)
+			if !slices.Equal(p.Keys, tc.keys) || !slices.Equal(p.Prefixes, tc.prefixes) || p.IsTruncated != tc.more {
+				t.Errorf("list %v: got %+v, want keys %q, prefixes %q, truncated %t", q, p, tc.keys, tc.prefixes, tc.more)
+			}
+		}
+	}
+
+	q := url.Values{"list-type": {"2"}, "max-keys": {"5"}}
+	for start := 0; start < len(keys); start += 5 {
+		end := min(start+5, len(keys))
+		p := list(t, q)
+		if !slices.Equal(p.Keys, keys[start:end]) || len(p.Prefixes) != 0 || p.IsTruncated != (end < len(keys)) {
+			t.Fatalf("continuation at %d: got %+v, want %q", start, p, keys[start:end])
+		}
+		if p.IsTruncated && (p.NextContinuationToken == "" || p.NextContinuationToken == q.Get("continuation-token")) {
+			t.Fatal("continuation token did not advance")
+		}
+		q.Set("continuation-token", p.NextContinuationToken)
+	}
+
+	t.Run("directory object and implicit prefix share a marker", func(t *testing.T) {
+		const prefix = "overlap/"
+		for _, key := range []string{"a/", "a/1", "b/", "b/1", "c/", "c/1", "z"} {
+			nullQuorumPut(t, z, bucket, prefix+key, nil, ObjectOptions{})
+		}
+		want := []string{prefix + "a/", prefix + "b/", prefix + "c/", prefix + "z"}
+		for _, marker := range []string{"marker", "start-after"} {
+			for _, start := range []int{0, 1} {
+				q := url.Values{"prefix": {prefix}, "delimiter": {"/"}, "max-keys": {"1"}}
+				if marker == "start-after" {
+					q.Set("list-type", "2")
+				}
+				if start > 0 {
+					q.Set(marker, want[start-1])
+				}
+				for i := start; i < len(want); i++ {
+					p := list(t, q)
+					var keys, prefixes []string
+					more := i < len(want)-1
+					if more {
+						prefixes = want[i : i+1]
+					} else {
+						keys = want[i : i+1]
+					}
+					if !slices.Equal(p.Keys, keys) || !slices.Equal(p.Prefixes, prefixes) || p.IsTruncated != more {
+						t.Fatalf("list %v: got %+v, want keys %q, prefixes %q, truncated %t", q, p, keys, prefixes, more)
+					}
+					if more {
+						advance(t, q, p)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("folder marker pages", func(t *testing.T) {
+		const root = "marker-pages/"
+		for _, k := range []string{"d/", "d/0", "d/1", "e/x", "e/y", "f", "g/a/b", "h", "i/", "j"} {
+			nullQuorumPut(t, z, bucket, root+k, nil, ObjectOptions{})
+		}
+		for _, tc := range []struct {
+			prefix, delimiter string
+			want              []string
+		}{
+			{"d/", "", []string{"d/", "d/0", "d/1"}},
+			{"d/", "/", []string{"d/", "d/0", "d/1"}},
+			{"", "/", []string{"d/", "e/", "f", "g/", "h", "i/", "j"}},
+			{"d", "/", []string{"d/"}},
+		} {
+			for _, v := range []int{1, 2} {
+				for _, size := range []int{1, 2, 3} {
+					t.Run(fmt.Sprintf("v%d/%q/%q/%d", v, tc.prefix, tc.delimiter, size), func(t *testing.T) {
+						q := url.Values{"prefix": {root + tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {fmt.Sprint(size)}}
+						if v == 2 {
+							q.Set("list-type", "2")
+						}
+						for start := 0; start < len(tc.want); start += size {
+							end := min(start+size, len(tc.want))
+							var keys, prefixes []string
+							for _, name := range tc.want[start:end] {
+								if tc.delimiter == "/" && strings.Contains(strings.TrimPrefix(name, tc.prefix), "/") {
+									prefixes = append(prefixes, root+name)
+								} else {
+									keys = append(keys, root+name)
+								}
+							}
+							p := list(t, q)
+							if !slices.Equal(p.Keys, keys) || !slices.Equal(p.Prefixes, prefixes) || p.IsTruncated != (end < len(tc.want)) {
+								t.Fatalf("page at %d: got %+v, want keys %q, prefixes %q, truncated %t", start, p, keys, prefixes, end < len(tc.want))
+							}
+							if p.IsTruncated {
+								advance(t, q, p)
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("prefix is also an object", func(t *testing.T) {
+		for _, key := range []string{"exact/k", "exact/k.more", "exact/d/", "exact/d/child", "exact/only"} {
+			nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
+		}
+		for _, tc := range []struct{ prefix, delimiter, next string }{
+			{"exact/k", "", "exact/k.more"},
+			{"exact/d/", "/", "exact/d/child"},
+			{"exact/only", "", ""},
+		} {
+			for _, version := range []int{1, 2} {
+				q := url.Values{"prefix": {tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {"1"}}
+				if version == 2 {
+					q.Set("list-type", "2")
+				}
+				p := list(t, q)
+				if !slices.Equal(p.Keys, []string{tc.prefix}) || len(p.Prefixes) != 0 || p.IsTruncated != (tc.next != "") {
+					t.Fatalf("list %v: got %+v, want object %q, next %q", q, p, tc.prefix, tc.next)
+				}
+				if tc.next != "" {
+					advance(t, q, p)
+					p = list(t, q)
+					if !slices.Equal(p.Keys, []string{tc.next}) || len(p.Prefixes) != 0 || p.IsTruncated {
+						t.Fatalf("list %v: got %+v, want final object %q", q, p, tc.next)
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestListObjectVersionsForwardIncludesMarker(t *testing.T) {
+	z, _, _ := nullQuorumBackend(t)
+	const bucket, key = "versioned-forward", "a/1"
+	if err := z.MakeBucket(t.Context(), bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	put := func() string {
+		t.Helper()
+		info, err := z.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{Versioned: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.VersionID
+	}
+	older := put()
+	newer := put()
+	empty, err := z.ListObjectVersions(t.Context(), bucket, "", key, newer, "", 0)
+	if err != nil || empty.IsTruncated || len(empty.Objects) != 0 {
+		t.Fatalf("zero-size page after %s: got %+v (%v)", newer, empty, err)
+	}
+	page, err := z.ListObjectVersions(t.Context(), bucket, "", key, newer, "", 1)
+	if err != nil || page.IsTruncated || len(page.Objects) != 1 || page.Objects[0].Name != key || page.Objects[0].VersionID != older {
+		t.Fatalf("resume after %s: got %+v (%v), want %s version %s", newer, page, err, key, older)
+	}
+}
+
+func TestListObjectVersionsForwardPagination(t *testing.T) {
+	z, _, router := nullQuorumBackend(t)
+	const bucket, overlap, multi = "versioned-paging", "overlap/", "multi/"
+	if err := z.MakeBucket(t.Context(), bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(key string) string {
+		t.Helper()
+		info, err := z.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{Versioned: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.VersionID == "" {
+			return key + "@" + nullVersionID
+		}
+		return key + "@" + info.VersionID
+	}
+	// Each directory object shares its name with the prefix of its child.
+	var overlapping []string
+	for _, key := range []string{"a/", "a/1", "b/", "b/1", "c/", "c/1", "z"} {
+		overlapping = append(overlapping, put(overlap+key))
+	}
+	dir, child := put(multi+"d/"), put(multi+"d/1")
+	oldest, older, newest := put(multi+"k"), put(multi+"k"), put(multi+"k")
+	last := put(multi + "l")
+
+	type page struct {
+		Versions []struct {
+			Key       string
+			VersionID string `xml:"VersionId"`
+		} `xml:"Version"`
+		Prefixes            []string `xml:"CommonPrefixes>Prefix"`
+		IsTruncated         bool
+		NextKeyMarker       string
+		NextVersionIDMarker string `xml:"NextVersionIdMarker"`
+	}
+	for _, tc := range []struct {
+		prefix, delimiter  string
+		prefixes, versions []string
+	}{
+		{overlap, "/", []string{overlap + "a/", overlap + "b/", overlap + "c/"}, overlapping[6:]},
+		{overlap, "", nil, overlapping},
+		// Pages that end inside multi/k resume with its version-id-marker.
+		{multi, "/", []string{multi + "d/"}, []string{newest, older, oldest, last}},
+		{multi, "", nil, []string{dir, child, newest, older, oldest, last}},
+	} {
+		for _, maxKeys := range []int{1, 2} {
+			q := url.Values{"versions": {""}, "prefix": {tc.prefix}, "delimiter": {tc.delimiter}, "max-keys": {fmt.Sprint(maxKeys)}}
+			var prefixes, versions []string
+			for pages := 0; ; pages++ {
+				rec := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, "", q))
+				var p page
+				if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &p) != nil {
+					t.Fatalf("list %v: HTTP %d: %s", q, rec.Code, rec.Body.String())
+				}
+				n := len(p.Prefixes) + len(p.Versions)
+				if n > maxKeys || pages > len(tc.prefixes)+len(tc.versions) || p.IsTruncated && (n == 0 || p.NextKeyMarker == "") {
+					t.Fatalf("list %v: page %d: unexpected %+v", q, pages, p)
+				}
+				prefixes = append(prefixes, p.Prefixes...)
+				for _, v := range p.Versions {
+					versions = append(versions, v.Key+"@"+v.VersionID)
+				}
+				if !p.IsTruncated {
+					break
+				}
+				q.Set("key-marker", p.NextKeyMarker)
+				q.Set("version-id-marker", p.NextVersionIDMarker)
+			}
+			if !slices.Equal(prefixes, tc.prefixes) || !slices.Equal(versions, tc.versions) {
+				t.Errorf("list %v:\ngot  prefixes %q, versions %q\nwant prefixes %q, versions %q", q, prefixes, versions, tc.prefixes, tc.versions)
+			}
+		}
+	}
+}

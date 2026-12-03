@@ -252,6 +252,39 @@ func Test_metacacheReader_readNPrefix(t *testing.T) {
 	}
 }
 
+// A folder marker can end one cache block and its implicit directory can
+// start the next. They occupy one slot even when a page spans both blocks.
+func TestMetacachePageAcrossBlocks(t *testing.T) {
+	opts := listPathOptions{Prefix: "p/", Separator: "/", IncludeDirectories: true, Limit: 1}
+	readBlock := func(page metaCacheEntriesSorted, block ...metaCacheEntry) (metaCacheEntriesSorted, error) {
+		t.Helper()
+		var buf bytes.Buffer
+		w := newMetacacheWriter(&buf, 0)
+		if err := w.write(block...); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		r := newMetacacheReader(&buf)
+		defer r.Close()
+		return r.filter(opts, page)
+	}
+	marker := metaCacheEntry{name: "p/d/", metadata: []byte("object")}
+	page, err := readBlock(metaCacheEntriesSorted{}, marker)
+	if err != io.EOF || page.len() != 1 {
+		t.Fatalf("first block: %v, entries %d", err, page.len())
+	}
+	page, err = readBlock(page, metaCacheEntry{name: marker.name})
+	if err != io.EOF || page.len() != 1 || !page.o[0].isObject() {
+		t.Fatalf("duplicate in final block: %v, entries %+v", err, page.o)
+	}
+	page, err = readBlock(page, metaCacheEntry{name: "p/e/"}, metaCacheEntry{name: "p/f/"})
+	if err != nil || page.len() != 2 || page.o[1].name != "p/e/" {
+		t.Fatalf("lookahead in next block: %v, entries %+v", err, page.o)
+	}
+}
+
 func Test_metacacheReader_readFn(t *testing.T) {
 	r := loadMetacacheSample(t)
 	defer r.Close()

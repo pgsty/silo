@@ -1886,11 +1886,16 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		Bucket:      bucket,
 		Prefix:      prefix,
 		Separator:   delimiter,
-		Limit:       maxKeysPlusOne(maxKeys, marker != ""),
+		Limit:       clampListLimit(maxKeys),
 		Marker:      marker,
 		InclDeleted: true,
 		AskDisks:    globalAPIConfig.getListQuorum(),
 		Versioned:   true,
+	}
+	if opts.Limit > 0 && versionMarker != "" {
+		// The marker key can still have versions to return.
+		opts.markerInclusive = true
+		opts.Limit++
 	}
 
 	// Shortcut for APN/1.0 Veeam/1.0 Backup/10.0
@@ -1918,13 +1923,6 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		return ListObjectVersionsInfo{}, ctx.Err()
 	}
 
-	if versionMarker == "" {
-		o := listPathOptions{Marker: marker}
-		// If we are not looking for a specific version skip it.
-
-		o.parseMarker()
-		merged.forwardPast(o.Marker)
-	}
 	objects := merged.fileInfoVersions(bucket, prefix, delimiter, versionMarker)
 	loi.IsTruncated = err == nil && len(objects) > 0
 	if maxKeys > 0 && len(objects) > maxKeys {
@@ -1959,12 +1957,9 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 	return loi, nil
 }
 
-func maxKeysPlusOne(maxKeys int, addOne bool) int {
+func clampListLimit(maxKeys int) int {
 	if maxKeys < 0 || maxKeys > maxObjectList {
-		maxKeys = maxObjectList
-	}
-	if addOne {
-		maxKeys++
+		return maxObjectList
 	}
 	return maxKeys
 }
@@ -1975,7 +1970,7 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		Bucket:      bucket,
 		Prefix:      prefix,
 		Separator:   delimiter,
-		Limit:       maxKeysPlusOne(maxKeys, marker != ""),
+		Limit:       clampListLimit(maxKeys),
 		Marker:      marker,
 		InclDeleted: false,
 		AskDisks:    globalAPIConfig.getListQuorum(),
@@ -1990,7 +1985,6 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 			}
 			return loi, toObjectErr(err, bucket)
 		}
-		merged.forwardPast(opts.Marker)
 		defer merged.truncate(0) // Release when returning
 
 		if contextCanceled(ctx) {
@@ -2158,36 +2152,6 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		}
 	}
 
-	if len(prefix) > 0 && maxKeys == 1 && marker == "" {
-		// Optimization for certain applications like
-		// - Cohesity
-		// - Actifio, Splunk etc.
-		// which send ListObjects requests where the actual object
-		// itself is the prefix and max-keys=1 in such scenarios
-		// we can simply verify locally if such an object exists
-		// to avoid the need for ListObjects().
-		objInfo, err := z.GetObjectInfo(ctx, bucket, prefix, ObjectOptions{NoLock: true})
-		if err == nil {
-			if opts.Lifecycle != nil {
-				evt := evalActionFromLifecycle(ctx, *opts.Lifecycle, opts.Retention, opts.Replication.Config, objInfo)
-				if evt.Action.Delete() {
-					globalExpiryState.enqueueByDays(objInfo, evt, lcEventSrc_s3ListObjects)
-					if !evt.Action.DeleteRestored() {
-						// Skip entry if ILM action was DeleteVersionAction or DeleteAction
-						return loi, nil
-					}
-				}
-			}
-			loi.Objects = append(loi.Objects, objInfo)
-			return loi, nil
-		}
-		if isErrBucketNotFound(err) {
-			return ListObjectsInfo{}, err
-		}
-		if contextCanceled(ctx) {
-			return ListObjectsInfo{}, ctx.Err()
-		}
-	}
 	return listFn(ctx, opts, maxKeys)
 }
 

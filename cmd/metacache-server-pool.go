@@ -101,6 +101,12 @@ func (z *erasureServerPools) listPath(ctx context.Context, o *listPathOptions) (
 
 	// Decode and get the optional list id from the marker.
 	o.parseMarker()
+	if o.Marker != "" && !o.markerInclusive {
+		// Listings start after the marker. Convert it to the smallest
+		// greater byte string so even multiple equal entries (a directory
+		// object and its prefix) are skipped before applying the page limit.
+		o.Marker += "\x00"
+	}
 	if o.BaseDir == "" {
 		o.BaseDir = baseDirFromPrefix(o.Prefix)
 	}

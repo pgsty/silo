@@ -121,6 +121,10 @@ type listPathOptions struct {
 
 	// pool and set of where the cache is located.
 	pool, set int
+
+	// markerInclusive keeps the marker key in the listing. A versioned listing
+	// that resumes after a version marker needs the remaining versions of it.
+	markerInclusive bool `msg:"-"`
 }
 
 func init() {
@@ -204,6 +208,12 @@ func (o *listPathOptions) shouldSkip(ctx context.Context, entry metaCacheEntry) 
 	return false
 }
 
+// A directory object and its directory both represent the same common prefix
+// in a slash-delimited listing. Only one of them can consume a page slot.
+func (o *listPathOptions) duplicateCommonPrefix(entries metaCacheEntries, name string) bool {
+	return o.IncludeDirectories && !o.Recursive && len(entries) > 0 && entries[len(entries)-1].name == name
+}
+
 // gatherResults will collect all results on the input channel and filter results according
 // to the options or to the current bucket ILM expiry rules.
 // Caller should close the channel when done.
@@ -234,6 +244,9 @@ func (o *listPathOptions) gatherResults(ctx context.Context, in <-chan metaCache
 				if o.Limit > 0 && results.len() < o.Limit {
 					results.lastSkippedEntry = entry.name
 				}
+				continue
+			}
+			if o.duplicateCommonPrefix(results.o, entry.name) {
 				continue
 			}
 			if o.Limit > 0 && results.len() >= o.Limit {
@@ -367,12 +380,11 @@ func (o *listPathOptions) SetFilter() {
 	}
 }
 
-// filter will apply the options and return the number of objects requested by the limit.
-// Will return io.EOF if there are no more entries with the same filter.
-// The last entry can be used as a marker to resume the listing.
-func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSorted, err error) {
+// filter appends matching entries from one cache block. A single lookahead
+// entry distinguishes a full final page from a page with more results.
+func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSorted) (metaCacheEntriesSorted, error) {
 	// Forward to prefix, if any
-	err = r.forwardTo(o.Prefix)
+	err := r.forwardTo(o.Prefix)
 	if err != nil {
 		return entries, err
 	}
@@ -386,7 +398,6 @@ func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSor
 
 	// Filter
 	if !o.Recursive {
-		entries.o = make(metaCacheEntries, 0, o.Limit)
 		pastPrefix := false
 		err := r.readFn(func(entry metaCacheEntry) bool {
 			if o.Prefix != "" && !strings.HasPrefix(entry.name, o.Prefix) {
@@ -406,17 +417,21 @@ func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSor
 			if !o.InclDeleted && entry.isAllFreeVersions() {
 				return true
 			}
+			if o.duplicateCommonPrefix(entries.o, entry.name) {
+				return true
+			}
 			entries.o = append(entries.o, entry)
-			return entries.len() < o.Limit
+			return entries.len() <= o.Limit
 		})
-		if (err != nil && errors.Is(err, io.EOF)) || pastPrefix || r.nextEOF() {
+		if pastPrefix {
 			return entries, io.EOF
 		}
 		return entries, err
 	}
 
-	// We should not need to filter more.
-	return r.readN(o.Limit, o.InclDeleted, o.IncludeDirectories, o.Versioned, o.Prefix)
+	more, err := r.readN(o.Limit+1-entries.len(), o.InclDeleted, o.IncludeDirectories, o.Versioned, o.Prefix)
+	entries.o = append(entries.o, more.o...)
+	return entries, err
 }
 
 func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOptions) (entries metaCacheEntriesSorted, err error) {
@@ -566,18 +581,9 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 			}()
 
 			tmp := newMetacacheReader(pr)
-			e, err := tmp.filter(o)
+			page, err := tmp.filter(o, entries)
 			pr.CloseWithError(err)
 			tmp.Close()
-			entries.o = append(entries.o, e.o...)
-			if o.Limit > 0 && entries.len() > o.Limit {
-				entries.truncate(o.Limit)
-				return entries, nil
-			}
-			if err == nil {
-				// We stopped within the listing, we are done for now...
-				return entries, nil
-			}
 			if err != nil && !errors.Is(err, io.EOF) {
 				switch toObjectErr(err, minioMetaBucket, o.objectPath(partN)).(type) {
 				case ObjectNotFound:
@@ -595,6 +601,12 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 					internalLogIf(ctx, err)
 					return entries, err
 				}
+			}
+
+			entries = page
+			if entries.len() > o.Limit {
+				entries.truncate(o.Limit)
+				return entries, nil
 			}
 
 			// We finished at the end of the block.
