@@ -10,6 +10,38 @@ import (
 	"github.com/rcrowley/go-metrics"
 )
 
+func TestReplicationProxyStatsSnapshots(t *testing.T) {
+	stats := ReplicationStats{pCache: newProxyStatsCache()}
+	const updates = 100
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range updates {
+			stats.incProxy("first", getObjectAPI, false)
+			stats.incProxy("second", headObjectAPI, true)
+		}
+	}()
+
+	for range updates {
+		// The site snapshot can fall between the two updates of one iteration.
+		site := stats.pCache.getSiteStats()
+		if site.GetTotal != site.HeadFailedTotal && site.GetTotal != site.HeadFailedTotal+1 {
+			t.Errorf("inconsistent site snapshot: %+v", site)
+			break
+		}
+	}
+	<-done
+	if got, want := stats.getProxyStats("first"), (ProxyMetric{GetTotal: updates}); got != want {
+		t.Errorf("first bucket: got %+v, want %+v", got, want)
+	}
+	if got, want := stats.getProxyStats("second"), (ProxyMetric{HeadFailedTotal: updates}); got != want {
+		t.Errorf("second bucket: got %+v, want %+v", got, want)
+	}
+	if got, want := stats.pCache.getSiteStats(), (ProxyMetric{GetTotal: updates, HeadFailedTotal: updates}); got != want {
+		t.Errorf("site: got %+v, want %+v", got, want)
+	}
+}
+
 func TestReplicationWorkerMetricsWithoutPool(t *testing.T) {
 	previous := globalReplicationPool
 	t.Cleanup(func() { globalReplicationPool = previous })
