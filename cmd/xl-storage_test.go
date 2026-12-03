@@ -1643,6 +1643,81 @@ func TestXLStorageRenameFile(t *testing.T) {
 	}
 }
 
+func TestXLStorageCleanAbandonedInlineData(t *testing.T) {
+	disk, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	ctx := t.Context()
+	const volume, object = "test-bucket", "inline-object"
+	if err := disk.MakeVol(ctx, volume); err != nil {
+		t.Fatal(err)
+	}
+
+	versions := []struct {
+		id, body string
+		legacy   bool
+	}{
+		{nullVersionID, "null version", false},
+		{mustGetUUID(), "named version", false},
+		{mustGetUUID(), "legacy data-dir key", true},
+	}
+	var meta xlMetaV2
+	for _, v := range versions {
+		fi := newFileInfo(object, 2, 2)
+		fi.VersionID = v.id
+		fi.DataDir = mustGetUUID()
+		fi.Erasure.Index = 1
+		fi.ModTime = UTCNow()
+		fi.Data = []byte(v.body)
+		fi.Size = int64(len(fi.Data))
+		fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+		if !v.legacy {
+			fi.SetInlineData()
+		}
+		if err := meta.AddVersion(fi); err != nil {
+			t.Fatal(err)
+		}
+		if v.legacy && !meta.data.rename(v.id, fi.DataDir) {
+			t.Fatal("failed to store legacy inline data by data directory")
+		}
+	}
+	orphan := mustGetUUID()
+	meta.data.replace(orphan, []byte("abandoned data"))
+	buf, err := meta.AppendTo(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaPath := pathJoin(object, xlStorageFormatFile)
+	if err := disk.WriteAll(ctx, volume, metaPath, buf); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		if err := disk.CleanAbandonedData(ctx, volume, object); err != nil {
+			t.Fatalf("cleanup %d: %v", pass, err)
+		}
+		raw, err := disk.ReadAll(ctx, volume, metaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved xlMetaV2
+		if err := saved.Load(raw); err != nil {
+			t.Fatal(err)
+		}
+		if saved.data.find(orphan) != nil {
+			t.Fatalf("cleanup %d left orphan %s in xl.meta", pass, orphan)
+		}
+		for _, v := range versions {
+			fi, err := disk.ReadVersion(ctx, "", volume, object, v.id, ReadOptions{ReadData: true})
+			if err != nil || string(fi.Data) != v.body {
+				t.Fatalf("after cleanup %d, read version %s: got %q, %v; want %q", pass, v.id, fi.Data, err, v.body)
+			}
+		}
+	}
+}
+
 // TestXLStorageDeleteVersion will test if version deletes and bulk deletes work as expected.
 func TestXLStorageDeleteVersion(t *testing.T) {
 	// create xlStorage test setup
