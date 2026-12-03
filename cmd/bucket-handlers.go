@@ -52,6 +52,7 @@ import (
 	sse "github.com/minio/minio/internal/bucket/encryption"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/bucket/replication"
+	"github.com/minio/minio/internal/bucket/versioning"
 	"github.com/minio/minio/internal/config/dns"
 	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/etag"
@@ -776,6 +777,44 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	}
 }
 
+// checkExistingBucketLock verifies a protected CreateBucket retry against
+// the stored configuration. Apply legacy files in memory to avoid migrating
+// an existing bucket as a side effect of the retry.
+func checkExistingBucketLock(ctx context.Context, obj ObjectLayer, bucket string) APIError {
+	meta, err := readBucketMetadata(ctx, obj, bucket)
+	if err != nil && !errors.Is(err, errConfigNotFound) {
+		return toAPIError(ctx, err)
+	}
+	if meta.Created.IsZero() {
+		meta.Name = bucket
+		configs, err := meta.getAllLegacyConfigs(ctx, obj)
+		if err != nil {
+			return toAPIError(ctx, err)
+		}
+		meta.applyLegacyConfigs(configs)
+	}
+	if len(meta.ObjectLockConfigXML) == 0 {
+		return errorCodes.ToAPIErr(ErrObjectLockConfigurationNotAllowed)
+	}
+	// ParseObjectLockConfig requires ObjectLockEnabled to be Enabled.
+	if _, err := objectlock.ParseObjectLockConfig(bytes.NewReader(meta.ObjectLockConfigXML)); err != nil {
+		return toAPIError(ctx, err)
+	}
+	if len(meta.VersioningConfigXML) == 0 {
+		// Older locked buckets stored only the lock XML. The metadata loader
+		// enables full-bucket versioning for that representation.
+		return noError
+	}
+	versions, err := versioning.ParseConfig(bytes.NewReader(meta.VersioningConfigXML))
+	if err != nil {
+		return toAPIError(ctx, err)
+	}
+	if !versions.Enabled() || versions.PrefixesExcluded() {
+		return errorCodes.ToAPIErr(ErrObjectLockConfigurationNotAllowed)
+	}
+	return noError
+}
+
 // PutBucketHandler - PUT Bucket
 // ----------
 // This implementation of the PUT operation creates a new bucket for authenticated request
@@ -858,6 +897,22 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 		ForceCreate: forceCreate,
 	}
 
+	writeCreateError := func(err error) {
+		if _, exists := err.(BucketExists); exists {
+			if opts.LockEnabled {
+				if apiErr := checkExistingBucketLock(ctx, objectAPI, bucket); apiErr.Code != "" {
+					writeErrorResponse(ctx, w, apiErr, r.URL)
+					return
+				}
+			}
+			if globalDNSConfig == nil {
+				// Reconcile the existing bucket only after checking the requested protection.
+				globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts)
+			}
+		}
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+	}
+
 	if globalDNSConfig != nil {
 		sr, err := globalDNSConfig.Get(bucket)
 		if err != nil {
@@ -866,7 +921,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 			if err == dns.ErrNoEntriesFound || err == dns.ErrNotImplemented {
 				// Proceed to creating a bucket.
 				if err = objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
-					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+					writeCreateError(err)
 					return
 				}
 
@@ -901,28 +956,21 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}
-		apiErr := ErrBucketAlreadyExists
 		if !globalDomainIPs.Intersection(set.CreateStringSet(getHostsSlice(sr)...)).IsEmpty() {
-			apiErr = ErrBucketAlreadyOwnedByYou
+			writeCreateError(BucketExists{Bucket: bucket})
+			return
 		}
 		// No IPs seem to intersect, this means that bucket exists but has
 		// different IP addresses perhaps from a different deployment.
 		// bucket names are globally unique in federation at a given
 		// path prefix, name collision is not allowed. Return appropriate error.
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(apiErr), r.URL)
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrBucketAlreadyExists), r.URL)
 		return
 	}
 
 	// Proceed to creating a bucket.
 	if err := objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); ok {
-			// Though bucket exists locally, we send the site-replication
-			// hook to ensure all sites have this bucket. If the hook
-			// succeeds, the client will still receive a bucket exists
-			// message.
-			globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts)
-		}
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		writeCreateError(err)
 		return
 	}
 

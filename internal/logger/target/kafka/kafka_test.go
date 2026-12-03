@@ -23,6 +23,20 @@ import (
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 )
 
+func TestQueueFullStats(t *testing.T) {
+	target := New(Config{QueueSize: 1})
+	defer target.Cancel()
+	if err := target.Send(t.Context(), "queued"); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Send(t.Context(), "dropped"); err == nil {
+		t.Fatal("expected a full queue")
+	}
+	if got := target.Stats(); got.QueueLength != 1 || got.TotalMessages != 1 || got.FailedMessages != 1 {
+		t.Fatalf("stats after dropping one message: %+v", got)
+	}
+}
+
 // TestKafkaBrokerVersionCompatibility exercises the actual target constructor
 // and producer: dependency upgrades must not raise the default broker protocol.
 func TestKafkaBrokerVersionCompatibility(t *testing.T) {

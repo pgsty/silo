@@ -29,7 +29,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync/atomic"
 
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/etag"
@@ -706,7 +705,7 @@ func setAuthMiddleware(h http.Handler) http.Handler {
 				// present we will reject such clients.
 				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(errCode), r.URL)
-				atomic.AddUint64(&globalHTTPStats.rejectedRequestsTime, 1)
+				globalHTTPStats.rejectedRequestsTime.Add(1)
 				return
 			}
 			// Verify if the request date header is shifted by less than globalMaxSkewTime parameter in the past
@@ -720,7 +719,7 @@ func setAuthMiddleware(h http.Handler) http.Handler {
 
 				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrRequestTimeTooSkewed), r.URL)
-				atomic.AddUint64(&globalHTTPStats.rejectedRequestsTime, 1)
+				globalHTTPStats.rejectedRequestsTime.Add(1)
 				return
 			}
 			h.ServeHTTP(w, r)
@@ -742,7 +741,7 @@ func setAuthMiddleware(h http.Handler) http.Handler {
 
 		defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 		writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrSignatureVersionNotSupported), r.URL)
-		atomic.AddUint64(&globalHTTPStats.rejectedRequestsAuth, 1)
+		globalHTTPStats.rejectedRequestsAuth.Add(1)
 	})
 }
 

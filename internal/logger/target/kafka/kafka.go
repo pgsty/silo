@@ -82,8 +82,8 @@ type Config struct {
 type Target struct {
 	status int32
 
-	totalMessages  int64
-	failedMessages int64
+	totalMessages  atomic.Int64
+	failedMessages atomic.Int64
 
 	wg sync.WaitGroup
 
@@ -141,8 +141,8 @@ func (h *Target) Stats() types.TargetStats {
 	h.logChMu.RUnlock()
 
 	return types.TargetStats{
-		TotalMessages:  atomic.LoadInt64(&h.totalMessages),
-		FailedMessages: atomic.LoadInt64(&h.failedMessages),
+		TotalMessages:  h.totalMessages.Load(),
+		FailedMessages: h.failedMessages.Load(),
 		QueueLength:    queueLength,
 	}
 }
@@ -203,9 +203,9 @@ func (h *Target) startKafkaLogger() {
 }
 
 func (h *Target) logEntry(entry any) {
-	atomic.AddInt64(&h.totalMessages, 1)
+	h.totalMessages.Add(1)
 	if err := h.send(entry); err != nil {
-		atomic.AddInt64(&h.failedMessages, 1)
+		h.failedMessages.Add(1)
 		h.kconfig.LogOnce(context.Background(), err, h.kconfig.Topic)
 	}
 }
@@ -337,8 +337,8 @@ func (h *Target) Send(ctx context.Context, entry any) error {
 	default:
 		// log channel is full, do not wait and return
 		// an error immediately to the caller
-		atomic.AddInt64(&h.totalMessages, 1)
-		atomic.AddInt64(&h.failedMessages, 1)
+		h.totalMessages.Add(1)
+		h.failedMessages.Add(1)
 		return errors.New("log buffer full")
 	}
 	return nil
@@ -353,10 +353,10 @@ func (h *Target) SendFromStore(key store.Key) (err error) {
 		}
 		return err
 	}
-	atomic.AddInt64(&h.totalMessages, 1)
+	h.totalMessages.Add(1)
 	err = h.send(auditEntry)
 	if err != nil {
-		atomic.AddInt64(&h.failedMessages, 1)
+		h.failedMessages.Add(1)
 		return err
 	}
 	// Delete the event from store.

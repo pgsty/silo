@@ -25,7 +25,6 @@ import (
 	"net/textproto"
 	"regexp"
 	"strings"
-	"sync/atomic"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
@@ -510,7 +509,7 @@ func errorResponseHandler(w http.ResponseWriter, r *http.Request) {
 		}, r.URL)
 	default:
 		defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-		defer atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+		defer globalHTTPStats.rejectedRequestsInvalid.Add(1)
 
 		// When we are not running in S3 Express mode, generate appropriate error
 		// for x-amz-write-offset HEADER specified.

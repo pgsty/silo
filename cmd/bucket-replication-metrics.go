@@ -398,50 +398,47 @@ func newProxyStatsCache() proxyStatsCache {
 func (p *proxyStatsCache) inc(bucket string, api replProxyAPI, isErr bool) {
 	p.Lock()
 	defer p.Unlock()
-	v, ok := p.bucketStats[bucket]
-	if !ok {
-		v = ProxyMetric{}
-	}
+	v := p.bucketStats[bucket]
 	switch api {
 	case putObjectTaggingAPI:
 		if !isErr {
-			atomic.AddUint64(&v.PutTagTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.PutTagTotal, 1)
+			v.PutTagTotal++
+			p.srProxyStats.PutTagTotal++
 		} else {
-			atomic.AddUint64(&v.PutTagFailedTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.PutTagFailedTotal, 1)
+			v.PutTagFailedTotal++
+			p.srProxyStats.PutTagFailedTotal++
 		}
 	case getObjectTaggingAPI:
 		if !isErr {
-			atomic.AddUint64(&v.GetTagTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.GetTagTotal, 1)
+			v.GetTagTotal++
+			p.srProxyStats.GetTagTotal++
 		} else {
-			atomic.AddUint64(&v.GetTagFailedTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.GetTagFailedTotal, 1)
+			v.GetTagFailedTotal++
+			p.srProxyStats.GetTagFailedTotal++
 		}
 	case removeObjectTaggingAPI:
 		if !isErr {
-			atomic.AddUint64(&v.RmvTagTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.RmvTagTotal, 1)
+			v.RmvTagTotal++
+			p.srProxyStats.RmvTagTotal++
 		} else {
-			atomic.AddUint64(&v.RmvTagFailedTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.RmvTagFailedTotal, 1)
+			v.RmvTagFailedTotal++
+			p.srProxyStats.RmvTagFailedTotal++
 		}
 	case headObjectAPI:
 		if !isErr {
-			atomic.AddUint64(&v.HeadTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.HeadTotal, 1)
+			v.HeadTotal++
+			p.srProxyStats.HeadTotal++
 		} else {
-			atomic.AddUint64(&v.HeadFailedTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.HeadFailedTotal, 1)
+			v.HeadFailedTotal++
+			p.srProxyStats.HeadFailedTotal++
 		}
 	case getObjectAPI:
 		if !isErr {
-			atomic.AddUint64(&v.GetTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.GetTotal, 1)
+			v.GetTotal++
+			p.srProxyStats.GetTotal++
 		} else {
-			atomic.AddUint64(&v.GetFailedTotal, 1)
-			atomic.AddUint64(&p.srProxyStats.GetFailedTotal, 1)
+			v.GetFailedTotal++
+			p.srProxyStats.GetFailedTotal++
 		}
 	default:
 		return
@@ -452,40 +449,13 @@ func (p *proxyStatsCache) inc(bucket string, api replProxyAPI, isErr bool) {
 func (p *proxyStatsCache) getBucketStats(bucket string) ProxyMetric {
 	p.RLock()
 	defer p.RUnlock()
-	v, ok := p.bucketStats[bucket]
-
-	if !ok {
-		return ProxyMetric{}
-	}
-	return ProxyMetric{
-		PutTagTotal: atomic.LoadUint64(&v.PutTagTotal),
-		GetTagTotal: atomic.LoadUint64(&v.GetTagTotal),
-		RmvTagTotal: atomic.LoadUint64(&v.RmvTagTotal),
-		HeadTotal:   atomic.LoadUint64(&v.HeadTotal),
-		GetTotal:    atomic.LoadUint64(&v.GetTotal),
-
-		PutTagFailedTotal: atomic.LoadUint64(&v.PutTagFailedTotal),
-		GetTagFailedTotal: atomic.LoadUint64(&v.GetTagFailedTotal),
-		RmvTagFailedTotal: atomic.LoadUint64(&v.RmvTagFailedTotal),
-		HeadFailedTotal:   atomic.LoadUint64(&v.HeadFailedTotal),
-		GetFailedTotal:    atomic.LoadUint64(&v.GetFailedTotal),
-	}
+	return p.bucketStats[bucket]
 }
 
 func (p *proxyStatsCache) getSiteStats() ProxyMetric {
-	v := p.srProxyStats
-	return ProxyMetric{
-		PutTagTotal:       atomic.LoadUint64(&v.PutTagTotal),
-		GetTagTotal:       atomic.LoadUint64(&v.GetTagTotal),
-		RmvTagTotal:       atomic.LoadUint64(&v.RmvTagTotal),
-		HeadTotal:         atomic.LoadUint64(&v.HeadTotal),
-		GetTotal:          atomic.LoadUint64(&v.GetTotal),
-		PutTagFailedTotal: atomic.LoadUint64(&v.PutTagFailedTotal),
-		GetTagFailedTotal: atomic.LoadUint64(&v.GetTagFailedTotal),
-		RmvTagFailedTotal: atomic.LoadUint64(&v.RmvTagFailedTotal),
-		HeadFailedTotal:   atomic.LoadUint64(&v.HeadFailedTotal),
-		GetFailedTotal:    atomic.LoadUint64(&v.GetFailedTotal),
-	}
+	p.RLock()
+	defer p.RUnlock()
+	return p.srProxyStats
 }
 
 type replProxyAPI string
@@ -513,14 +483,14 @@ type ProxyMetric struct {
 }
 
 func (p *ProxyMetric) add(p2 ProxyMetric) {
-	atomic.AddUint64(&p.GetTotal, p2.GetTotal)
-	atomic.AddUint64(&p.HeadTotal, p2.HeadTotal)
-	atomic.AddUint64(&p.GetTagTotal, p2.GetTagTotal)
-	atomic.AddUint64(&p.PutTagTotal, p2.PutTagTotal)
-	atomic.AddUint64(&p.RmvTagTotal, p2.RmvTagTotal)
-	atomic.AddUint64(&p.GetFailedTotal, p2.GetFailedTotal)
-	atomic.AddUint64(&p.HeadFailedTotal, p2.HeadFailedTotal)
-	atomic.AddUint64(&p.GetTagFailedTotal, p2.GetTagFailedTotal)
-	atomic.AddUint64(&p.PutTagFailedTotal, p2.PutTagFailedTotal)
-	atomic.AddUint64(&p.RmvTagFailedTotal, p2.RmvTagFailedTotal)
+	p.GetTotal += p2.GetTotal
+	p.HeadTotal += p2.HeadTotal
+	p.GetTagTotal += p2.GetTagTotal
+	p.PutTagTotal += p2.PutTagTotal
+	p.RmvTagTotal += p2.RmvTagTotal
+	p.GetFailedTotal += p2.GetFailedTotal
+	p.HeadFailedTotal += p2.HeadFailedTotal
+	p.GetTagFailedTotal += p2.GetTagFailedTotal
+	p.PutTagFailedTotal += p2.PutTagFailedTotal
+	p.RmvTagFailedTotal += p2.RmvTagFailedTotal
 }
