@@ -20,11 +20,129 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
+	"crypto/md5"
+	"encoding/hex"
+	"reflect"
 	"slices"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/crypto"
+	"github.com/minio/minio/internal/hash"
 )
+
+// MessagePack can decode an empty map as allocated on a remote drive.
+func healMetadataMap[V any](m map[string]V) map[string]V {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+// Without a commit-time quorum, every object attribute we publish must agree.
+// Ignore drive-local fields and compare timestamps and empty collections the
+// same way whether the FileInfo came from local storage or a storage RPC.
+func healObjectIdentity(fi FileInfo) FileInfo {
+	fi.ModTime = time.Time{}
+	fi.DataDir = ""
+	fi.WrittenByVersion = 0
+	fi.Data = nil
+	fi.Erasure.Index = 0
+	fi.Erasure.Checksums = nil
+	fi.SuccessorModTime = fi.SuccessorModTime.UTC()
+	fi.Metadata = healMetadataMap(fi.Metadata)
+	fi.ReplicationState.ReplicaTimeStamp = fi.ReplicationState.ReplicaTimeStamp.UTC()
+	fi.ReplicationState.ReplicationTimeStamp = fi.ReplicationState.ReplicationTimeStamp.UTC()
+	fi.ReplicationState.Targets = healMetadataMap(fi.ReplicationState.Targets)
+	fi.ReplicationState.PurgeTargets = healMetadataMap(fi.ReplicationState.PurgeTargets)
+	fi.ReplicationState.ResetStatusesMap = healMetadataMap(fi.ReplicationState.ResetStatusesMap)
+	fi.Parts = slices.Clone(fi.Parts)
+	for i := range fi.Parts {
+		fi.Parts[i].ModTime = fi.Parts[i].ModTime.UTC()
+		fi.Parts[i].Checksums = healMetadataMap(fi.Parts[i].Checksums)
+	}
+	return fi
+}
+
+func splitHealQuorumErr(metas []FileInfo, errs []error) error {
+	var first *FileInfo
+	for i := range metas {
+		if errs[i] != nil || !metas[i].IsValid() {
+			continue
+		}
+		if first == nil {
+			first = &metas[i]
+			continue
+		}
+		if !first.ModTime.Equal(metas[i].ModTime) || !reflect.DeepEqual(healObjectIdentity(*first), healObjectIdentity(metas[i])) {
+			if !allDrivesAnswered(errs) {
+				return errHealUnavailableDrives
+			}
+			return errHealInconsistent
+		}
+	}
+	return nil
+}
+
+// healETagQuorum prepares the checks for combining shards across commit times.
+// A plain, single-part PUT has a content MD5 that we can verify over the
+// reconstruction. A multipart, encrypted or compressed ETag has other semantics.
+func healETagQuorum(ref FileInfo, metas []FileInfo, errs []error) (FileInfo, []healDigest, error) {
+	if len(errs) != len(metas) {
+		return FileInfo{}, nil, errHealInconsistent
+	}
+	// Every drive must answer before evaluating conflicts or format: an
+	// unreachable drive may complete a commit-time quorum that supersedes
+	// stale copies or uses a non-MD5 ETag.
+	if !allDrivesAnswered(errs) {
+		return FileInfo{}, nil, errHealUnavailableDrives
+	}
+	_, encrypted := crypto.IsEncrypted(ref.Metadata)
+	etag, err := hex.DecodeString(ref.Metadata["etag"])
+	if err != nil || len(etag) != md5.Size || fips140.Enforced() || encrypted || ref.IsCompressed() || ref.XLV1 || ref.Deleted ||
+		ref.TransitionStatus != "" || len(ref.Parts) != 1 || ref.Size < 0 ||
+		ref.Erasure.Algorithm != ReedSolomon.String() || ref.Erasure.BlockSize <= 0 || len(ref.Erasure.Distribution) != len(metas) {
+		return FileInfo{}, nil, errHealInconsistent
+	}
+	part := ref.Parts[0]
+	if part.Number != 1 || part.Size != ref.Size || part.ActualSize != ref.Size || part.ETag != "" || len(part.Index) != 0 {
+		return FileInfo{}, nil, errHealInconsistent
+	}
+
+	seen := make([]bool, len(metas))
+	identity := healObjectIdentity(ref)
+	for i, index := range ref.Erasure.Distribution {
+		if index < 1 || index > len(seen) || seen[index-1] {
+			return FileInfo{}, nil, errHealInconsistent
+		}
+		seen[index-1] = true
+		// A missing version casts no vote.
+		if IsErr(errs[i], errFileNotFound, errFileVersionNotFound, errVolumeNotFound) {
+			continue
+		}
+		m := metas[i]
+		if errs[i] != nil || !m.IsValid() || m.Erasure.Index != index || m.ModTime.IsZero() || m.ModTime.Equal(timeSentinel) ||
+			!reflect.DeepEqual(identity, healObjectIdentity(m)) {
+			return FileInfo{}, nil, errHealInconsistent
+		}
+		// Use an observed timestamp and directory consistently across retries.
+		if m.ModTime.After(ref.ModTime) || (m.ModTime.Equal(ref.ModTime) && m.DataDir < ref.DataDir) {
+			ref = m
+		}
+	}
+
+	digests := []healDigest{{Hash: md5.New(), want: etag}}
+	if len(ref.Checksum) != 0 {
+		cs := hash.ChecksumFromBytes(ref.Checksum)
+		if cs == nil || !slices.Contains(hash.BaseChecksumTypes, cs.Type&^(hash.ChecksumFullObject|hash.ChecksumTrailing)) ||
+			!bytes.Equal(cs.AppendTo(nil, nil), ref.Checksum) {
+			return FileInfo{}, nil, errHealInconsistent
+		}
+		digests = append(digests, healDigest{Hash: cs.Type.Hasher(), want: cs.Raw})
+	}
+	return ref, digests, nil
+}
 
 func commonETags(etags []string) (etag string, maxima int) {
 	etagOccurrenceMap := make(map[string]int, len(etags))
@@ -286,6 +404,15 @@ func countPartNotSuccess(partErrs []int) (c int) {
 	return c
 }
 
+func partDriveAnswered(partErr int) bool {
+	switch partErr {
+	case checkPartSuccess, checkPartFileNotFound, checkPartFileCorrupt, checkPartVolumeNotFound:
+		return true
+	default:
+		return false
+	}
+}
+
 // checkObjectWithAllParts sets partsMetadata and onlineDisks when xl.meta is inexistant/corrupted or outdated
 // it also checks if the status of each part (corrupted, missing, ok) in each drive
 func checkObjectWithAllParts(ctx context.Context, onlineDisks []StorageAPI, partsMetadata []FileInfo,
@@ -403,6 +530,12 @@ func checkObjectWithAllParts(ctx context.Context, onlineDisks []StorageAPI, part
 				checksumInfo.Algorithm,
 				checksumInfo.Hash, meta.Erasure.ShardSize())
 			dataErrsByPart[0][i] = convPartErrToInt(verifyErr)
+			continue
+		}
+		if meta.InlineData() && meta.Size > 0 && len(meta.Data) == 0 {
+			for p := range latestMeta.Parts {
+				dataErrsByPart[p][i] = checkPartFileCorrupt
+			}
 			continue
 		}
 
