@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
@@ -797,27 +798,29 @@ func TestCheckObjectWithAllPartsMissingResult(t *testing.T) {
 		t.Run(fmt.Sprintf("scanMode=%d", scanMode), func(t *testing.T) {
 			meta := nativeAuditMetadata()
 			full := &CheckPartsResp{Results: []int{checkPartSuccess, checkPartSuccess}}
+			mixed := &CheckPartsResp{Results: []int{checkPartSuccess, checkPartFileNotFound}}
 			disks := []StorageAPI{
 				&checkPartsResultDisk{resp: nil},                                               // (nil, nil)
 				&checkPartsResultDisk{resp: &CheckPartsResp{Results: []int{checkPartSuccess}}}, // short result
-				&checkPartsResultDisk{resp: full},
+				&checkPartsResultDisk{resp: mixed},
 				&checkPartsResultDisk{resp: full},
 			}
 			errs := make([]error, len(disks))
 
-			dataErrsByDisk, _ := checkObjectWithAllParts(t.Context(), disks, meta, errs, meta[0],
+			byDisk, byPart := checkObjectWithAllParts(t.Context(), disks, meta, errs, meta[0],
 				false, "bucket", "object", scanMode)
 
-			for i := range disks {
-				for p, got := range dataErrsByDisk[i] {
-					want := checkPartSuccess
-					if i < 2 {
-						want = checkPartDiskNotFound
-					}
-					if got != want {
-						t.Errorf("disk %d part %d: got %d, want %d", i, p, got, want)
-					}
-				}
+			unavailable := []int{checkPartDiskNotFound, checkPartDiskNotFound}
+			wantDisks := map[int][]int{0: unavailable, 1: unavailable, 2: mixed.Results, 3: full.Results}
+			if !reflect.DeepEqual(byDisk, wantDisks) {
+				t.Errorf("results by disk: got %v, want %v", byDisk, wantDisks)
+			}
+			wantParts := map[int][]int{
+				0: {checkPartDiskNotFound, checkPartDiskNotFound, checkPartSuccess, checkPartSuccess},
+				1: {checkPartDiskNotFound, checkPartDiskNotFound, checkPartFileNotFound, checkPartSuccess},
+			}
+			if !reflect.DeepEqual(byPart, wantParts) {
+				t.Errorf("results by part: got %v, want %v", byPart, wantParts)
 			}
 		})
 	}

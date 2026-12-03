@@ -128,6 +128,22 @@ func (t *TestGrid) Cleanup() {
 	})
 }
 
+// ClosePeerConnection closes the live transport at one end of a test grid link.
+// Both managers stay running, so callers observe a peer disconnect and may reconnect.
+func (t *TestGrid) ClosePeerConnection(from, to int) error {
+	c := t.Managers[from].Connection(t.Hosts[to])
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	peer := c.debugInConn
+	if c.shouldConnect() {
+		peer = c.debugOutConn
+	}
+	if peer == nil {
+		return ErrDisconnected
+	}
+	return peer.Close()
+}
+
 // WaitAllConnect will wait for all connections to be established.
 func (t *TestGrid) WaitAllConnect(ctx context.Context) {
 	for _, manager := range t.Managers {
