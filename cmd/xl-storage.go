@@ -1766,6 +1766,11 @@ func (s *xlStorage) ReadVersion(ctx context.Context, origvolume, volume, path, v
 				dataPath := pathJoin(volumeDir, path, fi.DataDir, fmt.Sprintf("part.%d", fi.Parts[0].Number))
 				fi.Data, err = s.readAllData(ctx, volume, volumeDir, dataPath)
 				if err != nil {
+					if opts.Healing && errors.Is(err, errFileNotFound) {
+						// Keep the drive's version metadata visible to heal;
+						// part checks record the missing shard separately.
+						return fi, nil
+					}
 					return FileInfo{}, err
 				}
 			}

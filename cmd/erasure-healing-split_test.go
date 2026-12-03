@@ -63,6 +63,7 @@ func (d interruptHealRename) RenameData(ctx context.Context, sv, sp string, fi F
 type splitHealCase struct {
 	name           string
 	size           int
+	externalSmall  bool
 	keep           []int
 	missingParts   []int
 	adjust         func(*FileInfo)
@@ -97,7 +98,7 @@ func TestHealSplitObject(t *testing.T) {
 	disks := set.getDisks()
 	a := time.Unix(1700000000, 0).UTC()
 	b := a.Add(61 * time.Second)
-	const small, large = 733, 2<<20 + 17
+	const small, medium, large = 733, 200 << 10, 2<<20 + 17
 	body := make([]byte, large)
 	if _, err := rand.Read(body); err != nil {
 		t.Fatal(err)
@@ -140,11 +141,23 @@ func TestHealSplitObject(t *testing.T) {
 		}},
 		{name: "retry-before-time-quorum", size: large, interruptAfter: 2},
 		{name: "retry-after-time-quorum", size: large, interruptAfter: 5},
+		{name: "small-external-missing-source-part", size: medium, externalSmall: true, missingParts: []int{4}, interruptAfter: 5},
 		{name: "lost-staging-at-read-quorum", size: large, keep: seven[:6], sharedDataDir: true, loseStaging: true},
 		{name: "returning-source", size: large, offlineIndex: 4},
 		{name: "returning-conflict", size: large, offlineIndex: 4, reject: true, adjust: func(m *FileInfo) {
 			if m.Erasure.Index == 4 {
 				m.Metadata["content-type"] = "text/plain"
+			}
+		}},
+		{name: "small-external-missing-part-conflict", size: medium, externalSmall: true, missingParts: []int{4}, reject: true, adjust: func(m *FileInfo) {
+			if m.Erasure.Index == 4 {
+				m.Metadata["x-amz-object-lock-legal-hold"] = "ON"
+			}
+		}},
+		{name: "missing-inline-payload", size: small, reject: true, adjust: func(m *FileInfo) {
+			if m.Erasure.Index == 4 {
+				m.Data = nil
+				m.Fresh = true
 			}
 		}},
 		{name: "five-shards", size: small, keep: seven[:5], reject: true},
@@ -193,11 +206,17 @@ func TestHealSplitObject(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			key := tc.name
-			nullQuorumPut(t, z, bucket, key, body[:tc.size], ObjectOptions{})
+			putOpts := ObjectOptions{}
+			if tc.externalSmall {
+				// Versioned sizing keeps >16 KiB shards in external part.1 while
+				// ReadVersion still attempts the <=128 KiB inline fast path.
+				putOpts = ObjectOptions{Versioned: true, VersionID: nullVersionID}
+			}
+			nullQuorumPut(t, z, bucket, key, body[:tc.size], putOpts)
 			if tc.keep == nil {
 				tc.keep = seven
 			}
-			dirs := tc.splitCopies(t, disks, bucket, a, b, tc.size <= small)
+			dirs := tc.splitCopies(t, disks, bucket, a, b, !tc.externalSmall && tc.size <= small)
 
 			before := splitHealSnapshot(t, disks, bucket, key, dirs)
 			if tc.offlineIndex != 0 {
@@ -258,8 +277,9 @@ func TestHealSplitObject(t *testing.T) {
 					t.Fatalf("dry=%v: %v", dry, err)
 				case dry:
 					before, after := item.GetOnlineCounts()
-					if before != len(tc.keep) || after != before || !strings.Contains(item.Detail, "metadata repair required") {
-						t.Fatalf("expected %d verified sources still needing repair: %+v", len(tc.keep), item)
+					wantVerified := len(tc.keep) - len(tc.missingParts)
+					if before != wantVerified || after != before || !strings.Contains(item.Detail, "metadata repair required") {
+						t.Fatalf("expected %d verified sources still needing repair: %+v", wantVerified, item)
 					}
 				}
 				if (dry || tc.reject) && !slices.Equal(splitHealSnapshot(t, disks, bucket, key, dirs), before) {
@@ -285,6 +305,78 @@ func TestHealSplitObject(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("competing-multipart-missing-part-preserved", func(t *testing.T) {
+		ctx := t.Context()
+		const plainKey, mpKey = "split-plain-4", "split-mp-missing-part"
+		nullQuorumPut(t, z, bucket, plainKey, body[:small], ObjectOptions{})
+		up, err := z.NewMultipartUpload(ctx, bucket, mpKey, ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pi, err := z.PutObjectPart(ctx, bucket, mpKey, up.UploadID, 1, mustGetPutObjReader(t, bytes.NewReader(body[:small]), int64(small), "", ""), ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.CompleteMultipartUpload(ctx, bucket, mpKey, up.UploadID, []CompletePart{{PartNumber: 1, ETag: pi.ETag}}, ObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		dirs := make([]string, len(disks))
+		for i, d := range disks {
+			pm, err := d.ReadVersion(ctx, "", bucket, plainKey, nullVersionID, ReadOptions{ReadData: true, Healing: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm, err := d.ReadVersion(ctx, "", bucket, mpKey, nullVersionID, ReadOptions{ReadData: true, Healing: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mm.InlineData() {
+				t.Fatal("expected external part for 1-part multipart object")
+			}
+			switch mm.Erasure.Index {
+			case 1, 2, 3, 4:
+				// Four plain inline shards from write A; drop the multipart copy first.
+				if err := d.Delete(ctx, bucket, mpKey, DeleteOptions{Recursive: true, Immediate: true}); err != nil {
+					t.Fatal(err)
+				}
+				pm.ModTime = a
+				pm.Fresh = true
+				dirs[i] = pm.DataDir
+				if err := d.WriteMetadata(ctx, "", bucket, mpKey, pm); err != nil {
+					t.Fatal(err)
+				}
+			case 5, 6, 7:
+				// Three competing 1-part multipart headers from write B whose part.1 is missing.
+				dirs[i] = mm.DataDir
+				if err := d.Delete(ctx, bucket, pathJoin(mpKey, mm.DataDir, "part.1"), DeleteOptions{Immediate: true}); err != nil {
+					t.Fatal(err)
+				}
+				mm.ModTime = b
+				mm.Data = nil
+				if err := d.WriteMetadata(ctx, "", bucket, mpKey, mm); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := d.Delete(ctx, bucket, mpKey, DeleteOptions{Recursive: true, Immediate: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		before := splitHealSnapshot(t, disks, bucket, mpKey, dirs)
+		for _, dry := range []bool{true, false} {
+			_, err := z.HealObject(ctx, bucket, mpKey, nullVersionID, madmin.HealOpts{DryRun: dry})
+			var q InsufficientReadQuorum
+			if !errors.As(err, &q) || q.Type != RQInconsistentMeta {
+				t.Fatalf("dry=%v: expected inconsistent metadata, got %v", dry, err)
+			}
+			if !slices.Equal(splitHealSnapshot(t, disks, bucket, mpKey, dirs), before) {
+				t.Fatalf("dry=%v: competing copies changed or were deleted as dangling", dry)
+			}
+		}
+	})
 }
 
 // Compare the raw metadata (including inline bytes) and each external
@@ -347,6 +439,9 @@ func (tc splitHealCase) splitCopies(t *testing.T, disks []StorageAPI, bucket str
 			}
 		}
 		m.DataDir = dirs[i]
+		if !m.InlineData() {
+			m.Data = nil
+		}
 		if tc.adjust != nil {
 			tc.adjust(&m)
 		}

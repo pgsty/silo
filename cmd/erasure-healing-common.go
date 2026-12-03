@@ -516,6 +516,12 @@ func checkObjectWithAllParts(ctx context.Context, onlineDisks []StorageAPI, part
 			dataErrsByPart[0][i] = convPartErrToInt(verifyErr)
 			continue
 		}
+		if meta.InlineData() && meta.Size > 0 && len(meta.Data) == 0 {
+			for p := range latestMeta.Parts {
+				dataErrsByPart[p][i] = checkPartFileCorrupt
+			}
+			continue
+		}
 
 		var (
 			verifyErr  error
