@@ -25,6 +25,8 @@ type module struct {
 	Replace            *module
 }
 
+const minimumPackageVersion = "v3.17.0"
+
 func selected(m module, path string) (module, error) {
 	if m.Replace != nil {
 		m = *m.Replace
@@ -44,8 +46,8 @@ func validate(modules map[string]module, consoleVersion, mcTag, mcCommit string)
 	if err != nil {
 		return err
 	}
-	if !atLeast(pkg.Version, "v3.16.1") {
-		return fmt.Errorf("silo-pkg %s lacks the strict policy release; need v3.16.1 or newer", pkg.Version)
+	if !atLeast(pkg.Version, minimumPackageVersion) {
+		return fmt.Errorf("silo-pkg %s lacks KMS key resource authorization; need %s or newer", pkg.Version, minimumPackageVersion)
 	}
 	if _, err := selected(modules["github.com/minio/console"], "github.com/pgsty/silo-console"); err != nil {
 		return err
@@ -96,8 +98,8 @@ func check() error {
 	if err != nil {
 		return err
 	}
-	if !atLeast(pkg.Version, "v3.16.1") {
-		return fmt.Errorf("release blocked: select silo-pkg v3.16.1 or newer (currently %s)", pkg.Version)
+	if !atLeast(pkg.Version, minimumPackageVersion) {
+		return fmt.Errorf("release blocked: select silo-pkg %s or newer (currently %s)", minimumPackageVersion, pkg.Version)
 	}
 	console, err := selected(modules["github.com/minio/console"], "github.com/pgsty/silo-console")
 	if err != nil {

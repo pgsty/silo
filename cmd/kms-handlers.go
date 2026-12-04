@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
@@ -145,30 +146,15 @@ func (a kmsAPIHandlers) KMSVersionHandler(w http.ResponseWriter, r *http.Request
 
 // KMSCreateKeyHandler - POST /minio/kms/v1/key/create?key-id=<master-key-id>
 func (a kmsAPIHandlers) KMSCreateKeyHandler(w http.ResponseWriter, r *http.Request) {
-	// If env variable MINIO_KMS_SECRET_KEY is populated, prevent creation of new keys
 	ctx := newContext(r, w, "KMSCreateKey")
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.KMSCreateKeyAction)
-	if objectAPI == nil {
-		return
-	}
+	createKMSKey(ctx, w, r, policy.KMSCreateKeyAction)
+}
 
-	if GlobalKMS == nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrKMSNotConfigured), r.URL)
-		return
-	}
-
-	keyID := r.Form.Get("key-id")
-
-	// Ensure policy allows the user to create this key name
-	cred, owner, s3Err := validateAdminSignature(ctx, r, "")
-	if s3Err != ErrNone {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
-	}
-	if !checkKMSActionAllowed(r, owner, cred, policy.KMSCreateKeyAction, keyID) {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+func createKMSKey(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.Action) {
+	keyID, ok := authorizeKMSKey(ctx, w, r, action)
+	if !ok {
 		return
 	}
 
@@ -234,34 +220,15 @@ func (a kmsAPIHandlers) KMSKeyStatusHandler(w http.ResponseWriter, r *http.Reque
 	ctx := newContext(r, w, "KMSKeyStatus")
 
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.KMSKeyStatusAction)
-	if objectAPI == nil {
-		return
-	}
+	getKMSKeyStatus(ctx, w, r, policy.KMSKeyStatusAction)
+}
 
-	if GlobalKMS == nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrKMSNotConfigured), r.URL)
+func getKMSKeyStatus(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.Action) {
+	keyID, ok := authorizeKMSKey(ctx, w, r, action)
+	if !ok {
 		return
 	}
-
-	keyID := r.Form.Get("key-id")
-	if keyID == "" {
-		keyID = GlobalKMS.DefaultKey
-	}
-	response := madmin.KMSKeyStatus{
-		KeyID: keyID,
-	}
-
-	// Ensure policy allows the user to get this key's status
-	cred, owner, s3Err := validateAdminSignature(ctx, r, "")
-	if s3Err != ErrNone {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
-	}
-	if !checkKMSActionAllowed(r, owner, cred, policy.KMSKeyStatusAction, keyID) {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-		return
-	}
+	response := madmin.KMSKeyStatus{KeyID: keyID}
 
 	kmsContext := kms.Context{"MinIO admin API": "KMSKeyStatusHandler"} // Context for a test key operation
 	// 1. Generate a new key using the KMS.
@@ -314,12 +281,42 @@ func (a kmsAPIHandlers) KMSKeyStatusHandler(w http.ResponseWriter, r *http.Reque
 	writeSuccessResponseJSON(w, resp)
 }
 
+// authorizeKMSKey resolves the effective key once for both IAM and the backend.
+func authorizeKMSKey(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.Action) (string, bool) {
+	if adminObjectLayer(ctx, w, r) == nil {
+		return "", false
+	}
+	cred, owner, s3Err := validateAdminSignature(ctx, r, "")
+	if s3Err != ErrNone {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return "", false
+	}
+
+	keyID := r.Form.Get("key-id")
+	if keyID == "" && GlobalKMS != nil && (action == policy.KMSKeyStatusAction || action == policy.KMSKeyStatusAdminAction) {
+		keyID = GlobalKMS.DefaultKey
+	}
+	if !checkKMSActionAllowed(r, owner, cred, action, keyID) {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return "", false
+	}
+	if GlobalKMS == nil {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrKMSNotConfigured), r.URL)
+		return "", false
+	}
+	if keyID == "" {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidArgument), r.URL)
+		return "", false
+	}
+	return keyID, true
+}
+
 // checkKMSActionAllowed checks for authorization for a specific action on a resource.
-func checkKMSActionAllowed(r *http.Request, owner bool, cred auth.Credentials, action policy.KMSAction, resource string) bool {
+func checkKMSActionAllowed(r *http.Request, owner bool, cred auth.Credentials, action policy.Action, resource string) bool {
 	return globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
-		Action:          policy.Action(action),
+		Action:          action,
 		ConditionValues: getConditionValues(r, "", cred),
 		IsOwner:         owner,
 		Claims:          cred.Claims,

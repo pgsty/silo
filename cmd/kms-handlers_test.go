@@ -545,18 +545,18 @@ func TestKMSHandlerAdminAPI(t *testing.T) {
 			wantStatusCode: http.StatusOK,
 		},
 		{
-			name:   "create key as user set policy to non matching resource want success",
+			name:   "create key outside the policy scope",
 			method: http.MethodPost,
 			path:   kmsAdminKeyCreate,
 			query:  map[string]string{"key-id": "third-new-test-key"},
 			asRoot: false,
 
-			// Admin actions ignore Resources
 			policy: `{"Effect": "Allow",
 				"Action": ["admin:KMSCreateKey"],
-				"Resource": ["arn:minio:kms:::this-is-disregarded"] }`,
+				"Resource": ["arn:minio:kms:::permitted-key"] }`,
 
-			wantStatusCode: http.StatusOK,
+			wantStatusCode: http.StatusForbidden,
+			wantResp:       []string{"AccessDenied"},
 		},
 
 		// Status tests
@@ -612,23 +612,73 @@ func TestKMSHandlerAdminAPI(t *testing.T) {
 			wantResp:       []string{"AccessDenied"},
 		},
 		{
-			name:   "key status as user with policy ignores resource want success",
+			name:   "default key outside the policy scope",
 			method: http.MethodGet,
 			path:   kmsAdminKeyStatusPath,
 			asRoot: false,
 
 			policy: `{"Effect": "Allow",
 				"Action": ["admin:KMSKeyStatus"],
-				"Resource": ["arn:minio:kms:::does-not-matter-it-is-ignored"] }`,
+				"Resource": ["arn:minio:kms:::other-key"] }`,
 
-			wantStatusCode: http.StatusOK,
-			wantResp:       []string{"key-id"},
+			wantStatusCode: http.StatusForbidden,
+			wantResp:       []string{"AccessDenied"},
 		},
 	}
 
 	for testNum, test := range tests {
 		t.Run(fmt.Sprintf("%d %s", testNum+1, test.name), func(t *testing.T) {
 			execKMSTest(t, test, adminTestBed)
+		})
+	}
+}
+
+func TestKMSKeyAuthorization(t *testing.T) {
+	bed, tearDown := setupKMSTest(t, true)
+	defer tearDown()
+	for _, api := range []struct {
+		name, create, status, actions string
+	}{
+		{"admin", kmsAdminKeyCreate, kmsAdminKeyStatusPath, "admin:KMS*"},
+		{"kms", kmsKeyCreatePath, kmsKeyStatusPath, "kms:*"},
+	} {
+		t.Run(api.name, func(t *testing.T) {
+			const keyARN = "arn:minio:kms:::"
+			key := api.name + "-test-key"
+			other := api.name + "-other-key"
+			const defaultKey = "default-test-key"
+			allow := fmt.Sprintf(`{"Effect":"Allow","Action":%q}`, api.actions)
+			stmt := func(effect, field, pattern string) string {
+				return fmt.Sprintf(`{"Effect":%q,"Action":%q,%q:%q}`, effect, api.actions, field, keyARN+pattern)
+			}
+			deny := allow + "," + stmt("Deny", "Resource", other)
+			for _, tc := range []struct {
+				name, method, path, key, policy string
+				status                          int
+			}{
+				{"create allowed key", http.MethodPost, api.create, key, stmt("Allow", "Resource", key), http.StatusOK},
+				{"deny other key creation", http.MethodPost, api.create, other, deny, http.StatusForbidden},
+				{"same key can still be created", http.MethodPost, api.create, other, allow, http.StatusOK},
+				{"allowed sibling of denied key", http.MethodGet, api.status, key, deny, http.StatusOK},
+				{"denied key", http.MethodGet, api.status, other, deny, http.StatusForbidden},
+				{"excluded key", http.MethodGet, api.status, other, stmt("Allow", "NotResource", other), http.StatusForbidden},
+				{"allowed exception", http.MethodGet, api.status, key, allow + "," + stmt("Deny", "NotResource", key), http.StatusOK},
+				{"outside exception", http.MethodGet, api.status, other, allow + "," + stmt("Deny", "NotResource", key), http.StatusForbidden},
+				{"default allowed", http.MethodGet, api.status, "", stmt("Allow", "Resource", defaultKey), http.StatusOK},
+				{"default denied", http.MethodGet, api.status, "", allow + "," + stmt("Deny", "Resource", defaultKey), http.StatusForbidden},
+				{"empty create", http.MethodPost, api.create, "", allow, http.StatusBadRequest},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					test := kmsTestCase{method: tc.method, path: tc.path, policy: tc.policy, wantStatusCode: tc.status}
+					if tc.key != "" || tc.method == http.MethodPost {
+						test.query = map[string]string{"key-id": tc.key}
+					}
+					if tc.status == http.StatusForbidden {
+						test.wantResp = []string{"AccessDenied"}
+					}
+					execKMSTest(t, test, bed)
+				})
+			}
 		})
 	}
 }

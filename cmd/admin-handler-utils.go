@@ -30,15 +30,23 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
+// adminObjectLayer sends the standard readiness error if admin requests cannot be served.
+func adminObjectLayer(ctx context.Context, w http.ResponseWriter, r *http.Request) ObjectLayer {
+	objectAPI := newObjectLayerFn()
+	if objectAPI == nil || globalNotificationSys == nil {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+		return nil
+	}
+	return objectAPI
+}
+
 // validateAdminReq will validate request against and return whether it is allowed.
 // If any of the supplied actions are allowed it will be successful.
 // If nil ObjectLayer is returned, the operation is not permitted.
 // When nil ObjectLayer has been returned an error has always been sent to w.
 func validateAdminReq(ctx context.Context, w http.ResponseWriter, r *http.Request, actions ...policy.AdminAction) (ObjectLayer, auth.Credentials) {
-	// Get current object layer instance.
-	objectAPI := newObjectLayerFn()
-	if objectAPI == nil || globalNotificationSys == nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+	objectAPI := adminObjectLayer(ctx, w, r)
+	if objectAPI == nil {
 		return nil, auth.Credentials{}
 	}
 
