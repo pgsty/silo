@@ -36,7 +36,12 @@ const (
 
 func healBucketLocal(ctx context.Context, bucket string, opts madmin.HealOpts) (res madmin.HealResultItem, err error) {
 	globalLocalDrivesMu.RLock()
-	localDrives := cloneDrives(globalLocalDrivesMap)
+	localDrives := make([]StorageAPI, 0, len(globalLocalDrivesMap))
+	endpoints := make([]string, 0, len(globalLocalDrivesMap))
+	for endpoint, disk := range globalLocalDrivesMap {
+		localDrives = append(localDrives, disk)
+		endpoints = append(endpoints, endpoint)
+	}
 	globalLocalDrivesMu.RUnlock()
 
 	// Initialize sync waitgroup.
@@ -94,17 +99,17 @@ func healBucketLocal(ctx context.Context, bucket string, opts madmin.HealOpts) (
 		SetCount:  -1, // explicitly set an invalid value -1, for bucket heal scenario
 	}
 
-	// mutate only if not a dry-run
-	if opts.DryRun {
-		return res, nil
-	}
-
 	for i := range beforeState {
 		res.Before.Drives = append(res.Before.Drives, madmin.HealDriveInfo{
 			UUID:     "",
-			Endpoint: localDrives[i].Endpoint().String(),
+			Endpoint: endpoints[i],
 			State:    beforeState[i],
 		})
+	}
+	// A dry run reports the observed drive states without repairing them.
+	if opts.DryRun {
+		res.After.Drives = append(res.After.Drives, res.Before.Drives...)
+		return res, nil
 	}
 
 	// check dangling and delete bucket only if its not a meta bucket
@@ -148,7 +153,7 @@ func healBucketLocal(ctx context.Context, bucket string, opts madmin.HealOpts) (
 	for i := range afterState {
 		res.After.Drives = append(res.After.Drives, madmin.HealDriveInfo{
 			UUID:     "",
-			Endpoint: localDrives[i].Endpoint().String(),
+			Endpoint: endpoints[i],
 			State:    afterState[i],
 		})
 	}

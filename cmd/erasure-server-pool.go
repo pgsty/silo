@@ -3553,7 +3553,9 @@ func (z *erasureServerPools) CheckAbandonedParts(ctx context.Context, bucket, ob
 	}
 	wg.Wait()
 	for _, err := range errs {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
