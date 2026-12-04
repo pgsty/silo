@@ -194,8 +194,8 @@ func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 		t: t, endpoints: []string{"PostPolicy"},
 		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
 			const keyID = "reports-key"
-			k, err := kms.NewBuiltin(keyID, bytes.Repeat([]byte{0x42}, 32))
-			if err != nil {
+			k := kms.NewStub("default-key")
+			if err := k.CreateKey(t.Context(), &kms.CreateKeyRequest{Name: keyID}); err != nil {
 				t.Fatal(err)
 			}
 			oldKMS, oldTLS := GlobalKMS, globalIsTLS
