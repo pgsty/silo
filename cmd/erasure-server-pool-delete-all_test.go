@@ -287,7 +287,7 @@ func (p *purgeTest) scan(pool int, name string) ([]expiryOp, map[string]int64) {
 	item := scannerItem{Path: enc, bucket: p.bucket, objectName: path.Base(enc), lifeCycle: lc}
 	sizes := map[string]int64{}
 	item.applyActions(ctx, p.z, objInfos, lr, &sizeSummary{}, func(oi ObjectInfo, sz, _ int64, _ *sizeSummary) {
-		sizes[deleteAllVersionID(oi.VersionID)] += sz
+		sizes[normalizeVersionID(oi.VersionID)] += sz
 	})
 	var ops []expiryOp
 	for len(queue) > 0 {

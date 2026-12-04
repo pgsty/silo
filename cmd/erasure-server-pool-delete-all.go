@@ -21,13 +21,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
-	"sort"
-	"sync"
 	"time"
 
+	"github.com/minio/minio/internal/bucket/lifecycle"
+	objectlock "github.com/minio/minio/internal/bucket/object/lock"
+	"github.com/minio/minio/internal/bucket/replication"
 	xhttp "github.com/minio/minio/internal/http"
-	"github.com/pgsty/silo-pkg/v3/sync/errgroup"
 )
 
 // An expiry of all versions of a key (ExpiredObjectAllVersions,
@@ -91,10 +90,10 @@ var deleteAllBudget = struct {
 // quorum is repeated on the drives that failed it.
 const deleteAllRetries = 2
 
-// deleteAllBeforePlacement, when a test sets it, runs after a purge approved
-// the versions of a key and before it reads their placement, with the bucket
-// and the encoded key: a write that reaches the key then, as one that
-// bypasses the object lock would, must refuse the purge.
+// deleteAllBeforePlacement, when a test sets it, runs after an expiry purge
+// approved the versions of a key and before it reads their placement, with
+// the bucket and the encoded key: a write that reaches the key then, as one
+// that bypasses the object lock would, must refuse the purge.
 var deleteAllBeforePlacement func(bucket, object string)
 
 // deleteAllMatch identifies the latest version that a batch expiry matched.
@@ -105,7 +104,7 @@ type deleteAllMatch struct {
 
 // matches reports whether fi is the version m identifies.
 func (m deleteAllMatch) matches(fi FileInfo) bool {
-	return deleteAllVersionID(m.VersionID) == deleteAllVersionID(fi.VersionID) && m.ModTime.Equal(fi.ModTime)
+	return normalizeVersionID(m.VersionID) == normalizeVersionID(fi.VersionID) && m.ModTime.Equal(fi.ModTime)
 }
 
 // deleteAllResult is what a purge of all versions confirmed.
@@ -121,14 +120,6 @@ type deleteAllResult struct {
 	Started bool
 	// Complete: every approved version is gone, the latest included.
 	Complete bool
-}
-
-// deleteAllVersionID returns versionID, "null" for the null version.
-func deleteAllVersionID(versionID string) string {
-	if versionID == "" {
-		return nullVersionID
-	}
-	return versionID
 }
 
 // deleteAllInvalid returns why opts cannot ask for a purge of all versions.
@@ -179,50 +170,9 @@ type deleteAllVersion struct {
 }
 
 // deleteAllHistory returns the versions of object in all pools, newest first,
-// with the copies of each, from the authoritative history of each pool. It
-// fails when a pool cannot tell the history.
+// with the copies of each, from the authoritative history of each pool.
 func (z *erasureServerPools) deleteAllHistory(ctx context.Context, bucket, object string) ([]deleteAllVersion, error) {
-	poolVersions := make([][]FileInfo, len(z.serverPools))
-	errs := make([]error, len(z.serverPools))
-	var wg sync.WaitGroup
-	for i, pool := range z.serverPools {
-		wg.Add(1)
-		go func(i int, set *erasureObjects) {
-			defer wg.Done()
-			poolVersions[i], errs[i] = set.objectVersions(ctx, bucket, object)
-		}(i, pool.getHashedSet(object))
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var all []deleteAllCopy
-	for pool, versions := range poolVersions {
-		for _, fi := range versions {
-			if fi.ModTime.IsZero() {
-				// A write that cannot be ordered cannot be deleted in order.
-				return nil, toObjectErr(errErasureReadQuorum, bucket, object)
-			}
-			all = append(all, deleteAllCopy{pool: pool, fi: fi})
-		}
-	}
-	// The order of lifecycleEventsAllPools and of reads.
-	sort.SliceStable(all, func(i, j int) bool { return all[i].fi.ModTime.After(all[j].fi.ModTime) })
-	index := make(map[string]int, len(all))
-	var history []deleteAllVersion
-	for _, c := range all {
-		id := deleteAllVersionID(c.fi.VersionID)
-		if i, ok := index[id]; ok {
-			history[i].copies = append(history[i].copies, c)
-			continue
-		}
-		index[id] = len(history)
-		history = append(history, deleteAllVersion{id: id, copies: []deleteAllCopy{c}})
-	}
-	return history, nil
+	return z.readMultiPoolSnapshot(ctx, bucket, object).deleteAllHistory(ctx)
 }
 
 // deleteAllApproved reports whether history holds exactly the versions that
@@ -234,7 +184,7 @@ func deleteAllApproved(history []deleteAllVersion, approved []ObjectInfo) bool {
 	for i, v := range history {
 		got := v.copies[0].fi.ToObjectInfo("", "", false)
 		want := approved[i]
-		if v.id != deleteAllVersionID(want.VersionID) || !got.ModTime.Equal(want.ModTime) ||
+		if v.id != normalizeVersionID(want.VersionID) || !got.ModTime.Equal(want.ModTime) ||
 			got.DeleteMarker != want.DeleteMarker || got.ETag != want.ETag || got.Size != want.Size {
 			return false
 		}
@@ -256,10 +206,6 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 	start := time.Now()
 	name := decodeDirObject(object)
 	fail := func(err error) (ObjectInfo, error) {
-		// A history refused for metadata that did not decode: queue a heal
-		// of each version the drives show, as deleteAllDrives does for a
-		// drive it checks, so that a later attempt finds the key whole. The
-		// purge remains refused.
 		var undecodable undecodableHistory
 		if errors.As(err, &undecodable) {
 			for _, id := range undecodable.ids {
@@ -277,34 +223,51 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 		return ObjectInfo{Bucket: bucket, Name: name}, err
 	}
 
-	lr, err := globalBucketObjectLockSys.Get(bucket)
-	if err != nil {
-		return fail(err)
+	var (
+		lc   *lifecycle.Lifecycle
+		lr   objectlock.Retention
+		rcfg *replication.Config
+		err  error
+	)
+	if opts.Expiration.Expire {
+		lc, lr, rcfg, err = z.lifecycleConfigs(ctx, bucket)
+		if err != nil {
+			return fail(err)
+		}
+	} else {
+		lr, err = globalBucketObjectLockSys.Get(bucket)
+		if err != nil {
+			return fail(err)
+		}
 	}
 
-	// Decide.
+	// Capture every drive of every pool and derive the version history and
+	// the per-drive revision checks from that one snapshot.
+	snap := z.readMultiPoolSnapshot(ctx, bucket, object)
+
 	var approved []ObjectInfo
 	if opts.Expiration.Expire {
 		var all lifecycleAllPools
-		all.versions, all.events, all.err = z.lifecycleEventsAllPools(ctx, bucket, object)
+		all.versions, all.events, all.err = snap.lifecycleEvents(ctx, lc, lr, rcfg)
 		if all.err != nil || len(all.versions) > 0 {
 			if err := all.expiryApplies(bucket, object, ObjectOptions{DeletePrefix: true}); err != nil {
 				if all.err != nil {
-					// The history refused, not the rule: fail with it, which
-					// callers see as the same write quorum error.
 					err = all.err
 				}
 				return fail(err)
 			}
 		}
 		approved = all.versions
+		// The lifecycle approved the first snapshot; read the placement
+		// again, which may only confirm it. A write that reached the key in
+		// between, as one that bypasses the object lock would, refuses the
+		// purge in deleteAllApproved below.
+		if f := deleteAllBeforePlacement; f != nil {
+			f(bucket, object)
+		}
+		snap = z.readMultiPoolSnapshot(ctx, bucket, object)
 	}
-	// The placement of the approved versions. This read may only confirm
-	// them: whatever differs from the approval refuses the key.
-	if f := deleteAllBeforePlacement; f != nil {
-		f(bucket, object)
-	}
-	history, err := z.deleteAllHistory(ctx, bucket, object)
+	history, err := snap.deleteAllHistory(ctx)
 	if err != nil {
 		return fail(err)
 	}
@@ -326,8 +289,8 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 	}
 	res.Latest.Bucket, res.Latest.Name = bucket, name
 
-	// Check every write before deleting any: the accepted revisions, then
-	// every revision on every drive that the purge will delete on.
+	// Check every write before deleting any: accepted revisions and every
+	// per-drive revision captured in the snapshot.
 	ids := make(map[string]bool, len(history))
 	for _, v := range history {
 		ids[v.id] = true
@@ -337,9 +300,6 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 			}
 		}
 	}
-	// A batch expiry deletes as its submitter: every write it is about to
-	// delete, the accepted copies and every revision a drive holds, must be
-	// allowed with the version ID and tags it has now.
 	var writes *deleteAllWrites
 	if opts.deleteAllAuthorize != nil {
 		writes = &deleteAllWrites{bucket: bucket, name: name, seen: make(map[[2]string]bool, len(history))}
@@ -349,11 +309,9 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 			}
 		}
 	}
-	drives := make([][]StorageAPI, len(z.serverPools))
-	for pool := range z.serverPools {
-		if drives[pool], err = z.serverPools[pool].getHashedSet(object).deleteAllDrives(ctx, bucket, object, ids, lr.LockEnabled, writes); err != nil {
-			return fail(err)
-		}
+	drives, err := snap.checkDeleteAllDrives(ctx, ids, lr.LockEnabled, writes)
+	if err != nil {
+		return fail(err)
 	}
 	if opts.deleteAllAuthorize != nil {
 		if err := opts.deleteAllAuthorize(writes.versions); err != nil {
@@ -397,7 +355,7 @@ func (w *deleteAllWrites) add(fi FileInfo) {
 	if w == nil {
 		return
 	}
-	key := [2]string{deleteAllVersionID(fi.VersionID), fi.Metadata[xhttp.AmzObjectTagging]}
+	key := [2]string{normalizeVersionID(fi.VersionID), fi.Metadata[xhttp.AmzObjectTagging]}
 	if w.seen[key] {
 		return
 	}
@@ -433,66 +391,9 @@ func deleteAllRefuses(ctx context.Context, bucket, object string, fi FileInfo, l
 		return errDeleteAllTiered
 	}
 	if lockEnabled && enforceRetentionForDeletion(ctx, fi.ToObjectInfo(bucket, object, true)) {
-		return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: deleteAllVersionID(fi.VersionID)}
+		return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: normalizeVersionID(fi.VersionID)}
 	}
 	return nil
-}
-
-// deleteAllDrives reads object on every drive of the set and checks each
-// revision of the versions ids that a drive holds with deleteAllRefuses, and
-// adds it to writes.
-// A minority of drives can hold a revision other than the accepted one, and
-// heal would later remove what the purge leaves on a drive, so a drive that
-// cannot be read or decoded refuses the key. A drive without the object
-// holds nothing to check. It returns the drive handles it read, which the
-// purge deletes on; a handle that a reconnect installs later is not used. A
-// handle names a drive, not a backend: a backend that replaces the drive
-// behind it starts empty and receives this object only from a write or a
-// heal of it, which take the object lock the purge holds.
-func (er erasureObjects) deleteAllDrives(ctx context.Context, bucket, object string, ids map[string]bool, lockEnabled bool, writes *deleteAllWrites) ([]StorageAPI, error) {
-	disks := slices.Clone(er.getDisks())
-	raws, errs := readAllRawFileInfo(ctx, disks, bucket, object, false)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	for i := range disks {
-		if errors.Is(errs[i], errFileNotFound) || errors.Is(errs[i], errVolumeNotFound) {
-			continue
-		}
-		if errs[i] != nil {
-			return nil, errDeleteAllHistoryUnavailable
-		}
-		var xl xlMetaV2
-		if err := xl.LoadOrConvert(raws[i].Buf); err != nil {
-			if errors.Is(err, errFileCorrupt) {
-				// The purge remains refused. Heal each approved version explicitly,
-				// including a noncurrent null version, before a later attempt retries.
-				for id := range ids {
-					er.addPartial(bucket, object, id)
-				}
-			}
-			return nil, errDeleteAllHistoryUnavailable
-		}
-		versions, err := xl.ListVersions(bucket, object, false)
-		if err != nil {
-			return nil, errDeleteAllHistoryUnavailable
-		}
-		for _, fi := range versions {
-			// A minority-drive or other-pool revision can be hidden by the
-			// logical history merge. It still owns its remote object.
-			if tierRefusesDeleteAll(fi.TierFreeVersion(), fi.TransitionStatus, fi.TransitionTier, fi.TransitionedObjName) {
-				return nil, errDeleteAllTiered
-			}
-			if fi.TierFreeVersion() || !ids[deleteAllVersionID(fi.VersionID)] {
-				continue
-			}
-			if err := deleteAllRefuses(ctx, bucket, object, fi, lockEnabled); err != nil {
-				return nil, err
-			}
-			writes.add(fi)
-		}
-	}
-	return disks, nil
 }
 
 // deleteAllCopies deletes every copy of the version v: the older writes of
@@ -510,59 +411,14 @@ func (z *erasureServerPools) deleteAllCopies(ctx context.Context, bucket, object
 	return nil
 }
 
-// purgeVersion physically removes the version versionID of object from
-// disks, the drives of the set that deleteAllDrives checked: no delete
-// marker, no replication state, no free version. A drive that does not hold
-// the version counts as done, so that a retry is idempotent. When the delete
-// reaches its write quorum but fails on some drives, it is repeated on those
-// while the caller still holds the object lock; what remains is left to
-// heal. The caller holds the object lock.
+// purgeVersion physically removes versionID from disks (the drives captured in
+// the snapshot) with up to deleteAllRetries retries on partial failure.
 func (er erasureObjects) purgeVersion(ctx context.Context, bucket, object, versionID string, disks []StorageAPI) error {
-	writeQuorum := len(disks)/2 + 1
 	fi := FileInfo{Name: object, VersionID: versionID}
-	// The purge checked that no drive it deletes on holds a transitioned
-	// revision. A free version would hand a remote object to the tier
-	// cleanup, so none is made.
 	fi.SetSkipTierFreeVersion()
-
-	errs := make([]error, len(disks))
-	for attempt := 0; attempt <= deleteAllRetries; attempt++ {
-		g := errgroup.WithNErrs(len(disks))
-		for index := range disks {
-			if attempt > 0 && (errs[index] == nil || disks[index] == nil) {
-				continue
-			}
-			g.Go(func() error {
-				if disks[index] == nil {
-					return errDiskNotFound
-				}
-				err := disks[index].DeleteVersion(ctx, bucket, object, fi, false, DeleteOptions{})
-				if errors.Is(err, errFileNotFound) || errors.Is(err, errFileVersionNotFound) {
-					return nil
-				}
-				return err
-			}, index)
-		}
-		for index, err := range g.Wait() {
-			if attempt == 0 || (errs[index] != nil && disks[index] != nil) {
-				errs[index] = err
-			}
-		}
-		if err := reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum); err != nil {
-			er.addPartial(bucket, object, versionID)
-			return err
-		}
-		if !slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
-			return nil
-		}
-		retry := false
-		for index, err := range errs {
-			retry = retry || err != nil && disks[index] != nil
-		}
-		if !retry {
-			break
-		}
+	partial, err := deleteVersionOnDisks(ctx, disks, bucket, object, fi, false, true, deleteAllRetries)
+	if err != nil || partial {
+		er.addPartial(bucket, object, versionID)
 	}
-	er.addPartial(bucket, object, versionID)
-	return nil
+	return err
 }

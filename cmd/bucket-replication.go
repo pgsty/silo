@@ -444,39 +444,24 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		})
 	}()
 
+	delObjInfo := ObjectInfo{
+		Bucket:       bucket,
+		Name:         dobj.ObjectName,
+		VersionID:    versionID,
+		DeleteMarker: dobj.DeleteMarker,
+	}
+
 	rcfg, err := getReplicationConfig(ctx, bucket)
 	if err != nil || rcfg == nil {
 		replLogOnceIf(ctx, fmt.Errorf("unable to obtain replication config for bucket: %s: err: %s", bucket, err), bucket)
-		sendEvent(eventArgs{
-			BucketName: bucket,
-			Object: ObjectInfo{
-				Bucket:       bucket,
-				Name:         dobj.ObjectName,
-				VersionID:    versionID,
-				DeleteMarker: dobj.DeleteMarker,
-			},
-			UserAgent: "Internal: [Replication]",
-			Host:      globalLocalNodeName,
-			EventName: event.ObjectReplicationNotTracked,
-		})
+		sendReplicationNotTrackedEvent(bucket, delObjInfo)
 		return replicatedInfos{}
 	}
 	dsc, err := parseReplicateDecision(ctx, bucket, dobj.ReplicationState.ReplicateDecisionStr)
 	if err != nil {
 		replLogOnceIf(ctx, fmt.Errorf("unable to parse replication decision parameters for bucket: %s, err: %s, decision: %s",
 			bucket, err, dobj.ReplicationState.ReplicateDecisionStr), dobj.ReplicationState.ReplicateDecisionStr)
-		sendEvent(eventArgs{
-			BucketName: bucket,
-			Object: ObjectInfo{
-				Bucket:       bucket,
-				Name:         dobj.ObjectName,
-				VersionID:    versionID,
-				DeleteMarker: dobj.DeleteMarker,
-			},
-			UserAgent: "Internal: [Replication]",
-			Host:      globalLocalNodeName,
-			EventName: event.ObjectReplicationNotTracked,
-		})
+		sendReplicationNotTrackedEvent(bucket, delObjInfo)
 		return replicatedInfos{}
 	}
 
@@ -487,48 +472,22 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 	if err != nil {
 		dobj.RetryCount++
 		globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
-		sendEvent(eventArgs{
-			BucketName: bucket,
-			Object: ObjectInfo{
-				Bucket:       bucket,
-				Name:         dobj.ObjectName,
-				VersionID:    versionID,
-				DeleteMarker: dobj.DeleteMarker,
-			},
-			UserAgent: "Internal: [Replication]",
-			Host:      globalLocalNodeName,
-			EventName: event.ObjectReplicationNotTracked,
-		})
+		sendReplicationNotTrackedEvent(bucket, delObjInfo)
 		return replicatedInfos{}
 	}
 	ctx = lkctx.Context()
 	defer lk.Unlock(lkctx)
 
 	if !isPurge && dobj.DeleteMarkerVersionID != "" {
-		// A creation task carries the marker as it looked when it was queued
-		// by the DELETE handler, a GET/HEAD/LIST heal, the scanner or MRF.
-		// While it waited for this lock, another frontend may have purged the
-		// marker and replicated that purge. The targets no longer hold the
-		// marker, so the queued creation would recreate it from the stale
-		// snapshot. Confirm the source version under the lock first.
+		// Confirm the source marker under lock before replicating its creation,
+		// in case another frontend purged it while this task waited.
 		switch deleteMarkerCreationState(ctx, objectAPI, dobj) {
 		case creationStale:
 			return replicatedInfos{}
 		case creationUnverified:
 			dobj.RetryCount++
 			globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
-			sendEvent(eventArgs{
-				BucketName: bucket,
-				Object: ObjectInfo{
-					Bucket:       bucket,
-					Name:         dobj.ObjectName,
-					VersionID:    versionID,
-					DeleteMarker: dobj.DeleteMarker,
-				},
-				UserAgent: "Internal: [Replication]",
-				Host:      globalLocalNodeName,
-				EventName: event.ObjectReplicationNotTracked,
-			})
+			sendReplicationNotTrackedEvent(bucket, delObjInfo)
 			return replicatedInfos{}
 		}
 	}
@@ -548,18 +507,7 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		if tgtClnt == nil {
 			// Skip stale targets if any and log them to be missing at least once.
 			replLogOnceIf(ctx, fmt.Errorf("failed to get target for bucket:%s arn:%s", bucket, tgtEntry.Arn), tgtEntry.Arn)
-			sendEvent(eventArgs{
-				EventName:  event.ObjectReplicationNotTracked,
-				BucketName: bucket,
-				Object: ObjectInfo{
-					Bucket:       bucket,
-					Name:         dobj.ObjectName,
-					VersionID:    versionID,
-					DeleteMarker: dobj.DeleteMarker,
-				},
-				UserAgent: "Internal: [Replication]",
-				Host:      globalLocalNodeName,
-			})
+			sendReplicationNotTrackedEvent(bucket, delObjInfo)
 			continue
 		}
 		wg.Add(1)
@@ -625,28 +573,25 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		VersionSuspended: globalBucketVersioningSys.Suspended(bucket),
 	})
 	if err != nil && !isErrVersionNotFound(err) { // VersionNotFound would be reported by pool that object version is missing on.
-		sendEvent(eventArgs{
-			BucketName: bucket,
-			Object: ObjectInfo{
-				Bucket:       bucket,
-				Name:         dobj.ObjectName,
-				VersionID:    versionID,
-				DeleteMarker: dobj.DeleteMarker,
-			},
-			UserAgent: "Internal: [Replication]",
-			Host:      globalLocalNodeName,
-			EventName: eventName,
-		})
+		sendReplicationEvent(eventName, bucket, delObjInfo)
 	} else {
-		sendEvent(eventArgs{
-			BucketName: bucket,
-			Object:     dobjInfo,
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-			EventName:  eventName,
-		})
+		sendReplicationEvent(eventName, bucket, dobjInfo)
 	}
 	return rinfos
+}
+
+func sendReplicationEvent(eventName event.Name, bucket string, obj ObjectInfo) {
+	sendEvent(eventArgs{
+		EventName:  eventName,
+		BucketName: bucket,
+		Object:     obj,
+		UserAgent:  "Internal: [Replication]",
+		Host:       globalLocalNodeName,
+	})
+}
+
+func sendReplicationNotTrackedEvent(bucket string, obj ObjectInfo) {
+	sendReplicationEvent(event.ObjectReplicationNotTracked, bucket, obj)
 }
 
 func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationInfo, tgt *TargetClient) (rinfo replicatedTargetInfo) {
@@ -683,17 +628,11 @@ func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationI
 	if globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
 		rinfo.Err = fmt.Errorf("remote target is offline for bucket:%s arn:%s", dobj.Bucket, tgt.ARN)
 		replLogOnceIf(ctx, rinfo.Err, "replication-target-offline-delete-"+tgt.ARN)
-		sendEvent(eventArgs{
-			BucketName: dobj.Bucket,
-			Object: ObjectInfo{
-				Bucket:       dobj.Bucket,
-				Name:         dobj.ObjectName,
-				VersionID:    versionID,
-				DeleteMarker: dobj.DeleteMarker,
-			},
-			UserAgent: "Internal: [Replication]",
-			Host:      globalLocalNodeName,
-			EventName: event.ObjectReplicationNotTracked,
+		sendReplicationNotTrackedEvent(dobj.Bucket, ObjectInfo{
+			Bucket:       dobj.Bucket,
+			Name:         dobj.ObjectName,
+			VersionID:    versionID,
+			DeleteMarker: dobj.DeleteMarker,
 		})
 		if isPurge {
 			rinfo.VersionPurgeStatus = replication.VersionPurgeFailed
@@ -840,6 +779,38 @@ func replicationTaggingTimestamp(objInfo ObjectInfo) (time.Time, error) {
 	return time.Time{}, nil
 }
 
+// extractReplicationOrderingTimestamps reads tagging, retention, and legal-hold
+// ordering timestamps from objInfo. Recorded timestamps are carried even when
+// the corresponding value keys are absent (removals); otherwise legacy nonempty
+// values default to objInfo.ModTime.
+func extractReplicationOrderingTimestamps(objInfo ObjectInfo) (tagTS, retTS, lholdTS time.Time, err error) {
+	tagTS, err = replicationTaggingTimestamp(objInfo)
+	if err != nil {
+		return time.Time{}, time.Time{}, time.Time{}, err
+	}
+	lkMap := caseInsensitiveMap(objInfo.UserDefined)
+	_, hasMode := lkMap.Lookup(xhttp.AmzObjectLockMode)
+	_, hasRetainDate := lkMap.Lookup(xhttp.AmzObjectLockRetainUntilDate)
+	if retTmStr, ok := lkMap.Lookup(ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp); ok {
+		retTS, err = time.Parse(time.RFC3339Nano, retTmStr)
+		if err != nil {
+			return time.Time{}, time.Time{}, time.Time{}, err
+		}
+	} else if hasMode || hasRetainDate {
+		retTS = objInfo.ModTime
+	}
+	_, hasLegalHold := lkMap.Lookup(xhttp.AmzObjectLockLegalHold)
+	if lholdTmStr, ok := lkMap.Lookup(ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp); ok {
+		lholdTS, err = time.Parse(time.RFC3339Nano, lholdTmStr)
+		if err != nil {
+			return time.Time{}, time.Time{}, time.Time{}, err
+		}
+	} else if hasLegalHold {
+		lholdTS = objInfo.ModTime
+	}
+	return tagTS, retTS, lholdTS, nil
+}
+
 func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (putOpts minio.PutObjectOptions, isMP bool, err error) {
 	meta := make(map[string]string)
 	isSSEC := crypto.SSEC.IsEncrypted(objInfo.UserDefined)
@@ -911,7 +882,7 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 			putOpts.UserTags = tag.ToMap()
 		}
 	}
-	putOpts.Internal.TaggingTimestamp, err = replicationTaggingTimestamp(objInfo)
+	putOpts.Internal.TaggingTimestamp, putOpts.Internal.RetentionTimestamp, putOpts.Internal.LegalholdTimestamp, err = extractReplicationOrderingTimestamps(objInfo)
 	if err != nil {
 		return putOpts, false, err
 	}
@@ -926,47 +897,20 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 	if cc, ok := lkMap.Lookup(xhttp.CacheControl); ok {
 		putOpts.CacheControl = cc
 	}
-	mode, hasMode := lkMap.Lookup(xhttp.AmzObjectLockMode)
-	retainDateStr, hasRetainDate := lkMap.Lookup(xhttp.AmzObjectLockRetainUntilDate)
-	if hasMode {
+	if mode, ok := lkMap.Lookup(xhttp.AmzObjectLockMode); ok {
 		putOpts.Mode = minio.RetentionMode(mode)
 	}
 	// A removed retention is stored as an empty or absent mode and date; it is
 	// sent as a value-less update that still carries its ordering timestamp.
-	if hasRetainDate && retainDateStr != "" {
+	if retainDateStr, ok := lkMap.Lookup(xhttp.AmzObjectLockRetainUntilDate); ok && retainDateStr != "" {
 		rdate, err := amztime.ISO8601Parse(retainDateStr)
 		if err != nil {
 			return putOpts, false, err
 		}
 		putOpts.RetainUntilDate = rdate
 	}
-	retainTmstampStr, hasRetainTmstamp := objInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp]
-	if hasMode || hasRetainDate || hasRetainTmstamp {
-		// Send the ordering timestamp whenever the version carries one, even for a
-		// removal whose value keys are absent (the shape a retransmit PUT leaves),
-		// so the next hop can order the removal instead of keeping obsolete
-		// retention.
-		retTimestamp := objInfo.ModTime
-		if hasRetainTmstamp {
-			var err error
-			retTimestamp, err = time.Parse(time.RFC3339Nano, retainTmstampStr)
-			if err != nil {
-				return putOpts, false, err
-			}
-		}
-		putOpts.Internal.RetentionTimestamp = retTimestamp
-	}
 	if lhold, ok := lkMap.Lookup(xhttp.AmzObjectLockLegalHold); ok {
 		putOpts.LegalHold = minio.LegalHoldStatus(lhold)
-		// set legalhold timestamp in opts
-		lholdTimestamp := objInfo.ModTime
-		if lholdTmstampStr, ok := objInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp]; ok {
-			lholdTimestamp, err = time.Parse(time.RFC3339Nano, lholdTmstampStr)
-			if err != nil {
-				return putOpts, false, err
-			}
-		}
-		putOpts.Internal.LegalholdTimestamp = lholdTimestamp
 	}
 	if crypto.S3.IsEncrypted(objInfo.UserDefined) {
 		putOpts.ServerSideEncryption = encrypt.NewSSE()
@@ -1237,13 +1181,7 @@ func replicateObject(ctx context.Context, ri ReplicateObjectInfo, objectAPI Obje
 	cfg, err := getReplicationConfig(ctx, bucket)
 	if err != nil || cfg == nil {
 		replLogOnceIf(ctx, err, "get-replication-config-"+bucket)
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     ri.ToObjectInfo(),
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
+		sendReplicationNotTrackedEvent(bucket, ri.ToObjectInfo())
 		return replicatedInfos{}
 	}
 	tgtArns := cfg.FilterTargetArns(replication.ObjectOpts{
@@ -1256,13 +1194,7 @@ func replicateObject(ctx context.Context, ri ReplicateObjectInfo, objectAPI Obje
 	lk := objectAPI.NewNSLock(bucket, "/[replicate]/"+object)
 	lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 	if err != nil {
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     ri.ToObjectInfo(),
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
+		sendReplicationNotTrackedEvent(bucket, ri.ToObjectInfo())
 		globalReplicationPool.Get().queueMRFSave(ri.ToMRFEntry())
 		return replicatedInfos{}
 	}
@@ -1276,13 +1208,7 @@ func replicateObject(ctx context.Context, ri ReplicateObjectInfo, objectAPI Obje
 		tgt := globalBucketTargetSys.GetRemoteTargetClient(bucket, tgtArn)
 		if tgt == nil {
 			replLogOnceIf(ctx, fmt.Errorf("failed to get target for bucket:%s arn:%s", bucket, tgtArn), tgtArn)
-			sendEvent(eventArgs{
-				EventName:  event.ObjectReplicationNotTracked,
-				BucketName: bucket,
-				Object:     ri.ToObjectInfo(),
-				UserAgent:  "Internal: [Replication]",
-				Host:       globalLocalNodeName,
-			})
+			sendReplicationNotTrackedEvent(bucket, ri.ToObjectInfo())
 			continue
 		}
 		wg.Add(1)
@@ -1350,13 +1276,7 @@ func replicateObject(ctx context.Context, ri ReplicateObjectInfo, objectAPI Obje
 		}
 	}
 
-	sendEvent(eventArgs{
-		EventName:  eventName,
-		BucketName: bucket,
-		Object:     objInfo,
-		UserAgent:  "Internal: [Replication]",
-		Host:       globalLocalNodeName,
-	})
+	sendReplicationEvent(eventName, bucket, objInfo)
 
 	// re-queue failures once more - keep a retry count to avoid flooding the queue if
 	// the target site is down. Leave it to scanner to catch up instead.
@@ -1368,6 +1288,51 @@ func replicateObject(ctx context.Context, ri ReplicateObjectInfo, objectAPI Obje
 		globalReplicationPool.Get().queueMRFSave(ri.ToMRFEntry())
 	}
 	return rinfos
+}
+
+func uploadReplicaObject(ctx context.Context, c *minio.Core, tgt *TargetClient, bucket, object string, gr io.Reader, objInfo ObjectInfo, size int64, rinfo *replicatedTargetInfo) {
+	putOpts, isMP, err := putReplicationOpts(ctx, tgt.StorageClass, objInfo)
+	if err != nil {
+		// rinfo was primed Completed by the caller; fail loudly if options cannot be built.
+		rinfo.ReplicationStatus = replication.Failed
+		rinfo.Err = err
+		replLogIf(ctx, fmt.Errorf("failed to set replicate options for object %s/%s(%s) (target %s) err:%w", bucket, objInfo.Name, objInfo.VersionID, tgt.EndpointURL(), err))
+		sendReplicationNotTrackedEvent(bucket, objInfo)
+		return
+	}
+	var headerSize int
+	for k, v := range putOpts.Header() {
+		headerSize += len(k) + len(v)
+	}
+	opts := &bandwidth.MonitorReaderOptions{
+		BucketOptions: bandwidth.BucketOptions{
+			Name:           bucket,
+			ReplicationARN: tgt.ARN,
+		},
+		HeaderSize: headerSize,
+	}
+	newCtx := ctx
+	if globalBucketMonitor.IsThrottled(bucket, tgt.ARN) && objInfo.Size < minLargeObjSize {
+		var cancel context.CancelFunc
+		newCtx, cancel = context.WithTimeout(ctx, throttleDeadline)
+		defer cancel()
+	}
+	r := bandwidth.NewMonitoredReader(newCtx, globalBucketMonitor, gr, opts)
+	if isMP {
+		rinfo.Err = replicateObjectWithMultipart(ctx, c, tgt.Bucket, object, r, objInfo, putOpts)
+	} else {
+		_, rinfo.Err = c.PutObject(ctx, tgt.Bucket, object, r, size, "", "", putOpts)
+	}
+	if rinfo.Err != nil {
+		if minio.ToErrorResponse(rinfo.Err).Code != "PreconditionFailed" {
+			rinfo.ReplicationStatus = replication.Failed
+			replLogIf(ctx, fmt.Errorf("unable to replicate for object %s/%s(%s) to target %s: %w",
+				bucket, objInfo.Name, objInfo.VersionID, tgt.EndpointURL(), rinfo.Err))
+		}
+		if minio.IsNetworkOrHostDown(rinfo.Err, true) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
+			globalBucketTargetSys.markOffline(tgt.EndpointURL())
+		}
+	}
 }
 
 // replicateObject replicates object data for specified version of the object to destination bucket
@@ -1396,13 +1361,7 @@ func (ri ReplicateObjectInfo) replicateObject(ctx context.Context, objectAPI Obj
 
 	if globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
 		replLogOnceIf(ctx, fmt.Errorf("remote target is offline for bucket:%s arn:%s retry:%d", bucket, tgt.ARN, ri.RetryCount), "replication-target-offline"+tgt.ARN)
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     ri.ToObjectInfo(),
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
+		sendReplicationNotTrackedEvent(bucket, ri.ToObjectInfo())
 		return rinfo
 	}
 
@@ -1418,13 +1377,7 @@ func (ri ReplicateObjectInfo) replicateObject(ctx context.Context, objectAPI Obj
 	if err != nil {
 		if !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
 			objInfo := ri.ToObjectInfo()
-			sendEvent(eventArgs{
-				EventName:  event.ObjectReplicationNotTracked,
-				BucketName: bucket,
-				Object:     objInfo,
-				UserAgent:  "Internal: [Replication]",
-				Host:       globalLocalNodeName,
-			})
+			sendReplicationNotTrackedEvent(bucket, objInfo)
 			replLogOnceIf(ctx, fmt.Errorf("unable to read source object %s/%s(%s): %w", bucket, object, objInfo.VersionID, err), object+":"+objInfo.VersionID)
 		}
 		return rinfo
@@ -1444,26 +1397,14 @@ func (ri ReplicateObjectInfo) replicateObject(ctx context.Context, objectAPI Obj
 		size, err = objInfo.GetActualSize()
 		if err != nil {
 			replLogIf(ctx, err)
-			sendEvent(eventArgs{
-				EventName:  event.ObjectReplicationNotTracked,
-				BucketName: bucket,
-				Object:     objInfo,
-				UserAgent:  "Internal: [Replication]",
-				Host:       globalLocalNodeName,
-			})
+			sendReplicationNotTrackedEvent(bucket, objInfo)
 			return rinfo
 		}
 	}
 
 	if tgt.Bucket == "" {
 		replLogIf(ctx, fmt.Errorf("unable to replicate object %s(%s), bucket is empty for target %s", objInfo.Name, objInfo.VersionID, tgt.EndpointURL()))
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     objInfo,
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
+		sendReplicationNotTrackedEvent(bucket, objInfo)
 		return rinfo
 	}
 	defer func() {
@@ -1479,56 +1420,7 @@ func (ri ReplicateObjectInfo) replicateObject(ctx context.Context, objectAPI Obj
 	rinfo.ReplicationAction = rAction
 	// use core client to avoid doing multipart on PUT
 	c := &minio.Core{Client: tgt.Client}
-
-	putOpts, isMP, err := putReplicationOpts(ctx, tgt.StorageClass, objInfo)
-	if err != nil {
-		rinfo.Err = err
-		rinfo.ReplicationStatus = replication.Failed
-		replLogIf(ctx, fmt.Errorf("failure setting options for replication bucket:%s err:%w", bucket, err))
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     objInfo,
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
-		return rinfo
-	}
-
-	var headerSize int
-	for k, v := range putOpts.Header() {
-		headerSize += len(k) + len(v)
-	}
-
-	opts := &bandwidth.MonitorReaderOptions{
-		BucketOptions: bandwidth.BucketOptions{
-			Name:           ri.Bucket,
-			ReplicationARN: tgt.ARN,
-		},
-		HeaderSize: headerSize,
-	}
-	newCtx := ctx
-	if globalBucketMonitor.IsThrottled(bucket, tgt.ARN) && objInfo.Size < minLargeObjSize {
-		var cancel context.CancelFunc
-		newCtx, cancel = context.WithTimeout(ctx, throttleDeadline)
-		defer cancel()
-	}
-	r := bandwidth.NewMonitoredReader(newCtx, globalBucketMonitor, gr, opts)
-	if isMP {
-		rinfo.Err = replicateObjectWithMultipart(ctx, c, tgt.Bucket, object, r, objInfo, putOpts)
-	} else {
-		_, rinfo.Err = c.PutObject(ctx, tgt.Bucket, object, r, size, "", "", putOpts)
-	}
-	if rinfo.Err != nil {
-		if minio.ToErrorResponse(rinfo.Err).Code != "PreconditionFailed" {
-			rinfo.ReplicationStatus = replication.Failed
-			replLogIf(ctx, fmt.Errorf("unable to replicate for object %s/%s(%s): to (target: %s): %w",
-				bucket, objInfo.Name, objInfo.VersionID, tgt.EndpointURL(), rinfo.Err))
-		}
-		if minio.IsNetworkOrHostDown(rinfo.Err, true) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
-			globalBucketTargetSys.markOffline(tgt.EndpointURL())
-		}
-	}
+	uploadReplicaObject(ctx, c, tgt, bucket, object, gr, objInfo, size, &rinfo)
 	return rinfo
 }
 
@@ -1558,13 +1450,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 
 	if globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
 		replLogOnceIf(ctx, fmt.Errorf("remote target is offline for bucket:%s arn:%s retry:%d", bucket, tgt.ARN, ri.RetryCount), "replication-target-offline-heal"+tgt.ARN)
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     ri.ToObjectInfo(),
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
+		sendReplicationNotTrackedEvent(bucket, ri.ToObjectInfo())
 		return rinfo
 	}
 
@@ -1581,13 +1467,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 	if err != nil {
 		if !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
 			objInfo := ri.ToObjectInfo()
-			sendEvent(eventArgs{
-				EventName:  event.ObjectReplicationNotTracked,
-				BucketName: bucket,
-				Object:     objInfo,
-				UserAgent:  "Internal: [Replication]",
-				Host:       globalLocalNodeName,
-			})
+			sendReplicationNotTrackedEvent(bucket, objInfo)
 			replLogIf(ctx, fmt.Errorf("unable to replicate to target %s for %s/%s(%s): %w", tgt.EndpointURL(), bucket, object, objInfo.VersionID, err))
 		}
 		return rinfo
@@ -1609,13 +1489,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 	size, err := objInfo.GetActualSize()
 	if err != nil {
 		replLogIf(ctx, err)
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     objInfo,
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
+		sendReplicationNotTrackedEvent(bucket, objInfo)
 		return rinfo
 	}
 
@@ -1627,13 +1501,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 
 	if tgt.Bucket == "" {
 		replLogIf(ctx, fmt.Errorf("unable to replicate object %s(%s) to %s, target bucket is missing", objInfo.Name, objInfo.VersionID, tgt.EndpointURL()))
-		sendEvent(eventArgs{
-			EventName:  event.ObjectReplicationNotTracked,
-			BucketName: bucket,
-			Object:     objInfo,
-			UserAgent:  "Internal: [Replication]",
-			Host:       globalLocalNodeName,
-		})
+		sendReplicationNotTrackedEvent(bucket, objInfo)
 		return rinfo
 	}
 	defer func() {
@@ -1658,13 +1526,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 			if ri.OpType == replication.ExistingObjectReplicationType &&
 				objInfo.ModTime.Unix() > oi.LastModified.Unix() && objInfo.VersionID == nullVersionID {
 				replLogIf(ctx, fmt.Errorf("unable to replicate %s/%s (null). Newer version exists on target %s", bucket, object, tgt.EndpointURL()))
-				sendEvent(eventArgs{
-					EventName:  event.ObjectReplicationNotTracked,
-					BucketName: bucket,
-					Object:     objInfo,
-					UserAgent:  "Internal: [Replication]",
-					Host:       globalLocalNodeName,
-				})
+				sendReplicationNotTrackedEvent(bucket, objInfo)
 			}
 			// object with same VersionID already exists, replication kicked off by
 			// PutObject might have completed
@@ -1683,11 +1545,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 		}
 	} else {
 		// The sender holds no customer key, so the target refuses HeadObject on
-		// an SSE-C object and the replica cannot be compared. The metadata-only
-		// CopyObject that a replicateMetadata action would run then fails on any
-		// non-empty object, because the undecryptable source checksum makes the
-		// target recompute one and rewrite the data. A full retransmit is the
-		// only action that completes.
+		// an SSE-C object and the replica cannot be compared; retransmit in full.
 		if isSSEC && strings.Contains(cerr.Error(), errorCodes[ErrSSEEncryptedObject].Description) {
 			rAction = replicateAll
 			goto applyAction
@@ -1709,13 +1567,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 			rinfo.Err = cerr
 			replLogIf(ctx, fmt.Errorf("unable to replicate %s/%s (%s). Target (%s) returned %s error on HEAD",
 				bucket, object, objInfo.VersionID, tgt.EndpointURL(), cerr))
-			sendEvent(eventArgs{
-				EventName:  event.ObjectReplicationNotTracked,
-				BucketName: bucket,
-				Object:     objInfo,
-				UserAgent:  "Internal: [Replication]",
-				Host:       globalLocalNodeName,
-			})
+			sendReplicationNotTrackedEvent(bucket, objInfo)
 			return rinfo
 		}
 	}
@@ -1738,88 +1590,18 @@ applyAction:
 				ReplicationRequest: true, // always set this to distinguish between `mc mirror` replication and serverside
 			},
 		}
-		// default timestamps to ModTime unless present in metadata
-		lkMap := caseInsensitiveMap(objInfo.UserDefined)
-		if _, ok := lkMap.Lookup(xhttp.AmzObjectLockLegalHold); ok {
-			dstOpts.Internal.LegalholdTimestamp = objInfo.ModTime
-		}
-		if _, ok := lkMap.Lookup(xhttp.AmzObjectLockRetainUntilDate); ok {
-			dstOpts.Internal.RetentionTimestamp = objInfo.ModTime
-		}
-		dstOpts.Internal.TaggingTimestamp, rinfo.Err = replicationTaggingTimestamp(objInfo)
+		dstOpts.Internal.TaggingTimestamp, dstOpts.Internal.RetentionTimestamp, dstOpts.Internal.LegalholdTimestamp, rinfo.Err = extractReplicationOrderingTimestamps(objInfo)
 		if rinfo.Err != nil {
 			rinfo.ReplicationStatus = replication.Failed
-			replLogIf(ctx, fmt.Errorf("invalid tagging timestamp for object %s/%s(%s): %w", bucket, object, objInfo.VersionID, rinfo.Err))
+			replLogIf(ctx, fmt.Errorf("invalid replication ordering timestamp for object %s/%s(%s): %w", bucket, object, objInfo.VersionID, rinfo.Err))
 			return rinfo
-		}
-		if retTmStr, ok := lkMap.Lookup(ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp); ok {
-			ondiskTimestamp, err := time.Parse(time.RFC3339, retTmStr)
-			if err == nil {
-				dstOpts.Internal.RetentionTimestamp = ondiskTimestamp
-			}
-		}
-		if lholdTmStr, ok := lkMap.Lookup(ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp); ok {
-			ondiskTimestamp, err := time.Parse(time.RFC3339, lholdTmStr)
-			if err == nil {
-				dstOpts.Internal.LegalholdTimestamp = ondiskTimestamp
-			}
 		}
 		if _, rinfo.Err = c.CopyObject(ctx, tgt.Bucket, object, tgt.Bucket, object, getCopyObjMetadata(objInfo, tgt.StorageClass), srcOpts, dstOpts); rinfo.Err != nil {
 			rinfo.ReplicationStatus = replication.Failed
 			replLogIf(ctx, fmt.Errorf("unable to replicate metadata for object %s/%s(%s) to target %s: %w", bucket, objInfo.Name, objInfo.VersionID, tgt.EndpointURL(), rinfo.Err))
 		}
 	} else {
-		putOpts, isMP, err := putReplicationOpts(ctx, tgt.StorageClass, objInfo)
-		if err != nil {
-			// rinfo was primed Completed above; a failure to build the write
-			// options means nothing reached the target, so mark it Failed and
-			// carry the error instead of reporting a phantom success.
-			rinfo.ReplicationStatus = replication.Failed
-			rinfo.Err = err
-			replLogIf(ctx, fmt.Errorf("failed to set replicate options for object %s/%s(%s) (target %s) err:%w", bucket, objInfo.Name, objInfo.VersionID, tgt.EndpointURL(), err))
-			sendEvent(eventArgs{
-				EventName:  event.ObjectReplicationNotTracked,
-				BucketName: bucket,
-				Object:     objInfo,
-				UserAgent:  "Internal: [Replication]",
-				Host:       globalLocalNodeName,
-			})
-			return rinfo
-		}
-		var headerSize int
-		for k, v := range putOpts.Header() {
-			headerSize += len(k) + len(v)
-		}
-
-		opts := &bandwidth.MonitorReaderOptions{
-			BucketOptions: bandwidth.BucketOptions{
-				Name:           objInfo.Bucket,
-				ReplicationARN: tgt.ARN,
-			},
-			HeaderSize: headerSize,
-		}
-		newCtx := ctx
-		if globalBucketMonitor.IsThrottled(bucket, tgt.ARN) && objInfo.Size < minLargeObjSize {
-			var cancel context.CancelFunc
-			newCtx, cancel = context.WithTimeout(ctx, throttleDeadline)
-			defer cancel()
-		}
-		r := bandwidth.NewMonitoredReader(newCtx, globalBucketMonitor, gr, opts)
-		if isMP {
-			rinfo.Err = replicateObjectWithMultipart(ctx, c, tgt.Bucket, object, r, objInfo, putOpts)
-		} else {
-			_, rinfo.Err = c.PutObject(ctx, tgt.Bucket, object, r, size, "", "", putOpts)
-		}
-		if rinfo.Err != nil {
-			if minio.ToErrorResponse(rinfo.Err).Code != "PreconditionFailed" {
-				rinfo.ReplicationStatus = replication.Failed
-				replLogIf(ctx, fmt.Errorf("unable to replicate for object %s/%s(%s) to target %s: %w",
-					bucket, objInfo.Name, objInfo.VersionID, tgt.EndpointURL(), rinfo.Err))
-			}
-			if minio.IsNetworkOrHostDown(rinfo.Err, true) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
-				globalBucketTargetSys.markOffline(tgt.EndpointURL())
-			}
-		}
+		uploadReplicaObject(ctx, c, tgt, bucket, object, gr, objInfo, size, &rinfo)
 	}
 	return rinfo
 }

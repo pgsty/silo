@@ -27,12 +27,10 @@ import (
 
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio-go/v7/pkg/tags"
-	"github.com/minio/minio/internal/arn"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/policy"
 	"github.com/pgsty/silo-pkg/v3/policy/condition"
-	"github.com/puzpuzpuz/xsync/v3"
 )
 
 func withScopedReqObject(ctx context.Context, bucket, object, versionID string, fn func() APIErrorCode) APIErrorCode {
@@ -70,63 +68,7 @@ func objectVersionAction(base policy.Action, versionID string) (policy.Action, b
 	}
 }
 
-func (sys *IAMSys) policySetsForExplicitDeny(cred auth.Credentials) [][]policy.Policy {
-	derived := cred.IsTemp() || cred.IsServiceAccount()
-	name := cred.AccessKey
-	if derived {
-		name = cred.ParentUser
-	}
-	cache := sys.store.rlock()
-	var names []string
-	roleARN := (policy.Args{Claims: cred.Claims}).GetRoleArn()
-	switch {
-	case name == globalActiveCred.AccessKey:
-	case derived && roleARN != "":
-		parsed, err := arn.Parse(roleARN)
-		if err != nil {
-			sys.store.runlock()
-			return nil
-		}
-		names = newMappedPolicy(sys.rolesMap[parsed]).toSlice()
-	default:
-		var err error
-		names, _, err = cache.policyDBGet(sys.store, name, false, false)
-		if err != nil && err != errNoSuchPolicy {
-			sys.store.runlock()
-			return nil
-		}
-		groups, gerr := cache.policyDBGetGroups(sys.store, len(names) > 0, cred.Groups...)
-		if gerr != nil && gerr != errNoSuchPolicy {
-			sys.store.runlock()
-			return nil
-		}
-		names = append(names, groups...)
-		if derived && len(names) == 0 {
-			claims, _ := policy.GetPoliciesFromClaims(cred.Claims, iamPolicyClaimNameOpenID())
-			names = claims.ToSlice()
-		}
-	}
-	sys.store.runlock()
-
-	sets := [][]policy.Policy{nil}
-	slices.Sort(names)
-	compactNames := slices.Compact(names)
-	if len(compactNames) > 0 {
-		if avail, merged, err := sys.store.MergePolicies(strings.Join(compactNames, ",")); err == nil && avail != "" {
-			sets[0] = append(sets[0], merged)
-		}
-	}
-	if derived && (cred.IsTemp() || cred.Claims[iamPolicyClaimNameSA()] != inheritedPolicyType) {
-		if sp, ok := cred.Claims[sessionPolicyNameExtracted].(string); ok {
-			if p, err := policy.ParseConfig(strings.NewReader(sp)); err == nil {
-				sets = append(sets, []policy.Policy{*p})
-			}
-		}
-	}
-	return sets
-}
-
-func isActionExplicitlyDenied(ctx context.Context, r *http.Request, action policy.Action, existingTags string, requestTags *string) bool {
+func isActionExplicitlyDenied(ctx context.Context, r *http.Request, action policy.Action, versionID, existingTags string, requestTags *string) bool {
 	reqInfo := logger.GetReqInfo(ctx)
 	if reqInfo == nil {
 		return true
@@ -135,81 +77,47 @@ func isActionExplicitlyDenied(ctx context.Context, r *http.Request, action polic
 		return false
 	}
 	cred := reqInfo.Cred
-	bucket := reqInfo.BucketName
-	object := reqInfo.ObjectName
-	versionID := reqInfo.VersionID
-	buildValues := func(loc string, c auth.Credentials) map[string][]string {
-		values := getConditionValuesWithTags(r, loc, c, existingTags, requestTags)
-		if actionUsesObjectVersion(action) {
-			if versionID == "" {
-				delete(values, "versionid")
-			} else {
-				values["versionid"] = []string{versionID}
-			}
-		}
-		return values
-	}
+	bucket, object := reqInfo.BucketName, reqInfo.ObjectName
 
 	if cred.AccessKey == "" {
-		p, err := globalPolicySys.Get(bucket)
-		if err != nil {
-			return false
-		}
-		bArgs := policy.BucketPolicyArgs{
+		// BucketPolicy.IsAllowed evaluates explicit Deny statements first and
+		// returns true when IsOwner is set, so !IsAllowed means explicitly denied.
+		return !globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
 			Action:          action,
 			BucketName:      bucket,
 			ObjectName:      object,
-			ConditionValues: buildValues(reqInfo.Region, auth.AnonymousCredentials),
-			IsOwner:         false,
-		}
-		for _, st := range p.Statements {
-			if st.Effect != policy.Deny {
-				continue
-			}
-			probe := st
-			probe.Effect = policy.Allow
-			if probe.IsAllowed(bArgs) {
-				return true
-			}
-		}
-		return false
-	}
-
-	values := buildValues("", cred)
-	if newGlobalAuthZPluginFn() != nil {
-		return !globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          action,
-			BucketName:      bucket,
-			ObjectName:      object,
-			ConditionValues: values,
-			IsOwner:         false,
-			Claims:          cred.Claims,
-			DenyOnly:        true,
+			ConditionValues: buildAuthConditionValues(r, action, versionID, reqInfo.Region, auth.AnonymousCredentials, existingTags, requestTags),
+			IsOwner:         true,
 		})
 	}
-	if !globalIAMSys.Initialized() {
-		return false
-	}
+
 	args := policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
 		Action:          action,
 		BucketName:      bucket,
 		ObjectName:      object,
-		ConditionValues: values,
+		ConditionValues: buildAuthConditionValues(r, action, versionID, "", cred, existingTags, requestTags),
 		IsOwner:         false,
 		Claims:          cred.Claims,
 		DenyOnly:        true,
 	}
-	for _, policies := range globalIAMSys.policySetsForExplicitDeny(cred) {
-		if len(policies) == 0 {
-			continue
-		}
-		merged := policy.MergePolicies(policies...)
-		if !merged.IsAllowed(args) {
-			return true
+	if newGlobalAuthZPluginFn() != nil {
+		return !globalIAMSys.IsAllowed(args)
+	}
+	if !globalIAMSys.Initialized() {
+		return false
+	}
+	sets, err := globalIAMSys.resolveCredentialPolicySets(cred, false)
+	if err != nil {
+		// Fail closed: an unreadable policy could hold an explicit Deny.
+		return true
+	}
+	for _, policies := range sets {
+		for _, p := range policies {
+			if !p.IsAllowed(args) {
+				return true
+			}
 		}
 	}
 	return false
@@ -220,25 +128,25 @@ func authorizeVersionedRequestWithTags(ctx context.Context, r *http.Request, bas
 	if reqInfo == nil {
 		return ErrAccessDenied
 	}
-	prevVID := reqInfo.VersionID
-	reqInfo.VersionID = versionID
-	defer func() { reqInfo.VersionID = prevVID }()
-
 	if verAction, ok := objectVersionAction(baseAction, versionID); ok {
-		if authorizeRequestWithTags(ctx, r, verAction, existingTags, requestTags) == ErrNone {
+		if authorizeTargetWithTags(ctx, r, verAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, requestTags) == ErrNone {
 			return ErrNone
 		}
-		if isActionExplicitlyDenied(ctx, r, verAction, existingTags, requestTags) {
+		if isActionExplicitlyDenied(ctx, r, verAction, versionID, existingTags, requestTags) {
 			return ErrAccessDenied
 		}
 	}
-	return authorizeRequestWithTags(ctx, r, baseAction, existingTags, requestTags)
+	return authorizeTargetWithTags(ctx, r, baseAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, requestTags)
 }
 
 func authorizeVersionedRequestWithExistingTags(ctx context.Context, r *http.Request, baseAction policy.Action, versionID, existingTags string) APIErrorCode {
 	return authorizeVersionedRequestWithTags(ctx, r, baseAction, versionID, existingTags, nil)
 }
 
+// authorizeVersionedRequestWithUnreadTags decides whether to disclose readErr
+// for an object whose stored tags could not be read. It never grants object
+// access: for a 5xx storage error it tries a bounded set of tag candidates from
+// cached policies and lets normal authorization decide.
 func authorizeVersionedRequestWithUnreadTags(ctx context.Context, r *http.Request, baseAction policy.Action, versionID string, readErr error) APIErrorCode {
 	s3Err := authorizeVersionedRequestWithExistingTags(ctx, r, baseAction, versionID, "")
 	if s3Err == ErrNone || toAPIError(ctx, readErr).HTTPStatusCode < http.StatusInternalServerError {
@@ -256,14 +164,6 @@ func authorizeVersionedRequestWithPotentialTags(ctx context.Context, r *http.Req
 }
 
 func authorizeVersionedRequestWithTagCandidates(ctx context.Context, r *http.Request, baseAction policy.Action, versionID string, s3Err APIErrorCode) APIErrorCode {
-	reqInfo := logger.GetReqInfo(ctx)
-	if reqInfo == nil {
-		return ErrAccessDenied
-	}
-	prevVID := reqInfo.VersionID
-	reqInfo.VersionID = versionID
-	defer func() { reqInfo.VersionID = prevVID }()
-
 	candidates := policyExistingObjectTags(ctx, r, baseAction)
 	if verAction, ok := objectVersionAction(baseAction, versionID); ok {
 		candidates = append(candidates, policyExistingObjectTags(ctx, r, verAction)...)
@@ -285,9 +185,7 @@ func canPotentiallyAllowAction(ctx context.Context, r *http.Request, action poli
 		return false
 	}
 	emptyTags := ""
-	if withScopedReqObject(ctx, bucket, object, "", func() APIErrorCode {
-		return authorizeRequestWithTags(ctx, r, action, "", &emptyTags)
-	}) == ErrNone {
+	if authorizeTargetWithTags(ctx, r, action, bucket, object, "", "", &emptyTags) == ErrNone {
 		return true
 	}
 	if reqInfo.Owner {
@@ -315,8 +213,21 @@ func canPotentiallyAllowAction(ctx context.Context, r *http.Request, action poli
 	if newGlobalAuthZPluginFn() != nil || !globalIAMSys.Initialized() {
 		return true
 	}
+	sets, err := globalIAMSys.resolveCredentialPolicySets(cred, false)
+	if err != nil {
+		return false
+	}
 	values := getConditionValues(r, "", cred)
-	for _, policies := range globalIAMSys.policySetsForExplicitDeny(cred) {
+	probeArgs := policy.Args{
+		AccountName:     cred.AccessKey,
+		Groups:          cred.Groups,
+		Action:          action,
+		BucketName:      bucket,
+		ObjectName:      object,
+		ConditionValues: values,
+		Claims:          cred.Claims,
+	}
+	for _, policies := range sets {
 		setAllows := false
 		for _, p := range policies {
 			for _, st := range p.Statements {
@@ -325,15 +236,7 @@ func canPotentiallyAllowAction(ctx context.Context, r *http.Request, action poli
 				}
 				probe := st
 				probe.Conditions = nil
-				if probe.IsAllowed(policy.Args{
-					AccountName:     cred.AccessKey,
-					Groups:          cred.Groups,
-					Action:          action,
-					BucketName:      bucket,
-					ObjectName:      object,
-					ConditionValues: values,
-					Claims:          cred.Claims,
-				}) {
+				if probe.IsAllowed(probeArgs) {
 					setAllows = true
 					break
 				}
@@ -357,15 +260,11 @@ func canReturnObjectTagsHeader(ctx context.Context, r *http.Request, versionID, 
 	if reqInfo == nil {
 		return false
 	}
-	prevVID := reqInfo.VersionID
-	reqInfo.VersionID = versionID
-	defer func() { reqInfo.VersionID = prevVID }()
-
-	if isActionExplicitlyDenied(ctx, r, policy.GetObjectTaggingAction, existingTags, nil) {
+	if isActionExplicitlyDenied(ctx, r, policy.GetObjectTaggingAction, versionID, existingTags, nil) {
 		return false
 	}
 	if verAction, ok := objectVersionAction(policy.GetObjectTaggingAction, versionID); ok {
-		if isActionExplicitlyDenied(ctx, r, verAction, existingTags, nil) {
+		if isActionExplicitlyDenied(ctx, r, verAction, versionID, existingTags, nil) {
 			return false
 		}
 	}
@@ -375,48 +274,20 @@ func canReturnObjectTagsHeader(ctx context.Context, r *http.Request, versionID, 
 	return reqInfo.Cred.AccessKey != "" &&
 		isRequestSignatureV4(r) &&
 		!isRequestPresignedSignatureV4(r) &&
-		authorizeRequestWithExistingTags(ctx, r, policy.ReplicateTagsAction, existingTags) == ErrNone
+		authorizeTargetWithTags(ctx, r, policy.ReplicateTagsAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, nil) == ErrNone
 }
 
-// authorizeRequestWithUnreadTags decides whether to disclose readErr for an
-// object whose stored tags could not be read. It must not grant object access.
-//
-// Without the tags, an Allow statement that tests s3:ExistingObjectTag cannot
-// match, so a caller allowed only by such a statement would get AccessDenied,
-// which clients do not retry, for a transient server error such as lost read
-// quorum. For a server error, try a bounded set of tags from the caller's
-// policies and return the storage error if normal authorization accepts one.
-// If no candidate passes, keep AccessDenied. This is not an exhaustive policy
-// solver. For any other error, NoSuchKey among them, the tags stay empty.
-func authorizeRequestWithUnreadTags(ctx context.Context, r *http.Request, action policy.Action, readErr error) APIErrorCode {
-	s3Err := authorizeRequest(ctx, r, action)
-	if s3Err == ErrNone || toAPIError(ctx, readErr).HTTPStatusCode < http.StatusInternalServerError {
-		return s3Err
-	}
-	return authorizeRequestWithTagCandidates(ctx, r, action, s3Err)
-}
-
-func authorizeRequestWithTagCandidates(ctx context.Context, r *http.Request, action policy.Action, s3Err APIErrorCode) APIErrorCode {
-	for _, existingTags := range policyExistingObjectTags(ctx, r, action) {
-		if authorizeRequestWithExistingTags(ctx, r, action, existingTags) == ErrNone {
-			return ErrNone
-		}
-	}
-	return s3Err
-}
-
-// maxExistingTagCandidates bounds the tag sets tried for one request; each
-// one costs an authorization.
+// maxExistingTagCandidates bounds the tag sets tried for one request.
 const maxExistingTagCandidates = 64
 
-// policyExistingObjectTags returns tag sets under which the policies that
-// authorize the request may let action through on its object: the bucket
-// policy for an anonymous request, else the cached IAM policies and, as a
-// second policy set, the session policy of the credential. A tag set passes
-// the s3:ExistingObjectTag tests of one Allow statement of each policy set and,
-// as far as the same tags allow, keeps the Deny statements that test tags from
-// matching. The tag sets are only candidates; the regular authorization
-// decides what they allow.
+func (sys *IAMSys) unreadTagPolicySets(cred auth.Credentials) [][]policy.Policy {
+	sets, _ := sys.resolveCredentialPolicySets(cred, true)
+	return sets
+}
+
+// policyExistingObjectTags returns tag sets under which the caller's policies
+// may allow action on the request's object: one Allow from each policy set,
+// combined with alternatives keeping tag-dependent Deny statements from matching.
 func policyExistingObjectTags(ctx context.Context, r *http.Request, action policy.Action) []string {
 	reqInfo := logger.GetReqInfo(ctx)
 	if reqInfo == nil {
@@ -424,11 +295,9 @@ func policyExistingObjectTags(ctx context.Context, r *http.Request, action polic
 	}
 	bucket, object := reqInfo.BucketName, reqInfo.ObjectName
 	var (
-		allows [][]map[string]string // per policy set, the tags its Allow statements ask for
-		denies [][]map[string]string // per Deny statement, alternative tags that keep it from matching
+		allows [][]map[string]string
+		denies [][]map[string]string
 	)
-	// add collects the tags of a statement that applies to action on the
-	// object, whatever its conditions.
 	add := func(effect policy.Effect, conditions condition.Functions, values map[string][]string, fromSet *[]map[string]string) {
 		candidates := existingObjectTagsCandidatesFor(effect, conditions, values)
 		if effect == policy.Allow {
@@ -455,8 +324,7 @@ func policyExistingObjectTags(ctx context.Context, r *http.Request, action polic
 		allows = append(allows, fromSet)
 	case newGlobalAuthZPluginFn() == nil && globalIAMSys.Initialized():
 		values := getConditionValues(r, "", reqInfo.Cred)
-		policySets := globalIAMSys.unreadTagPolicySets(reqInfo.Cred)
-		for _, policies := range policySets {
+		for _, policies := range globalIAMSys.unreadTagPolicySets(reqInfo.Cred) {
 			var fromSet []map[string]string
 			for _, p := range policies {
 				for _, st := range p.Statements {
@@ -470,112 +338,9 @@ func policyExistingObjectTags(ctx context.Context, r *http.Request, action polic
 			allows = append(allows, fromSet)
 		}
 	}
-	return combineExistingObjectTags(append(allows, denies...))
-}
-
-// unreadTagMappings reuses the normal user/group mapping lookup without lazy
-// storage reads. Missing cache entries contribute no candidates; the regular
-// authorization still decides whether any candidate is allowed.
-type unreadTagMappings struct {
-	*IAMStoreSys
-}
-
-func (unreadTagMappings) loadMappedPolicy(context.Context, string, IAMUserType, bool, *xsync.MapOf[string, MappedPolicy]) error {
-	return errNoSuchPolicy
-}
-
-func (unreadTagMappings) loadGroup(context.Context, string, map[string]GroupInfo) error {
-	return errNoSuchGroup
-}
-
-// unreadTagPolicySets selects only this credential's cached policies. Base
-// and session policies remain separate because both must allow the request.
-// This only supplies candidates, so identity, claims and policy validity are
-// left to the normal authorization on each candidate.
-func (sys *IAMSys) unreadTagPolicySets(cred auth.Credentials) [][]policy.Policy {
-	derived := cred.IsTemp() || cred.IsServiceAccount()
-	name := cred.AccessKey
-	if derived {
-		name = cred.ParentUser
-	}
-	cache := sys.store.rlock()
-	defer sys.store.runlock()
-	var names []string
-	roleARN := (policy.Args{Claims: cred.Claims}).GetRoleArn()
-	switch {
-	case name == globalActiveCred.AccessKey:
-	case derived && roleARN != "":
-		parsed, err := arn.Parse(roleARN)
-		if err != nil {
-			return nil
-		}
-		names = newMappedPolicy(sys.rolesMap[parsed]).toSlice()
-	default:
-		loader := unreadTagMappings{sys.store}
-		var err error
-		names, _, err = cache.policyDBGet(loader, name, false, false)
-		if err != nil {
-			return nil
-		}
-		groups, err := cache.policyDBGetGroups(loader, len(names) > 0, cred.Groups...)
-		if err != nil {
-			return nil
-		}
-		names = append(names, groups...)
-		if derived && len(names) == 0 {
-			claims, _ := policy.GetPoliciesFromClaims(cred.Claims, iamPolicyClaimNameOpenID())
-			names = claims.ToSlice()
-		}
-	}
-
-	sets := [][]policy.Policy{nil}
-	slices.Sort(names)
-	for _, name := range slices.Compact(names) {
-		if doc, ok := cache.iamPolicyDocsMap[name]; ok {
-			sets[0] = append(sets[0], doc.Policy)
-		}
-	}
-	if derived && (cred.IsTemp() || cred.Claims[iamPolicyClaimNameSA()] != inheritedPolicyType) {
-		if sp, ok := cred.Claims[sessionPolicyNameExtracted].(string); ok {
-			if p, err := policy.ParseConfig(strings.NewReader(sp)); err == nil {
-				sets = append(sets, []policy.Policy{*p})
-			}
-		}
-	}
-	return sets
-}
-
-// combineExistingObjectTags combines alternatives from each base/session
-// Allow set and each tag-dependent Deny. A set may also contribute no tags:
-// another statement or another set may already supply what it needs. First
-// values win conflicts; the normal authorization decides whether they work.
-func combineExistingObjectTags(sets [][]map[string]string) []string {
 	combos := []map[string]string{{}}
-	for _, fromSet := range sets {
-		fromSet = append(uniqueExistingObjectTagMaps(fromSet), nil)
-		var next []map[string]string
-		seen := set.NewStringSet()
-	combinations:
-		for _, combo := range combos {
-			for _, addition := range fromSet {
-				merged := maps.Clone(combo)
-				for k, v := range addition {
-					if _, ok := merged[k]; !ok {
-						merged[k] = v
-					}
-				}
-				t, err := tags.MapToObjectTags(merged)
-				if err != nil || seen.Contains(t.String()) {
-					continue
-				}
-				seen.Add(t.String())
-				next = append(next, merged)
-				if len(next) == maxExistingTagCandidates {
-					break combinations
-				}
-			}
-		}
-		combos = next
+	for _, fromSet := range append(allows, denies...) {
+		combos = mergeTagCandidates(combos, append(uniqueExistingObjectTagMaps(fromSet), nil), false)
 	}
 	var candidates []string
 	for _, combo := range combos {
@@ -587,16 +352,37 @@ func combineExistingObjectTags(sets [][]map[string]string) []string {
 	return candidates
 }
 
-// existingObjectTagsCandidatesFor returns tag sets under which the
-// s3:ExistingObjectTag tests of conditions all pass, for an Allow statement,
-// or one of them fails, for a Deny statement; a tag left out is absent. For an
-// Allow, values for different tag keys are combined, while a Deny needs only
-// one failing key. It tries the values named in the conditions, with policy
-// variables resolved, wildcard fillers, and absence, then lets the policy
-// engine decide whether each candidate really satisfies the conditions.
+// mergeTagCandidates computes a bounded, deduplicated Cartesian merge of combos
+// and additions (capped at maxExistingTagCandidates). When overwrite is false,
+// existing keys in combo win conflicts.
+func mergeTagCandidates(combos, additions []map[string]string, overwrite bool) []map[string]string {
+	var next []map[string]string
+	seen := set.NewStringSet()
+	for _, combo := range combos {
+		for _, add := range additions {
+			merged := maps.Clone(combo)
+			for k, v := range add {
+				if overwrite {
+					merged[k] = v
+				} else if _, ok := merged[k]; !ok {
+					merged[k] = v
+				}
+			}
+			t, err := tags.MapToObjectTags(merged)
+			if err != nil || seen.Contains(t.String()) {
+				continue
+			}
+			seen.Add(t.String())
+			next = append(next, merged)
+			if len(next) == maxExistingTagCandidates {
+				return next
+			}
+		}
+	}
+	return next
+}
+
 func existingObjectTagsCandidatesFor(effect policy.Effect, conditions condition.Functions, values map[string][]string) []map[string]string {
-	// Each function tests one key, so the tests of one tag pass or fail
-	// whatever the other tags are.
 	byKey := make(map[string]condition.Functions)
 	for _, f := range conditions {
 		for key := range condition.NewFunctions(f).Keys() {
@@ -624,21 +410,7 @@ func existingObjectTagsCandidatesFor(effect policy.Effect, conditions condition.
 		if len(keyCandidates) == 0 {
 			return nil
 		}
-		next := make([]map[string]string, 0, min(maxExistingTagCandidates, len(candidates)*len(keyCandidates)))
-		for _, base := range candidates {
-			for _, keyCandidate := range keyCandidates {
-				merged := maps.Clone(base)
-				maps.Copy(merged, keyCandidate)
-				next = append(next, merged)
-				if len(next) == maxExistingTagCandidates {
-					break
-				}
-			}
-			if len(next) == maxExistingTagCandidates {
-				break
-			}
-		}
-		candidates = next
+		candidates = mergeTagCandidates(candidates, keyCandidates, true)
 	}
 	return uniqueExistingObjectTagMaps(candidates)
 }
@@ -678,7 +450,7 @@ func existingObjectTagValues(key, tagKey string, tests condition.Functions, valu
 	var tried []string
 	for name, byKey := range byName {
 		if name == "Null" {
-			continue // its operand says whether the tag is there, not a value
+			continue
 		}
 		for _, valueSet := range byKey {
 			for _, v := range valueSet.ToSlice() {
@@ -703,9 +475,8 @@ func existingObjectTagValues(key, tagKey string, tests condition.Functions, valu
 	return uniqueExistingObjectTagMaps(candidates)
 }
 
-// substituteConditionVariables resolves the policy variables in v from the
-// condition values as the policy engine does for the values of a condition;
-// silo-pkg keeps its own function for this unexported.
+// substituteConditionVariables resolves the policy variables in v from values;
+// silo-pkg keeps its own substitution helper unexported.
 func substituteConditionVariables(v string, values map[string][]string) string {
 	for _, key := range condition.CommonKeys {
 		if rvalues, ok := values[key.Name()]; ok && len(rvalues) > 0 && rvalues[0] != "" {

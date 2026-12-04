@@ -44,7 +44,6 @@ import (
 	"github.com/minio/minio-go/v7/pkg/replication"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/bucket/cors"
 	"github.com/minio/minio/internal/bucket/lifecycle"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	sreplication "github.com/minio/minio/internal/bucket/replication"
@@ -1378,7 +1377,7 @@ func (c *SiteReplicationSys) PeerGroupInfoChangeHandler(ctx context.Context, cha
 	if updReq.IsRemove {
 		_, err = globalIAMSys.RemoveUsersFromGroup(ctx, updReq.Group, updReq.Members)
 	} else {
-		snapshot, _ := ctx.Value(iamGroupSnapshotKey{}).(bool)
+		snapshot := iamGroupSnapshot(ctx)
 		if !snapshot && updReq.Status != "" && len(updReq.Members) == 0 {
 			_, err = globalIAMSys.SetGroupStatus(ctx, updReq.Group, updReq.Status == madmin.GroupEnabled)
 		} else {
@@ -1641,49 +1640,13 @@ func (c *SiteReplicationSys) PeerBucketMetadataUpdateHandler(ctx context.Context
 	if objectAPI == nil {
 		return errSRObjectLayerNotReady
 	}
-
 	if item.Bucket == "" || item.UpdatedAt.IsZero() {
 		return wrapSRErr(errInvalidArgument)
 	}
 
-	var corsConfigData []byte
-	if item.Cors != nil {
-		var err error
-		corsConfigData, err = decodeCORSReplicationPayload(item.Cors)
-		if err != nil {
-			return wrapSRErr(err)
-		}
-		if err = validateCORSReplicationPayload(corsConfigData); err != nil {
-			return wrapSRErr(err)
-		}
-	}
-	notifyCtx := ctx
-	ctx, unlock, err := lockBucketMetadata(ctx, objectAPI, item.Bucket)
-	if err != nil {
-		return wrapSRErr(err)
-	}
-	locked := true
-	defer func() {
-		if locked {
-			unlock()
-		}
-	}()
-
-	meta, err := readBucketMetadata(ctx, objectAPI, item.Bucket)
-	if err != nil {
-		return wrapSRErr(err)
-	}
-
-	if meta.Created.After(item.UpdatedAt) {
-		if item.Cors != nil {
-			replLogOnceIf(ctx, fmt.Errorf("ignoring CORS event for bucket %s from %v before bucket creation at %v", item.Bucket, item.UpdatedAt, meta.Created), "cors-event-before-bucket-creation-"+item.Bucket)
-		}
-		item.Cors = nil
-	}
-
 	// Presence is separate from content: omitted RawMessage is not a delete;
 	// explicit JSON null still goes through the existing policy/quota parser.
-	updates := make(map[string][]byte, len(replicatedBucketConfigs))
+	updates := make(map[string][]byte, len(allReplicatedBucketConfigs))
 	if len(item.Policy) != 0 {
 		updates[bucketPolicyConfig] = item.Policy
 	}
@@ -1702,48 +1665,48 @@ func (c *SiteReplicationSys) PeerBucketMetadataUpdateHandler(ctx context.Context
 			updates[file] = data
 		}
 	}
-	if len(updates) != 0 {
-		if err := ensureBucketMetadataCreated(ctx, objectAPI, &meta); err != nil {
-			logBucketConfigReplication(ctx, item.Bucket, "bulk", "indeterminate", item.UpdatedAt, meta.Created, err.Error())
-			return wrapSRErr(err)
-		}
-	}
-	changed := false
-	for _, file := range replicatedBucketConfigs {
-		data, supplied := updates[file]
-		if !supplied {
-			continue
-		}
-		if item.UpdatedAt.Before(meta.Created) {
-			logBucketConfigReplication(ctx, item.Bucket, file, "before-created", item.UpdatedAt, meta.Created, "bulk event")
-			continue
-		}
-		applied, err := applyBucketConfig(&meta, file, data, item.UpdatedAt)
+	if item.Cors != nil {
+		corsData, err := decodeStrictBase64(item.Cors)
 		if err != nil {
 			return wrapSRErr(err)
 		}
-		changed = changed || applied
-	}
-
-	if item.Cors != nil {
-		localState := newCORSReplicationState(meta.CorsConfigXML, meta.CorsConfigUpdatedAt)
-		incoming := newCORSReplicationState(corsConfigData, item.UpdatedAt)
-		if compareCORSReplicationStates(localState, incoming) < 0 {
-			meta.CorsConfigXML = bytes.Clone(corsConfigData)
-			meta.CorsConfigUpdatedAt = item.UpdatedAt
-			changed = true
+		if err = validateCORSReplicationPayload(corsData); err != nil {
+			return wrapSRErr(err)
 		}
+		updates[bucketCorsConfig] = corsData
 	}
 
-	if !changed {
-		return nil
-	}
-	if err = globalBucketMetadataSys.saveMetadata(ctx, objectAPI, &meta); err != nil {
+	if err := globalBucketMetadataSys.mutateLocked(ctx, item.Bucket, false, func(ctx context.Context, objAPI ObjectLayer, meta *BucketMetadata) (bool, error) {
+		if len(updates) == 0 {
+			return false, nil
+		}
+		if err := ensureBucketMetadataCreated(ctx, objAPI, meta); err != nil {
+			logBucketConfigReplication(ctx, item.Bucket, "bulk", "indeterminate", item.UpdatedAt, meta.Created, err.Error())
+			return false, wrapSRErr(err)
+		}
+		changed := false
+		for _, file := range allReplicatedBucketConfigs {
+			data, supplied := updates[file]
+			if !supplied {
+				continue
+			}
+			if item.UpdatedAt.Before(meta.Created) {
+				logBucketConfigReplication(ctx, item.Bucket, file, "before-created", item.UpdatedAt, meta.Created, "bulk event")
+				continue
+			}
+			applied, err := applyBucketConfig(meta, file, data, item.UpdatedAt)
+			if err != nil {
+				return false, wrapSRErr(err)
+			}
+			changed = changed || applied
+		}
+		return changed, nil
+	}); err != nil {
+		if errors.Is(err, errServerNotInitialized) {
+			return errSRObjectLayerNotReady
+		}
 		return err
 	}
-	unlock()
-	locked = false
-	globalNotificationSys.LoadBucketMetadata(bgContext(notifyCtx), item.Bucket)
 	return nil
 }
 
@@ -1835,229 +1798,27 @@ func (c *SiteReplicationSys) PeerBucketSSEConfigHandler(ctx context.Context, buc
 	return nil
 }
 
-type corsReplicationStateKind uint8
-
-const (
-	corsReplicationBaseline corsReplicationStateKind = iota
-	corsReplicationLive
-	corsReplicationTombstone
-)
-
-type corsReplicationState struct {
-	kind      corsReplicationStateKind
-	payload   []byte
-	updatedAt time.Time
-}
-
-func newCORSReplicationState(payload []byte, updatedAt time.Time) corsReplicationState {
-	state := corsReplicationState{updatedAt: updatedAt.UTC()}
-	switch {
-	case len(payload) > 0:
-		state.kind = corsReplicationLive
-		state.payload = bytes.Clone(payload)
-	case updatedAt.IsZero():
-		state.kind = corsReplicationBaseline
-	default:
-		state.kind = corsReplicationTombstone
-	}
-	return state
-}
-
-func compareCORSReplicationStates(a, b corsReplicationState) int {
-	switch {
-	case a.updatedAt.Before(b.updatedAt):
-		return -1
-	case a.updatedAt.After(b.updatedAt):
-		return 1
-	case a.kind < b.kind:
-		return -1
-	case a.kind > b.kind:
-		return 1
-	case a.kind == corsReplicationLive:
-		return bytes.Compare(a.payload, b.payload)
-	default:
-		return 0
-	}
-}
-
-func equalCORSReplicationStates(a, b corsReplicationState) bool {
-	return compareCORSReplicationStates(a, b) == 0
-}
-
-func decodeCORSReplicationPayload(encoded *string) ([]byte, error) {
-	if encoded == nil {
-		return nil, nil
-	}
-	payload, err := base64.StdEncoding.Strict().DecodeString(*encoded)
-	if err != nil {
-		return nil, fmt.Errorf("invalid CORS replication payload: %w", err)
-	}
-	if len(payload) == 0 || base64.StdEncoding.EncodeToString(payload) != *encoded {
-		return nil, fmt.Errorf("invalid CORS replication payload: %w", errInvalidArgument)
-	}
-	return payload, nil
-}
-
-func validateCORSReplicationPayload(payload []byte) error {
-	if payload == nil {
-		return nil
-	}
-	config, err := cors.ParseBucketCorsConfig(bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("invalid CORS replication payload: %w", errInvalidArgument)
-	}
-	if err = config.Validate(); err != nil {
-		return fmt.Errorf("invalid CORS replication payload: %w: %v", errInvalidArgument, err)
-	}
-	return nil
-}
-
-func corsReplicationStateFromInfo(info madmin.SRBucketInfo) (corsReplicationState, error) {
-	payload, err := decodeCORSReplicationPayload(info.CorsConfig)
-	if err != nil {
-		return corsReplicationState{}, err
-	}
-	if err = validateCORSReplicationPayload(payload); err != nil {
-		return corsReplicationState{}, err
-	}
-	if info.CorsConfig != nil && info.CorsConfigUpdatedAt.IsZero() {
-		return corsReplicationState{}, fmt.Errorf("live CORS replication payload has no source timestamp: %w", errInvalidArgument)
-	}
-	return newCORSReplicationState(payload, info.CorsConfigUpdatedAt), nil
-}
-
-func areCORSReplicationStatesEqual(sites []srBucketMetaInfo) bool {
-	if len(sites) == 0 {
-		return true
-	}
-	reference, err := corsReplicationStateFromInfo(sites[0].SRBucketInfo)
-	if err != nil {
-		return false
-	}
-	for _, site := range sites[1:] {
-		state, err := corsReplicationStateFromInfo(site.SRBucketInfo)
-		if err != nil || !equalCORSReplicationStates(reference, state) {
-			return false
-		}
-	}
-	return true
-}
-
-func (s corsReplicationState) encodedPayload() *string {
-	if s.kind != corsReplicationLive {
-		return nil
-	}
-	encoded := base64.StdEncoding.EncodeToString(s.payload)
-	return &encoded
-}
-
-func newBucketCORSReplicationEvent(bucket string, meta BucketMetadata) (madmin.SRBucketMeta, bool) {
-	if meta.CorsConfigUpdatedAt.IsZero() {
-		return madmin.SRBucketMeta{}, false
-	}
-	return madmin.SRBucketMeta{
-		Type:      madmin.SRBucketMetaTypeCorsConfig,
-		Bucket:    bucket,
-		Cors:      newCORSReplicationState(meta.CorsConfigXML, meta.CorsConfigUpdatedAt).encodedPayload(),
-		UpdatedAt: meta.CorsConfigUpdatedAt,
-	}, true
-}
-
-func updateLocalBucketCORSMetadata(ctx context.Context, objectAPI ObjectLayer, bucket string, configData []byte) (time.Time, error) {
-	return applyBucketCORSMetadata(ctx, objectAPI, bucket, configData, time.Time{}, true)
-}
-
-// localCORSUpdatedAt returns the timestamp a locally originated CORS update
-// must carry: now, advanced strictly past both bucket creation and the current
-// CORS timestamp. A CORS event stamped before bucket creation is discarded as
-// belonging to an older incarnation of the bucket, so a local write must never
-// land at or below that floor.
-func localCORSUpdatedAt(meta BucketMetadata, now time.Time) time.Time {
-	updatedAt := now.UTC()
-	floor := meta.Created
-	if current := meta.CorsConfigUpdatedAt.UTC(); current.After(floor) {
-		floor = current
-	}
-	if !updatedAt.After(floor) {
-		updatedAt = floor.Add(time.Nanosecond)
-	}
-	return updatedAt
-}
-
-func applyBucketCORSMetadata(ctx context.Context, objectAPI ObjectLayer, bucket string, configData []byte, sourceUpdatedAt time.Time, local bool) (time.Time, error) {
-	if bucket == "" || (configData != nil && len(configData) == 0) {
+func updateLocalBucketCORSMetadata(ctx context.Context, _ ObjectLayer, bucket string, configData []byte) (time.Time, error) {
+	if bucket == "" {
 		return time.Time{}, errInvalidArgument
 	}
-	if err := validateCORSReplicationPayload(configData); err != nil {
-		return time.Time{}, err
-	}
-
-	notifyCtx := ctx
-	ctx, unlock, err := lockBucketMetadata(ctx, objectAPI, bucket)
-	if err != nil {
-		return time.Time{}, err
-	}
-	locked := true
-	defer func() {
-		if locked {
-			unlock()
-		}
-	}()
-
-	var meta BucketMetadata
-	if local {
-		meta, err = loadBucketMetadataParse(ctx, objectAPI, bucket, true)
-	} else {
-		meta, err = readBucketMetadata(ctx, objectAPI, bucket)
-	}
-	if err != nil {
-		return time.Time{}, err
-	}
-
-	localState := newCORSReplicationState(meta.CorsConfigXML, meta.CorsConfigUpdatedAt)
-	updatedAt := sourceUpdatedAt.UTC()
-	if local {
-		updatedAt = localCORSUpdatedAt(meta, UTCNow())
-	} else {
-		// CreatedAt is the bucket-lineage floor: an event from an older
-		// incarnation of the bucket must not change the current one.
-		if updatedAt.Before(meta.Created) {
-			replLogOnceIf(ctx, fmt.Errorf("ignoring CORS event for bucket %s from %v before bucket creation at %v", bucket, updatedAt, meta.Created), "cors-event-before-bucket-creation-"+bucket)
-			return localState.updatedAt, nil
-		}
-		incoming := newCORSReplicationState(configData, updatedAt)
-		if compareCORSReplicationStates(localState, incoming) >= 0 {
-			return localState.updatedAt, nil
-		}
-	}
-
-	meta.CorsConfigXML = bytes.Clone(configData)
-	meta.CorsConfigUpdatedAt = updatedAt
-	if err = globalBucketMetadataSys.saveMetadata(ctx, objectAPI, &meta); err != nil {
-		return time.Time{}, err
-	}
-	unlock()
-	locked = false
-	globalNotificationSys.LoadBucketMetadata(bgContext(notifyCtx), bucket)
-	return updatedAt, nil
+	res, err := globalBucketMetadataSys.updateAndParseMetadata(ctx, bucket, bucketCorsConfig, configData, false, false, nil)
+	return res.updatedAt, err
 }
 
 // PeerBucketCorsConfigHandler - copies/deletes CORS config to local cluster.
 func (c *SiteReplicationSys) PeerBucketCorsConfigHandler(ctx context.Context, bucket string, corsConfig *string, updatedAt time.Time) error {
-	objectAPI := newObjectLayerFn()
-	if objectAPI == nil {
+	if newObjectLayerFn() == nil {
 		return errSRObjectLayerNotReady
 	}
-
 	if bucket == "" || updatedAt.IsZero() {
 		return wrapSRErr(errInvalidArgument)
 	}
-
-	configData, err := decodeCORSReplicationPayload(corsConfig)
+	configData, err := decodeStrictBase64(corsConfig)
 	if err != nil {
 		return wrapSRErr(err)
 	}
-	if _, err = applyBucketCORSMetadata(ctx, objectAPI, bucket, configData, updatedAt, false); err != nil {
+	if _, err = globalBucketMetadataSys.updateAndParseMetadata(ctx, bucket, bucketCorsConfig, configData, false, false, &updatedAt); err != nil {
 		return wrapSRErr(err)
 	}
 	return nil
@@ -2215,7 +1976,7 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 
 		// Versioning is bootstrapped by MakeBucketHook and then reconciled by
 		// heal. Preserve the existing initial-sync fields during rolling upgrades.
-		for _, file := range []string{bucketPolicyConfig, bucketTaggingConfig, objectLockConfig, bucketSSEConfig, bucketQuotaConfigFile} {
+		for _, file := range []string{bucketPolicyConfig, bucketTaggingConfig, objectLockConfig, bucketSSEConfig, bucketQuotaConfigFile, bucketCorsConfig} {
 			event, send, err := initialBucketConfigReplicationEvent(meta, file)
 			if err != nil {
 				return errSRBucketMetaError(err)
@@ -2224,14 +1985,6 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 				if err := c.BucketMetaHook(ctx, event); err != nil {
 					return errSRBucketMetaError(err)
 				}
-			}
-		}
-
-		// Replicate existing bucket CORS settings
-		if corsEvent, ok := newBucketCORSReplicationEvent(bucket, meta); ok {
-			err = c.BucketMetaHook(ctx, corsEvent)
-			if err != nil {
-				return errSRBucketMetaError(err)
 			}
 		}
 
@@ -3528,10 +3281,10 @@ func (c *SiteReplicationSys) siteReplicationStatus(ctx context.Context, objAPI O
 						logInvalid("sse", err)
 					}
 				}
-				corsState, err := corsReplicationStateFromInfo(s.SRBucketInfo)
+				corsState, err := bucketConfigStateFromInfo(b, bucketCorsConfig, s.SRBucketInfo)
 				if err != nil {
 					logInvalid("cors", err)
-				} else if corsState.kind == corsReplicationLive {
+				} else if len(corsState.data) > 0 {
 					validCorsCfg[i] = true
 					corsCfgCount++
 				}
@@ -4028,50 +3781,7 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 				return info, errSRBackendIssue(err)
 			}
 
-			bms.Policy = meta.PolicyConfigJSON
-			bms.PolicyUpdatedAt = meta.PolicyConfigUpdatedAt
-
-			if len(meta.TaggingConfigXML) > 0 {
-				tagCfgStr := base64.StdEncoding.EncodeToString(meta.TaggingConfigXML)
-				bms.Tags = &tagCfgStr
-				bms.TagConfigUpdatedAt = meta.TaggingConfigUpdatedAt
-			} else if globalSiteReplicationMetadataTombstones && !meta.Created.IsZero() && meta.TaggingConfigUpdatedAt.After(meta.Created) {
-				bms.TagConfigUpdatedAt = meta.TaggingConfigUpdatedAt
-			}
-
-			if len(meta.VersioningConfigXML) > 0 {
-				versioningCfgStr := base64.StdEncoding.EncodeToString(meta.VersioningConfigXML)
-				bms.Versioning = &versioningCfgStr
-				bms.VersioningConfigUpdatedAt = meta.VersioningConfigUpdatedAt
-			}
-
-			if len(meta.ObjectLockConfigXML) > 0 {
-				objLockStr := base64.StdEncoding.EncodeToString(meta.ObjectLockConfigXML)
-				bms.ObjectLockConfig = &objLockStr
-				bms.ObjectLockConfigUpdatedAt = meta.ObjectLockConfigUpdatedAt
-			}
-
-			if len(meta.QuotaConfigJSON) > 0 {
-				quotaConfigStr := base64.StdEncoding.EncodeToString(meta.QuotaConfigJSON)
-				bms.QuotaConfig = &quotaConfigStr
-				bms.QuotaConfigUpdatedAt = meta.QuotaConfigUpdatedAt
-			} else if globalSiteReplicationMetadataTombstones && !meta.Created.IsZero() && meta.QuotaConfigUpdatedAt.After(meta.Created) {
-				bms.QuotaConfigUpdatedAt = meta.QuotaConfigUpdatedAt
-			}
-
-			if len(meta.EncryptionConfigXML) > 0 {
-				sseConfigStr := base64.StdEncoding.EncodeToString(meta.EncryptionConfigXML)
-				bms.SSEConfig = &sseConfigStr
-				bms.SSEConfigUpdatedAt = meta.EncryptionConfigUpdatedAt
-			} else if globalSiteReplicationMetadataTombstones && !meta.Created.IsZero() && meta.EncryptionConfigUpdatedAt.After(meta.Created) {
-				bms.SSEConfigUpdatedAt = meta.EncryptionConfigUpdatedAt
-			}
-
-			bms.CorsConfigUpdatedAt = meta.CorsConfigUpdatedAt
-			if len(meta.CorsConfigXML) > 0 {
-				corsConfigStr := base64.StdEncoding.EncodeToString(meta.CorsConfigXML)
-				bms.CorsConfig = &corsConfigStr
-			}
+			exportBucketConfigsToSRInfo(meta, &bms)
 
 			if len(meta.ReplicationConfigXML) > 0 {
 				rcfgXMLStr := base64.StdEncoding.EncodeToString(meta.ReplicationConfigXML)
@@ -4834,14 +4544,13 @@ func (c *SiteReplicationSys) healBuckets(ctx context.Context, objAPI ObjectLayer
 		c.healBucket(ctx, objAPI, bucket, info)
 
 		if bi.Deleted.IsZero() || (!bi.Created.IsZero() && bi.Deleted.Before(bi.Created)) {
-			c.healVersioningMetadata(ctx, objAPI, bucket, info)
-			c.healOLockConfigMetadata(ctx, objAPI, bucket, info)
-			c.healSSEMetadata(ctx, objAPI, bucket, info)
-			c.healCORSMetadata(ctx, objAPI, bucket, info)
+			for _, file := range []string{bucketVersioningConfig, objectLockConfig, bucketSSEConfig, bucketCorsConfig} {
+				c.healBucketConfig(ctx, bucket, file, info)
+			}
 			c.healBucketReplicationConfig(ctx, objAPI, bucket, info, &opts)
-			c.healBucketPolicies(ctx, objAPI, bucket, info)
-			c.healTagMetadata(ctx, objAPI, bucket, info)
-			c.healBucketQuotaConfig(ctx, objAPI, bucket, info)
+			for _, file := range []string{bucketPolicyConfig, bucketTaggingConfig, bucketQuotaConfigFile} {
+				c.healBucketConfig(ctx, bucket, file, info)
+			}
 			if !ilmExpiryCfgHealed {
 				c.healILMExpiryConfig(ctx, objAPI, info)
 				ilmExpiryCfgHealed = true
@@ -4930,90 +4639,11 @@ func (c *SiteReplicationSys) healBucketILMExpiry(ctx context.Context, objAPI Obj
 	return nil
 }
 
-func (c *SiteReplicationSys) healTagMetadata(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
-	return c.healBucketConfig(ctx, bucket, bucketTaggingConfig, info)
+func (c *SiteReplicationSys) healCORSMetadata(ctx context.Context, _ ObjectLayer, bucket string, info srStatusInfo) error {
+	return c.healBucketConfig(ctx, bucket, bucketCorsConfig, info)
 }
 
-func (c *SiteReplicationSys) healBucketPolicies(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
-	return c.healBucketConfig(ctx, bucket, bucketPolicyConfig, info)
-}
-
-func (c *SiteReplicationSys) healBucketQuotaConfig(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
-	return c.healBucketConfig(ctx, bucket, bucketQuotaConfigFile, info)
-}
-
-func (c *SiteReplicationSys) healVersioningMetadata(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
-	return c.healBucketConfig(ctx, bucket, bucketVersioningConfig, info)
-}
-
-func (c *SiteReplicationSys) healSSEMetadata(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
-	return c.healBucketConfig(ctx, bucket, bucketSSEConfig, info)
-}
-
-func latestCORSConfig(bs map[string]srBucketStatsSummary) (latestID string, latest corsReplicationState, ok bool) {
-	for dID, status := range bs {
-		state, err := corsReplicationStateFromInfo(status.meta.SRBucketInfo)
-		if err != nil || state.kind == corsReplicationBaseline {
-			continue
-		}
-		cmp := compareCORSReplicationStates(latest, state)
-		if !ok || cmp < 0 || (cmp == 0 && dID > latestID) {
-			latestID = dID
-			latest = state
-			ok = true
-		}
-	}
-	return latestID, latest, ok
-}
-
-func (c *SiteReplicationSys) healCORSMetadata(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
-	state, ok := c.stateSnapshot()
-	if !ok {
-		return nil
-	}
-
-	bs := info.BucketStats[bucket]
-	latestID, latestState, ok := latestCORSConfig(bs)
-	if !ok {
-		return nil
-	}
-
-	latestPeerName := info.Sites[latestID].Name
-	latestCorsConfig := latestState.encodedPayload()
-
-	for dID, bStatus := range bs {
-		currentState, err := corsReplicationStateFromInfo(bStatus.meta.SRBucketInfo)
-		if err == nil && equalCORSReplicationStates(latestState, currentState) {
-			continue
-		}
-		if dID == globalDeploymentID() {
-			if err := c.PeerBucketCorsConfigHandler(ctx, bucket, latestCorsConfig, latestState.updatedAt); err != nil {
-				replLogIf(ctx, fmt.Errorf("Unable to heal CORS metadata from peer site %s : %w", latestPeerName, err))
-			}
-			continue
-		}
-
-		admClient, err := state.getAdminClient(dID)
-		if err != nil {
-			return wrapSRErr(err)
-		}
-		peerName := info.Sites[dID].Name
-		err = admClient.SRPeerReplicateBucketMeta(ctx, madmin.SRBucketMeta{
-			Type:      madmin.SRBucketMetaTypeCorsConfig,
-			Bucket:    bucket,
-			Cors:      latestCorsConfig,
-			UpdatedAt: latestState.updatedAt,
-		})
-		if err != nil {
-			replLogIf(ctx, state.annotatePeerErr(peerName, replicateBucketMetadata,
-				fmt.Errorf("Unable to heal CORS config metadata for peer %s from peer %s : %w",
-					peerName, latestPeerName, err)))
-		}
-	}
-	return nil
-}
-
-func (c *SiteReplicationSys) healOLockConfigMetadata(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
+func (c *SiteReplicationSys) healOLockConfigMetadata(ctx context.Context, _ ObjectLayer, bucket string, info srStatusInfo) error {
 	return c.healBucketConfig(ctx, bucket, objectLockConfig, info)
 }
 

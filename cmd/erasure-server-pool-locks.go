@@ -23,11 +23,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/minio/minio-go/v7/pkg/set"
 )
 
 // Object lock domains.
@@ -50,9 +47,7 @@ import (
 // writes use: in a single pool the object's own erasure set, otherwise the
 // pools lock. Directory objects are named as storage names them.
 func (z *erasureServerPools) NewObjectNSLock(bucket, object string) RWLocker {
-	if z.SinglePool() {
-		object = encodeDirObject(object)
-	}
+	object = encodeDirObject(object)
 	return z.objectNSLock(bucket, object, object)
 }
 
@@ -179,13 +174,22 @@ func getNSLocks(ctx context.Context, locks []nsLockRequest, timeout *dynamicTime
 		write bool
 		lkctx LockContext
 	}
+	acquire := func(ctx context.Context, lk RWLocker, write bool, try *dynamicTimeout) (LockContext, error) {
+		if write {
+			return lk.GetLock(ctx, try)
+		}
+		return lk.GetRLock(ctx, try)
+	}
+	releaseOne := func(lk RWLocker, write bool, lkctx LockContext) {
+		if write {
+			lk.Unlock(lkctx)
+		} else {
+			lk.RUnlock(lkctx)
+		}
+	}
 	release := func(hs []held) {
 		for i := len(hs) - 1; i >= 0; i-- {
-			if hs[i].write {
-				hs[i].lock.Unlock(hs[i].lkctx)
-			} else {
-				hs[i].lock.RUnlock(hs[i].lkctx)
-			}
+			releaseOne(hs[i].lock, hs[i].write, hs[i].lkctx)
 		}
 	}
 	// Fail as a single lock does: a canceled request with its own error,
@@ -214,18 +218,12 @@ func getNSLocks(ctx context.Context, locks []nsLockRequest, timeout *dynamicTime
 			}
 			lk := l.newLock()
 			try := newDynamicTimeout(wait, wait)
-			// The local backend waits up to the timeout for each name: bound
-			// the whole attempt by its context instead.
 			tctx, cancel := lctx, context.CancelFunc(func() {})
 			if !l.atomic {
 				tctx, cancel = context.WithTimeout(lctx, wait)
 			}
 			var lkctx LockContext
-			if l.write {
-				lkctx, err = lk.GetLock(tctx, try)
-			} else {
-				lkctx, err = lk.GetRLock(tctx, try)
-			}
+			lkctx, err = acquire(tctx, lk, l.write, try)
 			cancel()
 			if err != nil {
 				if len(hs) > 0 && l.atomic && errors.As(err, &OperationTimedOut{}) {
@@ -248,15 +246,10 @@ func getNSLocks(ctx context.Context, locks []nsLockRequest, timeout *dynamicTime
 			return LockContext{ctx: lctx, cancel: func() {}}, func() { release(hs) }, nil
 		}
 		release(hs)
-		// A lost lease cancels the context of a later wait; only the
-		// request's own context ends the attempts.
 		if ctx.Err() != nil || (!errors.As(err, &OperationTimedOut{}) && !errors.Is(err, context.Canceled)) {
 			return LockContext{}, nil, err
 		}
 		if blocked >= 0 {
-			// Wait for the lock that timed out alone, holding nothing, with
-			// a fresh instance, and release it once it is free: the next
-			// attempt takes every lock again in their order.
 			l := locks[blocked]
 			wait := time.Until(deadline)
 			if wait <= 0 {
@@ -265,13 +258,7 @@ func getNSLocks(ctx context.Context, locks []nsLockRequest, timeout *dynamicTime
 			}
 			nsLocksEvent("idle-wait", blocked)
 			lk := l.newLock()
-			try := newDynamicTimeout(wait, wait)
-			var lkctx LockContext
-			if l.write {
-				lkctx, err = lk.GetLock(ctx, try)
-			} else {
-				lkctx, err = lk.GetRLock(ctx, try)
-			}
+			lkctx, err := acquire(ctx, lk, l.write, newDynamicTimeout(wait, wait))
 			if err != nil {
 				if ctx.Err() != nil {
 					return LockContext{}, nil, failed()
@@ -281,11 +268,7 @@ func getNSLocks(ctx context.Context, locks []nsLockRequest, timeout *dynamicTime
 				}
 				return LockContext{}, nil, err
 			}
-			if l.write {
-				lk.Unlock(lkctx)
-			} else {
-				lk.RUnlock(lkctx)
-			}
+			releaseOne(lk, l.write, lkctx)
 			nsLocksEvent("idle-acquired", blocked)
 		}
 		pause := rand.N(nsLockRetryWait) + time.Millisecond
@@ -316,101 +299,4 @@ func (s *erasureSets) sharesLocalNSLock() bool {
 		}
 	}
 	return true
-}
-
-// deleteObjectsInSets is the bulk delete of a single pool whose sets do not
-// share one lock table. The names are grouped by the set they hash to, the
-// lock domain of their writers. The groups run concurrently, up to
-// deleteSetGroupsLimit at a time, as the sets of one bulk delete did before;
-// each takes its set's lock over all of its names in one acquisition, deletes
-// its sub-batch, and releases the lock. A group holds only its own set's lock
-// and waits for no other, so the groups cannot hold each other.
-//
-// Each group's lock is taken in the request's context. A group whose lock
-// cannot be taken fails as a whole and the other groups still run; a group
-// that starts after the request was canceled fails without storage work.
-// Each result is written only by the group of its object and keeps its
-// position in objects. Replication, events and auditing stay with the
-// callers, on the merged results.
-func (z *erasureServerPools) deleteObjectsInSets(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions, dobjects []DeletedObject, derrs []error, timeout *dynamicTimeout) {
-	pool := z.serverPools[0]
-	groups := make(map[int][]int)
-	for i, obj := range objects {
-		idx := pool.getHashedSetIndex(obj.ObjectName)
-		groups[idx] = append(groups[idx], i)
-	}
-	order := make([]int, 0, len(groups))
-	for idx := range groups {
-		order = append(order, idx)
-	}
-	slices.Sort(order)
-
-	sem := make(chan struct{}, min(len(order), deleteSetGroupsLimitValue()))
-	var wg sync.WaitGroup
-	for _, idx := range order {
-		members := groups[idx]
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			z.deleteObjectsInSet(ctx, bucket, pool.sets[idx], objects, members, opts, dobjects, derrs, timeout)
-		}()
-	}
-	wg.Wait()
-}
-
-// deleteSetGroupsDefault bounds how many sets a bulk delete of one pool works
-// on at once; a test can lower it through deleteSetGroupsLimit.
-const deleteSetGroupsDefault = 16
-
-var deleteSetGroupsLimit atomic.Int32
-
-func deleteSetGroupsLimitValue() int {
-	if n := int(deleteSetGroupsLimit.Load()); n > 0 {
-		return n
-	}
-	return deleteSetGroupsDefault
-}
-
-// deleteObjectsInSet deletes the members of objects, which all hash to er,
-// under er's lock, and writes their results. Nothing else writes them.
-func (z *erasureServerPools) deleteObjectsInSet(ctx context.Context, bucket string, er *erasureObjects, objects []ObjectToDelete, members []int, opts ObjectOptions, dobjects []DeletedObject, derrs []error, timeout *dynamicTimeout) {
-	fail := func(err error) {
-		for _, i := range members {
-			derrs[i] = err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		fail(err)
-		return
-	}
-	names := set.NewStringSet()
-	batch := make([]ObjectToDelete, len(members))
-	for j, i := range members {
-		names.Add(objects[i].ObjectName)
-		batch[j] = objects[i]
-	}
-	resources := names.ToSlice()
-	lkctx, unlock, err := getNSLocks(ctx, []nsLockRequest{{
-		newLock: func() RWLocker { return er.NewNSLock(bucket, resources...) },
-		write:   true,
-		atomic:  er.nsMutex.isDistErasure || len(resources) == 1,
-	}}, timeout)
-	if err != nil {
-		fail(err)
-		return
-	}
-	deleted, errs := er.DeleteObjects(lkctx.Context(), bucket, batch, opts)
-	unlock()
-	// Merge as the pools loop of DeleteObjects does for one pool.
-	for j, i := range members {
-		if errs[j] == nil && deleted[j].found {
-			dobjects[i], derrs[i] = deleted[j], nil
-			continue
-		}
-		if derrs[i] == nil {
-			dobjects[i], derrs[i] = deleted[j], errs[j]
-		}
-	}
 }

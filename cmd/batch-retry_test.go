@@ -169,8 +169,8 @@ func TestBatchPoolOwnershipAndCancellation(t *testing.T) {
 	if pool.jobOwners[second.ID].retries != 2 {
 		t.Fatal("retry count reset during handoff")
 	}
-	mustIAM(t, pool.canceler(second.ID, true))
-	mustIAM(t, pool.canceler(second.ID, true))
+	mustIAM(t, pool.cancelJob(second.ID))
+	mustIAM(t, pool.cancelJob(second.ID))
 	pool.finishJob(second, batchUnavailable("late", errors.New("outage")))
 	pool.retryDue(time.Now().Add(time.Hour))
 	if len(pool.jobCh) != 0 || second.ctx.Err() == nil {
@@ -180,8 +180,8 @@ func TestBatchPoolOwnershipAndCancellation(t *testing.T) {
 		t.Fatalf("stale admission: %v", err)
 	}
 	// A cancellation before this node admitted a manifest is a tombstone too.
-	mustIAM(t, pool.canceler("not-loaded", true))
-	mustIAM(t, pool.canceler("not-loaded", true))
+	mustIAM(t, pool.cancelJob("not-loaded"))
+	mustIAM(t, pool.cancelJob("not-loaded"))
 	if err := pool.queueJob(&BatchJobRequest{ID: "not-loaded"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("stale resume: %v", err)
 	}
@@ -198,13 +198,13 @@ func TestBatchPoolOwnershipAndCancellation(t *testing.T) {
 func TestBatchCancelUnknownJobAfterDiscovery(t *testing.T) {
 	pool := &BatchJobPool{ctx: t.Context(), jobCh: make(chan *BatchJobRequest, 1)}
 	// Before discovery finished, the record fences the manifest it may admit.
-	mustIAM(t, pool.canceler("expire-before-discovery", true))
+	mustIAM(t, pool.cancelJob("expire-before-discovery"))
 	if err := pool.queueJob(&BatchJobRequest{ID: "expire-before-discovery"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("admission of a job canceled during discovery: %v", err)
 	}
 	pool.finishDiscovery()
 	for i := range 1000 {
-		mustIAM(t, pool.canceler(fmt.Sprintf("expire-unknown-%d", i), true))
+		mustIAM(t, pool.cancelJob(fmt.Sprintf("expire-unknown-%d", i)))
 	}
 	pool.jmu.Lock()
 	owners := len(pool.jobOwners)
@@ -215,7 +215,7 @@ func TestBatchCancelUnknownJobAfterDiscovery(t *testing.T) {
 	// An owned job is still canceled and fenced.
 	job := &BatchJobRequest{ID: "expire-owned"}
 	mustIAM(t, pool.queueJob(job))
-	mustIAM(t, pool.canceler(job.ID, true))
+	mustIAM(t, pool.cancelJob(job.ID))
 	if job.ctx.Err() == nil {
 		t.Fatal("cancellation did not stop the owned job")
 	}
@@ -338,7 +338,7 @@ func TestBatchPersistenceFencesOlderExecutors(t *testing.T) {
 		t.Fatal("restart lost pause")
 	}
 	// A stale resume loaded the manifest before cancellation.
-	mustIAM(t, globalBatchJobPool.canceler(job.ID, true))
+	mustIAM(t, globalBatchJobPool.cancelJob(job.ID))
 	mustIAM(t, job.delete(f.ctx, f.obj))
 	if err := globalBatchJobPool.queueJob(&loaded); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled job re-admitted: %v", err)

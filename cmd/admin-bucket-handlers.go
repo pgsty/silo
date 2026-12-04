@@ -632,7 +632,7 @@ func applyImportedBucketMetadata(dst *BucketMetadata, src BucketMetadata, fields
 			// and a CORS event stamped before bucket creation is discarded as
 			// belonging to an older incarnation, so the imported document takes
 			// the same monotonic timestamp a local PutBucketCors would assign.
-			dst.CorsConfigUpdatedAt = localCORSUpdatedAt(*dst, src.CorsConfigUpdatedAt)
+			dst.CorsConfigUpdatedAt = localBucketConfigUpdatedAt(*dst, bucketCorsConfig, src.CorsConfigUpdatedAt)
 			dst.CorsConfigXML = bytes.Clone(src.CorsConfigXML)
 		case objectLockConfig:
 			dst.ObjectLockConfigXML = bytes.Clone(src.ObjectLockConfigXML)
@@ -1154,12 +1154,7 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 			}))
 		}
 		if _, ok := fields[bucketCorsConfig]; ok {
-			// CORS carries its own timestamp, so it replicates through the
-			// dedicated event rather than the shared bucket metadata hook. It
-			// is announced even when the shared hook failed: the document is
-			// already committed locally, and a peer that is unreachable for
-			// one config must not withhold CORS from the reachable ones.
-			if corsEvent, live := newBucketCORSReplicationEvent(bucket, *meta); live {
+			if corsEvent, live, cerr := initialBucketConfigReplicationEvent(*meta, bucketCorsConfig); cerr == nil && live {
 				err = errors.Join(err, globalSiteReplicationSys.BucketMetaHook(ctx, corsEvent))
 			}
 		}

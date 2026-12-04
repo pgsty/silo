@@ -149,11 +149,6 @@ func executeIAMRevisionRequest(ctx context.Context, client *madmin.AdminClient, 
 	return status, nil
 }
 
-type (
-	iamRecordBoundaryKey struct{}
-	iamGroupSnapshotKey  struct{}
-)
-
 func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SRIAMItem) (iamReplicationItem, error) {
 	out := iamReplicationItem{SRIAMItem: item}
 	if item.Type == iamSTSDeleteType {
@@ -235,23 +230,16 @@ func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SR
 		if err != nil {
 			return out, err
 		}
-		if !r.Deleted && !r.RevokedBefore.IsZero() {
-			out.Type, out.GroupInfo = iamGroupBoundaryType, nil
-			out.GroupRevocation = &iamGroupBoundary{Group: item.GroupInfo.UpdateReq.Group, Before: r.RevokedBefore}
-			out.UpdatedAt = r.RevokedBefore
-		}
+		applyIAMBoundaryEnvelope(&out, r)
 	}
 	if item.Type == madmin.SRIAMItemIAMUser && item.IAMUser != nil {
 		r, err := loadIAMRevision(ctx, globalIAMSys.store, getUserIdentityPath(item.IAMUser.AccessKey, regUser))
 		if err != nil {
 			return out, err
 		}
-		if item.IAMUser.IsDeleteReq && !r.Deleted && !r.RevokedBefore.IsZero() {
-			out.Type = iamUserBoundaryType
-			out.IAMUser = nil
-			out.UserRevocation = &iamUserBoundary{User: item.IAMUser.AccessKey, Before: r.RevokedBefore}
-			out.UpdatedAt = r.RevokedBefore
-		} else if !item.IAMUser.IsDeleteReq {
+		if item.IAMUser.IsDeleteReq {
+			applyIAMBoundaryEnvelope(&out, r)
+		} else {
 			if r.Deleted || r.timestamp().After(item.UpdatedAt) {
 				return out, errIAMStaleUpdate
 			}
@@ -262,19 +250,19 @@ func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SR
 }
 
 func applyIAMReplicationItem(ctx context.Context, item iamReplicationItem) error {
-	if item.GroupInfo != nil {
-		if item.GroupSnapshot {
-			ctx = context.WithValue(ctx, iamGroupSnapshotKey{}, true)
-		}
-		// A nil map also explicitly denotes unknown legacy grants. Do not
-		// turn an unrelated group edit into a new grant after a revocation.
-		ctx = withIAMGroupGrants(ctx, item.GroupGrants)
+	if !item.RevokedBefore.IsZero() && item.RevokedBefore.After(item.UpdatedAt) {
+		return errSRInvalidRequest(errInvalidArgument)
 	}
-	if !item.RevokedBefore.IsZero() {
-		if item.RevokedBefore.After(item.UpdatedAt) {
-			return errSRInvalidRequest(errInvalidArgument)
-		}
-		ctx = context.WithValue(ctx, iamRecordBoundaryKey{}, item.RevokedBefore)
+	if item.GroupInfo != nil || !item.RevokedBefore.IsZero() {
+		ctx = withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
+			if item.GroupInfo != nil {
+				m.groupSnapshot = item.GroupSnapshot
+				m.groupGrants, m.hasGrants = item.GroupGrants, true
+			}
+			if !item.RevokedBefore.IsZero() {
+				m.boundary = item.RevokedBefore
+			}
+		})
 	}
 	switch item.Type {
 	case iamSTSDeleteType:

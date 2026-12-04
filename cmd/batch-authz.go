@@ -13,13 +13,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7/pkg/tags"
-	"github.com/minio/minio/internal/arn"
 	"github.com/minio/minio/internal/auth"
 	"github.com/pgsty/silo-pkg/v3/policy"
 	"github.com/pgsty/silo-pkg/v3/policy/condition"
@@ -27,56 +28,13 @@ import (
 )
 
 // A batch job acts on objects long after the request that submitted it has
-// gone. It therefore records who submitted it and acts only as that
-// principal:
-//
-//   - StartBatchJob binds the authenticated credential to the job
-//     (batchJobSubmitter). Nothing in the submitted definition names it.
-//   - Every start of the job, and every object it touches, resolves the
-//     binding against IAM again. A credential that is gone, disabled,
-//     expired or revoked fails the job, and so does one whose secret,
-//     session token or parent changed since submission; a reused access key
-//     does not match the binding. Edits that leave the credential itself as
-//     it was (a name, a description, a later expiry of an expiring
-//     credential, the LDAP groups) keep the job: its policies, groups,
-//     status and expiry are read again each time.
-//   - Each action is evaluated with the submitter's policies and session
-//     policy but without a request. A Deny that may apply and would need
-//     request context the job does not have (source address, transport,
-//     headers and so on) refuses the action instead of being skipped; an
-//     Allow that would need it grants nothing to the job.
-//
-// A job without a binding was queued by an earlier release. It is never
-// authorized, whoever submitted it, and has to be submitted again.
-
-//go:generate msgp -file $GOFILE -unexported
-
-// batchJobSubmitter is the server-assigned identity of the credential that
-// submitted a batch job.
-type batchJobSubmitter struct {
-	Version   int    `msg:"v"`
-	Type      string `msg:"t"`
-	AccessKey string `msg:"ak"`
-	// ParentUser is the parent of a derived credential.
-	ParentUser string `msg:"pu"`
-	// UpdatedAt is the revision of the identity record at submission. It is
-	// recorded for diagnosis only: an edit that keeps the credential, such as
-	// a description, a later expiry or an LDAP group refresh, changes it and
-	// must not end the job. RevokedBefore is the revocation boundary of the
-	// record, which edits keep and a deletion advances, so a credential
-	// created again under the access key does not match. Both are unset for
-	// root.
-	UpdatedAt     time.Time `msg:"ua"`
-	RevokedBefore time.Time `msg:"rb"`
-	// Binding is a keyed fingerprint of the credential itself, see
-	// batchSubmitterBinding.
-	Binding []byte `msg:"bd"`
-}
+// gone. It records who submitted it (batchJobSubmitter, defined alongside
+// BatchJobRequest in batch-handlers.go), re-resolves that binding against IAM
+// on every run and object action, and refuses any Deny that needs request
+// context the job lacks while dropping Allows that need it.
 
 const batchJobSubmitterVersion = 1
 
-// Submitter types. A credential is classified in the order IsAllowed
-// evaluates it.
 const (
 	batchSubmitterRoot      = "root"
 	batchSubmitterUser      = "user"
@@ -84,28 +42,62 @@ const (
 	batchSubmitterService   = "service-account"
 )
 
-//msgp:ignore batchJobAuthzError
-
 // batchJobAuthzError refuses a batch job, or one of its actions, for its
-// submitter. It ends the job: it is persisted as the job's failure and is
-// never retried.
+// submitter. It ends the job permanently and is never retried.
 type batchJobAuthzError struct {
 	reason string
 }
 
-func (e batchJobAuthzError) Error() string {
-	return e.reason
-}
+func (e batchJobAuthzError) Error() string { return e.reason }
 
 func isBatchJobAuthzError(err error) bool {
 	var e batchJobAuthzError
 	return errors.As(err, &e)
 }
 
+// batchJobUnavailableError marks a transient dependency failure (IAM, storage,
+// plugin, signing key) that pauses and retries the job instead of deciding.
+type batchJobUnavailableError struct {
+	reason string
+	err    error
+}
+
+func (e batchJobUnavailableError) Error() string { return fmt.Sprintf("%s: %v", e.reason, e.err) }
+func (e batchJobUnavailableError) Unwrap() error { return e.err }
+
+func batchUnavailable(reason string, err error) error {
+	if err == nil || isBatchJobUnavailable(err) {
+		return err
+	}
+	return batchJobUnavailableError{reason: reason, err: err}
+}
+
+func isBatchJobUnavailable(err error) bool {
+	var e batchJobUnavailableError
+	return errors.As(err, &e)
+}
+
+func isBatchJobStopped(err error) bool {
+	return isBatchJobAuthzError(err) || isBatchJobUnavailable(err)
+}
+
+func batchListingError(err error) error {
+	if isErrBucketNotFound(err) {
+		return err
+	}
+	return batchUnavailable("object listing unavailable", err)
+}
+
+func batchServiceUnavailable(err error) APIError {
+	return APIError{Code: "ServiceUnavailable", Description: err.Error(), HTTPStatusCode: http.StatusServiceUnavailable}
+}
+
 var (
 	errBatchJobResubmit = batchJobAuthzError{reason: "the batch job does not record who submitted it; submit it again"}
 	errBatchJobChanged  = batchJobAuthzError{reason: "the credential that submitted the batch job has changed since submission; submit it again"}
 	errBatchJobInvalid  = batchJobAuthzError{reason: "the credential that submitted the batch job is no longer valid"}
+	errBatchJobSections = batchJobAuthzError{reason: "a batch job must define exactly one job type"}
+	errBatchCacheMiss   = errors.New("batch IAM cache miss")
 )
 
 func batchSubmitterType(cred auth.Credentials) string {
@@ -119,9 +111,8 @@ func batchSubmitterType(cred auth.Credentials) string {
 	}
 }
 
-// batchSubmitterBinding is a fingerprint of one credential keyed with its own
-// secret. It changes when the secret, the session token or the parent
-// changes, and a new credential that reuses the access key does not have it.
+// batchSubmitterBinding is an HMAC-SHA256 fingerprint of a credential keyed by
+// its secret, changing on secret, session token, or parent rotation.
 func batchSubmitterBinding(typ string, cred auth.Credentials) []byte {
 	mac := hmac.New(sha256.New, []byte(cred.SecretKey))
 	for _, s := range []string{"silo batch-job submitter v1", typ, cred.AccessKey, cred.ParentUser, cred.SessionToken} {
@@ -133,7 +124,6 @@ func batchSubmitterBinding(typ string, cred auth.Credentials) []byte {
 	return mac.Sum(nil)
 }
 
-// identityRecord returns the stored identity of a non-root access key.
 func (sys *IAMSys) identityRecord(accessKey string) (UserIdentity, bool, error) {
 	if !sys.Initialized() {
 		return UserIdentity{}, false, errServerNotInitialized
@@ -164,7 +154,6 @@ func newBatchJobSubmitter(cred auth.Credentials) (*batchJobSubmitter, error) {
 	if err != nil {
 		return nil, batchUnavailable("IAM identity lookup", err)
 	}
-	// The record must be the one the request was authenticated with.
 	if !ok || u.Credentials.AccessKey != cred.AccessKey || u.Credentials.ParentUser != cred.ParentUser ||
 		subtle.ConstantTimeCompare([]byte(u.Credentials.SecretKey), []byte(cred.SecretKey)) != 1 ||
 		subtle.ConstantTimeCompare([]byte(u.Credentials.SessionToken), []byte(cred.SessionToken)) != 1 {
@@ -182,7 +171,44 @@ func newBatchJobSubmitter(cred auth.Credentials) (*batchJobSubmitter, error) {
 	}, nil
 }
 
-//msgp:ignore batchJobPrincipal batchAuthzRequest
+// validateBatchJobAdminReq authenticates StartBatchJob while preserving
+// dependency errors as 503 ServiceUnavailable instead of permanent 403.
+func validateBatchJobAdminReq(ctx context.Context, w http.ResponseWriter, r *http.Request) (ObjectLayer, auth.Credentials, *batchJobSubmitter) {
+	api := newObjectLayerFn()
+	if api == nil || globalNotificationSys == nil || !globalIAMSys.Ready() {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+		return nil, auth.Credentials{}, nil
+	}
+	cred, owner, code := validateAdminSignature(ctx, r, "")
+	if code != ErrNone {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+		return nil, cred, nil
+	}
+	submitter, err := newBatchJobSubmitter(cred)
+	if err == nil {
+		var principal batchJobPrincipal
+		principal, err = submitter.principal(ctx)
+		if err == nil {
+			err = principal.authorizeArgs(policy.Args{
+				AccountName:     cred.AccessKey,
+				Groups:          cred.Groups,
+				Action:          policy.Action(policy.StartBatchJobAction),
+				ConditionValues: getConditionValues(r, "", cred),
+				IsOwner:         owner,
+				Claims:          principal.claims,
+			}, nil)
+		}
+	}
+	if err != nil {
+		apiErr := errorCodes.ToAPIErrWithErr(ErrAccessDenied, err)
+		if isBatchJobUnavailable(err) {
+			apiErr = batchServiceUnavailable(err)
+		}
+		writeErrorResponseJSON(ctx, w, apiErr, r.URL)
+		return nil, cred, nil
+	}
+	return api, cred, submitter
+}
 
 // batchJobPrincipal is a submitter resolved against current IAM state.
 type batchJobPrincipal struct {
@@ -193,13 +219,10 @@ type batchJobPrincipal struct {
 	groups     []string
 	claims     map[string]any
 	owner      bool
-	temp       bool // evaluated as a temporary credential
-	service    bool // evaluated as a service account
+	temp       bool
+	service    bool
 }
 
-// principal resolves the binding against current IAM state. It fails if the
-// credential no longer exists, is no longer valid, or is no longer the one
-// that was bound.
 func (s *batchJobSubmitter) principal(ctx context.Context) (batchJobPrincipal, error) {
 	if s == nil || s.AccessKey == "" {
 		return batchJobPrincipal{}, errBatchJobResubmit
@@ -207,7 +230,7 @@ func (s *batchJobSubmitter) principal(ctx context.Context) (batchJobPrincipal, e
 	if s.Version != batchJobSubmitterVersion {
 		return batchJobPrincipal{}, batchJobAuthzError{reason: fmt.Sprintf("unsupported batch job submitter version %d; submit the job again", s.Version)}
 	}
-	if !batchIAMReady() {
+	if !globalIAMSys.Ready() {
 		return batchJobPrincipal{}, batchUnavailable("IAM is not initialized", errServerNotInitialized)
 	}
 	root := globalActiveCred
@@ -233,16 +256,10 @@ func (s *batchJobSubmitter) principal(ctx context.Context) (batchJobPrincipal, e
 		return batchJobPrincipal{}, batchUnavailable("IAM credential lookup", err)
 	}
 	if !ok {
-		// Deleted, disabled, expired or revoked.
 		return batchJobPrincipal{}, errBatchJobInvalid
 	}
 	cred := u.Credentials
 	typ := batchSubmitterType(cred)
-	// The binding covers the secret, the session token and the parent, so a
-	// rotated or reissued credential does not match it. The rest of the
-	// identity record (UpdatedAt) changes with edits that keep the
-	// credential and is not compared; what those edits decide, status,
-	// expiry, groups and policies, is evaluated below and per action.
 	if typ != s.Type || cred.AccessKey != s.AccessKey || cred.ParentUser != s.ParentUser ||
 		!u.RevokedBefore.Equal(s.RevokedBefore) ||
 		!hmac.Equal(s.Binding, batchSubmitterBinding(typ, cred)) {
@@ -262,7 +279,6 @@ func (s *batchJobSubmitter) principal(ctx context.Context) (batchJobPrincipal, e
 		service:    !cred.IsTemp() && cred.IsServiceAccount(),
 	}
 	if typ != batchSubmitterUser {
-		// Verify the token as a request would, with the current signing keys.
 		jwtClaims, err := extractJWTClaims(u)
 		if err != nil {
 			if errors.Is(err, errTokenSigningKeyUnavailable) {
@@ -285,10 +301,6 @@ func (s *batchJobSubmitter) principal(ctx context.Context) (batchJobPrincipal, e
 	return p, nil
 }
 
-// decodeBatchSessionPolicy decodes a session policy claim for evaluation.
-// A request decodes it while verifying its token, except when an
-// authorization plugin is configured; a batch job decodes it always, so the
-// session policy also limits what the plugin allows.
 func decodeBatchSessionPolicy(claims map[string]any) error {
 	sp, ok := claims[policy.SessionPolicyName]
 	if !ok {
@@ -308,30 +320,17 @@ func decodeBatchSessionPolicy(claims map[string]any) error {
 
 // batchAuthzRequest is one action a batch job is about to take.
 type batchAuthzRequest struct {
-	action policy.Action
-	bucket string
-	object string // empty for a bucket action
-	// versionID is the version an object version action addresses.
-	versionID string
-	// tags are the current tags of the object version acted on.
-	tags string
-	// tagsUnknown is set when the job does not read the version it acts
-	// on, so s3:ExistingObjectTag is context it does not have.
+	action      policy.Action
+	bucket      string
+	object      string
+	versionID   string
+	tags        string
 	tagsUnknown bool
-	// values are request values the job supplies itself, such as the
-	// listing prefix or the encryption and retention it writes, keyed by
-	// condition key name.
-	values map[string][]string
+	values      map[string][]string
 }
 
-// batchAuthzMarker marks the condition values of a batch job for an
-// authorization plugin. Requests cannot set s3:authType.
 const batchAuthzMarker = "batch-job"
 
-// Condition keys a batch job always provides, as a request would: identity,
-// time, the addressed version and the stored tags. Keys a request takes from
-// itself are provided only when the job sets them (see batchAuthzRequest
-// values); every other key is request context the job does not have.
 var batchServerConditionKeys = map[string]bool{
 	condition.AWSCurrentTime.ToKey().String():    true,
 	condition.AWSEpochTime.ToKey().String():      true,
@@ -343,7 +342,6 @@ var batchServerConditionKeys = map[string]bool{
 	condition.ExistingObjectTag.ToKey().String(): true,
 }
 
-// Request keys a job may supply, by the name they have in condition values.
 var batchRequestConditionKeys = map[string]condition.KeyName{
 	condition.S3Prefix.Name():                              condition.S3Prefix,
 	condition.S3XAmzServerSideEncryption.Name():            condition.S3XAmzServerSideEncryption,
@@ -354,7 +352,6 @@ var batchRequestConditionKeys = map[string]condition.KeyName{
 	condition.RequestObjectTagKeys.Name():                  condition.RequestObjectTagKeys,
 }
 
-// suppliedConditionKeys returns the condition keys whose values req provides.
 func (req batchAuthzRequest) suppliedConditionKeys() map[string]bool {
 	supplied := make(map[string]bool, len(batchServerConditionKeys)+len(req.values))
 	for k := range batchServerConditionKeys {
@@ -379,14 +376,11 @@ func batchKeySupplied(supplied map[string]bool, name string) bool {
 		name = name[:i]
 	}
 	if strings.HasPrefix(name, "jwt:") || strings.HasPrefix(name, "ldap:") {
-		// Claims of the verified token, as a request has them.
 		return true
 	}
 	return supplied[name]
 }
 
-// conditionValues are the values a request with the same identity would
-// carry, without any value taken from the request itself.
 func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]string {
 	now := UTCNow()
 	username := p.accessKey
@@ -400,8 +394,6 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 	if username == globalActiveCred.AccessKey {
 		principalType = "Account"
 	}
-	// Identity and time, then the claims over them, as a request has them
-	// (an LDAP session's short username replaces its parent DN).
 	values := map[string][]string{
 		"CurrentTime":   {now.Format(time.RFC3339)},
 		"EpochTime":     {strconv.FormatInt(now.Unix(), 10)},
@@ -414,8 +406,6 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 			values[strings.ToLower(strings.TrimPrefix(k, "ldap"))] = []string{s}
 		}
 	}
-	// No claim stands for a value of the object or of the job, which
-	// follow and always win.
 	for k := range values {
 		if k == "versionid" || k == "prefix" || k == "authtype" ||
 			strings.HasPrefix(k, "existingobjecttag/") || strings.HasPrefix(k, "requestobjecttag") ||
@@ -423,7 +413,6 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 			delete(values, k)
 		}
 	}
-	// For an authorization plugin: this is a batch job, not a request.
 	values["authType"] = []string{batchAuthzMarker}
 	if req.versionID != "" {
 		values["versionid"] = []string{req.versionID}
@@ -440,7 +429,7 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 	}
 	if grpsVal, ok := p.claims["groups"]; ok {
 		if grpsIs, ok := grpsVal.([]any); ok {
-			grps := []string{}
+			var grps []string
 			for _, gI := range grpsIs {
 				if g, ok := gI.(string); ok {
 					grps = append(grps, g)
@@ -457,7 +446,17 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 	return values
 }
 
-// authorize evaluates one action of the job as its submitter.
+// batchUniqueVersions avoids duplicate authorization passes when the read copy
+// and the cross-pool logical view have identical authorization-relevant fields.
+func batchUniqueVersions(a, b ObjectInfo) []ObjectInfo {
+	if a.Bucket == b.Bucket && a.Name == b.Name && a.VersionID == b.VersionID &&
+		a.UserTags == b.UserTags && a.DeleteMarker == b.DeleteMarker &&
+		a.ModTime.Equal(b.ModTime) && maps.Equal(a.UserDefined, b.UserDefined) {
+		return []ObjectInfo{a}
+	}
+	return []ObjectInfo{a, b}
+}
+
 func (p batchJobPrincipal) authorize(req batchAuthzRequest) error {
 	args := policy.Args{
 		AccountName:     p.accessKey,
@@ -472,8 +471,6 @@ func (p batchJobPrincipal) authorize(req batchAuthzRequest) error {
 	return p.authorizeArgs(args, &req)
 }
 
-// authorizeArgs uses the same policy snapshot for request-context checks and
-// the decision. No boolean IAM evaluator re-reads and silently drops policies.
 func (p batchJobPrincipal) authorizeArgs(args policy.Args, req *batchAuthzRequest) error {
 	denied := batchJobAuthzError{reason: "the batch job submitter is not allowed " + string(args.Action)}
 	if req != nil {
@@ -484,52 +481,37 @@ func (p batchJobPrincipal) authorizeArgs(args policy.Args, req *batchAuthzReques
 		ctx = GlobalContext
 	}
 	plugin := newGlobalAuthZPluginFn()
-	var snap *batchPolicySnapshot
-	if plugin == nil && !args.IsOwner {
-		snap = globalIAMSys.store.batchSnapshot(ctx)
-		defer snap.release()
-	}
-	mapped, session, err := globalIAMSys.batchLocalPolicies(p, args, plugin == nil, snap)
+	mapped, session, err := globalIAMSys.batchLocalPolicies(ctx, p, args, plugin == nil)
 	if err != nil {
 		if errors.Is(err, errNoSuchPolicy) || errors.Is(err, errAuthentication) || errors.Is(err, errNoSuchUser) || errors.Is(err, errNoSuchGroup) {
 			return denied
 		}
 		return batchUnavailable("IAM policy lookup", err)
 	}
-	// sessionNarrowed: the session policy lost an Allow below, so the
-	// narrowed policy decides in its place.
-	sessionNarrowed := false
 	if req != nil {
 		supplied := req.suppliedConditionKeys()
 		var refuse bool
 		if mapped, _, refuse = batchContextFree(mapped, args, supplied); !refuse {
-			session, sessionNarrowed, refuse = batchContextFree(session, args, supplied)
+			session, _, refuse = batchContextFree(session, args, supplied)
 		}
 		if refuse {
 			return batchJobAuthzError{reason: denied.reason + ": a policy statement depends on request context that a batch job does not have"}
 		}
 	}
 	sessionDenies := func() bool {
-		has, allowed := p.sessionPolicyDecision(args)
-		if has && allowed && sessionNarrowed {
-			// As sessionPolicyDecision evaluates it, without its dropped
-			// Allows. This can only turn an allow into a deny.
-			spArgs := args
-			spArgs.IsOwner, spArgs.DenyOnly = false, false
-			allowed = session.IsAllowed(spArgs)
+		if session == nil {
+			return false
 		}
-		return has && !allowed
+		spArgs := args
+		spArgs.IsOwner, spArgs.DenyOnly = false, false
+		return !session.IsAllowed(spArgs)
 	}
 	if plugin != nil {
 		ok, err := plugin.IsAllowedContext(ctx, args)
 		if err != nil {
 			return batchUnavailable("authorization plugin", err)
 		}
-		if !ok {
-			return denied
-		}
-		// The plugin does not see a session policy; it only limits further.
-		if sessionDenies() {
+		if !ok || sessionDenies() {
 			return denied
 		}
 		return nil
@@ -560,15 +542,8 @@ func (p batchJobPrincipal) authorizeArgs(args policy.Args, req *batchAuthzReques
 	return nil
 }
 
-// batchContextFree returns pol without the Allow statements that may apply
-// to args but need request context the job does not supply (see
-// batchStatementNeedsRequest), and whether it dropped any. Such an Allow
-// grants nothing to the job. It is dropped rather than evaluated, because
-// evaluated without the context it could grant what a request would not:
-// IfExists and Null conditions hold for an absent key. Dropping an Allow can
-// only narrow the decision. Dropping a Deny that needs the context could
-// allow what a request with that context would not, so refuse reports one,
-// and the job refuses the action.
+// batchContextFree drops Allow statements needing unsupplied request context
+// and sets refuse=true if any potentially matching Deny needs it.
 func batchContextFree(pol *policy.Policy, args policy.Args, supplied map[string]bool) (out *policy.Policy, dropped, refuse bool) {
 	if pol == nil {
 		return nil, false, false
@@ -592,8 +567,6 @@ func batchContextFree(pol *policy.Policy, args policy.Args, supplied map[string]
 	if !dropped {
 		return pol, false, false
 	}
-	// A new policy: pol's statement index refers to pol's own statements, and
-	// pol may be a cached policy document.
 	return &policy.Policy{ID: pol.ID, Version: pol.Version, Statements: kept}, true, false
 }
 
@@ -608,49 +581,18 @@ func batchDeniedReason(req batchAuthzRequest) string {
 	return fmt.Sprintf("the batch job submitter is not allowed %s on %s", req.action, resource)
 }
 
-// sessionPolicyDecision evaluates the session policy the way IsAllowed would
-// for this credential.
-func (p batchJobPrincipal) sessionPolicyDecision(args policy.Args) (bool, bool) {
-	switch {
-	case p.temp:
-		return isAllowedBySessionPolicy(args)
-	case p.service:
-		if p.claims[iamPolicyClaimNameSA()] == inheritedPolicyType {
-			return false, false
-		}
-		return isAllowedBySessionPolicyForServiceAccount(args)
-	}
-	return false, false
-}
-
-// batchIAMLoadTimeout bounds one storage read of a lazy IAM load during
-// batch authorization, as MergePolicies bounds a policy document load.
 const batchIAMLoadTimeout = 5 * time.Second
 
-// batchPolicySnapshot reads the mappings and policy documents of a submitter
-// at one cache revision while cached authentication and authorization
-// proceed.
-//
-// It holds the store's writer mutex, so no writer changes the cache between
-// its reads, and the cache read lock, which it releases around each storage
-// read: a lazy mapping load or a policy document load. Request
-// authentication then neither waits for storage nor queues behind a writer
-// waiting for the cache lock, which taking the write lock back after each
-// read would cause. It writes nothing to the cache but the lazily loaded
-// mappings, which the request path stores under the read lock as well.
-//
-//msgp:ignore batchPolicySnapshot
+// batchPolicySnapshot reads uncached mappings and policy documents at a single
+// cache revision while releasing the cache read lock across storage I/O.
 type batchPolicySnapshot struct {
 	*IAMStoreSys
 	ctx   context.Context
 	cache *iamCache
 	mu    sync.Mutex
-	reads int // storage reads in progress; the read lock is released while any
+	reads int
 }
 
-// batchSnapshot takes the snapshot; release it with release. rlock and
-// runlock are the cache's read lock (IAMStorageAPI), not IAMStoreSys.lock,
-// which also takes writeMu.
 func (store *IAMStoreSys) batchSnapshot(ctx context.Context) *batchPolicySnapshot {
 	store.writeMu.Lock()
 	return &batchPolicySnapshot{IAMStoreSys: store, ctx: ctx, cache: store.rlock()}
@@ -661,10 +603,6 @@ func (s *batchPolicySnapshot) release() {
 	s.writeMu.Unlock()
 }
 
-// read runs one storage read without the cache lock, bounded by the job's
-// context and batchIAMLoadTimeout. Concurrent reads (the group fallback of
-// policyDBGetGroups) release the lock before the first and take it back
-// after the last.
 func (s *batchPolicySnapshot) read(fn func(ctx context.Context) error) error {
 	s.mu.Lock()
 	if s.reads == 0 {
@@ -691,8 +629,6 @@ func (s *batchPolicySnapshot) loadMappedPolicy(_ context.Context, name string, u
 	})
 }
 
-// loadGroup would write the cache under the read lock. The snapshot resolves
-// the policies of users, which never loads a group.
 func (s *batchPolicySnapshot) loadGroup(context.Context, string, map[string]GroupInfo) error {
 	return errors.New("batch authorization does not load groups")
 }
@@ -701,112 +637,91 @@ func (s *batchPolicySnapshot) loadPolicyDoc(name string, out map[string]PolicyDo
 	return s.read(func(ctx context.Context) error { return s.IAMStoreSys.loadPolicyDoc(ctx, name, out) })
 }
 
-// batchLocalPolicies returns every local policy that can take part in the
-// decision on args: mapped, the mapped policies merged as IsAllowed would
-// merge them, when withMapped is set (no authorization plugin), and session,
-// the session policy. Each is nil when it takes no part.
-func (sys *IAMSys) batchLocalPolicies(p batchJobPrincipal, args policy.Args, withMapped bool, snap *batchPolicySnapshot) (mapped, session *policy.Policy, err error) {
+// batchLocalPolicies resolves the submitter's local mapped policy and inline
+// session policy. Cached mappings and documents resolve under a single rlock()
+// without taking writeMu; cache misses fall back to batchPolicySnapshot.
+func (sys *IAMSys) batchLocalPolicies(ctx context.Context, p batchJobPrincipal, args policy.Args, withMapped bool) (mapped, session *policy.Policy, err error) {
 	if withMapped && args.IsOwner {
-		// IsAllowed does not evaluate any policy for the owner.
 		return nil, nil, nil
 	}
-	if withMapped {
-		// The caller holds snap through evaluation. Lazy mapping loads and
-		// selected documents therefore belong to one cache revision.
-		cache := snap.cache
-		mappedPolicies := func(name string) ([]string, error) {
-			names, _, err := cache.policyDBGet(snap, name, false, false)
-			if err != nil {
-				return nil, err
-			}
-			groups, err := cache.policyDBGetGroups(snap, len(names) > 0, args.Groups...)
-			return append(names, groups...), err
+	derived := p.temp || p.service
+	ownerDerived := derived && p.parentUser == globalActiveCred.AccessKey
+	if withMapped && p.typ != batchSubmitterRoot && !ownerDerived {
+		targetName := p.accessKey
+		if derived {
+			targetName = p.parentUser
 		}
-		var names []string
-		ownerDerived := (p.temp || p.service) && p.parentUser == globalActiveCred.AccessKey
-		switch {
-		case p.typ == batchSubmitterRoot || ownerDerived:
-		case p.temp || p.service:
-			if roleArn := args.GetRoleArn(); roleArn != "" {
-				a, err := arn.Parse(roleArn)
-				if err != nil {
-					return nil, nil, err
-				}
-				names = append(names, newMappedPolicy(sys.rolesMap[a]).toSlice()...)
-			} else {
-				parent, err := mappedPolicies(p.parentUser)
-				if err != nil {
-					return nil, nil, err
-				}
-				names = append(names, parent...)
-				// The claimed policies apply only when nothing is mapped.
-				if len(parent) == 0 {
-					if claimed, ok := policy.GetPoliciesFromClaims(args.Claims, iamPolicyClaimNameOpenID()); ok {
-						names = append(names, claimed.ToSlice()...)
-					}
-				}
-			}
-		default:
-			own, err := mappedPolicies(p.accessKey)
-			if err != nil {
-				return nil, nil, err
-			}
-			names = append(names, own...)
+		mapped, err = sys.resolveBatchMappedPolicy(ctx, targetName, derived, args.Groups, args.Claims)
+		if err != nil {
+			return nil, nil, err
 		}
-		var selected []policy.Policy
-		for _, name := range names {
-			doc, ok := cache.iamPolicyDocsMap[name]
-			if !ok {
-				loaded := make(map[string]PolicyDoc)
-				err := snap.loadPolicyDoc(name, loaded)
-				if errors.Is(err, errNoSuchPolicy) {
-					// Confirmed absent, as when a mapping still names a
-					// deleted policy: it takes no part in the decision, as
-					// in MergePolicies. Any other failure could hide a Deny.
-					continue
-				}
-				if err != nil {
-					return nil, nil, err
-				}
-				doc, ok = loaded[name]
-				if !ok {
-					return nil, nil, fmt.Errorf("load IAM policy %q returned no document", name)
-				}
-			}
-			selected = append(selected, doc.Policy)
-		}
-		merged := policy.MergePolicies(selected...)
-		mapped = &merged
 	}
-	if p.temp || p.service {
-		if p.service && p.claims[iamPolicyClaimNameSA()] == inheritedPolicyType {
-			return mapped, nil, nil
+	if derived && (!p.service || p.claims[iamPolicyClaimNameSA()] != inheritedPolicyType) {
+		sp, has, perr := parseSessionPolicy(p.claims, p.service)
+		if perr != nil {
+			return nil, nil, fmt.Errorf("%w: %v", errAuthentication, perr)
 		}
-		if sp, ok := p.claims[sessionPolicyNameExtracted]; ok {
-			s, ok := sp.(string)
-			if !ok {
-				return nil, nil, errAuthentication
-			}
-			parsed, err := policy.ParseConfig(strings.NewReader(s))
-			if err != nil {
-				return nil, nil, err
-			}
-			session = parsed
+		if has {
+			session = sp
 		}
 	}
 	return mapped, session, nil
 }
 
-// batchStatementNeedsRequest reports whether a statement may apply to args
-// and depends on request context that the job does not supply: a condition
-// key, or a policy variable in a resource or a condition value. Applying
-// such a statement without its value could grant (Allow) or drop (Deny)
-// what a request with that context would not (see batchContextFree).
-//
-// Resources are matched first and without conditions; a statement is taken
-// to apply whenever it might. A statement whose resources rule args out
-// does not apply, whatever its conditions need. One whose resources hold a
-// variable the job does not supply might match, so it may apply.
+func (sys *IAMSys) resolveBatchMappedPolicy(ctx context.Context, name string, derived bool, groups []string, claims map[string]any) (*policy.Policy, error) {
+	// Fast path: resolve entirely under rlock() when all mappings and docs are cached.
+	cache := sys.store.rlock()
+	names, err := sys.resolveMappedPolicyNames(cache, cacheOnlyMappingLoader{IAMStoreSys: sys.store, missErr: errBatchCacheMiss}, name, derived, groups, claims, false)
+	if err == nil {
+		selected := make([]policy.Policy, 0, len(names))
+		allCached := true
+		for _, n := range names {
+			doc, ok := cache.iamPolicyDocsMap[n]
+			if !ok {
+				allCached = false
+				break
+			}
+			selected = append(selected, doc.Policy)
+		}
+		if allCached {
+			sys.store.runlock()
+			merged := policy.MergePolicies(selected...)
+			return &merged, nil
+		}
+	} else if !errors.Is(err, errBatchCacheMiss) {
+		sys.store.runlock()
+		return nil, err
+	}
+	sys.store.runlock()
+
+	// Slow path: acquire snapshot (writeMu + release rlock during storage reads).
+	snap := sys.store.batchSnapshot(ctx)
+	defer snap.release()
+	names, err = sys.resolveMappedPolicyNames(snap.cache, snap, name, derived, groups, claims, false)
+	if err != nil {
+		return nil, err
+	}
+	selected := make([]policy.Policy, 0, len(names))
+	for _, n := range names {
+		doc, ok := snap.cache.iamPolicyDocsMap[n]
+		if !ok {
+			loaded := make(map[string]PolicyDoc)
+			if err := snap.loadPolicyDoc(n, loaded); errors.Is(err, errNoSuchPolicy) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			doc, ok = loaded[n]
+			if !ok {
+				return nil, fmt.Errorf("load IAM policy %q returned no document", n)
+			}
+		}
+		selected = append(selected, doc.Policy)
+	}
+	merged := policy.MergePolicies(selected...)
+	return &merged, nil
+}
+
 func batchStatementNeedsRequest(st policy.Statement, args policy.Args, supplied map[string]bool) bool {
 	if (!st.Actions.Match(args.Action) && !st.Actions.IsEmpty()) || st.NotActions.Match(args.Action) {
 		return false
@@ -826,7 +741,6 @@ func batchStatementNeedsRequest(st policy.Statement, args policy.Args, supplied 
 			return true
 		}
 	}
-	// Policy variables in condition values.
 	if len(st.Conditions) > 0 {
 		data, err := json.Marshal(st.Conditions)
 		if err != nil || batchConditionsNeedVariables(data, supplied) {
@@ -836,8 +750,6 @@ func batchStatementNeedsRequest(st policy.Statement, args policy.Args, supplied 
 	return false
 }
 
-// batchUnsuppliedVariable follows Resource.Match: only CommonKeys are expanded,
-// and an unsupported ${...} sequence (including its nested text) stays literal.
 func batchUnsuppliedVariable(s string, supplied map[string]bool) bool {
 	for {
 		i := strings.Index(s, "${")
@@ -856,9 +768,6 @@ func batchUnsuppliedVariable(s string, supplied map[string]bool) bool {
 	}
 }
 
-// Conditions replace each recognized variable wherever it occurs in a string
-// value, unlike the resource parser. Inspect values only, not condition keys,
-// and decode BinaryEquals as the policy evaluator does before substitution.
 func batchConditionsNeedVariables(data []byte, supplied map[string]bool) bool {
 	var conditions map[string]map[string]condition.ValueSet
 	if err := json.Unmarshal(data, &conditions); err != nil {
@@ -896,10 +805,6 @@ func batchConditionsNeedVariables(data []byte, supplied map[string]bool) bool {
 	return false
 }
 
-// batchStatementMayApply matches the resources of a statement, in both forms
-// a bucket request can take. A statement whose resources the evaluator
-// translates (S3 Tables and vectors actions cover S3 data actions) is taken
-// to apply.
 func batchStatementMayApply(st policy.Statement, args policy.Args) bool {
 	for _, actions := range []policy.ActionSet{st.Actions, st.NotActions} {
 		for action := range actions {
@@ -931,7 +836,6 @@ func batchStatementMayApply(st policy.Statement, args policy.Args) bool {
 	return false
 }
 
-// authorize resolves the submitter and evaluates each request.
 func (s *batchJobSubmitter) authorize(ctx context.Context, reqs ...batchAuthzRequest) error {
 	p, err := s.principal(ctx)
 	if err != nil {
@@ -945,8 +849,6 @@ func (s *batchJobSubmitter) authorize(ctx context.Context, reqs ...batchAuthzReq
 	return nil
 }
 
-// startAuthzRequests are the bucket actions a job needs before it acts on any
-// object: the listings it walks. Object actions are authorized per object.
 func (j BatchJobRequest) startAuthzRequests() []batchAuthzRequest {
 	list := func(bucket string, prefixes []string) []batchAuthzRequest {
 		if len(prefixes) == 0 {
@@ -962,7 +864,6 @@ func (j BatchJobRequest) startAuthzRequests() []batchAuthzRequest {
 		}
 		return reqs
 	}
-	// The same order as Type() and the job pool.
 	switch {
 	case j.Replicate != nil:
 		if !j.Replicate.RemoteToLocal() {
@@ -976,7 +877,6 @@ func (j BatchJobRequest) startAuthzRequests() []batchAuthzRequest {
 	return nil
 }
 
-// jobSections counts the job types a definition holds. A job is one of them.
 func (j BatchJobRequest) jobSections() int {
 	n := 0
 	for _, set := range []bool{j.Replicate != nil, j.KeyRotate != nil, j.Expire != nil} {
@@ -987,9 +887,27 @@ func (j BatchJobRequest) jobSections() int {
 	return n
 }
 
-var errBatchJobSections = batchJobAuthzError{reason: "a batch job must define exactly one job type"}
+func (ri *batchJobInfo) pause(err error) {
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+	if ri.FailureReason != "" {
+		return
+	}
+	ri.Complete, ri.Failed = false, false
+	ri.PausedReason = err.Error()
+}
 
-// refuse ends the job for its submitter.
+func (ri *batchJobInfo) savePaused(ctx context.Context, api ObjectLayer, job BatchJobRequest, err error) error {
+	ri.pause(err)
+	globalBatchJobsMetrics.save(job.ID, ri)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if saveErr := ri.updateAfter(saveCtx, api, 0, job); saveErr != nil {
+		return batchUnavailable("saving paused job", errors.Join(err, saveErr))
+	}
+	return err
+}
+
 func (ri *batchJobInfo) refuse(err error) {
 	ri.mu.Lock()
 	defer ri.mu.Unlock()
@@ -1007,10 +925,6 @@ func (ri *batchJobInfo) refused() bool {
 	return ri.FailureReason != ""
 }
 
-// startAuthorized checks the submitter of a job that is about to run. It
-// returns done for a job that must not run now: one refused before, which
-// stays refused, or one refused now, which is persisted as failed first.
-// An error that is not a decision leaves the job to a later start.
 func (ri *batchJobInfo) startAuthorized(ctx context.Context, api ObjectLayer, job BatchJobRequest) (done bool, err error) {
 	if !ri.refused() {
 		err := job.Submitter.authorize(ctx, job.startAuthzRequests()...)
@@ -1021,8 +935,6 @@ func (ri *batchJobInfo) startAuthorized(ctx context.Context, api ObjectLayer, jo
 			ri.mu.Lock()
 			ri.PausedReason = ""
 			ri.mu.Unlock()
-			// Persist the report version before acting. Older binaries must not
-			// resume an authorization-bearing job with server authority.
 			if err := ri.updateAfter(ctx, api, 0, job); err != nil {
 				return true, batchUnavailable("saving job progress", err)
 			}

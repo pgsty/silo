@@ -247,13 +247,17 @@ func TestLatestCORSConfigIgnoresBaseline(t *testing.T) {
 		},
 	}
 
-	latestID, latest, ok := latestCORSConfig(bs)
+	info := srStatusInfo{
+		Sites:       map[string]madmin.PeerInfo{"configured": {}, "never-configured": {}},
+		BucketStats: map[string]map[string]srBucketStatsSummary{"bucket": bs},
+	}
+	latest, ok := latestBucketConfig("bucket", bucketCorsConfig, info)
 	if !ok {
 		t.Fatal("expected live config to be selected")
 	}
-	latestConfig := latest.encodedPayload()
-	if latestID != "configured" || !latest.updatedAt.Equal(configuredAt) || latestConfig == nil || *latestConfig != encoded {
-		t.Fatalf("latest = (%q, %v, %v), want configured live config at %v", latestID, latest.updatedAt, latestConfig, configuredAt)
+	ev := newBucketConfigReplicationEvent("bucket", bucketCorsConfig, latest)
+	if !latest.at.Equal(configuredAt) || ev.Cors == nil || *ev.Cors != encoded {
+		t.Fatalf("latest = (%v, %v), want configured live config at %v", latest.at, ev.Cors, configuredAt)
 	}
 }
 
@@ -683,19 +687,34 @@ func testSiteReplicationStatusCountsCorsPerSite(obj ObjectLayer, _ string, bucke
 
 func TestCORSReplicationStateOrdering(t *testing.T) {
 	at := UTCNow()
-	baseline := newCORSReplicationState(nil, time.Time{})
-	liveA := newCORSReplicationState([]byte("a"), at)
-	liveB := newCORSReplicationState([]byte("b"), at)
-	tombstone := newCORSReplicationState(nil, at)
+	baseline, err := newBucketConfigState("b", bucketCorsConfig, nil, time.Time{}, time.Time{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveA, err := newBucketConfigState("b", bucketCorsConfig, []byte(testSiteReplicationAlternateCORSDoc), at, time.Time{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveB, err := newBucketConfigState("b", bucketCorsConfig, []byte(testSiteReplicationCORSDoc), at, time.Time{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Compare(liveA.key, liveB.key) > 0 {
+		liveA, liveB = liveB, liveA
+	}
+	tombstone, err := newBucketConfigState("b", bucketCorsConfig, nil, at, time.Time{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	ordered := []corsReplicationState{baseline, liveA, liveB, tombstone}
+	ordered := []bucketConfigState{baseline, liveA, liveB, tombstone}
 	for i := 1; i < len(ordered); i++ {
-		if compareCORSReplicationStates(ordered[i-1], ordered[i]) >= 0 {
+		if compareBucketConfigStates(ordered[i-1], ordered[i]) >= 0 {
 			t.Fatalf("state %d is not lower than state %d", i-1, i)
 		}
 	}
 	for _, state := range ordered {
-		if !equalCORSReplicationStates(state, state) {
+		if compareBucketConfigStates(state, state) != 0 {
 			t.Fatalf("state is not equal to itself: %#v", state)
 		}
 	}
@@ -744,26 +763,30 @@ func TestLatestCORSConfigEqualTimestampDeterministic(t *testing.T) {
 		"site-b": {meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{CorsConfig: &encodedB, CorsConfigUpdatedAt: at}}},
 		"site-c": {meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{CorsConfigUpdatedAt: at}}},
 	}
+	info := srStatusInfo{
+		Sites:       map[string]madmin.PeerInfo{"site-a": {}, "site-b": {}, "site-c": {}},
+		BucketStats: map[string]map[string]srBucketStatsSummary{"bucket": bs},
+	}
 	for i := 0; i < 100; i++ {
-		id, state, ok := latestCORSConfig(bs)
-		if !ok || id != "site-c" || state.kind != corsReplicationTombstone || !state.updatedAt.Equal(at) {
-			t.Fatalf("iteration %d selected (%q, %#v, %v), want site-c tombstone", i, id, state, ok)
+		state, ok := latestBucketConfig("bucket", bucketCorsConfig, info)
+		if !ok || len(state.data) != 0 || !state.at.Equal(at) {
+			t.Fatalf("iteration %d selected (%#v, %v), want site-c tombstone", i, state, ok)
 		}
 	}
 }
 
 func TestNewBucketCORSReplicationEvent(t *testing.T) {
 	meta := newBucketMetadata("bucket")
-	if _, ok := newBucketCORSReplicationEvent(meta.Name, meta); ok {
-		t.Fatal("baseline unexpectedly produced an initial-sync event")
+	if _, ok, err := initialBucketConfigReplicationEvent(meta, bucketCorsConfig); err != nil || ok {
+		t.Fatalf("baseline unexpectedly produced an initial-sync event: ok=%v err=%v", ok, err)
 	}
 
 	at := UTCNow()
 	meta.CorsConfigXML = []byte(testSiteReplicationCORSDoc)
 	meta.CorsConfigUpdatedAt = at
-	live, ok := newBucketCORSReplicationEvent(meta.Name, meta)
-	if !ok || live.Cors == nil || !live.UpdatedAt.Equal(at) {
-		t.Fatalf("live initial-sync event = %#v, %v", live, ok)
+	live, ok, err := initialBucketConfigReplicationEvent(meta, bucketCorsConfig)
+	if err != nil || !ok || live.Cors == nil || !live.UpdatedAt.Equal(at) {
+		t.Fatalf("live initial-sync event = %#v, %v, %v", live, ok, err)
 	}
 	decoded, err := base64.StdEncoding.Strict().DecodeString(*live.Cors)
 	if err != nil || string(decoded) != testSiteReplicationCORSDoc {
@@ -771,9 +794,9 @@ func TestNewBucketCORSReplicationEvent(t *testing.T) {
 	}
 
 	meta.CorsConfigXML = nil
-	tombstone, ok := newBucketCORSReplicationEvent(meta.Name, meta)
-	if !ok || tombstone.Cors != nil || !tombstone.UpdatedAt.Equal(at) {
-		t.Fatalf("tombstone initial-sync event = %#v, %v", tombstone, ok)
+	tombstone, ok, err := initialBucketConfigReplicationEvent(meta, bucketCorsConfig)
+	if err != nil || !ok || tombstone.Cors != nil || !tombstone.UpdatedAt.Equal(at) {
+		t.Fatalf("tombstone initial-sync event = %#v, %v, %v", tombstone, ok, err)
 	}
 }
 

@@ -1358,19 +1358,9 @@ func deleteAllNotCompleted(ctx context.Context, obj ObjectInfo, lcEvent lifecycl
 	case purge.Started:
 		reason, _ := ilmExpiryNotDone(err)
 		globalILMIncomplete.add(reason)
-		tags := newLifecycleAuditEvent(src, lcEvent).Tags()
-		tags["version-id"] = purge.Latest.VersionID
-		tags[ilmVersionsRemoved] = strconv.Itoa(purge.Removed)
-		tags[ilmPartial] = "true"
-		tags["ilm-incomplete-reason"] = reason
-		auditLogInternal(ctx, AuditLogOptions{
-			Event:     ILMExpiry,
-			APIName:   "ILMExpiry",
-			Bucket:    obj.Bucket,
-			Object:    obj.Name,
-			VersionID: purge.Latest.VersionID,
-			Error:     err.Error(),
-			Tags:      tags,
+		tags := auditILMExpiryNotDone(ctx, obj.Bucket, obj.Name, purge.Latest.VersionID, lcEvent, src, reason, err, map[string]string{
+			ilmVersionsRemoved: strconv.Itoa(purge.Removed),
+			ilmPartial:         "true",
 		})
 		trace := maps.Clone(tags)
 		trace["result"], trace["reason"] = "partial", reason
@@ -1378,7 +1368,6 @@ func deleteAllNotCompleted(ctx context.Context, obj ObjectInfo, lcEvent lifecycl
 		if errors.Is(err, errDeleteAllBudget) {
 			return false // a long history; the next expiry continues
 		}
-		// Assume it is still there.
 		ilmLogOnceIf(ctx, fmt.Errorf("ILM expiry of all versions of %s/%s stopped after it removed %d: %w", obj.Bucket, obj.Name, purge.Removed, err), logID)
 		return false
 	case errors.Is(err, errDeleteAllTiered):

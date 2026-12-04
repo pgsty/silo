@@ -118,13 +118,23 @@ func batchKeyRotateContext(encoded string) (kms.Context, error) {
 
 // Validate validates input key rotation encryption options.
 func (e BatchJobKeyRotateEncryption) Validate() error {
-	_, err := e.validate()
-	return err
+	ctx, err := e.parseContext()
+	if err != nil {
+		return err
+	}
+	if e.Type == ssekms && GlobalKMS != nil {
+		probe := maps.Clone(ctx)
+		probe["MinIO batch API"] = "batchrotate" // Context for a test key operation
+		if _, err := GlobalKMS.GenerateKey(GlobalContext, &kms.GenerateKeyRequest{Name: e.Key, AssociatedData: probe}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// validate also returns a fresh context for the actual rotation. Validation's
-// probe entry is added to a separate map, never to the object's context.
-func (e BatchJobKeyRotateEncryption) validate() (kms.Context, error) {
+// parseContext validates the encryption specification and returns a fresh KMS
+// context without issuing a live KMS probe RPC.
+func (e BatchJobKeyRotateEncryption) parseContext() (kms.Context, error) {
 	if e.Type != sses3 && e.Type != ssekms {
 		return nil, errInvalidArgument
 	}
@@ -135,18 +145,7 @@ func (e BatchJobKeyRotateEncryption) validate() (kms.Context, error) {
 	if e.Type != ssekms {
 		return nil, nil
 	}
-	ctx, err := batchKeyRotateContext(e.Context)
-	if err != nil {
-		return nil, err
-	}
-	if GlobalKMS != nil {
-		probe := maps.Clone(ctx)
-		probe["MinIO batch API"] = "batchrotate" // Context for a test key operation
-		if _, err := GlobalKMS.GenerateKey(GlobalContext, &kms.GenerateKeyRequest{Name: e.Key, AssociatedData: probe}); err != nil {
-			return nil, err
-		}
-	}
-	return ctx, nil
+	return batchKeyRotateContext(e.Context)
 }
 
 // BatchKeyRotateFilter holds all the filters currently supported for batch replication
@@ -303,7 +302,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	}
 	// Authorize the copy that is read and rewritten, and the version as all
 	// its copies describe it.
-	for _, v := range []ObjectInfo{obj, logical} {
+	for _, v := range batchUniqueVersions(obj, logical) {
 		for _, req := range r.rotateAuthzRequests(v) {
 			if err := p.authorize(req); err != nil {
 				return err
@@ -321,7 +320,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 		targetKind = crypto.S3KMS
 	}
 	if (sseKMS || sseS3) && r.Encryption.Type == ssekms {
-		newKeyContext, err = r.Encryption.validate()
+		newKeyContext, err = r.Encryption.parseContext()
 		if err != nil {
 			return err
 		}

@@ -727,10 +727,11 @@ func TestRestorePublishedRevisionAcrossExpiry(t *testing.T) {
 	expiry := time.Now().Add(2 * time.Second).Truncate(time.Second).Add(time.Second)
 	st := &restoreStage{dataDir: mustGetUUID(), expiry: expiry}
 	published := restorePublished(fi, fi, st, 0)
-	keys, err := fileInfoRevisions(published)
+	key, err := fileInfoRevision(published)
 	if err != nil {
 		t.Fatal(err)
 	}
+	keys := []revisionKey{key}
 	stored := func() (xlMetaV2VersionHeader, revisionKey) {
 		var x xlMetaV2
 		if err := x.AddVersion(published); err != nil {

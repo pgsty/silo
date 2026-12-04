@@ -28,50 +28,22 @@ import (
 	"github.com/minio/minio/internal/grid"
 )
 
-// Native restore is a protocol among the servers of a cluster
-// (restore-stage.go): the restore lock of a version and the attempt that its
-// ongoing marker names (restore-attempt.go) say which worker owns the
-// restore, the copy is staged in the tmp volume and published under the
-// object lock by a commit that checks the attempt again, and a superseded
-// attempt writes nothing. A server that predates this protocol does not
-// follow it: it would run its own restore of the same version, under other
-// locks or none, and write it in its own way.
-//
-// Native restore therefore runs only while every server of the cluster
-// positively reports that it speaks this protocol. A server that does not
-// answer, or does not know the question, as an older server does not,
-// blocks it: a server that is not reachable now is not proven stopped, and
-// it may still be running an older restore.
-
-// nativeRestoreCapability is the native restore protocol this server speaks.
-const nativeRestoreCapability = "2"
-
+// Native restore runs only while every cluster peer positively reports
+// nativeRestoreCapability on an uninterrupted connection, preventing older
+// servers during a rolling upgrade from running incompatible restores.
 const (
+	nativeRestoreCapability   = "2"
 	peerRESTRestoreCapability = "restore"
-	// restoreCapabilityTTL bounds how long a positive answer is reused while
-	// no server reconnected.
-	restoreCapabilityTTL = 10 * time.Second
-	// restoreCapabilityTimeout bounds the question to each server.
-	restoreCapabilityTimeout = 5 * time.Second
+	restoreCapabilityTTL      = 10 * time.Second
+	restoreCapabilityTimeout  = 5 * time.Second
 )
 
-// errNativeRestoreUnavailable is the refusal of a native restore. The gate
-// returns an error that wraps it and names the reason, so that an operator
-// looks for a server that is not connected, not for an older binary.
-var errNativeRestoreUnavailable = errors.New("native restore is unavailable")
-
 var (
-	// errNativeRestoreUnsupported: a server of the cluster does not report
-	// this protocol, as an older server does not, or reconnected while it
-	// was asked, so its answer does not count.
-	errNativeRestoreUnsupported = fmt.Errorf("%w during a rolling upgrade: not every server of the cluster supports it yet", errNativeRestoreUnavailable)
-	// errNativeRestorePeerUnreachable: a server of the cluster is not
-	// connected. nativeRestoreUnreachableError names it.
+	errNativeRestoreUnavailable     = errors.New("native restore is unavailable")
+	errNativeRestoreUnsupported     = fmt.Errorf("%w during a rolling upgrade: not every server of the cluster supports it yet", errNativeRestoreUnavailable)
 	errNativeRestorePeerUnreachable = fmt.Errorf("%w: a server of the cluster is not reachable", errNativeRestoreUnavailable)
 )
 
-// nativeRestoreUnreachableError is errNativeRestorePeerUnreachable naming
-// the server.
 type nativeRestoreUnreachableError struct{ server string }
 
 func (e nativeRestoreUnreachableError) Error() string {
@@ -84,18 +56,12 @@ func (e nativeRestoreUnreachableError) Error() string {
 
 func (nativeRestoreUnreachableError) Unwrap() error { return errNativeRestorePeerUnreachable }
 
-// restoreCapabilityHandler answers the question on this server.
 func restoreCapabilityHandler(*grid.MSS) (*grid.MSS, *grid.RemoteErr) {
 	return grid.NewMSSWith(map[string]string{peerRESTRestoreCapability: nativeRestoreCapability}), nil
 }
 
-// restoreCapabilityPeer is another server of the cluster.
 type restoreCapabilityPeer interface {
-	// restoreServer names the server, for messages; empty when unknown.
 	restoreServer() string
-	// restoreConnection identifies the current connection to the server; it
-	// changes when the server reconnects, as a restarted one does. ok is
-	// false when the server is not connected.
 	restoreConnection() (key string, ok bool)
 	restoreCapability(ctx context.Context) (string, error)
 }
@@ -121,7 +87,6 @@ func (c restorePeerClient) restoreConnection() (string, bool) {
 	if st.Connected == 0 {
 		return "", false
 	}
-	// Keys are compared by the position of their server.
 	return fmt.Sprintf("%d/%d", st.LastConnectTime.UnixNano(), st.ReconnectCount), true
 }
 
@@ -137,14 +102,13 @@ func (c restorePeerClient) restoreCapability(ctx context.Context) (string, error
 	return resp.Get(peerRESTRestoreCapability), nil
 }
 
-// restoreCapabilityGate decides whether native restore may run, caching a
-// positive answer for restoreCapabilityTTL while the connections to all
-// servers stay the same. A negative answer is not cached.
+// restoreCapabilityGate caches a positive cluster capability check for
+// restoreCapabilityTTL while all peer connection keys remain unchanged.
 type restoreCapabilityGate struct {
 	peers func() []restoreCapabilityPeer
 
 	once    sync.Once
-	turn    chan struct{} // one check at a time
+	turn    chan struct{}
 	checked time.Time
 	keys    []string
 }
@@ -162,16 +126,12 @@ func notificationRestorePeers() []restoreCapabilityPeer {
 	return peers
 }
 
-// nativeRestoreAvailable returns an error that wraps
-// errNativeRestoreUnavailable, and says why, unless every other server of
-// the cluster supports native restore.
 func nativeRestoreAvailable(ctx context.Context) error {
 	return globalRestoreCapability.check(ctx)
 }
 
 func (g *restoreCapabilityGate) check(ctx context.Context) error {
 	g.once.Do(func() { g.turn = make(chan struct{}, 1) })
-	// One deadline covers the wait for another check and the questions.
 	ctx, cancel := context.WithTimeout(ctx, restoreCapabilityTimeout)
 	defer cancel()
 	ended := func() error { return fmt.Errorf("%w: %w", errNativeRestoreUnavailable, ctx.Err()) }
@@ -182,8 +142,6 @@ func (g *restoreCapabilityGate) check(ctx context.Context) error {
 	}
 	defer func() { <-g.turn }()
 
-	// Read the connections only now: one may have changed while this check
-	// waited for another. A server that is not connected is named.
 	peers := g.peers()
 	connections := func() ([]string, error) {
 		keys := make([]string, len(peers))
@@ -219,8 +177,6 @@ func (g *restoreCapabilityGate) check(ctx context.Context) error {
 		}()
 	}
 	wg.Wait()
-	// An answer counts only for the connection it was asked on: a server
-	// that reconnected meanwhile may be another binary.
 	after, err := connections()
 	switch {
 	case err != nil:

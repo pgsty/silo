@@ -177,15 +177,8 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 		}
 	}
 
-	if !dstOpts.ReplicationRequest && !dstOpts.ReplicaLockReconcile && !dstOpts.DataMovement &&
-		(versionID == "" || versionID == nullVersionID) {
-		getObjectInfo := er.getObjectInfo
-		if dstOpts.replicaObjectInfo != nil {
-			getObjectInfo = dstOpts.replicaObjectInfo
-		}
-		if err := checkObjectLockedForOverwrite(ctx, dstBucket, dstObject, getObjectInfo); err != nil {
-			return oi, toObjectErr(err, dstBucket, dstObject)
-		}
+	if err := checkWriteOverwriteUnderLock(ctx, dstBucket, dstObject, versionID, er.getObjectInfo, dstOpts, false); err != nil {
+		return oi, toObjectErr(err, dstBucket, dstObject)
 	}
 
 	modTime = UTCNow() // We only preserve modTime if dstOpts.MTime is true.
@@ -1732,24 +1725,8 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		defer lk.Unlock(lkctx)
 	}
 
-	if !opts.ReplicationRequest && !opts.ReplicaLockReconcile && !opts.DataMovement &&
-		(fi.VersionID == "" || fi.VersionID == nullVersionID) {
-		getObjectInfo := er.getObjectInfo
-		if opts.replicaObjectInfo != nil {
-			getObjectInfo = opts.replicaObjectInfo
-		}
-		if err := checkObjectLockedForOverwrite(ctx, bucket, object, getObjectInfo); err != nil {
-			return ObjectInfo{}, toObjectErr(err, bucket, object)
-		}
-	}
-	if opts.RefuseLockedOverwrite {
-		getObjectInfo := er.getObjectInfo
-		if opts.replicaObjectInfo != nil {
-			getObjectInfo = opts.replicaObjectInfo
-		}
-		if err := checkVersionLockedForOverwrite(ctx, bucket, object, fi.VersionID, getObjectInfo, opts.Transition); err != nil {
-			return ObjectInfo{}, toObjectErr(err, bucket, object)
-		}
+	if err := checkWriteOverwriteUnderLock(ctx, bucket, object, fi.VersionID, er.getObjectInfo, opts, false); err != nil {
+		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
 
 	// Rename the successfully written temporary object to final location.
@@ -1819,32 +1796,58 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 }
 
 func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object string, fi FileInfo, forceDelMarker, purge bool) error {
-	disks := er.getDisks()
-	// Assume (N/2 + 1) quorum for Delete()
-	// this is a theoretical assumption such that
-	// for delete's we do not need to honor storage
-	// class for objects that have reduced quorum
-	// due to storage class - this only needs to be honored
-	// for Read() requests alone that we already do.
-	writeQuorum := len(disks)/2 + 1
+	_, err := deleteVersionOnDisks(ctx, er.getDisks(), bucket, object, fi, forceDelMarker, purge, 0)
+	return err
+}
 
-	g := errgroup.WithNErrs(len(disks))
-	for index := range disks {
-		g.Go(func() error {
-			if disks[index] == nil {
-				return errDiskNotFound
+// deleteVersionOnDisks removes fi from disks with N/2+1 write quorum. When
+// ignoreNotFound is true, already-absent replies count as done (idempotent
+// purge). When retries > 0 and quorum succeeds with remaining failed drives,
+// those drives are retried up to retries times; partial reports whether any
+// drive remained failed or offline after the final attempt.
+func deleteVersionOnDisks(ctx context.Context, disks []StorageAPI, bucket, object string, fi FileInfo, forceDelMarker, ignoreNotFound bool, retries int) (partial bool, err error) {
+	writeQuorum := len(disks)/2 + 1
+	errs := make([]error, len(disks))
+	for attempt := 0; attempt <= retries; attempt++ {
+		g := errgroup.WithNErrs(len(disks))
+		for index := range disks {
+			if attempt > 0 && (errs[index] == nil || disks[index] == nil) {
+				continue
 			}
-			err := disks[index].DeleteVersion(ctx, bucket, object, fi, forceDelMarker, DeleteOptions{})
-			// Physical removal and reliable already-absent replies are the same
-			// outcome. Creation and metadata updates must not use this quorum.
-			if purge && (err == errFileNotFound || err == errFileVersionNotFound) {
-				return nil
+			g.Go(func() error {
+				if disks[index] == nil {
+					return errDiskNotFound
+				}
+				derr := disks[index].DeleteVersion(ctx, bucket, object, fi, forceDelMarker, DeleteOptions{})
+				if ignoreNotFound && (errors.Is(derr, errFileNotFound) || errors.Is(derr, errFileVersionNotFound)) {
+					return nil
+				}
+				return derr
+			}, index)
+		}
+		for index, derr := range g.Wait() {
+			if attempt == 0 || (errs[index] != nil && disks[index] != nil) {
+				errs[index] = derr
 			}
-			return err
-		}, index)
+		}
+		if err = reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum); err != nil {
+			return true, err
+		}
+		anyErr, canRetry := false, false
+		for index, derr := range errs {
+			if derr != nil {
+				anyErr = true
+				canRetry = canRetry || disks[index] != nil
+			}
+		}
+		if !anyErr {
+			return false, nil
+		}
+		if !canRetry {
+			return true, nil
+		}
 	}
-	// return errors if any during deletion
-	return reduceWriteQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, writeQuorum)
+	return true, nil
 }
 
 // DeleteObjects deletes objects/versions in bulk, this function will still automatically split objects list

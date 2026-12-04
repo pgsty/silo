@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand"
 	"net/http"
 	"slices"
@@ -35,10 +34,6 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/lifecycle"
-	objectlock "github.com/minio/minio/internal/bucket/object/lock"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/bucket/versioning"
-	"github.com/minio/minio/internal/hash"
 	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/console"
 	"github.com/pgsty/silo-pkg/v3/env"
@@ -608,103 +603,8 @@ func (z *erasureServerPools) IsDecommissionRunning() bool {
 	return false
 }
 
-func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bucket string, gr *GetObjectReader) (err error) {
-	objInfo := gr.ObjInfo
-
-	defer func() {
-		gr.Close()
-		auditLogDecom(ctx, "DecomCopyData", objInfo.Bucket, objInfo.Name, objInfo.VersionID, err)
-	}()
-
-	actualSize, err := objInfo.GetActualSize()
-	if err != nil {
-		return err
-	}
-
-	if objInfo.isMultipart() {
-		// Completion repeats this check under the object write lock.
-		if _, err := z.checkDataMovementCopies(ctx, bucket, encodeDirObject(objInfo.Name), ObjectOptions{
-			VersionID: objInfo.VersionID, MTime: objInfo.ModTime, SrcPoolIdx: idx,
-		}); err != nil {
-			return err
-		}
-		res, err := z.NewMultipartUpload(ctx, bucket, objInfo.Name, ObjectOptions{
-			VersionID:    objInfo.VersionID,
-			UserDefined:  migrationObjectMetadata(objInfo),
-			NoAuditLog:   true,
-			SrcPoolIdx:   idx,
-			DataMovement: true,
-		})
-		if err != nil {
-			return fmt.Errorf("decommissionObject: NewMultipartUpload() %w", err)
-		}
-		defer z.AbortMultipartUpload(ctx, bucket, objInfo.Name, res.UploadID, ObjectOptions{NoAuditLog: true})
-		parts := make([]CompletePart, len(objInfo.Parts))
-		for i, part := range objInfo.Parts {
-			hr, err := hash.NewReader(ctx, io.LimitReader(gr, part.Size), part.Size, "", "", part.ActualSize)
-			if err != nil {
-				return fmt.Errorf("decommissionObject: hash.NewReader() %w", err)
-			}
-			pi, err := z.PutObjectPart(ctx, bucket, objInfo.Name, res.UploadID,
-				part.Number,
-				NewPutObjReader(hr),
-				ObjectOptions{
-					PreserveETag: part.ETag, // Preserve original ETag to ensure same metadata.
-					IndexCB: func() []byte {
-						return part.Index // Preserve part Index to ensure decompression works.
-					},
-					NoAuditLog: true,
-				})
-			if err != nil {
-				return fmt.Errorf("decommissionObject: PutObjectPart() %w", err)
-			}
-			parts[i] = CompletePart{
-				ETag:           pi.ETag,
-				PartNumber:     pi.PartNumber,
-				ChecksumCRC32:  pi.ChecksumCRC32,
-				ChecksumCRC32C: pi.ChecksumCRC32C,
-				ChecksumSHA256: pi.ChecksumSHA256,
-				ChecksumSHA1:   pi.ChecksumSHA1,
-			}
-		}
-		_, err = z.CompleteMultipartUpload(ctx, bucket, objInfo.Name, res.UploadID, parts, ObjectOptions{
-			VersionID:    objInfo.VersionID,
-			SrcPoolIdx:   idx,
-			DataMovement: true,
-			MTime:        objInfo.ModTime,
-			NoAuditLog:   true,
-		})
-		if err != nil {
-			err = fmt.Errorf("decommissionObject: CompleteMultipartUpload() %w", err)
-		}
-		return err
-	}
-
-	hr, err := hash.NewReader(ctx, io.LimitReader(gr, objInfo.Size), objInfo.Size, "", "", actualSize)
-	if err != nil {
-		return fmt.Errorf("decommissionObject: hash.NewReader() %w", err)
-	}
-
-	_, err = z.PutObject(ctx,
-		bucket,
-		objInfo.Name,
-		NewPutObjReader(hr),
-		ObjectOptions{
-			DataMovement: true,
-			SrcPoolIdx:   idx,
-			VersionID:    objInfo.VersionID,
-			MTime:        objInfo.ModTime,
-			UserDefined:  migrationObjectMetadata(objInfo),
-			PreserveETag: objInfo.ETag, // Preserve original ETag to ensure same metadata.
-			IndexCB: func() []byte {
-				return objInfo.Parts[0].Index // Preserve part Index to ensure decompression works.
-			},
-			NoAuditLog: true,
-		})
-	if err != nil {
-		err = fmt.Errorf("decommissionObject: PutObject() %w", err)
-	}
-	return err
+func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bucket string, gr *GetObjectReader) error {
+	return z.moveObjectData(ctx, idx, bucket, gr, "decommissionObject", "DecomCopyData", auditLogDecom)
 }
 
 // versionsSorter sorts FileInfo slices by version.
@@ -804,74 +704,12 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 		return 0, err
 	}
 
-	var vc *versioning.Versioning
-	var lc *lifecycle.Lifecycle
-	var lifecycleUpdatedAt time.Time
-	var lr objectlock.Retention
-	var rcfg *replication.Config
-	if bi.Name != minioMetaBucket {
-		vc, err = globalBucketVersioningSys.Get(bi.Name)
-		if err != nil {
-			return 0, err
-		}
-
-		// Check if the current bucket has a configured lifecycle policy
-		lc, lifecycleUpdatedAt, err = globalBucketMetadataSys.GetLifecycleConfig(bi.Name)
-		if err != nil && !errors.Is(err, BucketLifecycleNotFound{Bucket: bi.Name}) {
-			return 0, err
-		}
-
-		// Check if bucket is object locked.
-		lr, err = globalBucketObjectLockSys.Get(bi.Name)
-		if err != nil {
-			return 0, err
-		}
-
-		rcfg, err = getReplicationConfig(ctx, bi.Name)
-		if err != nil {
-			return 0, err
-		}
+	bpolicy, err := loadMigrationBucketPolicy(ctx, bi.Name)
+	if err != nil {
+		return 0, err
 	}
 
 	for setIdx, set := range pool.sets {
-		// filterLifecycle returns an ILM deletion that migration must handle
-		// before retiring the source copy, or NoneAction.
-		filterLifecycle := func(bucket, object string, fi FileInfo, history *migrationHistory) lifecycle.Action {
-			if lc == nil {
-				return lifecycle.NoneAction
-			}
-			history.loadTier(ctx, z, bucket, object)
-			versioned := vc != nil && vc.Versioned(object)
-			objInfo := fi.ToObjectInfo(bucket, object, versioned)
-
-			evt := evalActionFromLifecycle(ctx, *lc, lr, rcfg, objInfo)
-			switch {
-			case evt.Action.DeleteRestored():
-				// A restored copy past its deadline is removed now, before the
-				// version moves, as the scanner would. When that removal is
-				// refused, the version moves like any other, with its tier
-				// metadata and its deadline, and the scanner of the pool that
-				// holds it then removes the copy. A version the walk neither
-				// moves nor expires leaves the key behind, and fails it.
-				applyExpiryOnTransitionedObject(ctx, z, objInfo, evt, lcEventSrc_Decom)
-				return lifecycle.NoneAction
-			case evt.Action == lifecycle.DeleteAction && versioned:
-				// Expiring the latest version of a versioned bucket only puts
-				// a delete marker on top of it. The version itself survives as
-				// a noncurrent version and has to be moved like any other. The
-				// scanner applies the expiry once it lives in another pool.
-				return lifecycle.NoneAction
-			case evt.Action.Delete() && !z.migrationExpiryApplies(ctx, objInfo, evt, history):
-				// Another pool holds versions with which the rule does not
-				// apply. The version moves like any other.
-				return lifecycle.NoneAction
-			case evt.Action.Delete():
-				return evt.Action
-			default:
-				return lifecycle.NoneAction
-			}
-		}
-
 		decommissionEntry := func(entry metaCacheEntry) {
 			defer wk.Give()
 
@@ -895,17 +733,13 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 			for _, version := range fivs.Versions {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionObject, idx, bi.Name, version.Name, version.VersionID)
 				// Apply lifecycle rules on the objects that are expired.
-				if action := filterLifecycle(bi.Name, version.Name, version, &history); action.Delete() {
+				if action := bpolicy.filterLifecycle(ctx, z, bi.Name, version.Name, version, &history, true); action.Delete() {
 					if ilmDeletesVersionOnly(action) || (action.DeleteAll() && !version.IsRemote()) {
 						candidates = append(candidates, version)
-						// Run the logical expiry before retiring the source.
-						// A full-object expiry is safe here only for hot-tier
-						// metadata; transitioned objects retain their tier cleanup
-						// ownership in the ordinary expiry worker.
 						expired = append(expired, migrationExpiredVersion{
 							version:            version,
 							event:              lifecycle.Event{Action: action},
-							lifecycleUpdatedAt: lifecycleUpdatedAt,
+							lifecycleUpdatedAt: bpolicy.lifecycleUpdatedAt,
 							source:             lcEventSrc_Decom,
 						})
 					}
@@ -914,10 +748,7 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 				}
 
 				// Preserve every marker: older versions may live in another pool.
-				versionID := version.VersionID
-				if versionID == "" {
-					versionID = nullVersionID
-				}
+				versionID := normalizeVersionID(version.VersionID)
 
 				var failure, ignore bool
 				if version.Deleted {

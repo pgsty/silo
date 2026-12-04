@@ -135,7 +135,7 @@ func TestBatchDiscoverySkipsUnusableManifests(t *testing.T) {
 					return (&BatchJobRequest{}).MarshalMsg(nil)
 				}
 				// The administrator cancels after Walk, during manifest load.
-				mustIAM(t, pool.canceler(name, true))
+				mustIAM(t, pool.cancelJob(name))
 				job := BatchJobRequest{ID: name}
 				return job.MarshalMsg(nil)
 			},

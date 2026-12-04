@@ -306,107 +306,6 @@ func multipartMarkerTime(uploadID string) (time.Time, bool) {
 	return multipartUploadTime(uploadUUID)
 }
 
-type multipartListEntry struct {
-	upload       *MultipartInfo
-	commonPrefix string
-}
-
-// paginateMultipartUploads applies the S3 ordering, prefix, delimiter, marker,
-// and page rules exactly once after all pools and sets have been merged.
-func paginateMultipartUploads(uploads []MultipartInfo, prefix, keyMarker, uploadIDMarker, delimiter string, maxUploads int) ListMultipartsInfo {
-	if maxUploads > maxUploadsList {
-		maxUploads = maxUploadsList
-	}
-	result := ListMultipartsInfo{
-		MaxUploads:     maxUploads,
-		KeyMarker:      keyMarker,
-		UploadIDMarker: uploadIDMarker,
-		Prefix:         prefix,
-		Delimiter:      delimiter,
-	}
-
-	deduplicated := make([]MultipartInfo, 0, len(uploads))
-	seenUploads := make(map[string]struct{}, len(uploads))
-	for _, upload := range uploads {
-		identity := upload.Bucket + "\x00" + upload.Object + "\x00" + upload.UploadID
-		if _, ok := seenUploads[identity]; ok {
-			continue
-		}
-		seenUploads[identity] = struct{}{}
-		deduplicated = append(deduplicated, upload)
-	}
-	sort.Slice(deduplicated, func(i, j int) bool {
-		if deduplicated[i].Object != deduplicated[j].Object {
-			return deduplicated[i].Object < deduplicated[j].Object
-		}
-		if !deduplicated[i].Initiated.Equal(deduplicated[j].Initiated) {
-			return deduplicated[i].Initiated.Before(deduplicated[j].Initiated)
-		}
-		return deduplicated[i].UploadID < deduplicated[j].UploadID
-	})
-
-	markerTime, _ := multipartMarkerTime(uploadIDMarker)
-	seenPrefixes := make(map[string]struct{})
-	entries := make([]multipartListEntry, 0, len(deduplicated))
-	for i := range deduplicated {
-		upload := &deduplicated[i]
-		if !strings.HasPrefix(upload.Object, prefix) {
-			continue
-		}
-		if keyMarker != "" {
-			switch strings.Compare(upload.Object, keyMarker) {
-			case -1:
-				continue
-			case 0:
-				if uploadIDMarker == "" || upload.Initiated.Before(markerTime) ||
-					(upload.Initiated.Equal(markerTime) && upload.UploadID <= uploadIDMarker) {
-					continue
-				}
-			}
-		}
-
-		if delimiter != "" {
-			remainder := strings.TrimPrefix(upload.Object, prefix)
-			if i := strings.Index(remainder, delimiter); i >= 0 {
-				commonPrefix := prefix + remainder[:i+len(delimiter)]
-				if keyMarker != "" && commonPrefix <= keyMarker {
-					continue
-				}
-				if _, ok := seenPrefixes[commonPrefix]; ok {
-					continue
-				}
-				seenPrefixes[commonPrefix] = struct{}{}
-				entries = append(entries, multipartListEntry{commonPrefix: commonPrefix})
-				continue
-			}
-		}
-		entries = append(entries, multipartListEntry{upload: upload})
-	}
-
-	if maxUploads <= 0 {
-		return result
-	}
-	pageSize := min(maxUploads, len(entries))
-	for _, entry := range entries[:pageSize] {
-		if entry.upload != nil {
-			result.Uploads = append(result.Uploads, *entry.upload)
-			continue
-		}
-		result.CommonPrefixes = append(result.CommonPrefixes, entry.commonPrefix)
-	}
-	result.IsTruncated = pageSize < len(entries)
-	if result.IsTruncated && pageSize > 0 {
-		last := entries[pageSize-1]
-		if last.upload != nil {
-			result.NextKeyMarker = last.upload.Object
-			result.NextUploadIDMarker = last.upload.UploadID
-		} else {
-			result.NextKeyMarker = last.commonPrefix
-		}
-	}
-	return result
-}
-
 // listMultipartUploadsExact preserves the hashed exact-object lookup used by
 // multipart write placement and nonempty public listing prefixes.
 func (er erasureObjects) listMultipartUploadsExact(ctx context.Context, bucket, object, keyMarker, uploadIDMarker, delimiter string, maxUploads int) (result ListMultipartsInfo, err error) {
@@ -1687,39 +1586,8 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		defer lk.Unlock(lkctx)
 	}
 
-	if opts.RefuseLockedOverwrite {
-		getObjectInfo := er.getObjectInfo
-		if opts.replicaObjectInfo != nil {
-			getObjectInfo = opts.replicaObjectInfo
-		}
-		if err := checkVersionLockedForOverwrite(ctx, bucket, object, fi.VersionID, getObjectInfo, opts.Transition); err != nil {
-			return oi, toObjectErr(err, bucket, object)
-		}
-	}
-	if !opts.ReplicationRequest && !opts.ReplicaLockReconcile && !opts.DataMovement {
-		getObjectInfo := er.getObjectInfo
-		if opts.replicaObjectInfo != nil {
-			getObjectInfo = opts.replicaObjectInfo
-		}
-		if fi.VersionID == "" || fi.VersionID == nullVersionID {
-			if err := checkObjectLockedForOverwrite(ctx, bucket, object, getObjectInfo); err != nil {
-				return oi, toObjectErr(err, bucket, object)
-			}
-		} else {
-			_, gerr := getObjectInfo(ctx, bucket, object, ObjectOptions{
-				VersionID:        fi.VersionID,
-				Versioned:        opts.Versioned,
-				VersionSuspended: opts.VersionSuspended,
-				NoLock:           true,
-			})
-			switch {
-			case gerr == nil, errors.As(gerr, &MethodNotAllowed{}):
-				return oi, toObjectErr(errAuthentication, bucket, object)
-			case isErrVersionNotFound(gerr) || isErrObjectNotFound(gerr):
-			default:
-				return oi, toObjectErr(gerr, bucket, object)
-			}
-		}
+	if err := checkWriteOverwriteUnderLock(ctx, bucket, object, fi.VersionID, er.getObjectInfo, opts, true); err != nil {
+		return oi, toObjectErr(err, bucket, object)
 	}
 
 	if err := er.checkReplicaContent(ctx, bucket, object, minioMetaMultipartBucket, uploadIDPath, partsMetadata, onlineDisks, opts); err != nil {

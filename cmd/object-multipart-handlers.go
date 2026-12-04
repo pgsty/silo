@@ -170,13 +170,10 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	trustedReplication, replicaTrusted, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
-	}
-	if hasReplicationRequestHeaders(r.Header) {
-		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
 	}
 
 	// A validated raw SSE-C replica upload carries source ciphertext in every
@@ -1155,13 +1152,10 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	trustedReplication, replicaTrusted, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r, trustedReplication, _, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
-	}
-	if hasReplicationRequestHeaders(r.Header) {
-		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
 	}
 
 	// Get upload id.
@@ -1230,13 +1224,8 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 	}
 	opts.Versioned = versioned
 	opts.VersionSuspended = suspended
-	// A replicated multipart completion carries the internal replication marker
-	// (the sender does not re-assert REPLICA status on Complete, so this is keyed
-	// on trusted replication, matching completeMultipartOpts). The object layer
-	// re-orders the Object Lock it carries against the destination version read
-	// under the write lock, but only for an SSE-C upload -- the scope this issue
-	// enables -- so a marker-only non-SSE-C completion keeps ordinary write
-	// semantics (issue #120).
+	// Reconcile Object Lock against the destination version under the write lock
+	// for trusted SSE-C multipart replication completions (see CompleteMultipartUpload).
 	opts.ReplicaLockReconcile = trustedReplication
 
 	// First, we compute the ETag of the multipart object.

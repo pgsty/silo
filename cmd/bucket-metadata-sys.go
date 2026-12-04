@@ -141,32 +141,25 @@ func (sys *BucketMetadataSys) updateAndParse(ctx context.Context, bucket, config
 	return result.updatedAt, err
 }
 
-func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket string, configFile string, configData []byte, parse, lifecycleDelete bool, sourceTime *time.Time) (result bucketMetadataUpdate, err error) {
+// mutateLocked performs a locked read-modify-write of bucket metadata and
+// notifies peer nodes after releasing the bucket metadata lock when changed.
+func (sys *BucketMetadataSys) mutateLocked(ctx context.Context, bucket string, parse bool, fn func(ctx context.Context, objAPI ObjectLayer, meta *BucketMetadata) (bool, error)) error {
 	objAPI := newObjectLayerFn()
 	if objAPI == nil {
-		return result, errServerNotInitialized
+		return errServerNotInitialized
 	}
-
 	if isMinioMetaBucketName(bucket) {
-		return result, errInvalidArgument
-	}
-	// Load deletions without parsed caches (notably quota), and compare the
-	// six replicated fields against the raw document under the same lock.
-	if isReplicatedBucketConfig(configFile) {
-		parse = false
-		if bucketConfigUpdateOnly(configFile) && len(configData) == 0 {
-			return result, nil
-		}
+		return errInvalidArgument
 	}
 	notifyCtx := ctx
-	ctx, unlock, err := lockBucketMetadata(ctx, objAPI, bucket)
+	lockCtx, unlock, err := lockBucketMetadata(ctx, objAPI, bucket)
 	if err != nil {
-		return result, err
+		return err
 	}
-
+	var changed bool
 	err = func() error {
 		defer unlock()
-		meta, err := loadBucketMetadataParse(ctx, objAPI, bucket, parse)
+		meta, err := loadBucketMetadataParse(lockCtx, objAPI, bucket, parse)
 		if err != nil {
 			if !globalIsErasure && !globalIsDistErasure && errors.Is(err, errVolumeNotFound) {
 				// Only single drive mode needs this fallback.
@@ -175,24 +168,56 @@ func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket
 				return err
 			}
 		}
+		changed, err = fn(lockCtx, objAPI, &meta)
+		if err != nil || !changed {
+			return err
+		}
+		return sys.saveMetadata(lockCtx, objAPI, &meta)
+	}()
+	if err != nil {
+		return err
+	}
+	if changed {
+		globalNotificationSys.LoadBucketMetadata(bgContext(notifyCtx), bucket)
+	}
+	return nil
+}
+
+func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket string, configFile string, configData []byte, parse, lifecycleDelete bool, sourceTime *time.Time) (result bucketMetadataUpdate, err error) {
+	if isReplicatedBucketConfig(configFile) {
+		parse = false
+		if bucketConfigUpdateOnly(configFile) && len(configData) == 0 {
+			return result, nil
+		}
+		if configFile == bucketCorsConfig {
+			if (configData != nil && len(configData) == 0) || (sourceTime != nil && sourceTime.IsZero()) {
+				return result, errInvalidArgument
+			}
+			if err := validateCORSReplicationPayload(configData); err != nil {
+				return result, err
+			}
+		}
+	}
+	err = sys.mutateLocked(ctx, bucket, parse, func(ctx context.Context, objAPI ObjectLayer, meta *BucketMetadata) (bool, error) {
 		if lifecycleDelete {
+			var err error
 			configData, err = lifecycleDeleteConfig(meta.LifecycleConfigXML)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 		updatedAt := UTCNow()
 		if isReplicatedBucketConfig(configFile) {
-			if err := ensureBucketMetadataCreated(ctx, objAPI, &meta); err != nil {
+			if err := ensureBucketMetadataCreated(ctx, objAPI, meta); err != nil {
 				var at time.Time
 				if sourceTime != nil {
 					at = *sourceTime
 				}
 				logBucketConfigReplication(ctx, bucket, configFile, "indeterminate", at, meta.Created, err.Error())
-				return err
+				return false, err
 			}
 			if sourceTime == nil || sourceTime.IsZero() {
-				updatedAt = localBucketConfigUpdatedAt(meta, configFile, updatedAt)
+				updatedAt = localBucketConfigUpdatedAt(*meta, configFile, updatedAt)
 				if sourceTime != nil {
 					logBucketConfigReplication(ctx, bucket, configFile, "legacy-zero", *sourceTime, meta.Created, "assigned local source time")
 				}
@@ -201,14 +226,11 @@ func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket
 			}
 			if updatedAt.Before(meta.Created) {
 				logBucketConfigReplication(ctx, bucket, configFile, "before-created", updatedAt, meta.Created, "peer event")
-				return nil
+				return false, nil
 			}
-			changed, err := applyBucketConfig(&meta, configFile, configData, updatedAt)
-			if err != nil {
-				return err
-			}
-			if !changed {
-				return nil
+			changed, err := applyBucketConfig(meta, configFile, configData, updatedAt)
+			if err != nil || !changed {
+				return false, err
 			}
 		} else {
 			switch configFile {
@@ -222,32 +244,24 @@ func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket
 				meta.ReplicationConfigXML = configData
 				meta.ReplicationConfigUpdatedAt = updatedAt
 			case bucketTargetsFile:
+				var err error
 				meta.BucketTargetsConfigJSON, meta.BucketTargetsConfigMetaJSON, err = encryptBucketMetadata(ctx, meta.Name, configData, kms.Context{
 					bucket:            meta.Name,
 					bucketTargetsFile: bucketTargetsFile,
 				})
 				if err != nil {
-					return fmt.Errorf("Error encrypting bucket target metadata %w", err)
+					return false, fmt.Errorf("Error encrypting bucket target metadata %w", err)
 				}
 				meta.BucketTargetsConfigUpdatedAt = updatedAt
 				meta.BucketTargetsConfigMetaUpdatedAt = updatedAt
 			default:
-				return fmt.Errorf("Unknown bucket %s metadata update requested %s", bucket, configFile)
+				return false, fmt.Errorf("Unknown bucket %s metadata update requested %s", bucket, configFile)
 			}
 		}
-		if err := sys.saveMetadata(ctx, objAPI, &meta); err != nil {
-			return err
-		}
-		result = bucketMetadataUpdate{meta: meta, updatedAt: updatedAt, changed: true}
-		return nil
-	}()
-	if err != nil {
-		return result, err
-	}
-	if result.changed {
-		globalNotificationSys.LoadBucketMetadata(bgContext(notifyCtx), bucket)
-	}
-	return result, nil
+		result = bucketMetadataUpdate{meta: *meta, updatedAt: updatedAt, changed: true}
+		return true, nil
+	})
+	return result, err
 }
 
 func (sys *BucketMetadataSys) save(ctx context.Context, meta BucketMetadata) error {
@@ -360,45 +374,15 @@ func (sys *BucketMetadataSys) Update(ctx context.Context, bucket string, configF
 // the merge and save run under metadata.lock and the peer fan-out runs after it
 // is released.
 func (sys *BucketMetadataSys) UpdateExpiryLCConfig(ctx context.Context, bucket string, expLCConfig *string, updatedAt time.Time) error {
-	objAPI := newObjectLayerFn()
-	if objAPI == nil {
-		return errServerNotInitialized
-	}
-
-	if isMinioMetaBucketName(bucket) {
-		return errInvalidArgument
-	}
-
-	notifyCtx := ctx
-	ctx, unlock, err := lockBucketMetadata(ctx, objAPI, bucket)
-	if err != nil {
-		return err
-	}
-
-	err = func() error {
-		defer unlock()
-		meta, err := loadBucketMetadataParse(ctx, objAPI, bucket, true)
+	return sys.mutateLocked(ctx, bucket, true, func(_ context.Context, _ ObjectLayer, meta *BucketMetadata) (bool, error) {
+		configData, err := mergeExpiryWithLCConfig(bucket, *meta, expLCConfig, updatedAt)
 		if err != nil {
-			if !globalIsErasure && !globalIsDistErasure && errors.Is(err, errVolumeNotFound) {
-				// Only single drive mode needs this fallback.
-				meta = newBucketMetadata(bucket)
-			} else {
-				return err
-			}
-		}
-		configData, err := mergeExpiryWithLCConfig(bucket, meta, expLCConfig, updatedAt)
-		if err != nil {
-			return err
+			return false, err
 		}
 		meta.LifecycleConfigXML = configData
 		meta.LifecycleConfigUpdatedAt = UTCNow()
-		return sys.saveMetadata(ctx, objAPI, &meta)
-	}()
-	if err != nil {
-		return err
-	}
-	globalNotificationSys.LoadBucketMetadata(bgContext(notifyCtx), bucket) // Do not use caller context here
-	return nil
+		return true, nil
+	})
 }
 
 // Get metadata for a bucket.

@@ -817,6 +817,14 @@ func (store *IAMStoreSys) unlock() {
 	store.writeMu.Unlock()
 }
 
+// withoutCacheLock temporarily releases the IAM cache lock while keeping
+// writeMu held so concurrent authentication readers proceed during storage I/O.
+func (store *IAMStoreSys) withoutCacheLock(fn func() error) error {
+	store.IAMStorageAPI.unlock()
+	defer store.IAMStorageAPI.lock()
+	return fn()
+}
+
 // HasWatcher - returns if the storage system has a watcher.
 func (store *IAMStoreSys) HasWatcher() bool {
 	_, ok := store.IAMStorageAPI.(iamStorageWatcher)
@@ -1606,40 +1614,14 @@ func (store *IAMStoreSys) SetPolicy(ctx context.Context, name string, policy pol
 // ListPolicies - fetches all policies from storage and updates cache as well.
 // If bucketName is non-empty, returns policies matching the bucket.
 func (store *IAMStoreSys) ListPolicies(ctx context.Context, bucketName string) (map[string]policy.Policy, error) {
-	cache := store.lock()
-	defer store.unlock()
-
-	m := map[string]PolicyDoc{}
-	// Keep cache writers serialized, but let authentication use the committed
-	// cache while the replacement is loaded into this private map.
-	err := func() error {
-		store.IAMStorageAPI.unlock()
-		defer store.IAMStorageAPI.lock()
-		if err := store.loadPolicyDocs(ctx, m); err != nil {
-			return err
-		}
-		return ctx.Err()
-	}()
+	docs, err := store.ListPolicyDocs(ctx, bucketName)
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	ret := make(map[string]policy.Policy, len(docs))
+	for k, v := range docs {
+		ret[k] = v.Policy
 	}
-
-	// Sets default canned policies
-	setDefaultCannedPolicies(m)
-
-	cache.iamPolicyDocsMap = m
-	cache.updatedAt = time.Now()
-
-	ret := map[string]policy.Policy{}
-	for k, v := range m {
-		if bucketName == "" || v.Policy.MatchResource(bucketName) {
-			ret[k] = v.Policy
-		}
-	}
-
 	return ret, nil
 }
 
@@ -1650,14 +1632,12 @@ func (store *IAMStoreSys) ListPolicyDocs(ctx context.Context, bucketName string)
 	defer store.unlock()
 
 	m := map[string]PolicyDoc{}
-	err := func() error {
-		store.IAMStorageAPI.unlock()
-		defer store.IAMStorageAPI.lock()
+	err := store.withoutCacheLock(func() error {
 		if err := store.loadPolicyDocs(ctx, m); err != nil {
 			return err
 		}
 		return ctx.Err()
-	}()
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1665,13 +1645,12 @@ func (store *IAMStoreSys) ListPolicyDocs(ctx context.Context, bucketName string)
 		return nil, err
 	}
 
-	// Sets default canned policies
 	setDefaultCannedPolicies(m)
 
 	cache.iamPolicyDocsMap = m
 	cache.updatedAt = time.Now()
 
-	ret := map[string]PolicyDoc{}
+	ret := make(map[string]PolicyDoc, len(m))
 	for k, v := range m {
 		if bucketName == "" || v.Policy.MatchResource(bucketName) {
 			ret[k] = v
@@ -1753,13 +1732,9 @@ func (store *IAMStoreSys) MergePolicies(policyName string) (string, policy.Polic
 		p, found := cache.iamPolicyDocsMap[name]
 		if !found {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := func() error {
-				// Retain writeMu to serialize cache revisions, but let cached
-				// authorization readers proceed while storage is unavailable.
-				store.IAMStorageAPI.unlock()
-				defer store.IAMStorageAPI.lock()
+			err := store.withoutCacheLock(func() error {
 				return store.loadPolicyDoc(ctx, name, loaded)
-			}()
+			})
 			cancel()
 			if errors.Is(err, errNoSuchPolicy) {
 				continue

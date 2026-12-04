@@ -27,6 +27,7 @@ import (
 	"maps"
 	"math/rand"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/env"
 	"github.com/pgsty/silo-pkg/v3/ldap"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"github.com/puzpuzpuz/xsync/v3"
 	etcd "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/singleflight"
 )
@@ -2322,299 +2324,253 @@ func (sys *IAMSys) PolicyDBGet(name string, groups ...string) ([]string, error) 
 
 const sessionPolicyNameExtracted = policy.SessionPolicyName + "-extracted"
 
-// IsAllowedServiceAccount - checks if the given service account is allowed to perform
-// actions. The permission of the parent user is checked first
-func (sys *IAMSys) IsAllowedServiceAccount(args policy.Args, parentUser string) bool {
-	// Verify if the parent claim matches the parentUser.
-	p, ok := args.Claims[parentClaim]
-	if ok {
-		parentInClaim, ok := p.(string)
-		if !ok {
-			// Reject malformed/malicious requests.
-			return false
-		}
-		// The parent claim in the session token should be equal
-		// to the parent detected in the backend
-		if parentInClaim != parentUser {
-			return false
-		}
-	} else {
-		// This is needed so a malicious user cannot
-		// use a leaked session key of another user
-		// to widen its privileges.
+// Ready reports whether IAM has completed its first cache load.
+func (sys *IAMSys) Ready() bool {
+	if sys == nil {
 		return false
 	}
-
-	isOwnerDerived := parentUser == globalActiveCred.AccessKey
-
-	var err error
-	var svcPolicies []string
-	roleArn := args.GetRoleArn()
-
-	switch {
-	case isOwnerDerived:
-		// All actions are allowed by default and no policy evaluation is
-		// required.
-
-	case roleArn != "":
-		arn, err := arn.Parse(roleArn)
-		if err != nil {
-			iamLogIf(GlobalContext, fmt.Errorf("error parsing role ARN %s: %v", roleArn, err))
-			return false
-		}
-		svcPolicies = newMappedPolicy(sys.rolesMap[arn]).toSlice()
+	sys.Lock()
+	defer sys.Unlock()
+	if sys.store == nil {
+		return false
+	}
+	select {
+	case <-sys.configLoaded:
+		return true
 	default:
-		// Check policy for parent user of service account.
-		svcPolicies, err = sys.PolicyDBGet(parentUser, args.Groups...)
-		if err != nil {
-			iamLogIf(GlobalContext, err)
-			return false
-		}
-
-		// Finally, if there is no parent policy, check if a policy claim is
-		// present.
-		if len(svcPolicies) == 0 {
-			policySet, _ := policy.GetPoliciesFromClaims(args.Claims, iamPolicyClaimNameOpenID())
-			svcPolicies = policySet.ToSlice()
-		}
-	}
-
-	// Defensive code: Do not allow any operation if no policy is found.
-	if !isOwnerDerived && len(svcPolicies) == 0 {
 		return false
 	}
+}
 
-	var combinedPolicy policy.Policy
-	// Policies were found, evaluate all of them.
-	if !isOwnerDerived {
-		availablePoliciesStr, c, err := sys.store.MergePolicies(strings.Join(svcPolicies, ","))
-		if err != nil {
-			iamLogIf(GlobalContext, err)
-			return false
-		}
-		if availablePoliciesStr == "" {
-			return false
-		}
-		combinedPolicy = c
+// resolveMappedPolicyNames resolves mapped policy names for a principal from
+// cache using loader for any cache misses. For derived credentials (STS /
+// service account), role ARN takes precedence, else parent+group mappings,
+// falling back to JWT policy claims when nothing is mapped.
+func (sys *IAMSys) resolveMappedPolicyNames(cache *iamCache, loader iamMappingLoader, name string, derived bool, groups []string, claims map[string]any, requireClaimFallback bool) ([]string, error) {
+	if name == globalActiveCred.AccessKey {
+		return nil, nil
 	}
+	if derived {
+		if roleARN := (policy.Args{Claims: claims}).GetRoleArn(); roleARN != "" {
+			parsed, err := arn.Parse(roleARN)
+			if err != nil {
+				return nil, fmt.Errorf("error parsing role ARN %s: %w", roleARN, err)
+			}
+			return newMappedPolicy(sys.rolesMap[parsed]).toSlice(), nil
+		}
+	}
+	names, _, err := cache.policyDBGet(loader, name, false, false)
+	if err != nil {
+		return nil, err
+	}
+	grpNames, err := cache.policyDBGetGroups(loader, len(names) > 0, groups...)
+	if err != nil {
+		return nil, err
+	}
+	names = append(names, grpNames...)
+	if derived && len(names) == 0 {
+		claimed, ok := policy.GetPoliciesFromClaims(claims, iamPolicyClaimNameOpenID())
+		if requireClaimFallback && !ok {
+			return nil, errNoSuchPolicy
+		}
+		names = append(names, claimed.ToSlice()...)
+	}
+	return names, nil
+}
 
+// cacheOnlyMappingLoader prevents lazy storage reads during cache-only lookups.
+type cacheOnlyMappingLoader struct {
+	*IAMStoreSys
+	missErr error
+}
+
+func (l cacheOnlyMappingLoader) loadMappedPolicy(context.Context, string, IAMUserType, bool, *xsync.MapOf[string, MappedPolicy]) error {
+	return l.missErr
+}
+
+func (l cacheOnlyMappingLoader) loadGroup(context.Context, string, map[string]GroupInfo) error {
+	return l.missErr
+}
+
+// resolveCredentialPolicySets returns the credential's base policy set and,
+// when present, its session policy set. When cacheOnly is true no storage reads
+// are performed and uncached policies are skipped (for candidate generation).
+func (sys *IAMSys) resolveCredentialPolicySets(cred auth.Credentials, cacheOnly bool) ([][]policy.Policy, error) {
+	derived := cred.IsTemp() || cred.IsServiceAccount()
+	name := cred.AccessKey
+	if derived {
+		name = cred.ParentUser
+	}
+	var loader iamMappingLoader = sys.store
+	if cacheOnly {
+		loader = cacheOnlyMappingLoader{IAMStoreSys: sys.store, missErr: errNoSuchPolicy}
+	}
+	cache := sys.store.rlock()
+	names, err := sys.resolveMappedPolicyNames(cache, loader, name, derived, cred.Groups, cred.Claims, false)
+	if err != nil && !errors.Is(err, errNoSuchPolicy) {
+		sys.store.runlock()
+		return nil, err
+	}
+	slices.Sort(names)
+	compactNames := slices.Compact(names)
+	sets := [][]policy.Policy{nil}
+	if cacheOnly {
+		for _, n := range compactNames {
+			if doc, ok := cache.iamPolicyDocsMap[n]; ok {
+				sets[0] = append(sets[0], doc.Policy)
+			}
+		}
+		sys.store.runlock()
+	} else {
+		sys.store.runlock()
+		if len(compactNames) > 0 {
+			avail, merged, merr := sys.store.MergePolicies(strings.Join(compactNames, ","))
+			if merr != nil {
+				return nil, merr
+			}
+			if avail != "" {
+				sets[0] = append(sets[0], merged)
+			}
+		}
+	}
+	if derived && (cred.IsTemp() || cred.Claims[iamPolicyClaimNameSA()] != inheritedPolicyType) {
+		if sp, has, perr := parseSessionPolicy(cred.Claims, !cred.IsTemp()); perr != nil {
+			if !cacheOnly {
+				return nil, perr
+			}
+		} else if has && sp != nil {
+			sets = append(sets, []policy.Policy{*sp})
+		}
+	}
+	return sets, nil
+}
+
+func (sys *IAMSys) resolveDerivedParentPolicy(args policy.Args, parentUser string, requireClaimFallback bool) (isOwnerDerived bool, combined policy.Policy, ok bool) {
+	if parentUser == globalActiveCred.AccessKey {
+		return true, policy.Policy{}, true
+	}
+	// A derived credential without a parent has no mappings to inherit:
+	// refuse it rather than grant it the policies of its groups or claims.
+	// A role ARN names its policies itself and never consults the parent.
+	if parentUser == "" && args.GetRoleArn() == "" {
+		return false, policy.Policy{}, false
+	}
+	cache := sys.store.rlock()
+	policies, err := sys.resolveMappedPolicyNames(cache, sys.store, parentUser, true, args.Groups, args.Claims, requireClaimFallback)
+	sys.store.runlock()
+	if err != nil {
+		if !errors.Is(err, errNoSuchPolicy) {
+			iamLogIf(GlobalContext, err)
+		}
+		return false, policy.Policy{}, false
+	}
+	if len(policies) == 0 {
+		return false, policy.Policy{}, false
+	}
+	avail, c, err := sys.store.MergePolicies(strings.Join(policies, ","))
+	if err != nil {
+		iamLogIf(GlobalContext, err)
+		return false, policy.Policy{}, false
+	}
+	if avail == "" {
+		if requireClaimFallback {
+			iamLogIf(GlobalContext, fmt.Errorf("expected policy (%s) missing from the JWT claim %s, rejecting the request", policies, iamPolicyClaimNameOpenID()))
+		}
+		return false, policy.Policy{}, false
+	}
+	return false, c, true
+}
+
+// IsAllowedServiceAccount - checks if the given service account is allowed to perform
+// actions. The permission of the parent user is checked first.
+func (sys *IAMSys) IsAllowedServiceAccount(args policy.Args, parentUser string) bool {
+	parentInClaim, ok := args.Claims[parentClaim].(string)
+	if !ok || parentInClaim != parentUser {
+		return false
+	}
+	isOwnerDerived, combinedPolicy, ok := sys.resolveDerivedParentPolicy(args, parentUser, false)
+	if !ok {
+		return false
+	}
+	saPolicyClaimStr, ok := args.Claims[iamPolicyClaimNameSA()].(string)
+	if !ok {
+		return false
+	}
 	parentArgs := args
 	parentArgs.AccountName = parentUser
-
-	saPolicyClaim, ok := args.Claims[iamPolicyClaimNameSA()]
-	if !ok {
-		return false
-	}
-
-	saPolicyClaimStr, ok := saPolicyClaim.(string)
-	if !ok {
-		// Sub policy if set, should be a string reject
-		// malformed/malicious requests.
-		return false
-	}
-
 	if saPolicyClaimStr == inheritedPolicyType {
 		return isOwnerDerived || combinedPolicy.IsAllowed(parentArgs)
 	}
-
-	// 3. If an inline session-policy is present, evaluate it.
-	hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicyForServiceAccount(args)
-	if hasSessionPolicy {
+	if hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicyForServiceAccount(args); hasSessionPolicy {
 		return isAllowedSP && (isOwnerDerived || combinedPolicy.IsAllowed(parentArgs))
 	}
-
-	// Sub policy not set. Evaluate only the parent policies.
-	return (isOwnerDerived || combinedPolicy.IsAllowed(parentArgs))
+	return isOwnerDerived || combinedPolicy.IsAllowed(parentArgs)
 }
 
 // IsAllowedSTS is meant for STS based temporary credentials,
 // which implements claims validation and verification other than
 // applying policies.
 func (sys *IAMSys) IsAllowedSTS(args policy.Args, parentUser string) bool {
-	// 1. Determine mapped policies
-
-	isOwnerDerived := parentUser == globalActiveCred.AccessKey
-	var policies []string
-	roleArn := args.GetRoleArn()
-
-	switch {
-	case isOwnerDerived:
-		// All actions are allowed by default and no policy evaluation is
-		// required.
-
-	case roleArn != "":
-		// If a roleARN is present, the role policy is applied.
-		arn, err := arn.Parse(roleArn)
-		if err != nil {
-			iamLogIf(GlobalContext, fmt.Errorf("error parsing role ARN %s: %v", roleArn, err))
-			return false
-		}
-		policies = newMappedPolicy(sys.rolesMap[arn]).toSlice()
-
-	default:
-		// Otherwise, inherit parent user's policy
-		var err error
-		policies, err = sys.PolicyDBGet(parentUser, args.Groups...)
-		if err != nil {
-			iamLogIf(GlobalContext, fmt.Errorf("error fetching policies on %s: %v", parentUser, err))
-			return false
-		}
-
-		// Finally, if there is no parent policy, check if a policy claim is
-		// present in the session token.
-		if len(policies) == 0 {
-			// If there is no parent policy mapping, we fall back to
-			// using policy claim from JWT.
-			policySet, ok := args.GetPolicies(iamPolicyClaimNameOpenID())
-			if !ok {
-				// When claims are set, it should have a policy claim field.
-				return false
-			}
-			policies = policySet.ToSlice()
-		}
-	}
-
-	// Defensive code: Do not allow any operation if no policy is found in the session token
-	if !isOwnerDerived && len(policies) == 0 {
+	isOwnerDerived, combinedPolicy, ok := sys.resolveDerivedParentPolicy(args, parentUser, true)
+	if !ok {
 		return false
 	}
-
-	// 2. Combine the mapped policies into a single combined policy.
-
-	var combinedPolicy policy.Policy
-	// Policies were found, evaluate all of them.
-	if !isOwnerDerived {
-		availablePoliciesStr, c, err := sys.store.MergePolicies(strings.Join(policies, ","))
-		if err != nil {
-			iamLogIf(GlobalContext, err)
-			return false
-		}
-		if availablePoliciesStr == "" {
-			// all policies presented in the claim should exist
-			iamLogIf(GlobalContext, fmt.Errorf("expected policy (%s) missing from the JWT claim %s, rejecting the request", policies, iamPolicyClaimNameOpenID()))
-
-			return false
-		}
-		combinedPolicy = c
-	}
-
-	// 3. If an inline session-policy is present, evaluate it.
-
-	// Now check if we have a sessionPolicy.
-	hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicy(args)
-	if hasSessionPolicy {
+	if hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicy(args); hasSessionPolicy {
 		return isAllowedSP && (isOwnerDerived || combinedPolicy.IsAllowed(args))
 	}
-
-	// Sub policy not set, this is most common since subPolicy
-	// is optional, use the inherited policies.
 	return isOwnerDerived || combinedPolicy.IsAllowed(args)
 }
 
-func isAllowedBySessionPolicyForServiceAccount(args policy.Args) (hasSessionPolicy bool, isAllowed bool) {
-	hasSessionPolicy = false
-	isAllowed = false
-
-	// Now check if we have a sessionPolicy.
-	spolicy, ok := args.Claims[sessionPolicyNameExtracted]
+// parseSessionPolicy extracts and parses the inline session policy claim.
+// For service accounts, an empty JSON document (`null`, `{}`, `{"Statement":null}`)
+// means "inherit parent policy" (hasSessionPolicy=false). For STS credentials,
+// a policy missing Version is rejected.
+func parseSessionPolicy(claims map[string]any, isServiceAccount bool) (*policy.Policy, bool, error) {
+	spolicy, ok := claims[sessionPolicyNameExtracted]
 	if !ok {
-		return hasSessionPolicy, isAllowed
+		return nil, false, nil
 	}
-
-	hasSessionPolicy = true
-
 	spolicyStr, ok := spolicy.(string)
 	if !ok {
-		// Sub policy if set, should be a string reject
-		// malformed/malicious requests.
-		return hasSessionPolicy, isAllowed
+		return nil, true, errAuthentication
 	}
-
-	// Check if policy is parseable.
 	subPolicy, err := policy.ParseConfig(bytes.NewReader([]byte(spolicyStr)))
 	if err != nil {
-		// Log any error in input session policy config.
-		iamLogIf(GlobalContext, err)
-		return hasSessionPolicy, isAllowed
+		return nil, true, err
 	}
-
-	// SPECIAL CASE: For service accounts, any valid JSON is allowed as a
-	// policy, regardless of whether the number of statements is 0, this
-	// includes `null`, `{}` and `{"Statement": null}`. In fact, MinIO Console
-	// sends `null` when no policy is set and the intended behavior is that the
-	// service account should inherit parent policy. So when policy is empty in
-	// all fields we return hasSessionPolicy=false.
-	if subPolicy.Version == "" && subPolicy.Statements == nil && subPolicy.ID == "" {
-		hasSessionPolicy = false
-		return hasSessionPolicy, isAllowed
+	if isServiceAccount {
+		if subPolicy.Version == "" && subPolicy.Statements == nil && subPolicy.ID == "" {
+			return nil, false, nil
+		}
+	} else if subPolicy.Version == "" {
+		return nil, true, errAuthentication
 	}
-
-	// As the session policy exists, even if the parent is the root account, it
-	// must be restricted by it. So, we set `.IsOwner` to false here
-	// unconditionally.
-	//
-	// We also set `DenyOnly` arg to false here - this is an IMPORTANT corner
-	// case: DenyOnly is used only for allowing an account to do actions related
-	// to its own account (like create service accounts for itself, among
-	// others). However when a session policy is present, we need to validate
-	// that the action is actually allowed, rather than checking if the action
-	// is only disallowed.
-	sessionPolicyArgs := args
-	sessionPolicyArgs.IsOwner = false
-	sessionPolicyArgs.DenyOnly = false
-
-	// Sub policy is set and valid.
-	return hasSessionPolicy, subPolicy.IsAllowed(sessionPolicyArgs)
+	return subPolicy, true, nil
 }
 
-func isAllowedBySessionPolicy(args policy.Args) (hasSessionPolicy bool, isAllowed bool) {
-	hasSessionPolicy = false
-	isAllowed = false
-
-	// Now check if we have a sessionPolicy.
-	spolicy, ok := args.Claims[sessionPolicyNameExtracted]
-	if !ok {
-		return hasSessionPolicy, isAllowed
+func evalSessionPolicy(args policy.Args, isServiceAccount bool) (hasSessionPolicy bool, isAllowed bool) {
+	subPolicy, has, err := parseSessionPolicy(args.Claims, isServiceAccount)
+	if !has {
+		return false, false
 	}
-
-	hasSessionPolicy = true
-
-	spolicyStr, ok := spolicy.(string)
-	if !ok {
-		// Sub policy if set, should be a string reject
-		// malformed/malicious requests.
-		return hasSessionPolicy, isAllowed
-	}
-
-	// Check if policy is parseable.
-	subPolicy, err := policy.ParseConfig(bytes.NewReader([]byte(spolicyStr)))
 	if err != nil {
-		// Log any error in input session policy config.
-		iamLogIf(GlobalContext, err)
-		return hasSessionPolicy, isAllowed
+		if !errors.Is(err, errAuthentication) {
+			iamLogIf(GlobalContext, err)
+		}
+		return true, false
 	}
-
-	// Policy without Version string value reject it.
-	if subPolicy.Version == "" {
-		return hasSessionPolicy, isAllowed
-	}
-
-	// As the session policy exists, even if the parent is the root account, it
-	// must be restricted by it. So, we set `.IsOwner` to false here
-	// unconditionally.
-	//
-	// We also set `DenyOnly` arg to false here - this is an IMPORTANT corner
-	// case: DenyOnly is used only for allowing an account to do actions related
-	// to its own account (like create service accounts for itself, among
-	// others). However when a session policy is present, we need to validate
-	// that the action is actually allowed, rather than checking if the action
-	// is only disallowed.
 	sessionPolicyArgs := args
 	sessionPolicyArgs.IsOwner = false
 	sessionPolicyArgs.DenyOnly = false
+	return true, subPolicy.IsAllowed(sessionPolicyArgs)
+}
 
-	// Sub policy is set and valid.
-	return hasSessionPolicy, subPolicy.IsAllowed(sessionPolicyArgs)
+func isAllowedBySessionPolicyForServiceAccount(args policy.Args) (bool, bool) {
+	return evalSessionPolicy(args, true)
+}
+
+func isAllowedBySessionPolicy(args policy.Args) (bool, bool) {
+	return evalSessionPolicy(args, false)
 }
 
 // GetCombinedPolicy returns a combined policy combining all policies

@@ -21,14 +21,13 @@ import (
 	"go.etcd.io/etcd/client/v3/concurrency"
 )
 
-var errIAMStaleUpdate = errors.New("IAM update predates a stored revision or revocation")
+var (
+	errIAMStaleUpdate        = errors.New("IAM update predates a stored revision or revocation")
+	errIAMRevocationRetained = errors.New("IAM revocation recorded without deleting the record")
+	errIAMIdentityGone       = errors.New("IAM identity is absent or deleted in storage")
+	errIAMIdentityUnchanged  = errors.New("IAM identity edit changes nothing")
+)
 
-// The parent is still live; callers must not broadcast a user deletion when
-// only its revocation boundary was retained.
-var errIAMRevocationRetained = errors.New("IAM revocation recorded without deleting the record")
-
-// A revocation advances the boundary even when a newer identity already
-// exists. Keep this operation distinct from replacing/deleting that identity.
 type iamUserRevocation struct {
 	UserIdentity
 	retained bool
@@ -40,42 +39,19 @@ type iamGroupRevocation struct {
 	requireEmpty bool
 }
 
-// Natural expiration is distinct from revoking a live credential. An expired
-// immutable STS token can be removed; a reusable service-account key retains
-// its revision so an older non-expiring credential cannot return.
 type iamExpireIdentity struct{}
 
-// An edit of an identity applies to the identity as it is stored now, under
-// its revision lock, not to a server's cached copy. A copy written back
-// whole would undo a rotation or an edit made meanwhile through this or
-// another server, whose notification this one may have missed, and bring
-// back an identity deleted meanwhile. edit receives the stored record and
-// changes it in place; it returns errIAMIdentityUnchanged to write nothing,
-// or any other error to refuse. An identity that is absent or deleted is
-// refused with errIAMIdentityGone.
 type iamIdentityEdit struct {
-	UserIdentity // the record written, or found unchanged
-	accessKey    string
-	edit         func(u *UserIdentity) error
-	unchanged    bool
+	UserIdentity
+	accessKey string
+	edit      func(u *UserIdentity) error
+	unchanged bool
 }
 
-// An identity create is checked against the record under the same revision
-// lock as the write. Local callers may recreate a deleted access key, but may
-// never replace a live stored service account that their cache did not contain.
-// Replicated creates retain the normal revision ordering below and may replace
-// an older live snapshot when their source revision wins.
 type iamIdentityCreate struct {
 	UserIdentity
 }
 
-var (
-	errIAMIdentityGone      = errors.New("IAM identity is absent or deleted in storage")
-	errIAMIdentityUnchanged = errors.New("IAM identity edit changes nothing")
-)
-
-// The authoritative revocation is durable even if dependent cleanup fails.
-// Callers must publish it to sibling caches before returning the error.
 type iamCommittedCleanupError struct {
 	err      error
 	retained bool
@@ -86,29 +62,66 @@ func (e *iamCommittedCleanupError) Error() string {
 }
 func (e *iamCommittedCleanupError) Unwrap() error { return e.err }
 
-type iamReplicationTimeKey struct{}
+// iamReplicationMeta consolidates the per-request IAM replication metadata
+// carried in context across site-replication handlers and revision storage.
+type iamReplicationMeta struct {
+	at            time.Time
+	hasTime       bool
+	boundary      time.Time
+	groupGrants   map[string]time.Time
+	hasGrants     bool
+	groupSnapshot bool
+}
+
+type iamReplicationMetaKey struct{}
+
+func iamReplicationMetaOf(ctx context.Context) iamReplicationMeta {
+	m, _ := ctx.Value(iamReplicationMetaKey{}).(iamReplicationMeta)
+	return m
+}
+
+func withIAMReplicationMeta(ctx context.Context, fn func(*iamReplicationMeta)) context.Context {
+	m := iamReplicationMetaOf(ctx)
+	fn(&m)
+	return context.WithValue(ctx, iamReplicationMetaKey{}, m)
+}
 
 func withIAMReplicationTime(ctx context.Context, at time.Time) context.Context {
-	return context.WithValue(ctx, iamReplicationTimeKey{}, at)
+	return withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
+		m.at, m.hasTime = at, true
+	})
 }
 
 func iamReplicationTime(ctx context.Context) (time.Time, bool) {
-	at, ok := ctx.Value(iamReplicationTimeKey{}).(time.Time)
-	return at, ok
+	m := iamReplicationMetaOf(ctx)
+	return m.at, m.hasTime
+}
+
+func iamGroupGrants(ctx context.Context) (map[string]time.Time, bool) {
+	m := iamReplicationMetaOf(ctx)
+	// A replicated group item always carries versioned grants; a nil map
+	// means legacy grants of unknown age, which never outrank a revocation.
+	return m.groupGrants, m.hasGrants
+}
+
+func iamRecordBoundary(ctx context.Context) (time.Time, bool) {
+	m := iamReplicationMetaOf(ctx)
+	return m.boundary, !m.boundary.IsZero()
+}
+
+func iamGroupSnapshot(ctx context.Context) bool {
+	return iamReplicationMetaOf(ctx).groupSnapshot
 }
 
 func iamReplicationError(err error) error {
 	if errors.Is(err, errIAMStaleUpdate) {
-		// Retrying an obsolete event cannot change the result.
 		return nil
 	}
 	return wrapSRErr(err)
 }
 
-// Deletions occupy the original IAM config path. They contain no secret or
-// grant and are hidden by the normal loaders, but remain available to heal
-// and to timestamp comparisons after a restart. Do not age them out: a peer
-// can be offline indefinitely.
+// iamRevision stores the revision and revocation boundary at an IAM config
+// path. Tombstones occupy the original path and are never aged out.
 type iamRevision struct {
 	UpdatedAt     time.Time        `json:"updatedAt"`
 	UpdateDate    time.Time        `json:"UpdateDate"`
@@ -123,6 +136,12 @@ func (r iamRevision) timestamp() time.Time {
 		return r.UpdateDate
 	}
 	return r.UpdatedAt
+}
+
+// rejects reports whether an incoming replicated operation at origin is stale
+// against r (tombstones win ties over non-delete writes).
+func (r iamRevision) rejects(origin time.Time, deleting bool) bool {
+	return r.timestamp().After(origin) || (r.Deleted && !deleting && !origin.After(r.timestamp()))
 }
 
 func loadIAMRevision(ctx context.Context, store IAMStorageAPI, path string) (iamRevision, error) {
@@ -144,16 +163,13 @@ func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, del
 		if err != nil {
 			return err
 		}
-		if r.timestamp().After(at) || (r.Deleted && !deleting && !at.After(r.timestamp())) {
+		if r.rejects(at, deleting) {
 			return errIAMStaleUpdate
 		}
 		return nil
 	})
 }
 
-// This signed claim records the parent's revocation boundary at issuance.
-// Unlike UpdatedAt, it cannot advance when an offline site edits an old child.
-// It travels in the existing service-account Claims and STS SessionToken fields.
 const iamParentRevocationClaim = "siloParentRevocation"
 
 func setIAMParentRevocationClaim(ctx context.Context, store IAMStorageAPI, parent string, claims map[string]any) error {
@@ -183,8 +199,6 @@ func iamCredentialSurvivesRevocation(cred auth.Credentials, at time.Time) bool {
 	return err == nil && !issuedAfter.Before(at)
 }
 
-// Parent revocations delete old children even if an offline peer has edited
-// them later. Preserve children that prove issuance after this revocation.
 func iamChildDeletionContext(ctx context.Context, child UserIdentity) (context.Context, bool) {
 	if at, replicated := iamReplicationTime(ctx); replicated {
 		if !at.IsZero() && iamCredentialSurvivesRevocation(child.Credentials, at) {
@@ -197,8 +211,6 @@ func iamChildDeletionContext(ctx context.Context, child UserIdentity) (context.C
 	return ctx, true
 }
 
-// A delayed service account or STS event must not outlive deletion of its
-// built-in parent. The caller must populate Claims from the verified token.
 func checkIAMParentRevision(ctx context.Context, store IAMStorageAPI, cred auth.Credentials) error {
 	parent := cred.ParentUser
 	if parent == "" || parent == globalActiveCred.AccessKey {
@@ -214,15 +226,12 @@ func checkIAMParentRevision(ctx context.Context, store IAMStorageAPI, cred auth.
 	return nil
 }
 
-// Called with the IAM writer mutex and cache lock held. Persistence only
-// touches the caller's record, not the cache. Keep writers serialized while
-// allowing cached authentication reads throughout storage and lock waits.
 func (store *IAMStoreSys) withIAMStorage(ctx context.Context, fn func(context.Context) error) error {
-	store.IAMStorageAPI.unlock()
-	defer store.IAMStorageAPI.lock()
-	ctx, cancel := context.WithTimeout(ctx, defaultContextTimeout)
-	defer cancel()
-	return fn(ctx)
+	return store.withoutCacheLock(func() error {
+		ctx, cancel := context.WithTimeout(ctx, defaultContextTimeout)
+		defer cancel()
+		return fn(ctx)
+	})
 }
 
 func (store *IAMStoreSys) saveIAMRevision(ctx context.Context, path string, item any, opts ...options) error {
@@ -237,13 +246,13 @@ func (store *IAMStoreSys) checkIAMParentRevision(ctx context.Context, cred auth.
 	})
 }
 
-// Update the caller's record with the persisted revision before it is cached.
-func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item any, opts ...options) error {
+// withIAMRevisionLock acquires the cross-node revision lock for path on either
+// ObjectStore (NSLock) or Etcd (bounded-context session + Mutex + lease revoke)
+// and invokes fn with the locked context.
+func withIAMRevisionLock(ctx context.Context, store IAMStorageAPI, path string, fn func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, defaultContextTimeout)
 	defer cancel()
 
-	// Serialize compare-and-write across nodes, as well as goroutines. Use a
-	// separate lock name so saving the config does not reacquire this lock.
 	switch s := store.(type) {
 	case *IAMObjectStore:
 		lock := s.objAPI.NewNSLock(minioMetaBucket, path+".revision-lock")
@@ -254,9 +263,8 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		defer lock.Unlock(lc)
 		ctx = lc.Context()
 	case *IAMEtcdStore:
-		// Mutex.Lock also uses Client.Ctx() for cleanup after cancellation.
-		// Borrow the existing services with the operation's bounded context;
-		// never close this facade, which does not own those services.
+		// Borrow existing etcd services with a bounded context; never close
+		// this facade because it does not own those services.
 		client := etcd.NewCtxClient(ctx, etcd.WithZapLogger(s.client.GetLogger()))
 		client.KV, client.Lease, client.Watcher = s.client.KV, s.client.Lease, s.client.Watcher
 		session, err := concurrency.NewSession(client, concurrency.WithContext(ctx))
@@ -265,8 +273,6 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		}
 		defer func() {
 			session.Orphan()
-			// A canceled operation must still release its lease when etcd is
-			// reachable. If it is unavailable, stop waiting and let it expire.
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultContextTimeout)
 			defer cancel()
 			_, _ = s.client.Revoke(cleanupCtx, session.Lease())
@@ -275,209 +281,242 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		if err = lock.Lock(ctx); err != nil {
 			return err
 		}
-		// Revoking the session lease releases the lock, including on cancellation.
 	}
-	previous, err := loadIAMRevision(ctx, store, path)
-	if err != nil {
-		return err
+	return fn(ctx)
+}
+
+func normalizeUserIdentity(u *UserIdentity, accessKey string) error {
+	if u.Credentials.AccessKey == "" {
+		u.Credentials.AccessKey = accessKey
 	}
-	if op, ok := item.(*iamIdentityCreate); ok {
-		if _, replicated := iamReplicationTime(ctx); !replicated {
-			var current UserIdentity
-			err := store.loadIAMConfig(ctx, &current, path)
-			switch {
-			case err == nil && !current.Deleted:
-				return fmt.Errorf("%w: access key already exists in storage", errIAMServiceAccountNotAllowed)
-			case err == nil, errors.Is(err, errConfigNotFound):
-				// A tombstone or an absent record can be recreated. The
-				// existing revision path below retains its revocation boundary.
-			default:
-				return err
-			}
-		}
-		item = &op.UserIdentity
-	}
-	if op, ok := item.(*iamIdentityEdit); ok {
-		var current UserIdentity
-		err := store.loadIAMConfig(ctx, &current, path)
-		if errors.Is(err, errConfigNotFound) {
-			return errIAMIdentityGone
-		}
+	if u.Credentials.SessionToken != "" {
+		claims, err := extractJWTClaims(*u)
 		if err != nil {
 			return err
 		}
-		if current.Deleted {
-			if origin, replicated := iamReplicationTime(ctx); replicated && !origin.After(previous.timestamp()) {
-				// A peer's edit from before this deletion: acknowledged.
-				return errIAMStaleUpdate
-			}
-			return errIAMIdentityGone
-		}
-		// Normalize the record as the identity loaders do: the path names the
-		// access key, the claims are the token's, and a deprecated comment
-		// stands in for an empty description.
-		if current.Credentials.AccessKey == "" {
-			current.Credentials.AccessKey = op.accessKey
-		}
-		if current.Credentials.SessionToken != "" {
-			claims, err := extractJWTClaims(current)
-			if err != nil {
-				return err
-			}
-			current.Credentials.Claims = claims.Map()
-		}
-		if current.Credentials.Description == "" {
-			current.Credentials.Description = current.Credentials.Comment
-		}
-		if err := op.edit(&current); err != nil {
-			if errors.Is(err, errIAMIdentityUnchanged) {
-				op.UserIdentity, op.unchanged = current, true
-				return nil
-			}
-			return err
-		}
-		current.UpdatedAt = time.Time{} // a new revision, as for any local edit
-		op.UserIdentity = current
-		item = &op.UserIdentity
-		if strings.HasPrefix(path, iamConfigSTSPrefix) {
-			// Keep the record expiring with its token, as SetTempUser stores it.
-			opts = []options{{ttl: max(1, int64(time.Until(current.Credentials.Expiration).Seconds()))}}
-		}
+		u.Credentials.Claims = claims.Map()
 	}
-	if _, expiring := item.(*iamExpireIdentity); expiring {
-		sts := strings.HasPrefix(path, iamConfigSTSPrefix)
-		if previous.Deleted {
-			if sts && !previous.ExpiresAt.IsZero() && UTCNow().After(previous.ExpiresAt) {
-				return expireIAMSTSConfig(ctx, store, path)
-			}
-			return nil
-		}
-		if previous.timestamp().IsZero() || !previous.Credentials.IsExpired() {
-			return nil
-		}
-		if sts {
-			return expireIAMSTSConfig(ctx, store, path)
-		}
-		item = &UserIdentity{Version: 1, Deleted: true}
-		ctx = withIAMReplicationTime(ctx, previous.timestamp())
+	if u.Credentials.Description == "" {
+		u.Credentials.Description = u.Credentials.Comment
 	}
-	var revocation *iamUserRevocation
-	if op, ok := item.(*iamUserRevocation); ok {
-		revocation = op
-		op.UserIdentity = UserIdentity{Version: 1, Deleted: true}
-		if origin, replicated := iamReplicationTime(ctx); replicated && previous.timestamp().After(origin) {
-			if previous.Deleted || !origin.After(previous.RevokedBefore) {
-				return errIAMStaleUpdate
-			}
-			op.retained = true
-			op.UserIdentity = UserIdentity{Version: 1, Credentials: previous.Credentials, UpdatedAt: previous.timestamp(), RevokedBefore: origin}
-			ctx = withIAMReplicationTime(ctx, previous.timestamp())
-		}
-		item = &op.UserIdentity
-	}
-	var groupRevocation *iamGroupRevocation
-	if op, ok := item.(*iamGroupRevocation); ok {
-		groupRevocation = op
-		var group GroupInfo
-		if err := store.loadIAMConfig(ctx, &group, path); err != nil && !errors.Is(err, errConfigNotFound) {
-			return err
-		}
-		if op.requireEmpty && !group.Deleted {
-			for _, member := range group.Members {
-				r := store.revisionIndex().get(getUserIdentityPath(member, regUser))
-				at := group.MemberGrants[member]
-				if !r.Deleted && (r.RevokedBefore.IsZero() || at.After(r.RevokedBefore)) && (group.RevokedBefore.IsZero() || at.After(group.RevokedBefore)) {
-					return errGroupNotEmpty
-				}
-			}
-		}
-		op.GroupInfo = GroupInfo{Version: 1, Deleted: true}
-		if origin, replicated := iamReplicationTime(ctx); replicated && previous.timestamp().After(origin) {
-			if previous.Deleted || !origin.After(previous.RevokedBefore) {
-				return errIAMStaleUpdate
-			}
-			op.retained = true
-			op.GroupInfo = group
-			op.RevokedBefore = origin
-			ctx = withIAMReplicationTime(ctx, previous.timestamp())
-		}
-		item = &op.GroupInfo
-	}
-	var at *time.Time
-	var deleted bool
+	return nil
+}
+
+func iamRecordMeta(item any) (at *time.Time, deleted bool, boundary *time.Time, ok bool) {
 	switch v := item.(type) {
 	case *UserIdentity:
-		at, deleted = &v.UpdatedAt, v.Deleted
-		if boundary, ok := ctx.Value(iamRecordBoundaryKey{}).(time.Time); ok && boundary.After(v.RevokedBefore) {
-			v.RevokedBefore = boundary
-		}
-		if previous.RevokedBefore.After(v.RevokedBefore) {
-			v.RevokedBefore = previous.RevokedBefore
-		}
+		return &v.UpdatedAt, v.Deleted, &v.RevokedBefore, true
 	case *GroupInfo:
-		at, deleted = &v.UpdatedAt, v.Deleted
-		if boundary, ok := ctx.Value(iamRecordBoundaryKey{}).(time.Time); ok && boundary.After(v.RevokedBefore) {
-			v.RevokedBefore = boundary
+		return &v.UpdatedAt, v.Deleted, &v.RevokedBefore, true
+	case *MappedPolicy:
+		return &v.UpdatedAt, v.Deleted, nil, true
+	case *PolicyDoc:
+		return &v.UpdateDate, v.Deleted, nil, true
+	default:
+		return nil, false, nil, false
+	}
+}
+
+func prepareIAMIdentityCreate(ctx context.Context, store IAMStorageAPI, path string, op *iamIdentityCreate) (any, error) {
+	if _, replicated := iamReplicationTime(ctx); !replicated {
+		var current UserIdentity
+		err := store.loadIAMConfig(ctx, &current, path)
+		switch {
+		case err == nil && !current.Deleted:
+			return nil, fmt.Errorf("%w: access key already exists in storage", errIAMServiceAccountNotAllowed)
+		case err == nil, errors.Is(err, errConfigNotFound):
+		default:
+			return nil, err
 		}
-		if !deleted {
+	}
+	return &op.UserIdentity, nil
+}
+
+func prepareIAMIdentityEdit(ctx context.Context, store IAMStorageAPI, path string, previous iamRevision, op *iamIdentityEdit, opts []options) (any, []options, bool, error) {
+	var current UserIdentity
+	err := store.loadIAMConfig(ctx, &current, path)
+	if errors.Is(err, errConfigNotFound) {
+		return nil, opts, true, errIAMIdentityGone
+	}
+	if err != nil {
+		return nil, opts, true, err
+	}
+	if current.Deleted {
+		if origin, replicated := iamReplicationTime(ctx); replicated && !origin.After(previous.timestamp()) {
+			return nil, opts, true, errIAMStaleUpdate
+		}
+		return nil, opts, true, errIAMIdentityGone
+	}
+	if err := normalizeUserIdentity(&current, op.accessKey); err != nil {
+		return nil, opts, true, err
+	}
+	if err := op.edit(&current); err != nil {
+		if errors.Is(err, errIAMIdentityUnchanged) {
+			op.UserIdentity, op.unchanged = current, true
+			return nil, opts, true, nil
+		}
+		return nil, opts, true, err
+	}
+	current.UpdatedAt = time.Time{}
+	op.UserIdentity = current
+	if strings.HasPrefix(path, iamConfigSTSPrefix) {
+		opts = []options{{ttl: max(1, int64(time.Until(current.Credentials.Expiration).Seconds()))}}
+	}
+	return &op.UserIdentity, opts, false, nil
+}
+
+func prepareIAMExpireIdentity(ctx context.Context, store IAMStorageAPI, path string, previous iamRevision) (context.Context, any, bool, error) {
+	sts := strings.HasPrefix(path, iamConfigSTSPrefix)
+	if previous.Deleted {
+		if sts && !previous.ExpiresAt.IsZero() && UTCNow().After(previous.ExpiresAt) {
+			return ctx, nil, true, expireIAMSTSConfig(ctx, store, path)
+		}
+		return ctx, nil, true, nil
+	}
+	if previous.timestamp().IsZero() || !previous.Credentials.IsExpired() {
+		return ctx, nil, true, nil
+	}
+	if sts {
+		return ctx, nil, true, expireIAMSTSConfig(ctx, store, path)
+	}
+	return withIAMReplicationTime(ctx, previous.timestamp()), &UserIdentity{Version: 1, Deleted: true}, false, nil
+}
+
+func prepareIAMUserRevocation(ctx context.Context, previous iamRevision, op *iamUserRevocation) (context.Context, any, error) {
+	op.UserIdentity = UserIdentity{Version: 1, Deleted: true}
+	if origin, replicated := iamReplicationTime(ctx); replicated && previous.timestamp().After(origin) {
+		if previous.Deleted || !origin.After(previous.RevokedBefore) {
+			return ctx, nil, errIAMStaleUpdate
+		}
+		op.retained = true
+		op.UserIdentity = UserIdentity{Version: 1, Credentials: previous.Credentials, UpdatedAt: previous.timestamp(), RevokedBefore: origin}
+		ctx = withIAMReplicationTime(ctx, previous.timestamp())
+	}
+	return ctx, &op.UserIdentity, nil
+}
+
+func prepareIAMGroupRevocation(ctx context.Context, store IAMStorageAPI, path string, previous iamRevision, op *iamGroupRevocation) (context.Context, any, error) {
+	var group GroupInfo
+	if err := store.loadIAMConfig(ctx, &group, path); err != nil && !errors.Is(err, errConfigNotFound) {
+		return ctx, nil, err
+	}
+	if op.requireEmpty && !group.Deleted {
+		for _, member := range group.Members {
+			r := store.revisionIndex().get(getUserIdentityPath(member, regUser))
+			at := group.MemberGrants[member]
+			if !r.Deleted && (r.RevokedBefore.IsZero() || at.After(r.RevokedBefore)) && (group.RevokedBefore.IsZero() || at.After(group.RevokedBefore)) {
+				return ctx, nil, errGroupNotEmpty
+			}
+		}
+	}
+	op.GroupInfo = GroupInfo{Version: 1, Deleted: true}
+	if origin, replicated := iamReplicationTime(ctx); replicated && previous.timestamp().After(origin) {
+		if previous.Deleted || !origin.After(previous.RevokedBefore) {
+			return ctx, nil, errIAMStaleUpdate
+		}
+		op.retained = true
+		op.GroupInfo = group
+		op.RevokedBefore = origin
+		ctx = withIAMReplicationTime(ctx, previous.timestamp())
+	}
+	return ctx, &op.GroupInfo, nil
+}
+
+// saveIAMRevision updates the caller's record with the persisted revision
+// under a cross-node revision lock before it is cached.
+func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item any, opts ...options) error {
+	return withIAMRevisionLock(ctx, store, path, func(ctx context.Context) error {
+		previous, err := loadIAMRevision(ctx, store, path)
+		if err != nil {
+			return err
+		}
+		retained := false
+		switch op := item.(type) {
+		case *iamIdentityCreate:
+			if item, err = prepareIAMIdentityCreate(ctx, store, path, op); err != nil {
+				return err
+			}
+		case *iamIdentityEdit:
+			var done bool
+			item, opts, done, err = prepareIAMIdentityEdit(ctx, store, path, previous, op, opts)
+			if done || err != nil {
+				return err
+			}
+		case *iamExpireIdentity:
+			var done bool
+			ctx, item, done, err = prepareIAMExpireIdentity(ctx, store, path, previous)
+			if done || err != nil {
+				return err
+			}
+		case *iamUserRevocation:
+			if ctx, item, err = prepareIAMUserRevocation(ctx, previous, op); err != nil {
+				return err
+			}
+			retained = op.retained
+		case *iamGroupRevocation:
+			if ctx, item, err = prepareIAMGroupRevocation(ctx, store, path, previous, op); err != nil {
+				return err
+			}
+			retained = op.retained
+		}
+		if err := commitIAMRevisionLocked(ctx, store, path, previous, item, opts...); err != nil {
+			return err
+		}
+		if retained {
+			return errIAMRevocationRetained
+		}
+		return nil
+	})
+}
+
+func commitIAMRevisionLocked(ctx context.Context, store IAMStorageAPI, path string, previous iamRevision, item any, opts ...options) error {
+	at, deleted, boundary, ok := iamRecordMeta(item)
+	if !ok {
+		return errInvalidArgument
+	}
+	if boundary != nil {
+		if b, hasB := iamRecordBoundary(ctx); hasB && b.After(*boundary) {
+			*boundary = b
+		}
+		if gi, isGroup := item.(*GroupInfo); isGroup && !deleted {
 			var group GroupInfo
 			if err := store.loadIAMConfig(ctx, &group, path); err != nil && !errors.Is(err, errConfigNotFound) {
 				return err
 			}
-			mergeIAMGroupMutation(ctx, group, v)
+			mergeIAMGroupMutation(ctx, group, gi)
 		}
-		if previous.RevokedBefore.After(v.RevokedBefore) {
-			v.RevokedBefore = previous.RevokedBefore
+		if previous.RevokedBefore.After(*boundary) {
+			*boundary = previous.RevokedBefore
 		}
-	case *MappedPolicy:
-		at, deleted = &v.UpdatedAt, v.Deleted
-	case *PolicyDoc:
-		at, deleted = &v.UpdateDate, v.Deleted
-	default:
-		return errInvalidArgument
 	}
-	if strings.HasPrefix(path, iamConfigSTSPrefix) && previous.Deleted && !deleted {
-		// STS access keys identify immutable tokens, not reusable user names.
+	isSTS := strings.HasPrefix(path, iamConfigSTSPrefix)
+	if isSTS && previous.Deleted && !deleted {
 		return errIAMStaleUpdate
 	}
-	if strings.HasPrefix(path, iamConfigSTSPrefix) && deleted {
-		// STS keys are immutable. A delayed revocation must also defeat a
-		// replayed creation that was recorded with a newer event timestamp.
+	if isSTS && deleted {
 		if origin, replicated := iamReplicationTime(ctx); replicated && previous.timestamp().After(origin) {
 			ctx = withIAMReplicationTime(ctx, previous.timestamp())
 		}
 	}
 	if origin, replicated := iamReplicationTime(ctx); replicated {
 		*at = origin
-		if previous.timestamp().After(origin) || (previous.Deleted && !deleted && !origin.After(previous.timestamp())) {
+		if previous.rejects(origin, deleted) {
 			return errIAMStaleUpdate
 		}
 		if strings.HasPrefix(path, iamConfigServiceAccountsPrefix) && !deleted && previous.Credentials.AccessKey != "" && previous.timestamp().Equal(origin) {
-			// Duplicate service snapshots are acknowledgements, not new creates
-			// or edits. Reload the winner without writing, so even a stale
-			// sibling cache is refreshed by the retry before acknowledging it.
 			return store.loadIAMConfig(ctx, item, path)
 		}
 		if previous.Deleted && deleted && !origin.After(previous.timestamp()) {
-			// An already-applied tombstone needs no further persistent write.
-			if v, ok := item.(*UserIdentity); ok {
-				v.RevokedBefore = previous.RevokedBefore
-			}
-			if v, ok := item.(*GroupInfo); ok {
-				v.RevokedBefore = previous.RevokedBefore
+			if boundary != nil {
+				*boundary = previous.RevokedBefore
 			}
 			return nil
 		}
 	} else {
 		if previous.Deleted && deleted {
-			// A peer notification without an originating revision must not
-			// advance a tombstone past a subsequent deliberate recreation.
 			*at = previous.timestamp()
-			if v, ok := item.(*UserIdentity); ok {
-				v.RevokedBefore = previous.RevokedBefore
-			}
-			if v, ok := item.(*GroupInfo); ok {
-				v.RevokedBefore = previous.RevokedBefore
+			if boundary != nil {
+				*boundary = previous.RevokedBefore
 			}
 			return nil
 		}
@@ -488,14 +527,12 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 			*at = previous.timestamp().Add(time.Nanosecond)
 		}
 	}
-	if v, ok := item.(*UserIdentity); ok {
+	switch v := item.(type) {
+	case *UserIdentity:
 		if deleted {
-			// Retain only the parent name for root-account exclusion during heal.
 			v.Credentials = auth.Credentials{ParentUser: previous.Credentials.ParentUser}
 			v.RevokedBefore = *at
-			if strings.HasPrefix(path, iamConfigSTSPrefix) {
-				// Carry expiry when a revocation arrives before the token itself.
-				// It is safe to forget this key only after its signed lifetime.
+			if isSTS {
 				if expiration := previous.Credentials.Expiration; !expiration.IsZero() && !expiration.Equal(timeSentinel) && expiration.Add(globalMaxSkewTime).After(v.ExpiresAt) {
 					v.ExpiresAt = expiration.Add(globalMaxSkewTime)
 				}
@@ -514,42 +551,35 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 				}
 				v.Credentials.Claims = claims.Map()
 			}
-			if err = checkIAMParentRevision(ctx, store, v.Credentials); err != nil {
+			if err := checkIAMParentRevision(ctx, store, v.Credentials); err != nil {
 				return err
 			}
 		}
-	}
-	if v, ok := item.(*GroupInfo); ok && deleted {
-		v.RevokedBefore = *at
-		v.Members, v.MemberGrants = nil, nil
-	}
-	if _, ok := item.(*MappedPolicy); ok && !deleted {
-		if parentPath := iamMappingParentPath(path); parentPath != "" {
-			parent, err := loadIAMRevision(ctx, store, parentPath)
-			if err != nil {
-				return err
-			}
-			if parent.Deleted {
-				return errIAMStaleUpdate
-			}
-			if !parent.RevokedBefore.IsZero() && !at.After(parent.RevokedBefore) {
-				if _, replicated := iamReplicationTime(ctx); replicated {
+	case *GroupInfo:
+		if deleted {
+			v.RevokedBefore = *at
+			v.Members, v.MemberGrants = nil, nil
+		}
+	case *MappedPolicy:
+		if !deleted {
+			if parentPath := iamMappingParentPath(path); parentPath != "" {
+				parent, err := loadIAMRevision(ctx, store, parentPath)
+				if err != nil {
+					return err
+				}
+				if parent.Deleted {
 					return errIAMStaleUpdate
 				}
-				*at = parent.RevokedBefore.Add(time.Nanosecond)
+				if !parent.RevokedBefore.IsZero() && !at.After(parent.RevokedBefore) {
+					if _, replicated := iamReplicationTime(ctx); replicated {
+						return errIAMStaleUpdate
+					}
+					*at = parent.RevokedBefore.Add(time.Nanosecond)
+				}
 			}
 		}
 	}
-	if err := store.saveIAMConfig(ctx, item, path, opts...); err != nil {
-		return err
-	}
-	if revocation != nil && revocation.retained {
-		return errIAMRevocationRetained
-	}
-	if groupRevocation != nil && groupRevocation.retained {
-		return errIAMRevocationRetained
-	}
-	return nil
+	return store.saveIAMConfig(ctx, item, path, opts...)
 }
 
 func (iamOS *IAMObjectStore) listIAMConfigPaths(ctx context.Context) ([]string, error) {
@@ -581,8 +611,6 @@ func (ies *IAMEtcdStore) listIAMConfigPaths(ctx context.Context) ([]string, erro
 
 func iamDeletionItem(path string, r iamRevision) (item madmin.SRIAMItem, ok bool) {
 	if (strings.HasPrefix(path, iamConfigUsersPrefix) || strings.HasPrefix(path, iamConfigGroupsPrefix)) && !r.RevokedBefore.IsZero() {
-		// Recreating a parent does not cancel its older revocation of derived
-		// credentials. Replay this boundary even after the parent is live again.
 		r.Deleted = true
 		r.UpdatedAt, r.UpdateDate = r.RevokedBefore, time.Time{}
 	}
@@ -630,7 +658,6 @@ func iamDeletionItem(path string, r iamRevision) (item madmin.SRIAMItem, ok bool
 		item.Type = madmin.SRIAMItemPolicyMapping
 		item.PolicyMapping = &madmin.SRPolicyMapping{UserOrGroup: strings.TrimSuffix(name, ".json"), UserType: int(typ), IsGroup: prefix == "groups"}
 	default:
-		// Other config paths do not represent replicated IAM deletions.
 		return item, false
 	}
 	return item, true
@@ -662,6 +689,30 @@ func iamDeletionPath(item madmin.SRIAMItem) string {
 		}
 	}
 	return ""
+}
+
+// applyIAMBoundaryEnvelope converts a user or group deletion item for a
+// recreated live record into its revocation-boundary envelope.
+func applyIAMBoundaryEnvelope(out *iamReplicationItem, r iamRevision) {
+	if r.Deleted || r.RevokedBefore.IsZero() {
+		return
+	}
+	switch out.Type {
+	case madmin.SRIAMItemIAMUser:
+		if out.IAMUser != nil && out.IAMUser.IsDeleteReq {
+			out.Type = iamUserBoundaryType
+			out.UserRevocation = &iamUserBoundary{User: out.IAMUser.AccessKey, Before: r.RevokedBefore}
+			out.IAMUser = nil
+			out.UpdatedAt = r.RevokedBefore
+		}
+	case madmin.SRIAMItemGroupInfo:
+		if out.GroupInfo != nil && out.GroupInfo.UpdateReq.IsRemove && len(out.GroupInfo.UpdateReq.Members) == 0 {
+			out.Type = iamGroupBoundaryType
+			out.GroupRevocation = &iamGroupBoundary{Group: out.GroupInfo.UpdateReq.Group, Before: r.RevokedBefore}
+			out.GroupInfo = nil
+			out.UpdatedAt = r.RevokedBefore
+		}
+	}
 }
 
 func (c *SiteReplicationSys) healIAMDeletions(ctx context.Context) (err error) {
@@ -697,14 +748,7 @@ func (c *SiteReplicationSys) healIAMDeletions(ctx context.Context) (err error) {
 		if item.Type == iamSTSDeleteType {
 			out.STSExpiresAt = r.ExpiresAt
 		}
-		if item.Type == madmin.SRIAMItemIAMUser && !r.Deleted {
-			out.Type, out.IAMUser = iamUserBoundaryType, nil
-			out.UserRevocation = &iamUserBoundary{User: item.IAMUser.AccessKey, Before: r.RevokedBefore}
-		}
-		if item.Type == madmin.SRIAMItemGroupInfo && !r.Deleted {
-			out.Type, out.GroupInfo = iamGroupBoundaryType, nil
-			out.GroupRevocation = &iamGroupBoundary{Group: item.GroupInfo.UpdateReq.Group, Before: r.RevokedBefore}
-		}
+		applyIAMBoundaryEnvelope(&out, r)
 		byType[item.Type] = append(byType[item.Type], out)
 	}
 	var items []iamReplicationItem
@@ -724,8 +768,6 @@ func (c *SiteReplicationSys) healIAMDeletions(ctx context.Context) (err error) {
 	}
 	var progressMu sync.Mutex
 	cerr := state.concDo(nil, func(id string, p madmin.PeerInfo) error {
-		// Bound each pass, but retain acknowledgements independently of the
-		// pass deadline or unrelated changes at either site.
 		peerCtx, cancel := context.WithTimeout(ctx, defaultContextTimeout)
 		defer cancel()
 		client, err := state.getAdminClient(id)
@@ -752,7 +794,6 @@ func (c *SiteReplicationSys) healIAMDeletions(ctx context.Context) (err error) {
 				pending = append(pending, item)
 			}
 		}
-		// Acknowledgements are only a replay optimization, never GC proof.
 		for path := range progress.Acknowledged {
 			if _, retained := snapshot[path]; !retained {
 				delete(progress.Acknowledged, path)
@@ -822,9 +863,6 @@ func (store *IAMStoreSys) deleteUserIdentity(ctx context.Context, name string, u
 	return store.saveIAMRevision(ctx, getUserIdentityPath(name, userType), &UserIdentity{Version: 1, Deleted: true})
 }
 
-// Called under the identity's distributed revision lock, after verifying that
-// its immutable STS token (or early-revocation retention) has expired. Only the
-// old token-key mapping is removed; the reusable parent mapping is unaffected.
 func expireIAMSTSConfig(ctx context.Context, store IAMStorageAPI, path string) error {
 	key := strings.TrimSuffix(strings.TrimPrefix(path, iamConfigSTSPrefix), "/"+iamIdentityFile)
 	if err := store.deleteIAMConfig(ctx, getMappedPolicyPath(key, stsUser, false)); err != nil && !errors.Is(err, errConfigNotFound) {
@@ -852,9 +890,6 @@ func bestEffortIAMExpiration(ctx context.Context, store IAMStorageAPI, path stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	// Failure leaves the expired record and its existing version intact.
-	// Stop optional reclamation for this load, while still loading healthy
-	// users. Healthy cleanup has no per-scan quota that could build a backlog.
 	if err := saveIAMRevision(ctx, store, path, &iamExpireIdentity{}); err != nil {
 		if state != nil {
 			state.failed.Store(true)

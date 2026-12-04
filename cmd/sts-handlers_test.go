@@ -1592,32 +1592,32 @@ func TestSTSLDAPLoginRateLimiterReserveCancel(t *testing.T) {
 }
 
 func TestSTSLDAPLoginKeyLimiterCancelDoesNotOverCreditAfterRefill(t *testing.T) {
-	set := newSTSLDAPLoginKeyLimiterSet(10*time.Millisecond, 2, time.Minute)
+	limiter := newSTSLDAPLoginRateLimiter(10*time.Millisecond, 2, time.Minute)
 	start := time.Unix(0, 0)
 
-	first := set.Reserve(start, "192.0.2.10")
+	first := limiter.reserveAt(start, "192.0.2.10")
 	if first == nil {
 		t.Fatal("expected first reservation to succeed")
 	}
-	second := set.Reserve(start.Add(5*time.Millisecond), "192.0.2.10")
+	second := limiter.reserveAt(start.Add(5*time.Millisecond), "192.0.2.10")
 	if second == nil {
 		t.Fatal("expected second reservation to succeed while one token remains available")
 	}
 
-	first.CancelAt(start.Add(10 * time.Millisecond))
+	first.finalize(start.Add(10*time.Millisecond), true)
 
-	third := set.Reserve(start.Add(10*time.Millisecond), "192.0.2.10")
+	third := limiter.reserveAt(start.Add(10*time.Millisecond), "192.0.2.10")
 	if third == nil {
 		t.Fatal("expected canceled reservation to restore exactly one slot")
 	}
-	defer third.CancelAt(start.Add(10 * time.Millisecond))
+	defer third.finalize(start.Add(10*time.Millisecond), true)
 
-	if extra := set.Reserve(start.Add(10*time.Millisecond), "192.0.2.10"); extra != nil {
-		extra.CancelAt(start.Add(10 * time.Millisecond))
+	if extra := limiter.reserveAt(start.Add(10*time.Millisecond), "192.0.2.10"); extra != nil {
+		extra.finalize(start.Add(10*time.Millisecond), true)
 		t.Fatal("expected only one slot to be restored after cancel; got over-credit from refill")
 	}
 
-	second.CancelAt(start.Add(10 * time.Millisecond))
+	second.finalize(start.Add(10*time.Millisecond), true)
 }
 
 func TestSTSLDAPLoginRateLimiterConcurrentReserveLifecycle(t *testing.T) {
@@ -1926,11 +1926,11 @@ func TestReserveSTSLDAPLoginUsesPeerAddressBuckets(t *testing.T) {
 				}
 				defer reservation2.Cancel()
 
-				if got := len(limiter.source.entries); got != 1 {
+				if got := len(limiter.entries); got != 1 {
 					t.Fatalf("expected requests from the same peer address to share one source bucket, got %d", got)
 				}
-				if _, ok := limiter.source.entries["192.0.2.10"]; !ok {
-					t.Fatalf("expected source bucket for peer address %q, got keys %v", "192.0.2.10", limiter.source.entries)
+				if _, ok := limiter.entries["192.0.2.10"]; !ok {
+					t.Fatalf("expected source bucket for peer address %q, got keys %v", "192.0.2.10", limiter.entries)
 				}
 			})
 		})
@@ -1961,14 +1961,14 @@ func TestReserveSTSLDAPLoginUsesPeerAddressBuckets(t *testing.T) {
 				}
 				defer reservation2.Cancel()
 
-				if got := len(limiter.source.entries); got != 2 {
+				if got := len(limiter.entries); got != 2 {
 					t.Fatalf("expected requests from different peer addresses to use different source buckets, got %d", got)
 				}
-				if _, ok := limiter.source.entries["192.0.2.10"]; !ok {
-					t.Fatalf("expected source bucket for peer address %q, got keys %v", "192.0.2.10", limiter.source.entries)
+				if _, ok := limiter.entries["192.0.2.10"]; !ok {
+					t.Fatalf("expected source bucket for peer address %q, got keys %v", "192.0.2.10", limiter.entries)
 				}
-				if _, ok := limiter.source.entries["192.0.2.11"]; !ok {
-					t.Fatalf("expected source bucket for peer address %q, got keys %v", "192.0.2.11", limiter.source.entries)
+				if _, ok := limiter.entries["192.0.2.11"]; !ok {
+					t.Fatalf("expected source bucket for peer address %q, got keys %v", "192.0.2.11", limiter.entries)
 				}
 			})
 		})
@@ -2002,14 +2002,14 @@ func TestReserveSTSLDAPLoginUsesForwardedBucketsForTrustedProxy(t *testing.T) {
 			}
 			defer reservation2.Cancel()
 
-			if got := len(limiter.source.entries); got != 2 {
+			if got := len(limiter.entries); got != 2 {
 				t.Fatalf("expected distinct forwarded client IPs to use two source buckets, got %d", got)
 			}
-			if _, ok := limiter.source.entries["203.0.113.10"]; !ok {
-				t.Fatalf("expected source bucket for forwarded client IP %q, got keys %v", "203.0.113.10", limiter.source.entries)
+			if _, ok := limiter.entries["203.0.113.10"]; !ok {
+				t.Fatalf("expected source bucket for forwarded client IP %q, got keys %v", "203.0.113.10", limiter.entries)
 			}
-			if _, ok := limiter.source.entries["198.51.100.23"]; !ok {
-				t.Fatalf("expected source bucket for forwarded client IP %q, got keys %v", "198.51.100.23", limiter.source.entries)
+			if _, ok := limiter.entries["198.51.100.23"]; !ok {
+				t.Fatalf("expected source bucket for forwarded client IP %q, got keys %v", "198.51.100.23", limiter.entries)
 			}
 		})
 	})
@@ -2067,20 +2067,20 @@ func TestLDAPAuthFailureKeepsConsoleFallback(t *testing.T) {
 }
 
 func TestSTSLDAPLoginRateLimiterCleanup(t *testing.T) {
-	set := newSTSLDAPLoginKeyLimiterSet(time.Hour, 1, time.Minute)
+	limiter := newSTSLDAPLoginRateLimiter(time.Hour, 1, time.Minute)
 	start := time.Unix(0, 0)
 
-	if !set.Allow(start, "old-key") {
+	if !limiter.allowAt(start, "old-key") {
 		t.Fatal("expected initial key to be allowed")
 	}
-	if len(set.entries) != 1 {
-		t.Fatalf("expected one entry, got %d", len(set.entries))
+	if len(limiter.entries) != 1 {
+		t.Fatalf("expected one entry, got %d", len(limiter.entries))
 	}
 
-	if !set.Allow(start.Add(2*time.Minute), "new-key") {
+	if !limiter.allowAt(start.Add(2*time.Minute), "new-key") {
 		t.Fatal("expected new key to be allowed after ttl expiry")
 	}
-	if _, ok := set.entries["old-key"]; ok {
+	if _, ok := limiter.entries["old-key"]; ok {
 		t.Fatal("expected expired key to be cleaned up")
 	}
 }

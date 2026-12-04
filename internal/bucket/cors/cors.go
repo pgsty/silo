@@ -66,147 +66,146 @@ type Rule struct {
 	maxAgeSecondsSet bool
 }
 
-type corsXMLUnknown struct {
-	XMLName xml.Name
-}
-
-type corsXMLValue struct {
-	Text    string           `xml:",chardata"`
-	Unknown []corsXMLUnknown `xml:",any"`
-}
-
-type configXML struct {
-	XMLName   xml.Name         `xml:"CORSConfiguration"`
-	CORSRules []ruleXML        `xml:"CORSRule"`
-	Text      string           `xml:",chardata"`
-	Unknown   []corsXMLUnknown `xml:",any"`
-}
-
-type ruleXML struct {
-	ID             []corsXMLValue   `xml:"ID"`
-	AllowedHeaders []corsXMLValue   `xml:"AllowedHeader"`
-	AllowedMethods []corsXMLValue   `xml:"AllowedMethod"`
-	AllowedOrigins []corsXMLValue   `xml:"AllowedOrigin"`
-	ExposeHeaders  []corsXMLValue   `xml:"ExposeHeader"`
-	MaxAgeSeconds  []corsXMLValue   `xml:"MaxAgeSeconds"`
-	Text           string           `xml:",chardata"`
-	Unknown        []corsXMLUnknown `xml:",any"`
-}
-
-// ParseBucketCorsConfig parses a CORS configuration from the given reader.
+// ParseBucketCorsConfig parses a strict S3 <CORSConfiguration> XML document.
 func ParseBucketCorsConfig(r io.Reader) (*Config, error) {
-	var parsed configXML
 	decoder := xml.NewDecoder(r)
-	if err := decoder.Decode(&parsed); err != nil {
+	root, err := nextCORSStartElement(decoder)
+	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(parsed.Text) != "" {
-		return nil, xml.UnmarshalError("unexpected character data in CORSConfiguration")
-	}
-	if len(parsed.Unknown) > 0 {
-		return nil, xml.UnmarshalError(fmt.Sprintf("unexpected element <%s> in CORSConfiguration", parsed.Unknown[0].XMLName.Local))
+	if root.Name.Local != "CORSConfiguration" {
+		return nil, xml.UnmarshalError(fmt.Sprintf("expected element type <CORSConfiguration> but have <%s>", root.Name.Local))
 	}
 
-	c := Config{
-		XMLName:   parsed.XMLName,
-		CORSRules: make([]Rule, len(parsed.CORSRules)),
-	}
-	for i := range parsed.CORSRules {
-		rule, err := parseCORSRuleXML(parsed.CORSRules[i])
-		if err != nil {
-			return nil, err
-		}
-		c.CORSRules[i] = rule
-	}
-
-	// Decode consumes one document element. Only XML whitespace, comments, and
-	// processing instructions are permitted after it.
+	c := Config{XMLName: root.Name}
 	for {
-		token, err := decoder.Token()
-		if err == io.EOF {
-			break
-		}
+		tok, err := decoder.Token()
 		if err != nil {
 			return nil, err
 		}
-		switch token := token.(type) {
+		switch tok := tok.(type) {
+		case xml.EndElement:
+			if err := ensureCORSTrailingOnly(decoder); err != nil {
+				return nil, err
+			}
+			return &c, nil
 		case xml.CharData:
-			if strings.TrimSpace(string(token)) == "" {
+			if strings.TrimSpace(string(tok)) != "" {
+				return nil, xml.UnmarshalError("unexpected character data in CORSConfiguration")
+			}
+		case xml.StartElement:
+			if tok.Name.Local != "CORSRule" {
+				return nil, xml.UnmarshalError(fmt.Sprintf("unexpected element <%s> in CORSConfiguration", tok.Name.Local))
+			}
+			rule, err := parseCORSRuleElement(decoder)
+			if err != nil {
+				return nil, err
+			}
+			c.CORSRules = append(c.CORSRules, rule)
+		}
+	}
+}
+
+func nextCORSStartElement(decoder *xml.Decoder) (xml.StartElement, error) {
+	for {
+		tok, err := decoder.Token()
+		if err != nil {
+			return xml.StartElement{}, err
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			return se, nil
+		}
+	}
+}
+
+func ensureCORSTrailingOnly(decoder *xml.Decoder) error {
+	for {
+		tok, err := decoder.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch tok := tok.(type) {
+		case xml.CharData:
+			if strings.TrimSpace(string(tok)) == "" {
 				continue
 			}
 		case xml.Comment, xml.ProcInst:
 			continue
 		}
-		return nil, errors.New("unexpected XML content after CORSConfiguration")
+		return errors.New("unexpected XML content after CORSConfiguration")
 	}
-	return &c, nil
 }
 
-func parseCORSRuleXML(parsed ruleXML) (Rule, error) {
-	if strings.TrimSpace(parsed.Text) != "" {
-		return Rule{}, xml.UnmarshalError("unexpected character data in CORSRule")
-	}
-	if len(parsed.Unknown) > 0 {
-		return Rule{}, xml.UnmarshalError(fmt.Sprintf("unexpected element <%s> in CORSRule", parsed.Unknown[0].XMLName.Local))
-	}
-	if len(parsed.ID) > 1 {
-		return Rule{}, xml.UnmarshalError("duplicate ID element in CORSRule")
-	}
-	if len(parsed.MaxAgeSeconds) > 1 {
-		return Rule{}, xml.UnmarshalError("duplicate MaxAgeSeconds element in CORSRule")
-	}
-
-	rule := Rule{}
-	var err error
-	if len(parsed.ID) == 1 {
-		if rule.ID, err = corsXMLText("ID", parsed.ID[0]); err != nil {
+func parseCORSRuleElement(decoder *xml.Decoder) (Rule, error) {
+	var rule Rule
+	var idSet bool
+	for {
+		tok, err := decoder.Token()
+		if err != nil {
 			return Rule{}, err
 		}
-	}
-	if rule.AllowedHeaders, err = corsXMLTexts("AllowedHeader", parsed.AllowedHeaders); err != nil {
-		return Rule{}, err
-	}
-	if rule.AllowedMethods, err = corsXMLTexts("AllowedMethod", parsed.AllowedMethods); err != nil {
-		return Rule{}, err
-	}
-	if rule.AllowedOrigins, err = corsXMLTexts("AllowedOrigin", parsed.AllowedOrigins); err != nil {
-		return Rule{}, err
-	}
-	if rule.ExposeHeaders, err = corsXMLTexts("ExposeHeader", parsed.ExposeHeaders); err != nil {
-		return Rule{}, err
-	}
-	if len(parsed.MaxAgeSeconds) == 1 {
-		value, valueErr := corsXMLText("MaxAgeSeconds", parsed.MaxAgeSeconds[0])
-		if valueErr != nil {
-			return Rule{}, valueErr
+		switch tok := tok.(type) {
+		case xml.EndElement:
+			return rule, nil
+		case xml.CharData:
+			if strings.TrimSpace(string(tok)) != "" {
+				return Rule{}, xml.UnmarshalError("unexpected character data in CORSRule")
+			}
+		case xml.StartElement:
+			name := tok.Name.Local
+			val, err := readCORSTextElement(decoder, name)
+			if err != nil {
+				return Rule{}, err
+			}
+			switch name {
+			case "ID":
+				if idSet {
+					return Rule{}, xml.UnmarshalError("duplicate ID element in CORSRule")
+				}
+				rule.ID, idSet = val, true
+			case "AllowedHeader":
+				rule.AllowedHeaders = append(rule.AllowedHeaders, val)
+			case "AllowedMethod":
+				rule.AllowedMethods = append(rule.AllowedMethods, val)
+			case "AllowedOrigin":
+				rule.AllowedOrigins = append(rule.AllowedOrigins, val)
+			case "ExposeHeader":
+				rule.ExposeHeaders = append(rule.ExposeHeaders, val)
+			case "MaxAgeSeconds":
+				if rule.maxAgeSecondsSet {
+					return Rule{}, xml.UnmarshalError("duplicate MaxAgeSeconds element in CORSRule")
+				}
+				age, parseErr := strconv.ParseInt(strings.TrimSpace(val), 10, 32)
+				if parseErr != nil {
+					return Rule{}, xml.UnmarshalError("invalid MaxAgeSeconds value")
+				}
+				rule.MaxAgeSeconds, rule.maxAgeSecondsSet = int(age), true
+			default:
+				return Rule{}, xml.UnmarshalError(fmt.Sprintf("unexpected element <%s> in CORSRule", name))
+			}
 		}
-		age, parseErr := strconv.ParseInt(strings.TrimSpace(value), 10, 32)
-		if parseErr != nil {
-			return Rule{}, xml.UnmarshalError("invalid MaxAgeSeconds value")
-		}
-		rule.MaxAgeSeconds = int(age)
-		rule.maxAgeSecondsSet = true
 	}
-	return rule, nil
 }
 
-func corsXMLTexts(name string, values []corsXMLValue) ([]string, error) {
-	result := make([]string, len(values))
-	for i := range values {
-		value, err := corsXMLText(name, values[i])
+func readCORSTextElement(decoder *xml.Decoder, name string) (string, error) {
+	var text strings.Builder
+	for {
+		tok, err := decoder.Token()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		result[i] = value
+		switch tok := tok.(type) {
+		case xml.EndElement:
+			return text.String(), nil
+		case xml.CharData:
+			text.Write(tok)
+		case xml.StartElement:
+			return "", xml.UnmarshalError(fmt.Sprintf("element <%s> must not contain child element <%s>", name, tok.Name.Local))
+		}
 	}
-	return result, nil
-}
-
-func corsXMLText(name string, value corsXMLValue) (string, error) {
-	if len(value.Unknown) > 0 {
-		return "", xml.UnmarshalError(fmt.Sprintf("element <%s> must not contain child element <%s>", name, value.Unknown[0].XMLName.Local))
-	}
-	return value.Text, nil
 }
 
 // Validate checks the config against the S3 constraints.

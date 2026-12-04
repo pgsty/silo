@@ -80,6 +80,19 @@ type BatchJobRequest struct {
 	ctx       context.Context    `msg:"-"`
 }
 
+// batchJobSubmitter is the server-assigned identity of the credential that
+// submitted a batch job. Kept alongside BatchJobRequest so both share one
+// msgp-generated file.
+type batchJobSubmitter struct {
+	Version       int       `msg:"v"`
+	Type          string    `msg:"t"`
+	AccessKey     string    `msg:"ak"`
+	ParentUser    string    `msg:"pu"`
+	UpdatedAt     time.Time `msg:"ua"`
+	RevokedBefore time.Time `msg:"rb"`
+	Binding       []byte    `msg:"bd"`
+}
+
 // redacted returns a copy of the job for output outside the server: the
 // describe response, logs and errors. The copy has no secret keys, session
 // tokens or notification tokens, and no submitter binding; the job itself,
@@ -711,48 +724,76 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 		}
 		wk.Wait()
 
-		if ri.refused() {
-			cancelCause(nil)
-			globalBatchJobsMetrics.save(job.ID, ri)
-			batchLogIf(ctx, ri.updateAfter(GlobalContext, api, 0, job))
-			if err := r.Notify(GlobalContext, ri); err != nil {
-				batchLogIf(ctx, fmt.Errorf("unable to notify %v", err))
-			}
-			return nil
+		done, err := r.finishReplicationAttempt(ctx, cancelCause, api, job, ri, attempts, "")
+		if err != nil {
+			return err
 		}
-		if cause := context.Cause(ctx); cause != nil {
-			cancelCause(nil)
-			if isBatchJobUnavailable(cause) {
-				ri.resetReplicationAttempt()
-				return ri.savePaused(ctx, api, job, cause)
-			}
-			return cause
+		if done {
+			break
 		}
-
-		ri.RetryAttempts = attempts
-		ri.Complete = ri.ObjectsFailed == 0 && ri.DeleteMarkersFailed == 0
-		ri.Failed = !ri.Complete
-
-		globalBatchJobsMetrics.save(job.ID, ri)
-		// persist in-memory state to disk.
-		batchLogIf(ctx, ri.updateAfter(ctx, api, 0, job))
-
-		if err := r.Notify(ctx, ri); err != nil {
-			batchLogIf(ctx, fmt.Errorf("unable to notify %v", err))
-		}
-
-		cancelCause(nil)
-		if ri.Failed {
-			ri.resetReplicationAttempt()
-			retry = true // indicate we are retrying..
-			time.Sleep(delay + time.Duration(rnd.Float64()*float64(delay)))
-			continue
-		}
-
-		break
+		retry = true // indicate we are retrying..
+		time.Sleep(delay + time.Duration(rnd.Float64()*float64(delay)))
 	}
 
 	return nil
+}
+
+// finishReplicationAttempt finalizes one replication pass (pull or push),
+// returning done=true when the job reached a terminal state (completed or
+// refused), done=false to schedule another retry pass, or a non-nil error if
+// paused or canceled.
+func (r *BatchJobReplicateV1) finishReplicationAttempt(ctx context.Context, cancelCause context.CancelCauseFunc, api ObjectLayer, job BatchJobRequest, ri *batchJobInfo, attempts int, logOnceKey string) (done bool, err error) {
+	persist := func() {
+		saveCtx, cancel := context.WithTimeout(GlobalContext, 30*time.Second)
+		defer cancel()
+		if err := ri.updateAfter(saveCtx, api, 0, job); err != nil {
+			if logOnceKey != "" {
+				batchLogOnceIf(saveCtx, err, logOnceKey+"updateAfter3")
+			} else {
+				batchLogIf(saveCtx, err)
+			}
+		}
+	}
+	notify := func() {
+		if err := r.Notify(GlobalContext, ri); err != nil {
+			msg := fmt.Errorf("unable to notify %v", err)
+			if logOnceKey != "" {
+				batchLogOnceIf(GlobalContext, msg, logOnceKey+"notify")
+			} else {
+				batchLogIf(GlobalContext, msg)
+			}
+		}
+	}
+
+	if ri.refused() {
+		cancelCause(nil)
+		globalBatchJobsMetrics.save(job.ID, ri)
+		persist()
+		notify()
+		return true, nil
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		cancelCause(nil)
+		if isBatchJobUnavailable(cause) {
+			ri.resetReplicationAttempt()
+			return true, ri.savePaused(ctx, api, job, cause)
+		}
+		return true, cause
+	}
+
+	ri.RetryAttempts = attempts
+	ri.Complete = ri.ObjectsFailed == 0 && ri.DeleteMarkersFailed == 0
+	ri.Failed = !ri.Complete
+	globalBatchJobsMetrics.save(job.ID, ri)
+	persist()
+	notify()
+	cancelCause(nil)
+
+	if ri.Failed {
+		ri.resetReplicationAttempt()
+		return false, nil
+	}
+	return true, nil
 }
 
 // toObjectInfo converts minio.ObjectInfo to ObjectInfo
@@ -844,7 +885,11 @@ func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLa
 				readErr = lerr
 				return
 			}
-			refused = sub.authorize(uploadCtx, append(r.pushAuthzRequests(gr.ObjInfo), r.pushAuthzRequests(logical)...)...)
+			var authReqs []batchAuthzRequest
+			for _, v := range batchUniqueVersions(gr.ObjInfo, logical) {
+				authReqs = append(authReqs, r.pushAuthzRequests(v)...)
+			}
+			refused = sub.authorize(uploadCtx, authReqs...)
 			if refused != nil {
 				gr.Close()
 				return
@@ -1012,9 +1057,11 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 	}
 	// What is sent comes from the opened copy; both it and the version as
 	// all copies describe it must be authorized.
-	for _, req := range append(r.pushAuthzRequests(objInfo), r.pushAuthzRequests(logical)...) {
-		if err := p.authorize(req); err != nil {
-			return err
+	for _, v := range batchUniqueVersions(objInfo, logical) {
+		for _, req := range r.pushAuthzRequests(v) {
+			if err := p.authorize(req); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1664,44 +1711,15 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 			}()
 		}
 		wk.Wait()
-		if ri.refused() {
-			cancelCause(nil)
-			globalBatchJobsMetrics.save(job.ID, ri)
-			batchLogOnceIf(ctx, ri.updateAfter(GlobalContext, api, 0, job), job.ID+"updateAfter3")
-			if err := r.Notify(GlobalContext, ri); err != nil {
-				batchLogOnceIf(ctx, fmt.Errorf("unable to notify %v", err), job.ID+"notify")
-			}
-			return nil
+		done, err := r.finishReplicationAttempt(ctx, cancelCause, api, job, ri, attempts, job.ID)
+		if err != nil {
+			return err
 		}
-		if cause := context.Cause(ctx); cause != nil {
-			cancelCause(nil)
-			if isBatchJobUnavailable(cause) {
-				ri.resetReplicationAttempt()
-				return ri.savePaused(ctx, api, job, cause)
-			}
-			return cause
+		if done {
+			break
 		}
-		ri.RetryAttempts = attempts
-		ri.Complete = ri.ObjectsFailed == 0 && ri.DeleteMarkersFailed == 0
-		ri.Failed = !ri.Complete
-
-		globalBatchJobsMetrics.save(job.ID, ri)
-		// persist in-memory state to disk.
-		batchLogOnceIf(ctx, ri.updateAfter(ctx, api, 0, job), job.ID+"updateAfter3")
-
-		if err := r.Notify(ctx, ri); err != nil {
-			batchLogOnceIf(ctx, fmt.Errorf("unable to notify %v", err), job.ID+"notify")
-		}
-
-		cancelCause(nil)
-		if ri.Failed {
-			ri.resetReplicationAttempt()
-			retry = true // indicate we are retrying..
-			time.Sleep(delay + time.Duration(rnd.Float64()*float64(delay)))
-			continue
-		}
-
-		break
+		retry = true // indicate we are retrying..
+		time.Sleep(delay + time.Duration(rnd.Float64()*float64(delay)))
 	}
 
 	return nil
@@ -2135,7 +2153,7 @@ func (a adminAPIHandlers) DescribeBatchJob(w http.ResponseWriter, r *http.Reques
 func (a adminAPIHandlers) StartBatchJob(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, creds := validateBatchJobAdminReq(ctx, w, r)
+	objectAPI, creds, submitter := validateBatchJobAdminReq(ctx, w, r)
 	if objectAPI == nil {
 		return
 	}
@@ -2186,12 +2204,8 @@ func (a adminAPIHandlers) StartBatchJob(w http.ResponseWriter, r *http.Request) 
 
 	// The job acts as the credential that submits it, and only as far as
 	// that credential may act on the job's buckets.
-	submitter, err := newBatchJobSubmitter(creds)
-	if err == nil {
-		job.Submitter = submitter
-		err = submitter.authorize(ctx, job.startAuthzRequests()...)
-	}
-	if err != nil {
+	job.Submitter = submitter
+	if err := submitter.authorize(ctx, job.startAuthzRequests()...); err != nil {
 		apiErr := toAPIError(ctx, err)
 		if isBatchJobAuthzError(err) {
 			apiErr = errorCodes.ToAPIErrWithErr(ErrAccessDenied, err)
@@ -2260,7 +2274,7 @@ func (a adminAPIHandlers) CancelBatchJob(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if err := globalBatchJobPool.canceler(jobID, true); err != nil {
+	if err := globalBatchJobPool.cancelJob(jobID); err != nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrInvalidRequest, err), r.URL)
 		return
 	}
@@ -2549,15 +2563,12 @@ func (j *BatchJobPool) queueJob(req *BatchJobRequest) error {
 	return nil
 }
 
-func (j *BatchJobPool) canceler(jobID string, cancel bool) error {
+func (j *BatchJobPool) cancelJob(jobID string) error {
 	if j == nil {
 		return errInvalidArgument
 	}
 	j.jmu.Lock()
 	defer j.jmu.Unlock()
-	if !cancel {
-		return nil
-	} // Worker completion uses its generation token.
 	if owner := j.jobOwners[jobID]; owner != nil {
 		if owner.cancel != nil {
 			owner.cancel()
@@ -2576,6 +2587,98 @@ func (j *BatchJobPool) canceler(jobID string, cancel bool) error {
 		j.jobOwners[jobID] = &batchJobOwner{state: "canceled"}
 	}
 	return nil
+}
+
+// One owner record spans queued, running and paused attempts. The request
+// pointer is the generation token. Canceled records fence stale requests until
+// shutdown. Terminal records fence discovery until the startup scan finishes.
+//
+//msgp:ignore batchJobOwner
+type batchJobOwner struct {
+	req     *BatchJobRequest
+	cancel  context.CancelFunc
+	state   string
+	retries uint
+	due     time.Time
+}
+
+func (j *BatchJobPool) beginJob(job *BatchJobRequest) bool {
+	j.jmu.Lock()
+	defer j.jmu.Unlock()
+	o := j.jobOwners[job.ID]
+	if o == nil || o.req != job || o.state != "queued" || job.ctx.Err() != nil || j.ctx.Err() != nil {
+		return false
+	}
+	o.state = "running"
+	return true
+}
+
+func (j *BatchJobPool) finishJob(job *BatchJobRequest, err error) {
+	j.jmu.Lock()
+	defer j.jmu.Unlock()
+	o := j.jobOwners[job.ID]
+	if o == nil || o.req != job || o.state != "running" {
+		return
+	}
+	if isBatchJobUnavailable(err) && job.ctx.Err() == nil && j.ctx.Err() == nil {
+		o.due = time.Now().Add(batchJobRetryDelay(o.retries))
+		o.retries++
+		o.state = "paused"
+		return
+	}
+	o.cancel()
+	if j.discoveryDone {
+		delete(j.jobOwners, job.ID)
+	} else {
+		j.jobOwners[job.ID] = &batchJobOwner{state: "terminal"}
+	}
+}
+
+func (j *BatchJobPool) finishDiscovery() {
+	j.jmu.Lock()
+	defer j.jmu.Unlock()
+	j.discoveryDone = true
+	for id, owner := range j.jobOwners {
+		if owner.state == "terminal" {
+			delete(j.jobOwners, id)
+		}
+	}
+}
+
+func batchJobRetryDelay(retries uint) time.Duration {
+	delay := 30 * time.Second * time.Duration(1<<min(retries, 4))
+	return delay/2 + time.Duration(rand.Float64()*float64(delay))
+}
+
+func (j *BatchJobPool) retryDue(now time.Time) {
+	j.jmu.Lock()
+	defer j.jmu.Unlock()
+	if j.ctx.Err() != nil {
+		return
+	}
+	for _, o := range j.jobOwners {
+		if o.state != "paused" || now.Before(o.due) || o.req.ctx.Err() != nil {
+			continue
+		}
+		select {
+		case j.jobCh <- o.req:
+			o.state = "queued"
+		default:
+		}
+	}
+}
+
+func (j *BatchJobPool) retryLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-j.ctx.Done():
+			return
+		case now := <-ticker.C:
+			j.retryDue(now)
+		}
+	}
 }
 
 //msgp:ignore batchJobMetrics

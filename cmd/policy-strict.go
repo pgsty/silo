@@ -33,27 +33,6 @@ type strictIAMPolicyWire struct {
 	Statements []strictIAMStatementWire `json:"Statement"`
 }
 
-type strictPrincipalWire struct {
-	AWS json.RawMessage `json:"AWS"`
-}
-
-type strictBucketStatementWire struct {
-	SID          policy.ID       `json:"Sid,omitempty"`
-	Effect       policy.Effect   `json:"Effect"`
-	Principal    json.RawMessage `json:"Principal,omitempty"`
-	Actions      json.RawMessage `json:"Action,omitempty"`
-	NotActions   json.RawMessage `json:"NotAction,omitempty"`
-	Resources    json.RawMessage `json:"Resource,omitempty"`
-	NotResources json.RawMessage `json:"NotResource,omitempty"`
-	Conditions   json.RawMessage `json:"Condition,omitempty"`
-}
-
-type strictBucketPolicyWire struct {
-	ID         policy.ID                   `json:"ID,omitempty"`
-	Version    string                      `json:"Version"`
-	Statements []strictBucketStatementWire `json:"Statement"`
-}
-
 func validateStrictIAMPolicyWire(data []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -76,11 +55,7 @@ func validateStrictIAMPolicyWire(data []byte) ([]byte, error) {
 }
 
 func parsePolicyStrictBytes(data []byte) (*policy.Policy, error) {
-	trimmed, err := validateStrictIAMPolicyWire(data)
-	if err != nil {
-		return nil, err
-	}
-	p, err := policy.ParseConfigStrict(bytes.NewReader(trimmed))
+	p, err := policy.ParseConfigStrict(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -91,11 +66,7 @@ func parsePolicyStrictBytes(data []byte) (*policy.Policy, error) {
 }
 
 func parseSessionPolicyStrictBytes(data []byte) (*policy.Policy, error) {
-	trimmed, err := validateStrictIAMPolicyWire(data)
-	if err != nil {
-		return nil, err
-	}
-	return policy.ParseConfigStrict(bytes.NewReader(trimmed))
+	return policy.ParseConfigStrict(bytes.NewReader(data))
 }
 
 // Snapshot imports retain supported historical policy semantics while rejecting
@@ -108,52 +79,6 @@ func parsePolicySnapshotBytes(data []byte) (*policy.Policy, error) {
 	return policy.ParseConfig(bytes.NewReader(trimmed))
 }
 
-func validateStrictPrincipalWire(raw json.RawMessage) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil
-	}
-	var pw strictPrincipalWire
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&pw); err != nil {
-		return policy.Errorf("%w", err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return policy.Errorf("unexpected trailing JSON data in principal")
-		}
-		return policy.Errorf("%w", err)
-	}
-	if len(bytes.TrimSpace(pw.AWS)) == 0 {
-		return policy.Errorf("invalid principal '%s'", string(raw))
-	}
-	return nil
-}
-
 func parseBucketPolicyStrictBytes(data []byte, bucket string) (*policy.BucketPolicy, error) {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, policy.Errorf("bucket policy must be a JSON object")
-	}
-	var wire strictBucketPolicyWire
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&wire); err != nil {
-		return nil, policy.Errorf("%w", err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return nil, policy.Errorf("unexpected trailing JSON data in bucket policy")
-		}
-		return nil, policy.Errorf("%w", err)
-	}
-	for _, st := range wire.Statements {
-		if err := validateStrictPrincipalWire(st.Principal); err != nil {
-			return nil, err
-		}
-	}
-	return policy.ParseBucketPolicyConfig(bytes.NewReader(trimmed), bucket)
+	return policy.ParseBucketPolicyConfig(bytes.NewReader(data), bucket)
 }
