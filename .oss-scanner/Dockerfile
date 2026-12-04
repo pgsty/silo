@@ -1,7 +1,7 @@
 # Copyright 2026 PGSTY contributors.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-FROM golang:1.27.3-bookworm
+FROM golang:1.27.4-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     GOTOOLCHAIN=local \
