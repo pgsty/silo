@@ -174,6 +174,10 @@ func getConditionValuesWithExistingTags(r *http.Request, lc string, cred auth.Cr
 }
 
 func getConditionValuesWithTags(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string) map[string][]string {
+	return getRequestConditionValues(r, lc, cred, existingTags, requestTags, r.Header)
+}
+
+func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, encryptionFields http.Header) map[string][]string {
 	currTime := UTCNow()
 
 	var (
@@ -407,6 +411,19 @@ func getConditionValuesWithTags(r *http.Request, lc string, cred auth.Credential
 		}
 	}
 
+	// SSE reads one value from the request headers, or from the signed form
+	// fields for POST uploads. Expose that same input, preserving presence
+	// and the original key ID spelling for the policy engine.
+	setEncryptionField := func(header string, key condition.KeyName) {
+		delete(args, key.Name())
+		if fields := encryptionFields[header]; len(fields) > 0 {
+			args[header] = []string{fields[0]}
+		} else {
+			delete(args, header)
+		}
+	}
+	setEncryptionField(xhttp.AmzServerSideEncryption, condition.S3XAmzServerSideEncryption)
+	setEncryptionField(xhttp.AmzServerSideEncryptionKmsID, condition.S3XAmzServerSideEncryptionAwsKmsKeyID)
 	return args
 }
 

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/handlers"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -162,6 +163,60 @@ func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 		"http://minio.local/bkt/obj?"+url.Values{xhttp.AmzObjectLockMode: {"COMPLIANCE"}}.Encode(), nil)
 	if got := resolvedConditionValues(fromQuery, "object-lock-mode"); len(got) != 0 {
 		t.Errorf("object-lock query value reached header condition as %v", got)
+	}
+}
+
+func TestGetConditionValuesSSEFields(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fromForm bool
+		keyIDs   []string
+		wantKey  string
+	}{
+		{"header key name", false, []string{"reports-key"}, "reports-key"},
+		{"header key ARN", false, []string{"arn:aws:kms:reports-key"}, "reports-key"},
+		{"first header field", false, []string{"reports-key", "archive-key"}, "reports-key"},
+		{"literal prefix", false, []string{"ARN:AWS:KMS:reports-key"}, "ARN:AWS:KMS:reports-key"},
+		{"signed form key", true, []string{"arn:aws:kms:archive-key"}, "archive-key"},
+		{"signed form default", true, nil, ""},
+		{"explicit empty field", true, []string{""}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "http://silo.local/reports/daily.csv", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields := r.Header
+			if tc.fromForm {
+				r.Method = http.MethodPost
+				r.Header.Set("Content-Type", "multipart/form-data")
+				fields = make(http.Header)
+			}
+			fields.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+			for _, value := range tc.keyIDs {
+				fields.Add(xhttp.AmzServerSideEncryptionKmsID, value)
+			}
+			cred := auth.Credentials{AccessKey: "writer"}
+			var values map[string][]string
+			if tc.fromForm {
+				values = getRequestConditionValues(r, "", cred, "", nil, fields)
+			} else {
+				values = getConditionValues(r, "", cred)
+			}
+			if got := resolvedConditionValues(values, condition.S3XAmzServerSideEncryption.Name()); !slices.Equal(got, []string{xhttp.AmzEncryptionKMS}) {
+				t.Errorf("SSE algorithm condition = %q", got)
+			}
+			var want []string
+			if len(tc.keyIDs) > 0 {
+				want = tc.keyIDs[:1]
+			}
+			if got := resolvedConditionValues(values, condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name()); !slices.Equal(got, want) {
+				t.Errorf("SSE key ID condition = %q, want %q", got, want)
+			}
+			if got, _, err := crypto.S3KMS.ParseHTTP(fields); err != nil || got != tc.wantKey {
+				t.Errorf("SSE key = %q, %v; want %q", got, err, tc.wantKey)
+			}
+		})
 	}
 }
 
