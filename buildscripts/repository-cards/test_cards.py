@@ -77,6 +77,37 @@ class HistoryTests(unittest.TestCase):
 
 
 class ContributorTests(unittest.TestCase):
+    def test_reviewed_cards_render_offline_and_preserve_star_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site, out = Path(tmp) / 'site', Path(tmp) / 'cards'
+            roster = site / 'data/home/contributors.yaml'
+            avatars = site / 'static/images/contributors'
+            roster.parent.mkdir(parents=True)
+            avatars.mkdir(parents=True)
+            out.mkdir()
+            saved_history = json.dumps(history())
+            (out / 'history.json').write_text(saved_history)
+            data = {'updated': '2026-09-16T00:00:00Z', 'repositories': [{'repo': 'pgsty/silo'}],
+                    'code': [], 'proposed': [], 'reports': [{**person(), 'cardNumber': '0042'}]}
+            roster.write_text(json.dumps(data))
+            root = Path(__file__).resolve().parents[2]
+            with self.assertRaises(FileNotFoundError):
+                update.refresh_reviewed(out, site, root)
+            self.assertEqual(list(out.iterdir()), [out / 'history.json'])
+            webp = base64.b64decode('UklGRiAAAABXRUJQVlA4TBQAAAAvAAAAAAdQgVQIIAAKmv7HiIj+Bw==')
+            (avatars / 'Alice.webp').write_bytes(webp)
+            update.refresh_reviewed(out, site, root)
+            self.assertEqual((out / 'history.json').read_text(), saved_history)
+            for theme in ('light', 'dark'):
+                svg = ET.parse(out / f'contributors-{theme}.svg')
+                self.assertIn('0042', [node.text for node in svg.findall('.//s:text', NS)])
+                self.assertEqual(len(svg.findall('.//s:image', NS)), 1)
+            generated = json.loads((out / 'contributors.json').read_text())
+            self.assertEqual(generated['people'][0]['cardNumber'], '0042')
+            data['reports'].append({**person('Bob'), 'cardNumber': '0042'})
+            with self.assertRaisesRegex(ValueError, 'card number'):
+                update.curated_snapshot(data, 'revision')
+
     def test_retries_truncated_json_before_using_it(self):
         with patch('update.request', side_effect=[b'{"partial":', b'{"ok":true}']), patch('update.time.sleep'):
             self.assertEqual(update.GitHub('').get('repos/pgsty/silo'), {'ok': True})
