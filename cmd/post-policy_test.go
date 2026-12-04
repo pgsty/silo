@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -33,7 +34,10 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/kms"
 )
 
 const (
@@ -183,6 +187,65 @@ func testPostPolicyReservedBucketExploit(obj ObjectLayer, instanceType string, d
 // Wrapper for calling TestPostPolicyBucketHandler tests for both Erasure multiple disks and single node setup.
 func TestPostPolicyBucketHandler(t *testing.T) {
 	ExecObjectLayerTest(t, testPostPolicyBucketHandler)
+}
+
+func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			const keyID = "reports-key"
+			k := kms.NewStub("default-key")
+			if err := k.CreateKey(t.Context(), &kms.CreateKeyRequest{Name: keyID}); err != nil {
+				t.Fatal(err)
+			}
+			oldKMS, oldTLS := GlobalKMS, globalIsTLS
+			GlobalKMS, globalIsTLS = k, true
+			defer func() { GlobalKMS, globalIsTLS = oldKMS, oldTLS }()
+
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{
+				"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*",
+				"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":%q}}
+			}]}`, bucket, keyID))
+			now := UTCNow()
+			const prefix = "reports"
+			region := globalMinioDefaultRegion
+			var form struct {
+				Expiration string `json:"expiration"`
+				Conditions []any  `json:"conditions"`
+			}
+			if err := json.Unmarshal(buildGenericPolicy(now, user.AccessKey, region, bucket, prefix, false), &form); err != nil {
+				t.Fatal(err)
+			}
+			fields := map[string]string{
+				xhttp.AmzServerSideEncryption:      xhttp.AmzEncryptionKMS,
+				xhttp.AmzServerSideEncryptionKmsID: keyID,
+			}
+			for name, value := range fields {
+				form.Conditions = append(form.Conditions, []string{"eq", "$" + strings.ToLower(name), value})
+			}
+			signedFields, err := json.Marshal(form)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := newPostRequestV4Generic("", bucket, prefix, []byte("daily report"),
+				user.AccessKey, user.SecretKey, region, now, signedFields, fields, false, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("upload returned %d: %s", rec.Code, rec.Body.String())
+			}
+			info, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/upload.txt", ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.UserDefined[crypto.MetaKeyID]; got != keyID {
+				t.Errorf("stored key ID = %q, want %q", got, keyID)
+			}
+		},
+	})
 }
 
 func TestPostPolicyCannotForgeReplicationStatus(t *testing.T) {
