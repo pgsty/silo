@@ -37,10 +37,10 @@ import (
 	"github.com/pgsty/silo-pkg/v3/sync/errgroup"
 )
 
-// objectPoolInfos reads the addressed version in every pool in parallel,
+// poolLookups reads the addressed version in every pool in parallel,
 // including pools draining their contents. The caller must hold the
 // pools-layer object lock.
-func (z *erasureServerPools) objectPoolInfos(ctx context.Context, bucket, object string, opts ObjectOptions) ([]PoolObjInfo, error) {
+func (z *erasureServerPools) poolLookups(ctx context.Context, bucket, object string, opts ObjectOptions) ([]ObjectInfo, []error) {
 	opts.NoLock = true
 	opts.CheckPrecondFn = nil
 	n := len(z.serverPools)
@@ -48,28 +48,40 @@ func (z *erasureServerPools) objectPoolInfos(ctx context.Context, bucket, object
 	errs := make([]error, n)
 	if n == 1 {
 		infos[0], errs[0] = z.serverPools[0].GetObjectInfo(ctx, bucket, object, opts)
-	} else {
-		var wg sync.WaitGroup
-		for i, pool := range z.serverPools {
-			wg.Add(1)
-			go func(i int, pool *erasureSets) {
-				defer wg.Done()
-				infos[i], errs[i] = pool.GetObjectInfo(ctx, bucket, object, opts)
-			}(i, pool)
-		}
-		wg.Wait()
+		return infos, errs
 	}
-	var copies []PoolObjInfo
-	for i := range n {
-		oi, err := infos[i], errs[i]
-		if err == nil || (oi.DeleteMarker && (isErrObjectNotFound(err) || isErrMethodNotAllowed(err))) {
-			copies = append(copies, PoolObjInfo{Index: i, ObjInfo: oi})
-			continue
-		}
-		if !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
-			return nil, err
-		}
+	isMeta := isMinioMetaBucketName(bucket)
+	var wg sync.WaitGroup
+	for i, pool := range z.serverPools {
+		wg.Add(1)
+		go func(i int, pool *erasureSets) {
+			defer wg.Done()
+			popts := opts
+			var ev metaEvidence
+			if isMeta {
+				popts.metaEvidence, popts.FastGetObjInfo = &ev, false
+			}
+			infos[i], errs[i] = pool.GetObjectInfo(ctx, bucket, object, popts)
+			// As for reads: a metadata-bucket object is absent from a
+			// pool only if its drives rule out a copy.
+			if isMeta && !infos[i].DeleteMarker && (isErrObjectNotFound(errs[i]) || isErrVersionNotFound(errs[i])) && !ev.provesAbsence() {
+				errs[i] = metaAbsenceUnproven(bucket, object)
+			}
+		}(i, pool)
 	}
+	wg.Wait()
+	return infos, errs
+}
+
+// poolCopy reports whether a pool's lookup found a copy: a version or a
+// delete marker.
+func poolCopy(oi ObjectInfo, err error) bool {
+	return err == nil || (oi.DeleteMarker && (isErrObjectNotFound(err) || isErrMethodNotAllowed(err)))
+}
+
+// sortPoolCopies orders copies newest first, ties to the lowest pool, as
+// reads do.
+func sortPoolCopies(copies []PoolObjInfo) {
 	sort.Slice(copies, func(i, j int) bool {
 		a, b := copies[i], copies[j]
 		if a.ObjInfo.ModTime.Equal(b.ObjInfo.ModTime) {
@@ -77,6 +89,24 @@ func (z *erasureServerPools) objectPoolInfos(ctx context.Context, bucket, object
 		}
 		return a.ObjInfo.ModTime.After(b.ObjInfo.ModTime)
 	})
+}
+
+// objectPoolInfos returns the copies of the addressed version, newest first.
+// It fails unless every pool answers. The caller must hold the pools-layer
+// object lock.
+func (z *erasureServerPools) objectPoolInfos(ctx context.Context, bucket, object string, opts ObjectOptions) ([]PoolObjInfo, error) {
+	infos, errs := z.poolLookups(ctx, bucket, object, opts)
+	var copies []PoolObjInfo
+	for i, err := range errs {
+		if poolCopy(infos[i], err) {
+			copies = append(copies, PoolObjInfo{Index: i, ObjInfo: infos[i]})
+			continue
+		}
+		if !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+			return nil, err
+		}
+	}
+	sortPoolCopies(copies)
 	if len(copies) == 0 {
 		if opts.VersionID != "" {
 			return nil, VersionNotFound{Bucket: bucket, Object: decodeDirObject(object), VersionID: opts.VersionID}
