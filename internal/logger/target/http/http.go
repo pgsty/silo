@@ -211,7 +211,7 @@ func (h *Target) initDiskStore(ctx context.Context) (err error) {
 	h.store = queueStore
 	// The writer may immediately consume entries migrated from an old target.
 	h.lastStarted = time.Now()
-	go h.startQueueProcessor(ctx, true)
+	h.startQueueProcessor(ctx, true)
 	store.StreamItems(h.store, h, ctx.Done(), h.config.LogOnceIf)
 
 	return nil
@@ -221,7 +221,7 @@ func (h *Target) initMemoryStore(ctx context.Context) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	h.storeCtxCancel = cancel
 	h.lastStarted = time.Now()
-	go h.startQueueProcessor(ctx, true)
+	h.startQueueProcessor(ctx, true)
 	return nil
 }
 
@@ -278,6 +278,11 @@ func (h *Target) send(ctx context.Context, payload []byte, payloadCount int, pay
 }
 
 func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
+	// Register the worker before Init returns so immediate cancellation waits for it.
+	h.wg.Go(func() { h.runQueueProcessor(ctx, mainWorker) })
+}
+
+func (h *Target) runQueueProcessor(ctx context.Context, mainWorker bool) {
 	h.logChMu.RLock()
 	if h.logCh == nil {
 		h.logChMu.RUnlock()
@@ -288,11 +293,11 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 	h.workers.Add(1)
 	defer h.workers.Add(-1)
 
-	h.wg.Add(1)
-	defer h.wg.Done()
-
 	entries := make([]any, 0)
 	name := h.Name()
+	isDirQueue := h.config.QueueDir != ""
+	var count int
+	batchSent := false
 
 	defer func() {
 		// re-load the global buffer pointer
@@ -300,15 +305,25 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 		logChLock.Lock()
 		currentGlobalBuffer, ok := logChBuffers[name]
 		logChLock.Unlock()
-		if !ok {
-			return
+		// Encoded, unsent memory batches have no durable copy to replay. A
+		// failed HTTP send already accounts for its payload in send(); only
+		// count a batch that never reached send at all.
+		if !isDirQueue && count > 0 && !batchSent {
+			h.failedMessages.Add(int64(count))
 		}
-
-		for _, v := range entries {
+		forward := func(v any) {
+			if !ok {
+				h.failedMessages.Add(1)
+				return
+			}
 			select {
 			case currentGlobalBuffer <- v:
 			default:
+				h.failedMessages.Add(1)
 			}
+		}
+		for _, v := range entries {
+			forward(v)
 		}
 
 		if mainWorker {
@@ -320,7 +335,7 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 						break drain
 					}
 
-					currentGlobalBuffer <- v
+					forward(v)
 				default:
 					break drain
 				}
@@ -334,8 +349,6 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 	enc := jsoniter.ConfigCompatibleWithStandardLibrary.NewEncoder(buf)
 	defer bytebufferpool.Put(buf)
 
-	isDirQueue := h.config.QueueDir != ""
-
 	// globalBuffer is always created or adjusted
 	// before this method is launched.
 	logChLock.Lock()
@@ -345,7 +358,6 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
-	var count int
 	for {
 		var (
 			ok    bool
@@ -424,13 +436,14 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 			if nWorkers < h.maxWorkers {
 				if time.Since(h.lastStarted).Milliseconds() > 10 {
 					h.lastStarted = time.Now()
-					go h.startQueueProcessor(ctx, false)
+					h.startQueueProcessor(ctx, false)
 				}
 			}
 		}
 
 		var err error
 		if !isDirQueue {
+			batchSent = true
 			err = h.send(ctx, buf.Bytes(), count, h.payloadType, h.httpTimeout)
 		} else {
 			_, err = h.store.PutMultiple(entries)
@@ -447,7 +460,11 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 				name,
 			)
 
-			time.Sleep(retryIntvl)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retryIntvl):
+			}
 			if maxRetries == 0 {
 				goto retry
 			}
@@ -459,6 +476,7 @@ func (h *Target) startQueueProcessor(ctx context.Context, mainWorker bool) {
 
 		entries = make([]any, 0)
 		count = 0
+		batchSent = false
 		if !isDirQueue {
 			buf.Reset()
 		}
@@ -615,7 +633,8 @@ func (h *Target) Send(ctx context.Context, entry any) error {
 }
 
 // Cancel - cancels the target.
-// All queued messages are flushed and the function returns afterwards.
+// Queued memory messages are handed to the replacement when space permits;
+// otherwise they are counted as failed. Persisted messages remain in the store.
 // All messages sent to the target after this function has been called will be dropped.
 func (h *Target) Cancel() {
 	h.status.Store(statusClosed)
@@ -629,22 +648,25 @@ func (h *Target) Cancel() {
 	// and finish the existing ones.
 	// All future ones will be discarded.
 	h.logChMu.Lock()
+	if h.logCh == nil {
+		h.logChMu.Unlock()
+		return
+	}
 	// Hand entries that no worker drained to the replacement, for example
 	// when the queue store never opened and no worker was started.
 	logChLock.Lock()
-	if migrateBuffer, ok := logChBuffers[h.Name()]; ok {
-	drain:
-		for {
+	migrateBuffer := logChBuffers[h.Name()]
+drain:
+	for {
+		select {
+		case v := <-h.logCh:
 			select {
-			case v := <-h.logCh:
-				select {
-				case migrateBuffer <- v:
-				default:
-					break drain
-				}
+			case migrateBuffer <- v:
 			default:
-				break drain
+				h.failedMessages.Add(1)
 			}
+		default:
+			break drain
 		}
 	}
 	logChLock.Unlock()
