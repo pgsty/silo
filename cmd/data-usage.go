@@ -113,9 +113,15 @@ func loadPrefixUsageFromBackend(ctx context.Context, objAPI ObjectLayer, bucket 
 func loadDataUsageFromBackend(ctx context.Context, objAPI ObjectLayer) (DataUsageInfo, error) {
 	buf, err := readConfig(ctx, objAPI, dataUsageObjNamePath)
 	if err != nil {
+		primaryErr := err
 		buf, err = readConfig(ctx, objAPI, dataUsageObjNamePath+".bkp")
 		if err != nil {
 			if errors.Is(err, errConfigNotFound) {
+				// Usage that cannot be read is not zero usage: hard quotas
+				// would admit every write. Keep the caller's last value.
+				if !errors.Is(primaryErr, errConfigNotFound) {
+					return DataUsageInfo{}, toObjectErr(primaryErr, minioMetaBucket, dataUsageObjNamePath)
+				}
 				return DataUsageInfo{}, nil
 			}
 			return DataUsageInfo{}, toObjectErr(err, minioMetaBucket, dataUsageObjNamePath)
