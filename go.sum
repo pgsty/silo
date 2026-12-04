@@ -449,8 +449,8 @@ github.com/minio/madmin-go/v3 v3.0.110 h1:FIYekj7YPc430ffpXFWiUtyut3qBt/unIAcDzJ
 github.com/minio/madmin-go/v3 v3.0.110/go.mod h1:WOe2kYmYl1OIlY2DSRHVQ8j1v4OItARQ6jGyQqcCud8=
 github.com/minio/md5-simd v1.1.2 h1:Gdi1DZK69+ZVMoNHRXJyNcxrMA4dSxoYHZSQbirFg34=
 github.com/minio/md5-simd v1.1.2/go.mod h1:MzdKDxYpY2BT9XQFocsiZf/NKVtR7nkE4RoEpN+20RM=
-github.com/minio/minio-go/v7 v7.4.2-0.20261123092914-d33b8ad6db6b h1:S7InuUJAIc/Ty1fIGCdNxOrrMClkNkCN0JcobYoP3X4=
-github.com/minio/minio-go/v7 v7.4.2-0.20261123092914-d33b8ad6db6b/go.mod h1:nQnQi7zTfXR4lREtYXZQWqo5aw0Rqv+ZqCGrTORygRk=
+github.com/minio/minio-go/v7 v7.4.2-0.20261201125331-e5ff8843d678 h1:Fj5HAXMvz6IK+eOTWK0JX7tEz8gcsvIosuKfQBcsuW4=
+github.com/minio/minio-go/v7 v7.4.2-0.20261201125331-e5ff8843d678/go.mod h1:nQnQi7zTfXR4lREtYXZQWqo5aw0Rqv+ZqCGrTORygRk=
 github.com/minio/mux v1.10.1 h1:grrK8SwRKbkNFE6qG7WAvFGH09bB46d5teOOtKfQ14s=
 github.com/minio/mux v1.10.1/go.mod h1:INYT4sMSTJy0QWUEA/E2DZNxJ5sAxIwbnyZjkzNFRfE=
 github.com/minio/pkg/v3 v3.11.0 h1:WjzWGP7lyuupJgUSRim1RDtNujHtESyMQF7qSR4r5Dg=
@@ -519,8 +519,8 @@ github.com/pgsty/mc v0.0.0-20261111180825-a37a9f054fba h1:KKLNRed2r86tWb/dqcjaAY
 github.com/pgsty/mc v0.0.0-20261111180825-a37a9f054fba/go.mod h1:M/s9Mioaya7h38sTw65xqyhfDYB5L3aTkgjAr1e7ZAo=
 github.com/pgsty/silo-console v0.0.0-20261203083819-03a382cea50e h1:WzQcjNo2ozpCJPa+olrsiLTI3Q8w4+dEPa3ZqWIvYtI=
 github.com/pgsty/silo-console v0.0.0-20261203083819-03a382cea50e/go.mod h1:OEl+4Of8khthmPBeQZiIHnZbiTdXTF6uqxKBFghJYZY=
-github.com/pgsty/silo-pkg/v3 v3.16.2-0.20261204130023-02f3da4b27fe h1:rKedshIkpLiUK/9QwJ791CcJrDlwmWw0IX9t3BIGH/k=
-github.com/pgsty/silo-pkg/v3 v3.16.2-0.20261204130023-02f3da4b27fe/go.mod h1:Z1NPOzjN1m3mPkMb8AUH4Q0cK/6dPJ2QB6eWooeRvmQ=
+github.com/pgsty/silo-pkg/v3 v3.16.2-0.20261204135342-20dd5acfb1fb h1:tNQNteSIORDCHFmLxaTaYrUx1s9NYINQ33MjhMW73q0=
+github.com/pgsty/silo-pkg/v3 v3.16.2-0.20261204135342-20dd5acfb1fb/go.mod h1:/fVuZY92789ntVTrnkeMl+OGTI+1JDcXn22YqHAOrKo=
 github.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=
 github.com/philhofer/fwd v1.2.1/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
 github.com/pierrec/lz4/v4 v4.1.34 h1:5cPY8+z/ffHDpF6Pvv5FffjtZOJJQEiG75267Ol3QtU=
