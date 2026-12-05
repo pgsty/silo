@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -57,14 +56,16 @@ func configPools(t *testing.T, drives ...int) *erasureServerPools {
 		endpoints = append(endpoints, mustGetPoolEndpoints(i, dirs[next:next+n]...)...)
 		next += n
 	}
+	// Initialization installs the new object layer; restore the one before.
+	previous := newObjectLayerFn()
 	obj, _, err := initObjectLayer(ctx, endpoints)
 	if err != nil {
 		cancel()
 		removeRoots(dirs)
+		setObjectLayer(previous)
 		t.Fatal(err)
 	}
 	z := obj.(*erasureServerPools)
-	previous := newObjectLayerFn()
 	setObjectLayer(z)
 	t.Cleanup(func() { cancel(); z.Shutdown(context.Background()); removeRoots(dirs); setObjectLayer(previous) })
 	return z
@@ -97,28 +98,6 @@ func TestConfigRewriteStaysInItsPool(t *testing.T) {
 	read := func(store objectIO, object string) (string, error) {
 		data, err := readConfig(ctx, store, object)
 		return string(data), err
-	}
-
-	// New objects are placed by capacity; their rewrites stay where they are.
-	homes := make([]int, 2)
-	for i := range 24 {
-		object := fmt.Sprintf("config/rewrite-test/object-%d", i)
-		for _, body := range []string{"rev1", "rev2"} {
-			if err := saveConfig(ctx, z, object, []byte(body)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for p, pool := range z.serverPools {
-			switch body, err := read(pool, object); {
-			case err == nil && body == "rev2":
-				homes[p]++
-			case !errors.Is(err, errConfigNotFound):
-				t.Fatalf("%s in pool %d: body=%q err=%v", object, p, body, err)
-			}
-		}
-	}
-	if homes[0]+homes[1] != 24 || homes[0] == 0 || homes[1] == 0 {
-		t.Fatalf("copies per pool = %v, want 24 single copies spread over both pools", homes)
 	}
 
 	// Copies left in two pools by an earlier release, the newer one in pool 1.
@@ -168,14 +147,29 @@ func TestConfigRewriteStaysInItsPool(t *testing.T) {
 		t.Fatalf("after recovery: body=%q err=%v", body, err)
 	}
 
-	// Half of another pool's drives offline: a MaxParity write needs a
-	// majority, so they cannot hold a copy, and reads and rewrites proceed.
+	// Half of the drives offline in a pool without a copy: a MaxParity write
+	// needs a majority, so the silent drives cannot hold one. Reads and
+	// rewrites proceed.
 	restore = offlineDrives(z, 0, 0, 1)
 	writeErr = saveConfig(ctx, z, object, []byte("rev5"))
 	body, readErr := read(z, object)
 	restore()
 	if writeErr != nil || readErr != nil || body != "rev5" {
 		t.Fatalf("other pool half offline: rewrite err=%v, body=%q read err=%v", writeErr, body, readErr)
+	}
+
+	// Half of the home set's drives offline: the copy stays readable, but a
+	// rewrite needs a majority of that set, as with one pool, and is not
+	// placed in another pool.
+	restore = offlineDrives(z, 1, 0, 1)
+	body, readErr = read(z, object)
+	writeErr = saveConfig(ctx, z, object, []byte("rev-half"))
+	restore()
+	if readErr != nil || body != "rev5" || !isErrWriteQuorum(writeErr) {
+		t.Fatalf("home set half offline: body=%q read err=%v, rewrite err=%v; want rev5 and a write quorum error", body, readErr, writeErr)
+	}
+	if _, err := read(z.serverPools[0], object); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("rewrite with the home set half offline left a copy in pool 0: err=%v", err)
 	}
 
 	// Another pool below read quorum may hold a newer copy: the read fails.
@@ -209,11 +203,11 @@ func TestConfigRewriteStaysInItsPool(t *testing.T) {
 	}
 }
 
-// A set reports NotFound once half of its drives (rounded down) answer that
-// the object is missing, and a MaxParity write commits on a majority. On an
-// even-sized set the drives that did not answer cannot hold a committed copy;
-// on an odd-sized set they can, so a read needs one more confirmed absence.
-func TestConfigReadProvesAbsenceOnOddSets(t *testing.T) {
+// A pool counts as holding no copy only if ceil(N/2) of its set's drives
+// report the object missing: a MaxParity write commits on floor(N/2)+1
+// drives. Half of an even set offline stays readable; on an odd set one more
+// drive must answer, since the silent ones can hold a committed copy.
+func TestConfigReadProvesAbsence(t *testing.T) {
 	const key = "config/absence-test/weekday"
 	run := func(t *testing.T, drives int, offline []int, wantReadable bool) {
 		z := configPools(t, drives, drives)
@@ -336,7 +330,7 @@ func TestDataUsageUnreadableIsNotEmpty(t *testing.T) {
 // on the older configuration fail; after recovery both the rule and the new tag
 // apply, and new versions carry the retention.
 func TestMultiPoolLegacySplitBucketObjectLockHTTP(t *testing.T) {
-	z, _ := bulkDeletePools(t, 2)
+	z := configPools(t, 4, 4)
 	ctx := t.Context()
 
 	bucket, router, err := initAPIHandlerTest(ctx, z, nil, MakeBucketOptions{LockEnabled: true})
@@ -400,8 +394,10 @@ func TestMultiPoolLegacySplitBucketObjectLockHTTP(t *testing.T) {
 	if tagResp.Code != http.StatusServiceUnavailable {
 		t.Fatalf("PutBucketTagging while the newer configuration is unreadable: HTTP %d %s, want 503", tagResp.Code, tagResp.Body.String())
 	}
-	if coldPut.Code == http.StatusOK {
-		t.Fatal("PutObject with no cached configuration succeeded while the newer configuration was unreadable")
+	// Refused because the configuration cannot be loaded, not because of
+	// where the object itself would be written.
+	if coldPut.Code != http.StatusServiceUnavailable || !strings.Contains(coldPut.Body.String(), "XMinioBucketMetadataNotInitialized") {
+		t.Fatalf("PutObject with no cached configuration: HTTP %d %s, want 503 XMinioBucketMetadataNotInitialized", coldPut.Code, coldPut.Body.String())
 	}
 
 	// A node that loaded the configuration keeps serving it, and objects in

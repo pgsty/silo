@@ -643,47 +643,26 @@ func (z *erasureServerPools) getPoolIdx(ctx context.Context, bucket, object stri
 // getWritePoolIdx keeps the write-allocation policy when the caller already
 // holds the pools-layer object lock and must not reacquire a set read lock.
 func (z *erasureServerPools) getWritePoolIdx(ctx context.Context, bucket, object string, size int64, noLock bool) (idx int, err error) {
-	idx, _, err = z.getWritePoolIdxAndStale(ctx, bucket, object, size, noLock)
-	return idx, err
-}
-
-// getWritePoolIdxAndStale is getWritePoolIdx for a caller that also retires
-// stale copies. A configuration object has one current revision and is
-// rewritten in the pool that holds it: placing the rewrite by capacity leaves
-// the previous revision in the other pool, and reads return it whenever the
-// pool with the new one is unreadable. stale lists the pools that still hold
-// such a previous revision, written before rewrites stayed in place.
-func (z *erasureServerPools) getWritePoolIdxAndStale(ctx context.Context, bucket, object string, size int64, noLock bool) (idx int, stale []int, err error) {
-	pinfo, copies, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, ObjectOptions{
+	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, ObjectOptions{
 		NoLock:             noLock,
 		SkipDecommissioned: true,
-		// Rebalance never moves the metadata bucket: a rewrite stays in a
-		// rebalancing pool instead of leaving its previous revision there.
-		SkipRebalancing: !isMinioMetaBucketName(bucket),
+		SkipRebalancing:    true,
 	})
 
 	if err != nil && !isErrObjectNotFound(err) {
-		return -1, nil, err
+		return -1, err
 	}
 
 	idx = pinfo.Index
-	if err == nil && pinfo.Err == nil && isMinioMetaBucketName(bucket) {
-		for _, c := range copies {
-			if c.Err == nil && c.Index != idx {
-				stale = append(stale, c.Index)
-			}
-		}
-		return idx, stale, nil
-	}
 	if isErrObjectNotFound(err) || pinfo.Err == nil {
 		// will generate a temp object
 		idx = z.getAvailablePoolIdx(ctx, bucket, object, size)
 		if idx < 0 {
-			return -1, nil, toObjectErr(errDiskFull)
+			return -1, toObjectErr(errDiskFull)
 		}
 	}
 
-	return idx, nil, nil
+	return idx, nil
 }
 
 func (z *erasureServerPools) Shutdown(ctx context.Context) error {
@@ -1034,8 +1013,19 @@ func (z *erasureServerPools) GetObjectNInfo(ctx context.Context, bucket, object 
 	}
 
 	opts.NoLock = true
+	isMeta := isMinioMetaBucketName(bucket)
+	var ev metaEvidence
+	if isMeta {
+		opts.metaEvidence, opts.FastGetObjInfo = &ev, false
+	}
 	gr, err = z.serverPools[zIdx].GetObjectNInfo(ctx, bucket, object, rs, h, opts)
 	if err != nil {
+		// The lookup found this object in the pool. Unless the drives now
+		// rule out a copy, it is not absent: a configuration reader would
+		// start again from defaults.
+		if isMeta && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) && !ev.provesAbsence() {
+			err = metaAbsenceUnproven(bucket, object)
+		}
 		return nil, err
 	}
 
@@ -1049,24 +1039,38 @@ func (z *erasureServerPools) GetObjectNInfo(ctx context.Context, bucket, object 
 	return gr, nil
 }
 
-// metaAbsence returns notFound when a set's lookup rules out a committed copy
-// of a metadata-bucket object, and a read quorum error otherwise. The lookup
-// reports NotFound once floor(N/2) drives answer FileNotFound (or every drive
-// answers), and a MaxParity write needs floor(N/2)+1 drives. On an even-sized
-// set the silent drives therefore cannot hold a committed copy; on an
-// odd-sized set they can, unless one more drive confirms the absence.
-func metaAbsence(ctx context.Context, pool *erasureSets, bucket, object, versionID string, notFound error) error {
-	er := pool.getHashedSet(object)
-	if er.setDriveCount%2 == 0 {
-		return notFound
+// metaEvidence is how a set's drives answered a metadata-bucket lookup,
+// recorded before quorum resolution. A set reports the object missing when
+// that is its most common answer from at least floor(N/2) drives, as with
+// floor(N/2) drives missing and the others silent. When every drive answers
+// but no version reaches quorum, it counts the drives holding one as missing
+// too.
+type metaEvidence struct {
+	drives, missing int
+}
+
+func (e *metaEvidence) record(errs []error) {
+	*e = metaEvidence{drives: len(errs)}
+	for _, err := range errs {
+		if errors.Is(err, errFileNotFound) || errors.Is(err, errFileVersionNotFound) {
+			e.missing++
+		}
 	}
-	if versionID == "" {
-		versionID = nullVersionID
-	}
-	if _, err := er.confirmVersionAbsent(ctx, bucket, object, versionID); err != nil {
-		return InsufficientReadQuorum{Bucket: bucket, Object: decodeDirObject(object), Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
-	}
-	return notFound
+}
+
+// provesAbsence reports whether a lookup that found nothing rules out a copy.
+// A MaxParity write commits on floor(N/2)+1 drives, so ceil(N/2) drives that
+// report the object missing rule out a committed copy. Drives that still hold
+// one do not change this: an interrupted delete can leave a copy behind, and
+// so can an interrupted write. A copy written while drives were offline can
+// meet this count too, if a holder then loses its file before the copy is
+// healed; it is taken as absent.
+func (e metaEvidence) provesAbsence() bool {
+	return e.drives > 0 && e.missing >= (e.drives+1)/2
+}
+
+func metaAbsenceUnproven(bucket, object string) error {
+	return InsufficientReadQuorum{Bucket: bucket, Object: decodeDirObject(object), Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
 }
 
 // getLatestObjectInfoWithIdx returns the objectInfo of the latest object from multiple pools (this function
@@ -1086,9 +1090,16 @@ func (z *erasureServerPools) getLatestObjectInfoWithIdx(ctx context.Context, buc
 		go func(i int, pool *erasureSets) {
 			defer wg.Done()
 			results[i].zIdx = i
-			results[i].oi, results[i].err = pool.GetObjectInfo(ctx, bucket, object, opts)
-			if isMeta && (isErrObjectNotFound(results[i].err) || isErrVersionNotFound(results[i].err)) {
-				results[i].err = metaAbsence(ctx, pool, bucket, object, opts.VersionID, results[i].err)
+			popts := opts
+			var ev metaEvidence
+			if isMeta {
+				// Every drive's answer is needed, not a fast early exit.
+				popts.metaEvidence, popts.FastGetObjInfo = &ev, false
+			}
+			results[i].oi, results[i].err = pool.GetObjectInfo(ctx, bucket, object, popts)
+			// A delete marker that was read takes part in the ordering below.
+			if isMeta && !results[i].oi.DeleteMarker && (isErrObjectNotFound(results[i].err) || isErrVersionNotFound(results[i].err)) && !ev.provesAbsence() {
+				results[i].err = metaAbsenceUnproven(bucket, object)
 			}
 		}(i, pool)
 	}
@@ -1130,8 +1141,9 @@ func (z *erasureServerPools) getLatestObjectInfoWithIdx(ctx context.Context, buc
 			return res.oi, res.zIdx, err
 		}
 		// When its a delete marker and versionID is empty
-		// we should simply return the error right away.
-		if res.oi.DeleteMarker && opts.VersionID == "" {
+		// we should simply return the error right away. In the metadata
+		// bucket the newest marker also ends a read of its version.
+		if res.oi.DeleteMarker && (opts.VersionID == "" || isMeta) {
 			return res.oi, res.zIdx, err
 		}
 	}
@@ -1179,6 +1191,76 @@ func (z *erasureServerPools) GetObjectInfo(ctx context.Context, bucket, object s
 
 	objInfo, _, err = z.getLatestObjectInfoWithIdx(ctx, bucket, object, opts)
 	return objInfo, err
+}
+
+// metaWritePool chooses and prepares the pool for a write of a metadata-bucket
+// object. An existing object is rewritten in the pool holding its newest copy
+// that is not being decommissioned. Older live copies in other such pools are
+// retired first, as far as their pools allow: one that stays is not newer
+// than the write, and a later rewrite retires it. Without such a copy, a pool
+// outside a decommission that cannot answer may hold the object: as for any
+// other object, the write goes to the first such pool and needs its write
+// quorum. Otherwise the object is placed by capacity. A plain rewrite is
+// timed after every copy seen, whatever the writer's clock. The caller holds
+// the pools-layer write lock.
+func (z *erasureServerPools) metaWritePool(ctx context.Context, bucket, object string, size int64, opts *ObjectOptions) (int, error) {
+	infos, errs := z.poolLookups(ctx, bucket, object, ObjectOptions{})
+	var copies []PoolObjInfo
+	unanswered := -1 // the first pool outside a decommission that could not answer
+	for i, err := range errs {
+		switch {
+		case poolCopy(infos[i], err):
+			copies = append(copies, PoolObjInfo{Index: i, ObjInfo: infos[i]})
+		case isErrObjectNotFound(err) || isErrVersionNotFound(err) || z.IsSuspended(i):
+			// absent, or being decommissioned
+		case unanswered < 0:
+			unanswered = i
+		}
+	}
+	sortPoolCopies(copies)
+	idx := -1
+	var stale []int
+	for _, c := range copies { // newest first, ties to the lowest pool as in reads
+		switch {
+		case z.IsSuspended(c.Index):
+		case idx < 0:
+			idx = c.Index
+		case !c.ObjInfo.DeleteMarker:
+			stale = append(stale, c.Index)
+		}
+	}
+	if idx < 0 {
+		switch {
+		case unanswered < 0:
+			if idx = z.getAvailablePoolIdx(ctx, bucket, object, size); idx < 0 {
+				return -1, toObjectErr(errDiskFull)
+			}
+		case isErrReadQuorum(errs[unanswered]):
+			idx = unanswered
+		default:
+			return -1, errs[unanswered]
+		}
+	}
+	// Each set keeps its scanner cache under one name in every pool: a move
+	// of one is not a newer revision of the others.
+	name := path.Base(object)
+	if !opts.DataMovement || name != dataUsageCacheName && name != dataUsageCacheName+".bkp" {
+		for _, p := range stale {
+			// A copy that cannot be deleted now is not newer than this write.
+			_, _ = z.serverPools[p].DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: nullVersionID, NoLock: true, NoAuditLog: true})
+		}
+	}
+	// A copy that a failed delete left on offline drives returns with them.
+	// Moves, replicas and addressed versions keep their own time.
+	if len(copies) > 0 && !opts.DataMovement && !opts.ReplicationRequest && opts.VersionID == "" && opts.PreserveETag == "" {
+		if opts.MTime.IsZero() {
+			opts.MTime = UTCNow()
+		}
+		if newest := copies[0].ObjInfo.ModTime; !opts.MTime.After(newest) {
+			opts.MTime = newest.Add(time.Nanosecond)
+		}
+	}
+	return idx, nil
 }
 
 // PutObject - writes an object to least used erasure pool.
@@ -1230,17 +1312,15 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		opts.replicaObjectInfo = resolve
 	}
 
-	idx, stale, err := z.getWritePoolIdxAndStale(ctx, bucket, object, data.Size(), true)
+	var idx int
+	var err error
+	if isMinioMetaBucketName(bucket) {
+		idx, err = z.metaWritePool(ctx, bucket, object, data.Size(), &opts)
+	} else {
+		idx, err = z.getWritePoolIdx(ctx, bucket, object, data.Size(), true)
+	}
 	if err != nil {
 		return ObjectInfo{}, err
-	}
-	// Retire the previous revisions first: a failure then leaves the current
-	// revision where it is.
-	for _, p := range stale {
-		_, err := z.serverPools[p].DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: nullVersionID, NoLock: true, NoAuditLog: true})
-		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
-			return ObjectInfo{}, err
-		}
 	}
 
 	if opts.DataMovement && idx == opts.SrcPoolIdx {

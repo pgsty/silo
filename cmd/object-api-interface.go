@@ -125,6 +125,8 @@ type ObjectOptions struct {
 	replicaObjectInfo GetObjectInfoFn
 	// Verifies protected content in every pool before a replica commits.
 	replicaContentGuard replicaContentGuardFn
+	// Receives a set lookup's per-drive answers before quorum resolution.
+	metaEvidence *metaEvidence
 	// Selected under the object locks, before copy encryption/compression.
 	copyPlan *copyObjectPlan
 

@@ -1034,6 +1034,9 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		}
 
 		rw.Lock()
+		if opts.metaEvidence != nil && totalResp == er.setDriveCount {
+			opts.metaEvidence.record(errs)
+		}
 		// when its a versioned bucket and empty versionID - at totalResp == setDriveCount
 		// we must use rawFileInfo to resolve versions to figure out the latest version.
 		if opts.VersionID == "" && totalResp == er.setDriveCount {

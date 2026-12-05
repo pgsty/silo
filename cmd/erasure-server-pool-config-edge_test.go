@@ -1,0 +1,791 @@
+// Copyright (c) 2026 Feng Ruohang
+//
+// This file is part of Silo Object Storage stack
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func seedConfigCopy(t *testing.T, z *erasureServerPools, pool int, key, body string, at time.Time) ObjectInfo {
+	t.Helper()
+	return putConsistencyObject(t, z, minioMetaBucket, key, pool, body, ObjectOptions{MaxParity: true, MTime: at})
+}
+
+func wantConfig(t *testing.T, store objectIO, key, want string) {
+	t.Helper()
+	got, err := readConfig(t.Context(), store, key)
+	if err != nil || string(got) != want {
+		t.Errorf("%s: got %q, err=%v, want %q", key, got, err, want)
+	}
+}
+
+// holdConfigHeal keeps an injected shard layout until the test ends.
+func holdConfigHeal(t *testing.T) {
+	t.Helper()
+	drop := func(PartialOperation) {}
+	old := mrfPartialOpHook.Swap(&drop)
+	t.Cleanup(func() { mrfPartialOpHook.Store(old) })
+}
+
+type corruptConfigXL struct {
+	StorageAPI
+	key string
+}
+
+func (d corruptConfigXL) ReadXL(ctx context.Context, bucket, key string, data bool) (RawFileInfo, error) {
+	if bucket == minioMetaBucket && key == d.key {
+		return RawFileInfo{}, errFileCorrupt
+	}
+	return d.StorageAPI.ReadXL(ctx, bucket, key, data)
+}
+
+// When every drive answers but no version reaches quorum, a set reports the
+// object missing and counts the drives that hold a version as missing too.
+// Two of the five drives holding rev2 return corrupt metadata here: that is
+// not absence, and rev1 must not be served or edited.
+func TestConfigCorruptHoldersAreNotAbsence(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 8, 8)
+	ctx := t.Context()
+	const key = "config/edge/corrupt"
+	at := UTCNow().Add(-time.Hour)
+	seedConfigCopy(t, z, 0, key, "rev1", at)
+	func() {
+		defer offlineDrives(z, 1, 0, 1, 2)()
+		seedConfigCopy(t, z, 1, key, "rev2", at.Add(time.Minute))
+	}()
+	wantConfig(t, z, key, "rev2")
+
+	slot := -1
+	restore := conditionalPutSwapDisks(z.serverPools[1], key, func(d StorageAPI) StorageAPI {
+		slot++
+		if slot == 3 || slot == 4 {
+			return corruptConfigXL{StorageAPI: d, key: key}
+		}
+		return d
+	})
+	body, readErr := readConfig(ctx, z, key)
+	var writeErr error
+	if readErr == nil {
+		writeErr = saveConfig(ctx, z, key, append(body, []byte("+edit")...))
+	}
+	restore()
+	if !isErrReadQuorum(readErr) {
+		t.Errorf("corrupt holders: read %q err=%v, edit err=%v; want a read quorum error", body, readErr, writeErr)
+	}
+	wantConfig(t, z, key, "rev2")
+}
+
+// Six of eight drives are online but only three hold the current revision,
+// because the other holders are offline. The set's own lookup returns a read
+// quorum error, not NotFound, so the read fails without consulting the
+// absence proof.
+func TestConfigOfflineHoldersAreNotAbsence(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 8, 8)
+	const key = "config/edge/rotated"
+	func() {
+		defer offlineDrives(z, 1, 0, 1, 2)()
+		seedConfigCopy(t, z, 1, key, "current", UTCNow())
+	}()
+	restore := offlineDrives(z, 1, 3, 4)
+	_, err := readConfig(t.Context(), z, key)
+	restore()
+	if !isErrReadQuorum(err) {
+		t.Fatalf("six online, three current shards: err=%v, want a read quorum error", err)
+	}
+	wantConfig(t, z, key, "current")
+}
+
+type flakyConfigVersionRead struct {
+	StorageAPI
+	key  string
+	lost atomic.Bool
+}
+
+func (d *flakyConfigVersionRead) ReadVersion(ctx context.Context, orig, bucket, key, vid string, opts ReadOptions) (FileInfo, error) {
+	fi, err := d.StorageAPI.ReadVersion(ctx, orig, bucket, key, vid, opts)
+	if err == nil && bucket == minioMetaBucket && key == d.key && vid == nullVersionID && !d.lost.Swap(true) {
+		return FileInfo{}, errDiskNotFound
+	}
+	return fi, err
+}
+
+// The checks run before a conditional write and before a decommission move
+// prove a pool's absence like reads do. Five of nine drives hold rev2; while
+// they cannot be read, the four others report the key missing.
+func TestConfigPrechecksProveAbsence(t *testing.T) {
+	for _, kind := range []string{"conditional", "decommission"} {
+		t.Run(kind, func(t *testing.T) {
+			holdConfigHeal(t)
+			z := configPools(t, 9, 9, 9)
+			ctx := t.Context()
+			const key = "config/edge/odd"
+			at := UTCNow().Add(-time.Hour)
+			old := seedConfigCopy(t, z, 0, key, "rev1", at)
+			func() {
+				defer offlineDrives(z, 1, 0, 1, 2, 3)()
+				seedConfigCopy(t, z, 1, key, "rev2", at.Add(time.Minute))
+			}()
+			wantConfig(t, z, key, "rev2")
+
+			if kind == "conditional" {
+				restore := offlineDrives(z, 1, 4, 5, 6, 7, 8)
+				called := false
+				err := saveConfigWithOpts(ctx, z, key, []byte("rev1+edit"), ObjectOptions{
+					MaxParity: true, HasIfMatch: true,
+					CheckPrecondFn: func(oi ObjectInfo) bool {
+						called = true
+						return oi.ETag != old.ETag
+					},
+				})
+				restore()
+				if called || !isErrReadQuorum(err) {
+					t.Errorf("condition called=%v, write err=%v; want no call and a read quorum error", called, err)
+				}
+			} else {
+				move := migrationTestMover(t, z, 0, "decommission")
+				defer conditionalPutPool(t, z, key, 2)()
+				// The first read of each drive holding rev2 fails, as if the
+				// drives returned between the check and the placement.
+				restore := conditionalPutSwapDisks(z.serverPools[1], key, func(d StorageAPI) StorageAPI {
+					return &flakyConfigVersionRead{StorageAPI: d, key: key}
+				})
+				err := move(ctx, 0, minioMetaBucket, migrationTestReader(t, z, 0, old))
+				restore()
+				if !isErrReadQuorum(err) && !isDataMovementSuperseded(err) {
+					t.Errorf("move err=%v; want a read quorum error or a superseded move", err)
+				}
+				wantConfig(t, z.serverPools[1], key, "rev2")
+			}
+			wantConfig(t, z, key, "rev2")
+		})
+	}
+}
+
+// Two copies share one ModTime. Reads serve the one in the lowest pool, so a
+// rewrite must treat that one as current: retiring it first and then failing
+// in the other's pool, which cannot take a write here, would leave the other
+// to be served.
+func TestConfigTieKeepsServedCopy(t *testing.T) {
+	holdConfigHeal(t)
+	// More pools than the insertion-sort cutoff, so an unordered tie shows.
+	drives := make([]int, 13)
+	for i := range drives {
+		drives[i] = 4
+	}
+	z := configPools(t, drives...)
+	const key = "config/edge/tie"
+	at := UTCNow().Add(-time.Hour)
+	seedConfigCopy(t, z, 1, key, "winner", at)
+	seedConfigCopy(t, z, 2, key, "other", at)
+	wantConfig(t, z, key, "winner")
+
+	restore := offlineDrives(z, 2, 0, 1)
+	err := saveConfig(t.Context(), z, key, []byte("rewrite"))
+	restore()
+	if err != nil {
+		t.Errorf("write err=%v", err)
+	}
+	wantConfig(t, z, key, "rewrite")
+	wantConfig(t, z.serverPools[1], key, "rewrite")
+}
+
+// A rewrite sorts after the revision it replaces whatever the writer's clock.
+// The stored copies carry timestamps ahead of it, and the older one cannot be
+// retired: it stays on the two offline drives of pool 0 and returns with them.
+func TestConfigRewriteSortsAfterReplacedCopy(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 4, 4)
+	ctx := t.Context()
+	const key = "config/edge/clock"
+	ahead := UTCNow().Add(time.Hour)
+	seedConfigCopy(t, z, 0, key, "rev1", ahead)
+	seedConfigCopy(t, z, 1, key, "rev2", ahead.Add(time.Minute))
+
+	restore := offlineDrives(z, 0, 0, 1)
+	body, err := readConfig(ctx, z, key)
+	if err != nil || string(body) != "rev2" {
+		restore()
+		t.Fatalf("before edit: %q, %v", body, err)
+	}
+	err = saveConfig(ctx, z, key, append(body, []byte("+edit")...))
+	restore()
+	if err != nil {
+		t.Fatalf("edit err=%v", err)
+	}
+	wantConfig(t, z, key, "rev2+edit")
+}
+
+// A decommission move of a scanner cache does not delete the caches other
+// pools keep under the same name: each set has its own. (Moving it onto the
+// destination's cache is a separate, older problem of decommission.)
+func TestConfigMoveKeepsOtherPoolsCaches(t *testing.T) {
+	z := configPools(t, 12, 12, 12)
+	ctx := t.Context()
+	const bucket = "edge-scanner"
+	cacheKey := pathJoin(bucketMetaPrefix, bucket, dataUsageCacheName)
+	key := pathJoin(bucketMetaPrefix, bucket, "control")
+	at := UTCNow().Add(-time.Hour)
+	var saved [3]string
+	for i := range saved {
+		cache := dataUsageCache{Info: dataUsageCacheInfo{Name: bucket}}
+		cache.replace(bucket, "", dataUsageEntry{Size: int64(i + 1)})
+		var buf bytes.Buffer
+		if err := cache.serializeTo(&buf); err != nil {
+			t.Fatal(err)
+		}
+		saved[i] = buf.String()
+		seedConfigCopy(t, z, i, cacheKey, saved[i], at.Add(time.Duration(i)*time.Minute))
+	}
+	seedConfigCopy(t, z, 2, key, "control", at)
+	migrationTestMover(t, z, 2, "decommission")
+	z.poolMetaMutex.Lock()
+	z.poolMeta.Pools[2].LastUpdate = UTCNow()
+	z.poolMetaMutex.Unlock()
+
+	defer conditionalPutPool(t, z, key, 1)()
+	if err := z.decommissionPool(ctx, 2, z.serverPools[2], decomBucketInfo{Name: minioMetaBucket, Prefix: bucketMetaPrefix}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(ctx, z.serverPools[2], key); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("control still in the source pool: %v", err)
+	}
+	wantConfig(t, z.serverPools[1], key, "control")
+	// The cache moves onto pool 1's copy; pool 0's must survive.
+	wantConfig(t, z.serverPools[0], cacheKey, saved[0])
+}
+
+type noCapacityDisk struct{ StorageAPI }
+
+func (noCapacityDisk) DiskInfo(context.Context, DiskInfoOptions) (DiskInfo, error) {
+	return DiskInfo{}, errDiskNotFound
+}
+
+// A single pool still checks capacity before rewriting a configuration.
+func TestConfigSinglePoolRewriteChecksCapacity(t *testing.T) {
+	z := configPools(t, 4)
+	const key = "config/edge/single"
+	seedConfigCopy(t, z, 0, key, "before", UTCNow())
+	defer conditionalPutSwapDisks(z.serverPools[0], key, func(d StorageAPI) StorageAPI {
+		return noCapacityDisk{d}
+	})()
+	err := saveConfig(t.Context(), z, key, []byte("after"))
+	var full StorageFull
+	if !errors.As(err, &full) {
+		t.Errorf("write err=%v, want StorageFull", err)
+	}
+	wantConfig(t, z, key, "before")
+}
+
+// A delete marker read from one pool takes part in the ordering; it is not an
+// unproven absence that hides a newer copy in another pool.
+func TestConfigOlderDeleteMarkerDoesNotHideCopy(t *testing.T) {
+	z := configPools(t, 9, 9)
+	ctx := t.Context()
+	const key = "config/edge/marker"
+	at := UTCNow().Add(-time.Hour)
+	putConsistencyObject(t, z, minioMetaBucket, key, 0, "history",
+		ObjectOptions{Versioned: true, MaxParity: true, MTime: at})
+	if _, err := z.serverPools[0].DeleteObject(ctx, minioMetaBucket, key,
+		ObjectOptions{VersionSuspended: true, MTime: at.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	oi, err := z.serverPools[0].GetObjectInfo(ctx, minioMetaBucket, key, ObjectOptions{VersionID: nullVersionID})
+	if !oi.DeleteMarker || !isErrMethodNotAllowed(err) {
+		t.Fatalf("expected a null delete marker, got marker=%v err=%v", oi.DeleteMarker, err)
+	}
+	seedConfigCopy(t, z, 1, key, "current", at.Add(2*time.Minute))
+	wantConfig(t, z, key, "current")
+}
+
+// New objects are placed by capacity, and a rewrite stays in the pool that
+// holds the object even when capacity points elsewhere.
+func TestConfigPlacement(t *testing.T) {
+	z := configPools(t, 4, 4)
+	for home := range 2 {
+		key := fmt.Sprintf("config/edge/placement-%d", home)
+		for step, target := range []int{home, 1 - home} {
+			restore := conditionalPutPool(t, z, key, target)
+			body := fmt.Sprintf("rev%d", step)
+			err := saveConfig(t.Context(), z, key, []byte(body))
+			restore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantConfig(t, z.serverPools[home], key, body)
+			if _, err := readConfig(t.Context(), z.serverPools[1-home], key); !errors.Is(err, errConfigNotFound) {
+				t.Fatalf("unexpected copy in pool %d: %v", 1-home, err)
+			}
+		}
+	}
+}
+
+func TestConfigPoolsRestoresObjectLayer(t *testing.T) {
+	before := newObjectLayerFn()
+	t.Cleanup(func() { setObjectLayer(before) })
+	t.Run("fixture", func(t *testing.T) { configPools(t, 4, 4) })
+	if got := newObjectLayerFn(); got != before {
+		t.Fatalf("object layer after cleanup = %p, want %p", got, before)
+	}
+}
+
+// A decommission move of an ordinary configuration object retires the older
+// copies other pools hold and keeps the source's time. A copy left behind
+// returns as soon as a later delete misses its pool.
+func TestConfigMoveRetiresOlderCopies(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 4, 4, 4)
+	ctx := t.Context()
+	const key = "config/edge/move"
+	at := UTCNow().Add(-time.Hour)
+	seedConfigCopy(t, z, 1, key, "old", at)
+	seedConfigCopy(t, z, 0, key, "middle", at.Add(time.Minute))
+	src := seedConfigCopy(t, z, 2, key, "current", at.Add(2*time.Minute))
+
+	move := migrationTestMover(t, z, 2, "decommission")
+	if err := move(ctx, 2, minioMetaBucket, migrationTestReader(t, z, 2, src)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := []FileInfo{{VersionID: src.VersionID, ModTime: src.ModTime}}
+	if err := z.retireMovedVersions(ctx, minioMetaBucket, key, 2, snapshot, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantConfig(t, z.serverPools[0], key, "current")
+	if oi, err := z.serverPools[0].GetObjectInfo(ctx, minioMetaBucket, key, ObjectOptions{}); err != nil || !oi.ModTime.Equal(src.ModTime) {
+		t.Fatalf("moved copy: mtime=%v err=%v, want the source's %v", oi.ModTime, err, src.ModTime)
+	}
+	for _, p := range []int{1, 2} {
+		if _, err := readConfig(ctx, z.serverPools[p], key); !errors.Is(err, errConfigNotFound) {
+			t.Fatalf("pool %d still holds a copy after the move: %v", p, err)
+		}
+	}
+}
+
+// A pool that cannot answer does not stop a rewrite of a copy that another
+// pool holds, nor a write while a pool being decommissioned is down. When no
+// pool outside a decommission holds a copy, the object may be in the pool
+// that cannot answer, also when that pool reports it missing without proof:
+// the write goes there and needs that pool's write quorum. With more than one
+// such pool it goes to the first, as for any other object.
+func TestConfigWriteWithPoolDown(t *testing.T) {
+	const key = "config/edge/pool-down"
+	write := func(t *testing.T, z *erasureServerPools, down ...int) error {
+		t.Helper()
+		defer offlineDrives(z, 1, down...)()
+		return saveConfig(t.Context(), z, key, []byte("edit"))
+	}
+	noCopy := func(t *testing.T, pool *erasureSets) {
+		t.Helper()
+		if got, err := readConfig(t.Context(), pool, key); !errors.Is(err, errConfigNotFound) {
+			t.Errorf("unexpected copy %q, err=%v", got, err)
+		}
+	}
+	t.Run("copy in another pool", func(t *testing.T) {
+		z := configPools(t, 4, 4)
+		seedConfigCopy(t, z, 0, key, "old", UTCNow().Add(-time.Minute))
+		if err := write(t, z, 0, 1, 2, 3); err != nil {
+			t.Fatal(err)
+		}
+		wantConfig(t, z, key, "edit")
+		noCopy(t, z.serverPools[1])
+	})
+	t.Run("decommissioning pool", func(t *testing.T) {
+		z := configPools(t, 4, 4)
+		migrationTestMover(t, z, 1, "decommission")
+		if err := write(t, z, 0, 1, 2, 3); err != nil {
+			t.Fatal(err)
+		}
+		wantConfig(t, z, key, "edit")
+		noCopy(t, z.serverPools[1])
+	})
+	t.Run("only copy there", func(t *testing.T) {
+		z := configPools(t, 4, 4)
+		seedConfigCopy(t, z, 1, key, "old", UTCNow().Add(-time.Minute))
+		if err := write(t, z, 0, 1, 2, 3); !isErrWriteQuorum(err) {
+			t.Fatalf("err=%v, want a write quorum error", err)
+		}
+		wantConfig(t, z, key, "old")
+		noCopy(t, z.serverPools[0])
+	})
+	t.Run("only copy unreadable there", func(t *testing.T) {
+		// A decommission moves configuration at the standard parity, EC:2
+		// here. With three drives offline that copy cannot be read, but the
+		// pool still takes a MaxParity write.
+		z := configPools(t, 4, 16)
+		putConsistencyObject(t, z, minioMetaBucket, key, 1, "moved", ObjectOptions{MTime: UTCNow().Add(-time.Minute)})
+		if err := write(t, z, 0, 1, 2); err != nil {
+			t.Fatal(err)
+		}
+		wantConfig(t, z, key, "edit")
+		noCopy(t, z.serverPools[0])
+	})
+	t.Run("two pools cannot answer", func(t *testing.T) {
+		// The moved copy as above, while a third pool is down as well.
+		z := configPools(t, 4, 16, 4)
+		putConsistencyObject(t, z, minioMetaBucket, key, 1, "moved", ObjectOptions{MTime: UTCNow().Add(-time.Minute)})
+		defer offlineDrives(z, 2, 0, 1, 2, 3)()
+		if err := write(t, z, 0, 1, 2); err != nil {
+			t.Fatal(err)
+		}
+		wantConfig(t, z.serverPools[1], key, "edit")
+		noCopy(t, z.serverPools[0])
+	})
+	t.Run("older copy cannot be retired", func(t *testing.T) {
+		// Half of pool 1's drives are offline: its older copy can be read
+		// but not deleted. The rewrite in pool 0 does not depend on it.
+		z := configPools(t, 4, 4)
+		seedConfigCopy(t, z, 1, key, "old", UTCNow().Add(-2*time.Minute))
+		seedConfigCopy(t, z, 0, key, "new", UTCNow().Add(-time.Minute))
+		if err := write(t, z, 0, 1); err != nil {
+			t.Fatal(err)
+		}
+		wantConfig(t, z, key, "edit")
+	})
+	t.Run("absence not proved", func(t *testing.T) {
+		holdConfigHeal(t)
+		z := configPools(t, 5, 5)
+		func() {
+			defer offlineDrives(z, 1, 0, 1)()
+			seedConfigCopy(t, z, 1, key, "old", UTCNow().Add(-time.Minute))
+		}()
+		defer conditionalPutPool(t, z, key, 0)() // capacity would pick pool 0
+		if err := write(t, z, 2, 3, 4); !isErrWriteQuorum(err) {
+			t.Fatalf("err=%v, want a write quorum error", err)
+		}
+		wantConfig(t, z, key, "old")
+		noCopy(t, z.serverPools[0])
+	})
+}
+
+// The newest copy is on a pool being decommissioned and timed ahead of the
+// writer's clock. The rewrite goes to an active pool and still sorts after it.
+func TestConfigRewriteSortsAfterSuspendedCopy(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 4, 4)
+	ctx := t.Context()
+	const key = "config/edge/suspended-clock"
+	ahead := UTCNow().Add(time.Hour)
+	seedConfigCopy(t, z, 0, key, "rev1", ahead)
+	seedConfigCopy(t, z, 1, key, "rev2", ahead.Add(time.Minute))
+	migrationTestMover(t, z, 1, "decommission")
+	body, err := readConfig(ctx, z, key)
+	if err != nil || string(body) != "rev2" {
+		t.Fatalf("before edit: %q, %v", body, err)
+	}
+	if err := saveConfig(ctx, z, key, append(body, []byte("+edit")...)); err != nil {
+		t.Fatalf("edit err=%v", err)
+	}
+	wantConfig(t, z, key, "rev2+edit")
+}
+
+// Absence is judged over the version the lookup asked for. A drive holding
+// only a newer UUID version has no null version, but it is not missing the
+// object.
+func TestConfigAbsenceNeedsEvidence(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 9, 9)
+	ctx := t.Context()
+	const key = "config/edge/evidence"
+	at := UTCNow().Add(-time.Hour)
+	seedConfigCopy(t, z, 0, key, "old", at)
+	func() {
+		defer offlineDrives(z, 1, 0, 1, 2, 3)()
+		putConsistencyObject(t, z, minioMetaBucket, key, 1, "current", ObjectOptions{
+			MaxParity: true, Versioned: true, MTime: at.Add(time.Minute),
+		})
+	}()
+	wantConfig(t, z, key, "current")
+
+	slot := -1
+	restore := conditionalPutSwapDisks(z.serverPools[1], key, func(d StorageAPI) StorageAPI {
+		slot++
+		if slot == 4 || slot == 5 {
+			return corruptConfigXL{StorageAPI: d, key: key}
+		}
+		return d
+	})
+	got, readErr := readConfig(ctx, z, key)
+	called := false
+	condErr := saveConfigWithOpts(ctx, z, key, []byte("unused"), ObjectOptions{
+		MaxParity: true, HasIfMatch: true,
+		CheckPrecondFn: func(ObjectInfo) bool {
+			called = true
+			return true
+		},
+	})
+	restore()
+	if !isErrReadQuorum(readErr) || called || !isErrReadQuorum(condErr) {
+		t.Errorf("read=%q err=%v; condition called=%v err=%v", got, readErr, called, condErr)
+	}
+	wantConfig(t, z, key, "current")
+}
+
+// A delete that missed one drive leaves an old copy there. While another drive
+// of that set is offline, the two drives that report the key missing still
+// prove the pool holds none: a copy in another pool stays usable, and a key
+// deleted everywhere still reads as missing.
+func TestConfigDeleteLeftoverIsAbsence(t *testing.T) {
+	const key = "config/edge/leftover"
+	leftover := func(t *testing.T) *erasureServerPools {
+		holdConfigHeal(t)
+		z := configPools(t, 4, 4)
+		seedConfigCopy(t, z, 0, key, "deleted", UTCNow().Add(-time.Hour))
+		for _, disk := range z.serverPools[0].getHashedSet(key).getDisks()[1:] {
+			if err := disk.Delete(t.Context(), minioMetaBucket, key, DeleteOptions{Recursive: true, Immediate: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return z
+	}
+	t.Run("copy in another pool", func(t *testing.T) {
+		z := leftover(t)
+		seedConfigCopy(t, z, 1, key, "live", UTCNow().Add(-time.Minute))
+		defer offlineDrives(z, 0, 1)()
+		wantConfig(t, z, key, "live")
+		if err := saveConfig(t.Context(), z, key, []byte("live+edit")); err != nil {
+			t.Fatalf("edit with a leftover and one drive offline: %v", err)
+		}
+		wantConfig(t, z, key, "live+edit")
+	})
+	t.Run("deleted everywhere", func(t *testing.T) {
+		z := leftover(t)
+		defer offlineDrives(z, 0, 1)()
+		if _, err := readConfig(t.Context(), z, key); !errors.Is(err, errConfigNotFound) {
+			t.Errorf("err=%v, want errConfigNotFound", err)
+		}
+	})
+}
+
+// A newer null delete marker in one pool wins over an older copy in another,
+// also for a read that names the null version, and a rewrite sorts after it.
+func TestConfigNewerDeleteMarkerWins(t *testing.T) {
+	z := configPools(t, 9, 9)
+	ctx := t.Context()
+	const key = "config/edge/newer-marker"
+	at := UTCNow().Add(time.Hour)
+	seedConfigCopy(t, z, 0, key, "old", at)
+	putConsistencyObject(t, z, minioMetaBucket, key, 1, "history", ObjectOptions{
+		Versioned: true, MaxParity: true, MTime: at.Add(-2 * time.Hour),
+	})
+	if _, err := z.serverPools[1].DeleteObject(ctx, minioMetaBucket, key, ObjectOptions{
+		VersionSuspended: true, MTime: at.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(ctx, z, key); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("read with a newer marker: %v, want not found", err)
+	}
+	r, err := z.GetObjectNInfo(ctx, minioMetaBucket, key, nil, nil, ObjectOptions{
+		VersionID: nullVersionID, DeleteMarker: true, ReplicationRequest: true,
+	})
+	if r != nil {
+		r.Close()
+	}
+	if r == nil || !r.ObjInfo.DeleteMarker || !isErrMethodNotAllowed(err) {
+		t.Errorf("read of the null version: marker=%v, err=%v", r != nil && r.ObjInfo.DeleteMarker, err)
+	}
+	if err := saveConfig(ctx, z, key, []byte("recreated")); err != nil {
+		t.Fatal(err)
+	}
+	wantConfig(t, z, key, "recreated")
+}
+
+// Writes that name a version, replicate one or keep its ETag keep their own
+// time; only plain rewrites are timed after the newest copy.
+func TestConfigAddressedWritesKeepTheirTime(t *testing.T) {
+	z := configPools(t, 4, 4)
+	ctx := t.Context()
+	at := UTCNow().Add(-time.Hour)
+	for _, mode := range []string{"replica", "preserve-etag"} {
+		key := "config/edge/" + mode
+		seedConfigCopy(t, z, 0, key, "current", at)
+		body := []byte("history")
+		opts := ObjectOptions{
+			Versioned: true, VersionID: mustGetUUID(), MaxParity: true,
+			MTime: at.Add(-time.Hour), PreserveETag: getMD5Hash(body),
+			ReplicationRequest: mode == "replica",
+		}
+		if err := saveConfigWithOpts(ctx, z, key, body, opts); err != nil {
+			t.Fatal(err)
+		}
+		oi, err := z.GetObjectInfo(ctx, minioMetaBucket, key, ObjectOptions{VersionID: opts.VersionID})
+		if err != nil || !oi.ModTime.Equal(opts.MTime) || oi.ETag != opts.PreserveETag {
+			t.Errorf("%s: mtime=%v want %v, etag=%q err=%v", mode, oi.ModTime, opts.MTime, oi.ETag, err)
+		}
+		wantConfig(t, z, key, "current")
+	}
+}
+
+type countVersionReads struct {
+	StorageAPI
+	key   string
+	calls *atomic.Int32
+}
+
+func (d countVersionReads) ReadVersion(ctx context.Context, orig, bucket, key, vid string, o ReadOptions) (FileInfo, error) {
+	if bucket == minioMetaBucket && key == d.key {
+		d.calls.Add(1)
+	}
+	return d.StorageAPI.ReadVersion(ctx, orig, bucket, key, vid, o)
+}
+
+// Absence is judged from the lookup's own answers, without reading the set a
+// second time.
+func TestConfigAbsenceNeedsNoSecondRead(t *testing.T) {
+	z := configPools(t, 9, 9)
+	const key = "config/edge/head"
+	seedConfigCopy(t, z, 0, key, "current", UTCNow())
+	var calls atomic.Int32
+	defer conditionalPutSwapDisks(z.serverPools[1], key, func(d StorageAPI) StorageAPI {
+		return countVersionReads{StorageAPI: d, key: key, calls: &calls}
+	})()
+	if _, err := z.GetObjectInfo(t.Context(), minioMetaBucket, key, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("version reads on the pool without a copy: %d, want 0", n)
+	}
+}
+
+// configBodyErr fails reads of the key's body, not of its metadata.
+type configBodyErr struct {
+	StorageAPI
+	key string
+	err error
+}
+
+func (d configBodyErr) ReadXL(ctx context.Context, bucket, key string, data bool) (RawFileInfo, error) {
+	if data && bucket == minioMetaBucket && key == d.key {
+		return RawFileInfo{}, d.err
+	}
+	return d.StorageAPI.ReadXL(ctx, bucket, key, data)
+}
+
+// A bucket's versioning was enabled on three of the five drives of pool 1
+// while pool 0, being decommissioned, kept the older configuration. One holder
+// failing only when the body is read must not turn the newer configuration
+// into an absent or empty one.
+func TestConfigBodyReadFailureIsNotAbsence(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 5, 5)
+	ctx := t.Context()
+	const bucket = "edge-versioning"
+	key := pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile)
+	func() {
+		defer conditionalPutPool(t, z, key, 0)()
+		if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	migrationTestMover(t, z, 0, "decommission")
+	func() {
+		defer conditionalPutPool(t, z, key, 1)()
+		defer offlineDrives(z, 1, 0, 1)()
+		if _, err := globalBucketMetadataSys.Update(ctx, bucket, bucketVersioningConfig, enabledBucketVersioningConfig); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	requireEnabled := func() {
+		t.Helper()
+		meta, err := loadBucketMetadata(ctx, z, bucket)
+		if err != nil || !meta.Versioning() {
+			t.Fatalf("stored versioning=%v, err=%v", meta.Versioning(), err)
+		}
+	}
+	requireEnabled()
+
+	slot := -1
+	restore := conditionalPutSwapDisks(z.serverPools[1], key, func(d StorageAPI) StorageAPI {
+		slot++
+		if slot == 2 {
+			return configBodyErr{StorageAPI: d, key: key, err: errFileCorrupt}
+		}
+		return d
+	})
+	tags := []byte(`<Tagging><TagSet><Tag><Key>env</Key><Value>dev</Value></Tag></TagSet></Tagging>`)
+	_, err := globalBucketMetadataSys.Update(ctx, bucket, bucketTaggingConfig, tags)
+	restore()
+	if !isErrReadQuorum(err) {
+		t.Errorf("tag update err=%v, want a read quorum error", err)
+	}
+	requireEnabled()
+}
+
+// A key deleted after the lookup found it, as by a bucket deletion that does
+// not take the key's lock, reads as missing once ceil(N/2) drives say so.
+func TestConfigBodyReadSeesDelete(t *testing.T) {
+	z := configPools(t, 4, 4)
+	const key = "config/edge/gone"
+	seedConfigCopy(t, z, 1, key, "old", UTCNow())
+	defer conditionalPutSwapDisks(z.serverPools[1], key, func(d StorageAPI) StorageAPI {
+		return configBodyErr{StorageAPI: d, key: key, err: errFileNotFound}
+	})()
+	if _, err := readConfig(t.Context(), z, key); !errors.Is(err, errConfigNotFound) {
+		t.Errorf("err=%v, want errConfigNotFound", err)
+	}
+}
+
+// The scanner-cache exception matches the cache files themselves, not a
+// bucket whose name contains the cache name.
+func TestConfigMoveCacheNameIsExact(t *testing.T) {
+	z := configPools(t, 4, 4, 4)
+	ctx := t.Context()
+	key := pathJoin(bucketMetaPrefix, "logs.usage-cache.bin", bucketMetadataFile)
+	at := UTCNow().Add(-time.Minute)
+	seedConfigCopy(t, z, 1, key, "old", at)
+	seedConfigCopy(t, z, 0, key, "middle", at.Add(time.Second))
+	src := seedConfigCopy(t, z, 2, key, "current", at.Add(2*time.Second))
+
+	move := migrationTestMover(t, z, 2, "decommission")
+	if err := move(ctx, 2, minioMetaBucket, migrationTestReader(t, z, 2, src)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := []FileInfo{{VersionID: src.VersionID, ModTime: src.ModTime}}
+	if err := z.retireMovedVersions(ctx, minioMetaBucket, key, 2, snapshot, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantConfig(t, z.serverPools[0], key, "current")
+	if got, err := readConfig(ctx, z.serverPools[1], key); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("pool 1 still holds %q, err=%v", got, err)
+	}
+}
+
+// A fast lookup of a configuration object reads every drive, as the absence
+// proof needs: an existing key is found and a missing one reported missing.
+func TestConfigFastLookup(t *testing.T) {
+	z := configPools(t, 4, 4)
+	ctx := t.Context()
+	const key = "config/edge/fast"
+	if err := saveConfig(ctx, z, key, []byte("current")); err != nil {
+		t.Fatal(err)
+	}
+	opts := ObjectOptions{FastGetObjInfo: true}
+	if oi, err := z.GetObjectInfo(ctx, minioMetaBucket, key, opts); err != nil || oi.Name != key {
+		t.Errorf("existing key=%q, err=%v", oi.Name, err)
+	}
+	if _, err := z.GetObjectInfo(ctx, minioMetaBucket, key+"-missing", opts); !isErrObjectNotFound(err) {
+		t.Errorf("missing key err=%v, want ObjectNotFound", err)
+	}
+}
