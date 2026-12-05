@@ -1,5 +1,72 @@
 # Changelog
 
+## RELEASE.2026-12-06T00-00-00Z
+
+Package version: `20261206000000.0.0`. This release follows the 20261112
+server (`44e848fedf8c`) and selects silo-pkg v3.17.0, Console v2.8.0 and
+mcli 20261206. Helm chart 7.3.0 selects the matching server and client
+images. [GitHub Releases](https://github.com/pgsty/silo/releases).
+
+- S3 listings resume after the full object marker before applying a page
+  limit. A delimiter listing counts a folder-marker object and its common
+  prefix once. A full page of one item now reports truncation when another
+  eligible entry follows. Version listings also advance past a key marker
+  supplied without a version marker.
+  ([#363](https://github.com/pgsty/silo/issues/363),
+  [#373](https://github.com/pgsty/silo/issues/373))
+- Heal can recover a single-part object left with split overwrite metadata
+  when every drive answers and the shards, content and object attributes can
+  be verified. It preserves conflicting copies, reports per-drive state in
+  dry runs and retains version metadata when repairing a missing small
+  external part. This covers the split-object case that could interrupt a
+  prefix listing. ([#361](https://github.com/pgsty/silo/issues/361))
+- On a repeated bucket creation requesting Object Lock, SILO checks the
+  existing bucket's lock and versioning settings. If a first creation after
+  restart creates bucket volumes and fails to save metadata, a retry still
+  cannot complete it. Check that the bucket has the requested protection
+  before writing data. ([#355](https://github.com/pgsty/silo/issues/355))
+- Multi-pool reads of internal configuration return a quorum error (HTTP
+  503) when a pool cannot establish whether it holds a copy. Lookups wait for
+  each drive's answer. A rewrite uses the pool holding the newest readable
+  copy outside decommission, orders the write after the copies it observed
+  and can proceed when an older copy on another pool cannot be retired.
+  Edits can fail while the owning pool lacks write quorum. New keys can also
+  be refused when a majority of an odd-sized set is offline.
+  ([#384](https://github.com/pgsty/silo/pull/384))
+- Three multi-pool limits remain. A partial write followed by another
+  drive losing its file before heal can make a copy appear absent. A newer
+  copy hidden on an unavailable pool can become visible again on recovery
+  if its timestamp is ahead of the writer's clock. Deleting a key with
+  copies on two pools can remove its newer copy before the unavailable pool
+  causes the delete to fail. Restore pool availability before editing or
+  deleting affected configuration and verify the stored value after recovery.
+  ([#384](https://github.com/pgsty/silo/pull/384))
+- SSE-KMS policy conditions compare the requested key name. Bucket-level
+  permissions are matched to bucket resources, and KMS management checks
+  authorization for the selected key, including the default key on status
+  requests.
+- Helm supports startup, readiness and liveness probes on both server
+  workloads. Built-in probes use the node's live and ready endpoints, the
+  configured API port and the server's TLS setting. Upgrades using
+  `--reuse-values` preserve the existing probe behavior and saved image
+  tags. Set both `image.tag` and `mcImage.tag` to select the December images.
+- Storage cleanup now persists removal of abandoned inline data. The
+  request parser accepts case variations and surrounding whitespace in
+  `aws-chunked` content encoding. Webhook shutdown bounds the handoff of
+  queued events and retains persistent entries for replay.
+- Grid WebSocket reads bound their memory reservations. Replication proxy
+  statistics use synchronized snapshots, and HTTP, Kafka and S3 Select
+  counters work on 32-bit targets. Bucket heal dry runs report per-drive
+  states and check the result from each pool.
+- Embedded Console keeps long filenames inside the object details header,
+  downloads the selected object from deep Windows paths, and saves only
+  supported API settings that changed. Two reports closed this cycle
+  concern behavior available in earlier releases: per-bucket CORS since
+  20260903 and the Console login redirect for private deep links since
+  20260806. ([#367](https://github.com/pgsty/silo/issues/367),
+  [#366](https://github.com/pgsty/silo/issues/366),
+  [#354](https://github.com/pgsty/silo/issues/354))
+
 ## RELEASE.2026-11-12T00-00-00Z
 
 Package version: `20261112000000.0.0`. Publication status and artifacts are
