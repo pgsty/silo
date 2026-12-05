@@ -179,3 +179,33 @@ func TestCheckPreconditions(t *testing.T) {
 		})
 	}
 }
+
+// Tests - checkCopyObjectPreconditions() follows the AWS CopyObject truth table:
+// if-match true with if-unmodified-since false proceeds (200), and
+// if-none-match false with if-modified-since true fails (412).
+func TestCheckCopyObjectPreconditions(t *testing.T) {
+	objInfo := ObjectInfo{ETag: "aa", ModTime: time.Date(2024, time.August, 26, 2, 1, 1, 0, time.UTC)}
+	const before, after = "Sun, 26 Aug 2024 02:01:00 GMT", "Sun, 26 Aug 2024 02:01:02 GMT"
+	testCases := []struct {
+		name    string
+		headers map[string]string
+		skip    bool
+	}{
+		{"match-true-unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfUnmodifiedSince: before}, false},
+		{"match-false-unmodified-since-true", map[string]string{xhttp.AmzCopySourceIfMatch: "bb", xhttp.AmzCopySourceIfUnmodifiedSince: after}, true},
+		{"unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfUnmodifiedSince: before}, true},
+		{"none-match-false-modified-since-true", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "aa", xhttp.AmzCopySourceIfModifiedSince: before}, true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPut, "/bucket/b", nil)
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+			if got := checkCopyObjectPreconditions(t.Context(), recorder, request, objInfo); got != tc.skip {
+				t.Errorf("got skip=%v (code %d), want %v", got, recorder.Code, tc.skip)
+			}
+		})
+	}
+}
