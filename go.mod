@@ -4,9 +4,9 @@ go 1.27.4
 
 // Console and MC retain their historical module paths for best-effort upstream
 // compatibility. Pin the maintained PGSTY implementations used by SILO.
-replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261203083819-03a382cea50e
+replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261205125258-4d0ca60d3c24
 
-replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261111180825-a37a9f054fba
+replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261205115855-81296ef3fe79
 
 // v22.7.0 does not compile on NetBSD because its unix implementation uses
 // CLOCK_MONOTONIC, which is unavailable there. Keep the last portable release
@@ -35,7 +35,7 @@ require (
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/cosnicolaou/pbzip2 v1.0.6
 	github.com/dchest/siphash v1.2.3
-	github.com/dustin/go-humanize v1.1.0
+	github.com/dustin/go-humanize v1.1.1-0.20261013030903-212246793da0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/elastic/go-elasticsearch/v7 v7.17.10
 	github.com/fatih/color v1.19.0
@@ -50,7 +50,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/inconshreveable/mousetrap v1.1.0
 	github.com/json-iterator/go v1.1.12
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.20.6-0.20261126150947-fd36c55f3dcc
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/klauspost/filepathx v1.1.1
 	github.com/klauspost/pgzip v1.3.0
@@ -81,7 +81,7 @@ require (
 	github.com/nats-io/stan.go v0.10.4
 	github.com/ncw/directio v1.0.5
 	github.com/nsqio/go-nsq v1.1.0
-	github.com/pgsty/silo-pkg/v3 v3.16.2-0.20261204135342-20dd5acfb1fb
+	github.com/pgsty/silo-pkg/v3 v3.17.0
 	github.com/philhofer/fwd v1.2.1
 	github.com/pierrec/lz4/v4 v4.1.34
 	github.com/pkg/errors v0.9.1
@@ -220,7 +220,6 @@ require (
 	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
 	github.com/jedib0t/go-pretty/v6 v6.9.3 // indirect
 	github.com/jessevdk/go-flags v1.6.1 // indirect
-	github.com/juju/ratelimit v1.0.2 // indirect
 	github.com/klauspost/crc32 v1.3.0 // indirect
 	github.com/kr/fs v0.1.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
@@ -241,7 +240,7 @@ require (
 	github.com/matttproud/golang_protobuf_extensions v1.0.4 // indirect
 	github.com/minio/colorjson v1.0.8 // indirect
 	github.com/minio/crc64nvme v1.1.1 // indirect
-	github.com/minio/filepath v1.0.0 // indirect
+	github.com/minio/filepath v1.0.1-0.20261013083817-ecb35e3eaabe // indirect
 	github.com/minio/mc v0.0.0-20251106162529-77f82e18b540 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
 	// Legacy minio/colorjson and minio/dperf code still imports pkg/console.
@@ -275,9 +274,6 @@ require (
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/shoenig/go-m1cpu v0.2.4 // indirect
 	github.com/spiffe/go-spiffe/v2 v2.9.0 // indirect
-	github.com/tidwall/gjson v1.20.6 // indirect
-	github.com/tidwall/match v1.2.0 // indirect
-	github.com/tidwall/pretty v1.3.1 // indirect
 	github.com/tklauser/go-sysconf v0.4.0 // indirect
 	github.com/tklauser/numcpus v0.12.0 // indirect
 	github.com/unrolled/secure v1.18.0 // indirect
@@ -299,6 +295,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
+	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
