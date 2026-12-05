@@ -77,7 +77,7 @@ func (z *erasureServerPools) takeRestoreOwner(ctx context.Context, bucket, objec
 		}
 		lkctx, err := lk.GetLock(ctx, wait)
 		if err != nil {
-			if timeout == nil && errors.As(err, &OperationTimedOut{}) && ctx.Err() == nil {
+			if timeout == nil && ctx.Err() == nil && (errors.As(err, &OperationTimedOut{}) || errors.Is(err, errLockWriteQuorum)) {
 				continue
 			}
 			return nil, err

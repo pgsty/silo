@@ -2241,9 +2241,9 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrAdminNoSecretKey
 	case errInvalidStorageClass:
 		apiErr = ErrInvalidStorageClass
-	case errErasureReadQuorum:
+	case errErasureReadQuorum, errLockReadQuorum:
 		apiErr = ErrSlowDownRead
-	case errErasureWriteQuorum:
+	case errErasureWriteQuorum, errLockWriteQuorum:
 		apiErr = ErrSlowDownWrite
 	case errMaxVersionsExceeded:
 		apiErr = ErrMaxVersionsExceeded

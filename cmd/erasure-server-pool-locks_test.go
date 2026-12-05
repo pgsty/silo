@@ -24,11 +24,73 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/dsync"
 )
+
+func TestNamespaceLockQuorum(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		read          bool
+		timeout       time.Duration
+		retryInterval time.Duration
+		cancelAfter   time.Duration
+		wantErr       error
+		wantWait      time.Duration
+	}{
+		{"read outage", true, time.Minute, 0, 0, errLockReadQuorum, lockReconnectGrace},
+		{"write outage", false, time.Minute, 0, 0, errLockWriteQuorum, lockReconnectGrace},
+		{"short timeout", true, time.Second, 0, 0, OperationTimedOut{}, time.Second},
+		{"one shot", false, time.Minute, -1, 0, OperationTimedOut{}, 0},
+		{"cancel during grace", true, time.Minute, 0, time.Second, context.Canceled, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.cancelAfter > 0 {
+					timer := time.AfterFunc(tc.cancelAfter, cancel)
+					defer timer.Stop()
+				}
+				lock := newNSLock(true).NewNSLock(func() ([]dsync.NetLocker, string) {
+					return []dsync.NetLocker{nil, nil}, "test"
+				}, minioMetaBucket, batchJobPrefix+"/test")
+				timeout := newDynamicTimeoutWithOpts(dynamicTimeoutOpts{
+					timeout: tc.timeout, minimum: tc.timeout, retryInterval: tc.retryInterval,
+				})
+				acquire := lock.GetLock
+				if tc.read {
+					acquire = lock.GetRLock
+				}
+				start := time.Now()
+				_, err := acquire(ctx, timeout)
+				if err != tc.wantErr || time.Since(start) != tc.wantWait {
+					t.Fatalf("acquire: %v after %v, want %v after %v", err, time.Since(start), tc.wantErr, tc.wantWait)
+				}
+				if err != errLockReadQuorum && err != errLockWriteQuorum {
+					return
+				}
+				if timeout.entries != 0 {
+					t.Fatal("lock outage entered the adaptive timeout log")
+				}
+				wrapped := fmt.Errorf("acquire namespace lock: %w", err)
+				wantCode := "SlowDownWrite"
+				if tc.read {
+					wantCode = "SlowDownRead"
+				}
+				if api := toAPIError(ctx, wrapped); api.Code != wantCode || api.HTTPStatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("lock quorum HTTP error: %+v", api)
+				}
+				if !configRetriableErrors(wrapped) || isErrReadQuorum(wrapped) || isErrWriteQuorum(wrapped) {
+					t.Fatal("lock loss must retry bootstrap without activating storage quorum fallbacks")
+				}
+			})
+		})
+	}
+}
 
 // ldTry reports whether lk can be taken now, and releases it again.
 func ldTry(t *testing.T, lk RWLocker, write bool) bool {
