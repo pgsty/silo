@@ -922,8 +922,27 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		return nil
 	}
 
+	// rollback removes the volumes created above when the bucket metadata
+	// cannot be written. Otherwise a client retry would get
+	// BucketAlreadyOwnedByYou for a bucket without its requested Object Lock
+	// and versioning settings. With ForceCreate the volumes may predate this
+	// call, so they are kept.
+	rollback := func() {
+		if opts.ForceCreate {
+			return
+		}
+		// The bucket is new and empty; Force skips the emptiness walk, which
+		// needs the same quorum that just failed.
+		z.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
+			NoLock:     true,
+			NoRecreate: true,
+			Force:      true,
+		})
+	}
+
 	ctx, unlock, err := lockBucketMetadata(ctx, z, bucket)
 	if err != nil {
+		rollback()
 		return toObjectErr(err, bucket)
 	}
 	err = func() error {
@@ -961,6 +980,7 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		return nil
 	}()
 	if err != nil {
+		rollback()
 		return toObjectErr(err, bucket)
 	}
 
