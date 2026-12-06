@@ -2975,12 +2975,20 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 	parentCtx := ctx
 	ctx, cancelCause := context.WithCancelCause(ctx)
 	var entries []chan metaCacheEntry
+	metaWalk := bucket == minioMetaBucket
 
 	for poolIdx, erasureSet := range z.serverPools {
 		for setIdx, set := range erasureSet.sets {
 			listOut := make(chan metaCacheEntry, 1)
 			entries = append(entries, listOut)
 			disks, infos, _ := set.getOnlineDisksWithHealingAndInfo(true)
+			metaQuorum := (set.setDriveCount + 1) / 2
+			if metaWalk && len(disks) < metaQuorum {
+				err := fmt.Errorf("Walk: set %d pool %d: %w", setIdx, poolIdx, metaAbsenceUnproven(bucket, prefix))
+				cancelCause(err)
+				xioutil.SafeClose(results)
+				return err
+			}
 			if len(disks) == 0 {
 				xioutil.SafeClose(results)
 				err := fmt.Errorf("Walk: no online disks found in (set:%d pool:%d) %w", setIdx, poolIdx, errErasureReadQuorum)
@@ -3001,6 +3009,11 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 				}
 
 				askDisks := getListQuorum(opts.AskDisks, set.setDriveCount)
+				if metaWalk {
+					// A disk sampled for ordinary S3 listing cannot establish
+					// the absence of configuration written at MaxParity.
+					askDisks = len(disks)
+				}
 				if askDisks == -1 {
 					newDisks := getQuorumDisks(disks, infos, (len(disks)+1)/2)
 					if newDisks != nil {
@@ -3034,8 +3047,12 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 					requestedVersions = 1
 				}
 
-				// However many we ask, versions must exist on ~50%
+				// User buckets use the requested sample. Metadata inventories
+				// require a quorum of the configured set even in degraded mode.
 				listingQuorum := (askDisks + 1) / 2
+				if metaWalk {
+					listingQuorum = metaQuorum
+				}
 
 				// How to resolve partial results.
 				resolver := metadataResolutionParams{
@@ -3061,9 +3078,19 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 					forwardTo:      opts.Marker,
 					perDiskLimit:   opts.Limit,
 					minDisks:       listingQuorum,
+					verifyWalk:     metaWalk,
 					reportNotFound: false,
 					agreed:         send,
 					partial: func(entries metaCacheEntries, errs []error) {
+						if metaWalk {
+							entry, err := entries.resolveMetaWalk(errs, set.setDriveCount, &resolver)
+							if err != nil {
+								cancelCause(err)
+							} else if entry != nil {
+								send(*entry)
+							}
+							return
+						}
 						entry := set.resolveListEntry(entries, errs, &resolver)
 						if entry != nil {
 							send(*entry)
@@ -3073,7 +3100,7 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 				}
 
 				if err := listPathRaw(ctx, lopts); err != nil {
-					cancelCause(fmt.Errorf("listPathRaw returned %w: opts(%#v)", err, lopts))
+					cancelCause(fmt.Errorf("walk set %d pool %d: %w", setIdx, poolIdx, err))
 					return
 				}
 			}()
@@ -3096,10 +3123,8 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 			}
 		}
 		defer func() {
-			select {
-			case <-ctx.Done():
-				sendErr(ctx.Err())
-			default:
+			if err := context.Cause(ctx); err != nil {
+				sendErr(err)
 			}
 			xioutil.SafeClose(results)
 			cancelCause(nil)
@@ -3159,6 +3184,9 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 			}
 		}
 		if err := <-errCh; err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				err = cause
+			}
 			sendErr(err)
 		}
 	}()

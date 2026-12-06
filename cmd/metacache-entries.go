@@ -366,6 +366,30 @@ type metadataResolutionParams struct {
 	candidates [][]xlMetaV2ShallowVersion
 }
 
+// A config walk may omit an unresolved object only when enough drives
+// independently passed its name. Offline or failed walks cannot vote it away.
+func (m metaCacheEntries) resolveMetaWalk(errs []error, drives int, r *metadataResolutionParams) (*metaCacheEntry, error) {
+	if entry, ok := m.resolve(r); ok {
+		return entry, nil
+	}
+	var name string
+	ev := metaEvidence{drives: drives}
+	for i, entry := range m {
+		if errs[i] != nil {
+			continue
+		}
+		if entry.name == "" || entry.isDir() {
+			ev.missing++
+		} else {
+			name = entry.name
+		}
+	}
+	if name == "" || ev.provesAbsence() {
+		return nil, nil
+	}
+	return nil, listingReadQuorumError(r.bucket, name)
+}
+
 // resolve multiple entries.
 // entries are resolved by majority, then if tied by mod-time and versions.
 // Names must match on all entries in m.

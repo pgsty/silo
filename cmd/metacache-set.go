@@ -1024,6 +1024,7 @@ type listPathRawOptions struct {
 	// An error will be returned if this many disks returned an error.
 	minDisks       int
 	reportNotFound bool
+	verifyWalk     bool // Require a complete stream and its final storage status for metadata inventory.
 
 	// perDiskLimit will limit each disk to return n objects.
 	// If <= 0 all results will be returned until canceled.
@@ -1086,6 +1087,10 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		return nil
 	}
 	readers := make([]*metacacheReader, len(disks))
+	var terminal []*io.PipeReader
+	if opts.verifyWalk {
+		terminal = make([]*io.PipeReader, len(disks))
+	}
 	defer func() {
 		for _, r := range readers {
 			r.Close()
@@ -1097,6 +1102,9 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		defer r.CloseWithError(context.Canceled)
 
 		readers[i] = newMetacacheReader(r)
+		if opts.verifyWalk {
+			terminal[i] = r
+		}
 		d := disks[i]
 
 		// Send request to each disk.
@@ -1138,6 +1146,9 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 					break
 				}
 			}
+			if opts.verifyWalk && werr == io.EOF {
+				werr = io.ErrUnexpectedEOF
+			}
 			w.CloseWithError(werr)
 		}()
 	}
@@ -1159,23 +1170,40 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 				hasErr++
 				continue
 			}
+			if opts.verifyWalk && r.creator != nil {
+				r.checkInit()
+				if r.err == io.EOF {
+					r.err = io.ErrUnexpectedEOF
+				}
+			}
 			entry, err := r.peek()
+			if opts.verifyWalk && err == io.EOF && terminal[i] != nil {
+				// The encoded end marker can precede a local I/O error or
+				// the terminal RPC status. Wait for WalkDir to close the pipe.
+				_, walkErr := io.Copy(io.Discard, terminal[i])
+				terminal[i] = nil
+				if walkErr != nil {
+					err = walkErr
+				}
+			}
 			switch err {
 			case io.EOF:
 				atEOF++
 				continue
 			case nil:
 			default:
-				switch err.Error() {
-				case errFileNotFound.Error():
-					atEOF++
-					fnf++
-					continue
-				case errVolumeNotFound.Error():
-					atEOF++
-					fnf++
-					vnf++
-					continue
+				if !opts.verifyWalk {
+					switch err.Error() {
+					case errFileNotFound.Error():
+						atEOF++
+						fnf++
+						continue
+					case errVolumeNotFound.Error():
+						atEOF++
+						fnf++
+						vnf++
+						continue
+					}
 				}
 				hasErr++
 				errs[i] = fmt.Errorf("drive: %s returned err: %v", disks[i], err)
@@ -1226,6 +1254,9 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		if hasErr > 0 && hasErr+fnf > len(disks)-opts.minDisks {
 			if opts.finished != nil {
 				opts.finished(errs)
+			}
+			if opts.verifyWalk {
+				return errors.Join(metaAbsenceUnproven(opts.bucket, opts.path), errors.Join(errs...))
 			}
 			return errors.Join(errs...)
 		}

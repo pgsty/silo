@@ -22,6 +22,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,6 +51,191 @@ func holdConfigHeal(t *testing.T) {
 	drop := func(PartialOperation) {}
 	old := mrfPartialOpHook.Swap(&drop)
 	t.Cleanup(func() { mrfPartialOpHook.Store(old) })
+}
+
+func configWalkNames(ctx context.Context, z *erasureServerPools, prefix string) ([]string, error) {
+	out := make(chan itemOrErr[ObjectInfo])
+	if err := z.Walk(ctx, minioMetaBucket, prefix, out, WalkOptions{AskDisks: "disk"}); err != nil {
+		return nil, err
+	}
+	var names []string
+	for item := range out {
+		if item.Err != nil {
+			return nil, item.Err
+		}
+		names = append(names, item.Item.Name)
+	}
+	return names, ctx.Err()
+}
+
+func TestConfigWalkIncludesDescendantsOfObject(t *testing.T) {
+	z := configPools(t, 4)
+	ctx := t.Context()
+	const prefix = "config/walk-children/"
+	const parent = prefix + "parent"
+	seedConfigCopy(t, z, 0, parent, strings.Repeat("config data\n", 1<<16), UTCNow())
+	disk := z.serverPools[0].getHashedSet(parent).getDisks()[0]
+	fi, err := disk.ReadVersion(ctx, "", minioMetaBucket, parent, "", ReadOptions{})
+	if err != nil || fi.DataDir == "" || len(fi.Parts) != 1 {
+		t.Fatalf("expected parent with a stored data part, got data directory %q, parts %d, error %v", fi.DataDir, len(fi.Parts), err)
+	}
+	nested := fi.DataDir + "/nested"
+	for _, key := range []string{parent + "-peer", parent + "/" + nested, parent + "/z", parent + "/z/child"} {
+		if err := saveConfig(ctx, z, key, []byte(key)); err != nil {
+			t.Fatal(err)
+		}
+		wantConfig(t, z, key, key)
+	}
+	check := func(base string, want ...string) {
+		t.Helper()
+		var got []string
+		for item := range listIAMConfigItems(ctx, z, base) {
+			if item.Err != nil {
+				t.Fatal(item.Err)
+			}
+			got = append(got, item.Item)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("inventory %q: got %q, want %q", base, got, want)
+		}
+	}
+	check(prefix, "parent", "parent-peer", "parent/"+nested, "parent/z", "parent/z/child")
+	check(parent+"/", nested, "z", "z/child")
+	check(parent+"/z/", "child")
+	if err := deleteConfig(ctx, z, parent); err != nil {
+		t.Fatal(err)
+	}
+	check(prefix, "parent-peer", "parent/"+nested, "parent/z", "parent/z/child")
+}
+
+func TestConfigWalkQuorum(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 4, 4)
+	const prefix = "config/walk-test/"
+	const a, b = prefix + "first", prefix + "nested/second"
+	seedConfigCopy(t, z, 0, a, "first", UTCNow())
+	func() {
+		defer offlineDrives(z, 1, 3)()
+		seedConfigCopy(t, z, 1, b, "second", UTCNow())
+	}()
+	for _, emptyPrefix := range []string{prefix + "unused/", b + "/"} {
+		if names, err := configWalkNames(t.Context(), z, emptyPrefix); err != nil || len(names) != 0 {
+			t.Fatalf("empty prefix %q: entries %v, error %v", emptyPrefix, names, err)
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		offline    []int
+		incomplete bool
+	}{
+		{"healthy", nil, false},
+		{"readable-half", []int{2, 3}, false},
+		{"one-holder-one-missing", []int{1, 2}, true},
+		{"only-missing-drive-online", []int{0, 1, 2}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer offlineDrives(z, 1, tc.offline...)()
+			names, err := configWalkNames(t.Context(), z, prefix)
+			if tc.incomplete {
+				if !isErrReadQuorum(err) {
+					t.Fatalf("entries %v, error %v; want incomplete inventory", names, err)
+				}
+			} else if err != nil || !slices.Equal(names, []string{a, b}) {
+				t.Fatalf("entries %v, error %v", names, err)
+			}
+		})
+	}
+	t.Run("one-holder-one-missing-two-failed-walks", func(t *testing.T) {
+		slot := -1
+		defer conditionalPutSwapDisks(z.serverPools[1], b, func(d StorageAPI) StorageAPI {
+			slot++
+			if slot == 1 || slot == 2 {
+				return &failedMetadataWalkDisk{StorageAPI: d}
+			}
+			return d
+		})()
+		if names, err := configWalkNames(t.Context(), z, prefix); !isErrReadQuorum(err) {
+			t.Fatalf("entries %v, error %v; want incomplete inventory", names, err)
+		}
+	})
+	// A completed delete can leave one old shard on a returning drive.
+	func() {
+		defer offlineDrives(z, 1, 0)()
+		if err := deleteConfig(t.Context(), z, b); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if names, err := configWalkNames(t.Context(), z, prefix); err != nil || !slices.Equal(names, []string{a}) {
+		t.Fatalf("after delete: entries %v, error %v", names, err)
+	}
+}
+
+type configWalkLateError struct{ StorageAPI }
+
+func (d configWalkLateError) WalkDir(ctx context.Context, opts WalkDirOptions, out io.Writer) error {
+	if err := d.StorageAPI.WalkDir(ctx, opts, out); err != nil {
+		return err
+	}
+	return errDiskNotFound
+}
+
+func TestConfigWalkTerminalErrors(t *testing.T) {
+	z := configPools(t, 5)
+	const prefix = "config/walk-test/"
+	const key = prefix + "entry"
+	seedConfigCopy(t, z, 0, key, "entry", UTCNow())
+	t.Run("canceled-inventory", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		iam := newIAMObjectStore(z, MinIOUsersSysType)
+		if items, err := iam.listAllIAMConfigItems(ctx); !errors.Is(err, context.Canceled) || items != nil {
+			t.Fatalf("canceled inventory: entries %v, error %v", items, err)
+		}
+	})
+	for _, failures := range []int{2, 3} {
+		t.Run(fmt.Sprintf("%d-failed-drives", failures), func(t *testing.T) {
+			i := 0
+			defer conditionalPutSwapDisks(z.serverPools[0], key, func(d StorageAPI) StorageAPI {
+				i++
+				if i <= failures {
+					return configWalkLateError{d}
+				}
+				return d
+			})()
+			names, err := configWalkNames(t.Context(), z, prefix)
+			if failures == 2 {
+				if err != nil || !slices.Equal(names, []string{key}) {
+					t.Fatalf("remaining majority: entries %v, error %v", names, err)
+				}
+				return
+			}
+			if !isErrReadQuorum(err) {
+				t.Fatalf("failed majority: entries %v, error %v", names, err)
+			}
+			iam := newIAMObjectStore(z, MinIOUsersSysType)
+			store := &IAMStoreSys{IAMStorageAPI: iam}
+			iam.iamGroupsMap["cached"] = GroupInfo{}
+			if err := store.LoadIAMCache(t.Context(), false); !isErrReadQuorum(err) {
+				t.Fatalf("IAM reload: %v", err)
+			}
+			if _, ok := iam.iamGroupsMap["cached"]; !ok {
+				t.Fatal("incomplete inventory replaced the cache")
+			}
+			if revoked, err := store.RevokeTokens(t.Context(), "test-parent", ""); !isErrReadQuorum(err) || len(revoked) != 0 {
+				t.Fatalf("revocation on incomplete inventory: %v, %v", revoked, err)
+			}
+		})
+	}
+	// Exercise an actual nested disk-walk error after the stream was opened.
+	disks := z.serverPools[0].sets[0].getDisks()
+	for _, d := range disks[:3] {
+		if err := os.WriteFile(filepath.Join(d.Endpoint().Path, minioMetaBucket, key, xlStorageFormatFile), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if names, err := configWalkNames(t.Context(), z, "config/"); !isErrReadQuorum(err) {
+		t.Fatalf("unreadable metadata: entries %v, error %v", names, err)
+	}
 }
 
 type corruptConfigXL struct {

@@ -72,6 +72,7 @@ const (
 // The function tries to quit as fast as the context is canceled to avoid further drive IO
 func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writer) (err error) {
 	legacyFS := s.fsType != xfs && s.fsType != ext4
+	metaWalk := opts.Bucket == minioMetaBucket
 
 	s.RLock()
 	legacy := s.formatLegacy
@@ -83,7 +84,7 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 		return err
 	}
 
-	if !skipAccessChecks(opts.Bucket) {
+	if metaWalk || !skipAccessChecks(opts.Bucket) {
 		// Stat a volume entry.
 		if err = Access(volumeDir); err != nil {
 			return convertAccessError(err, errVolumeAccessDenied)
@@ -93,7 +94,11 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 	// Use a small block size to start sending quickly
 	w := newMetacacheWriter(wr, 16<<10)
 	w.reuseBlocks = true // We are not sharing results, so reuse buffers.
-	defer w.Close()
+	defer func() {
+		if closeErr := w.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 	out, err := w.stream()
 	if err != nil {
 		return err
@@ -110,6 +115,9 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 		}
 	}
 	send := func(entry metaCacheEntry) error {
+		if metaWalk && len(entry.metadata) == 0 {
+			return errFileCorrupt
+		}
 		// A candidate directory can resolve to a leaf before the marker.
 		// Only objects at or after it may consume the disk's listing budget.
 		if entry.name < opts.ForwardTo {
@@ -132,7 +140,8 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			opts.BaseDir[:len(opts.BaseDir)-1]+globalDirSuffix,
 			xlStorageFormatFile))
 		diskHealthCheckOK(ctx, err)
-		if err == nil {
+		switch {
+		case err == nil:
 			// if baseDir is already a directory object, consider it
 			// as part of the list call, this is AWS S3 specific
 			// behavior.
@@ -142,7 +151,12 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			}); err != nil {
 				return err
 			}
-		} else {
+		case metaWalk:
+			// A configuration object and independent keys below it can coexist.
+			if !osIsNotExist(err) && !isSysErrNotDir(err) && !isSysErrIsDir(err) {
+				return err
+			}
+		default:
 			st, sterr := Lstat(pathJoin(volumeDir, opts.BaseDir, xlStorageFormatFile))
 			if sterr == nil && st.Mode().IsRegular() {
 				return errFileNotFound
@@ -175,6 +189,16 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			s.walkMu.Unlock()
 		}
 		if err != nil {
+			if metaWalk {
+				if err != errFileNotFound {
+					return err
+				}
+				// A disappeared metadata volume is a failed walk. An
+				// absent prefix on an accessible volume is an empty one.
+				if accessErr := Access(volumeDir); accessErr != nil {
+					return convertAccessError(accessErr, errVolumeAccessDenied)
+				}
+			}
 			// Folder could have gone away in-between
 			if err != errVolumeNotFound && err != errFileNotFound {
 				internalLogOnceIf(ctx, err, "metacache-walk-scan-dir")
@@ -232,6 +256,11 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				continue
 			}
 
+			// The parent scan already emitted this configuration object.
+			// A slash-terminated base also requests only its descendants.
+			if metaWalk && current != opts.BaseDir {
+				continue
+			}
 			if contextCanceled(ctx) {
 				return ctx.Err()
 			}
@@ -247,6 +276,9 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				}
 				diskHealthCheckOK(ctx, err)
 				if err != nil {
+					if metaWalk && !osIsNotExist(err) {
+						return err
+					}
 					// It is totally possible that xl.meta was overwritten
 					// while being concurrently listed at the same time in
 					// such scenarios the 'xl.meta' might get truncated
@@ -260,7 +292,10 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				meta.name = pathJoinBuf(sb, current, meta.name)
 				meta.name = decodeDirObject(meta.name)
 
-				return send(meta)
+				if err := send(meta); err != nil || !metaWalk {
+					return err
+				}
+				continue
 			}
 			// Check legacy.
 			if HasSuffix(entry, xlStorageFormatFileV1) && legacy {
@@ -268,6 +303,9 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, current, entry))
 				diskHealthCheckOK(ctx, err)
 				if err != nil {
+					if metaWalk && !osIsNotExist(err) {
+						return err
+					}
 					if !IsErrIgnored(err, io.EOF, io.ErrUnexpectedEOF) {
 						internalLogIf(ctx, err)
 					}
@@ -277,7 +315,9 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				meta.name = strings.TrimSuffix(meta.name, SlashSeparator)
 				meta.name = decodeDirObject(pathJoinBuf(sb, current, meta.name))
 
-				return send(meta)
+				if err := send(meta); err != nil || !metaWalk {
+					return err
+				}
 			}
 			// Skip all other files.
 		}
@@ -311,7 +351,7 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 					// Scan folder we found. Should be in correct sort order where we are.
 					err := scanDir(pop)
 					if err != nil {
-						if errors.Is(err, context.Canceled) {
+						if metaWalk || errors.Is(err, context.Canceled) {
 							return err
 						}
 						internalLogIf(ctx, err)
@@ -343,6 +383,9 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				if err := send(meta); err != nil {
 					return err
 				}
+				if !metaWalk {
+					continue
+				}
 			case osIsNotExist(err), isSysErrIsDir(err):
 				if legacy {
 					meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFileV1))
@@ -352,19 +395,25 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 						if err := send(meta); err != nil {
 							return err
 						}
-						continue
-					}
-				}
-
-				// NOT an object, append to stack (with slash)
-				// If dirObject, but no metadata (which is unexpected) we skip it.
-				if !hasSuffixByte(entry, SlashSeparatorChar) {
-					if !isDirEmpty(pathJoinBuf(sb, volumeDir, meta.name), legacyFS) {
-						dirStack = append(dirStack, meta.name+slashSeparator)
+						if !metaWalk {
+							continue
+						}
+					} else if metaWalk && !osIsNotExist(err) && !isSysErrNotDir(err) && !isSysErrIsDir(err) {
+						return err
 					}
 				}
 			case isSysErrNotDir(err):
-				// skip
+				continue
+			default:
+				if metaWalk {
+					return err
+				}
+				continue
+			}
+			// Defer the directory until its slash sorts next. An ordinary
+			// configuration key can also be the prefix of other keys.
+			if !hasSuffixByte(entry, SlashSeparatorChar) && !isDirEmpty(pathJoinBuf(sb, volumeDir, meta.name), legacyFS) {
+				dirStack = append(dirStack, meta.name+slashSeparator)
 			}
 		}
 
@@ -384,7 +433,12 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			}
 			if opts.Recursive {
 				// Scan folder we found. Should be in correct sort order where we are.
-				internalLogIf(ctx, scanDir(pop))
+				if err := scanDir(pop); err != nil {
+					if metaWalk {
+						return err
+					}
+					internalLogIf(ctx, err)
+				}
 			}
 			dirStack = dirStack[:len(dirStack)-1]
 		}
