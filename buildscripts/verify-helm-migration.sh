@@ -176,6 +176,28 @@ helm_run template silo-job "${new_chart}" "${policy_args[@]}" \
 	--show-only templates/post-job.yaml >"${work_dir}/policy-and-workers.yaml"
 SILO_HELM_RENDER_DIR="${work_dir}" go test ./buildscripts/helm-migration-guard -run '^TestRendered' -count=1
 
+# Verify Prometheus Operator Probe places interval, scrapeTimeout, and bearerTokenSecret
+# at the Probe spec level rather than nested inside spec.targets.staticConfig.
+probe_render="${work_dir}/probe-private.yaml"
+helm_run template silo-probe "${new_chart}" \
+	--namespace silo \
+	--set metrics.serviceMonitor.enabled=true \
+	--set metrics.serviceMonitor.includeCluster=true \
+	--set metrics.serviceMonitor.public=false \
+	--set metrics.serviceMonitor.interval=30s \
+	--set metrics.serviceMonitor.scrapeTimeout=10s \
+	--show-only templates/servicemonitor.yaml >"${probe_render}"
+expect_rendered "${probe_render}" \
+	'kind: Probe' \
+	'  interval: 30s' \
+	'  scrapeTimeout: 10s' \
+	'  bearerTokenSecret:' \
+	'    name: silo-probe-prometheus'
+if grep -Eq '^      (interval|scrapeTimeout|bearerTokenSecret):' "${probe_render}"; then
+	echo "Probe spec fields are erroneously nested under staticConfig" >&2
+	exit 1
+fi
+
 old_render="${work_dir}/legacy.yaml"
 new_render="${work_dir}/candidate.yaml"
 helm_run template my-release "${old_chart}" \

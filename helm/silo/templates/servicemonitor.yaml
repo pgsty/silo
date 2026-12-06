@@ -112,15 +112,15 @@ spec:
       relabelingConfigs:
         {{- tpl (toYaml .) $ | nindent 8 }}
       {{- end }}
-      {{- if not .Values.metrics.serviceMonitor.public }}
-      {{- if .Values.metrics.serviceMonitor.interval }}
-      interval: {{ .Values.metrics.serviceMonitor.interval }}
-      {{- end }}
-      {{- if .Values.metrics.serviceMonitor.scrapeTimeout }}
-      scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
-      {{- end }}
-      bearerTokenSecret:
-        name: {{ template "silo.fullname" . }}-prometheus
-        key: token
-      {{- end }}
+  {{- if .Values.metrics.serviceMonitor.interval }}
+  interval: {{ .Values.metrics.serviceMonitor.interval }}
+  {{- end }}
+  {{- if .Values.metrics.serviceMonitor.scrapeTimeout }}
+  scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
+  {{- end }}
+  {{- if not .Values.metrics.serviceMonitor.public }}
+  bearerTokenSecret:
+    name: {{ template "silo.fullname" . }}-prometheus
+    key: token
+  {{- end }}
 {{- end }}
