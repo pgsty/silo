@@ -2069,24 +2069,10 @@ func (store *IAMStoreSys) UserNotificationHandler(ctx context.Context, accessKey
 
 	cred := m[accessKey].Credentials
 	switch userType {
-	case stsUser:
-		// For STS accounts a policy is mapped to the parent user (if a mapping exists).
-		err = store.loadMappedPolicy(ctx, cred.ParentUser, userType, false, cache.iamSTSPolicyMap)
-	case svcUser:
-		// For service accounts, the parent may be a regular (internal) IDP
-		// user or a "virtual" user (parent of an STS account).
-		//
-		// If parent is a regular user => policy mapping is done on that parent itself.
-		//
-		// If parent is "virtual" => policy mapping is done on the virtual
-		// parent and that virtual parent is an stsUser.
-		//
-		// To load the appropriate mapping, we check the parent user type.
-		_, parentIsRegularUser := cache.iamUsersMap[cred.ParentUser]
-		if parentIsRegularUser {
-			err = store.loadMappedPolicy(ctx, cred.ParentUser, regUser, false, cache.iamUserPolicyMap)
-		} else {
-			err = store.loadMappedPolicy(ctx, cred.ParentUser, stsUser, false, cache.iamSTSPolicyMap)
+	case stsUser, svcUser:
+		err = store.ensureDerivedParentLoaded(ctx, cred.ParentUser, cache.iamUsersMap, cache.iamUserPolicyMap, cache.iamSTSPolicyMap, 0)
+		if _, ok := cache.iamUsersMap[cred.ParentUser]; ok {
+			cache.buildUserGroupMemberships()
 		}
 	case regUser:
 		// For regular users, we load the mapped policy.
@@ -2164,7 +2150,7 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 				}
 				// The durable parent boundary suffices for STS. Avoid one
 				// permanent tombstone per short-lived random access key.
-				if child.Credentials.IsTemp() {
+				if child.Credentials.IsTemp() && !child.Credentials.IsServiceAccount() {
 					continue
 				}
 				if child.Credentials.IsServiceAccount() {
@@ -3191,6 +3177,33 @@ func (store *IAMStoreSys) forgetCachedIdentity(cache *iamCache, accessKey string
 	}
 }
 
+func (store *IAMStoreSys) ensureDerivedParentLoaded(ctx context.Context, parentUser string, usersMap map[string]UserIdentity, userPolicyMap, stsPolicyMap *xsync.MapOf[string, MappedPolicy], retries int) error {
+	if parentUser == "" || parentUser == globalActiveCred.AccessKey {
+		return nil
+	}
+	_, parentIsRegular := usersMap[parentUser]
+	if !parentIsRegular && store.getUsersSysType() == MinIOUsersSysType {
+		err := store.loadUser(ctx, parentUser, regUser, usersMap)
+		if err != nil && !errors.Is(err, errNoSuchUser) && !errors.Is(err, errConfigNotFound) {
+			return err
+		}
+		_, parentIsRegular = usersMap[parentUser]
+	}
+	if retries > 0 {
+		// NOTE: we are not worried about loading errors from policies.
+		if parentIsRegular {
+			store.loadMappedPolicyWithRetry(ctx, parentUser, regUser, false, userPolicyMap, retries)
+		} else {
+			store.loadMappedPolicyWithRetry(ctx, parentUser, stsUser, false, stsPolicyMap, retries)
+		}
+		return nil
+	}
+	if parentIsRegular {
+		return store.loadMappedPolicy(ctx, parentUser, regUser, false, userPolicyMap)
+	}
+	return store.loadMappedPolicy(ctx, parentUser, stsUser, false, stsPolicyMap)
+}
+
 // LoadUser - attempts to load user info from storage and updates cache.
 func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error {
 	groupLoad := env.Get("_MINIO_IAM_GROUP_REFRESH", config.EnableOff) == config.EnableOn
@@ -3198,6 +3211,7 @@ func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error 
 	newCachePopulate := func(ctx context.Context) (newCache *iamCache, err error) {
 		newCache = newIamCache()
 		newCache.revisions = store.revisionIndex()
+		policyKey := accessKey
 
 		// Check for service account first
 		err = store.loadUser(ctx, accessKey, svcUser, newCache.iamUsersMap)
@@ -3205,21 +3219,12 @@ func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error 
 			return nil, err
 		}
 
-		svc, found := newCache.iamUsersMap[accessKey]
-		if found {
-			// Load parent user and mapped policies.
-			if store.getUsersSysType() == MinIOUsersSysType {
-				err = store.loadUser(ctx, svc.Credentials.ParentUser, regUser, newCache.iamUsersMap)
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadMappedPolicyWithRetry(ctx, svc.Credentials.ParentUser, regUser, false, newCache.iamUserPolicyMap, 3)
-			} else {
-				// In case of LDAP the parent user's policy mapping needs to be loaded into sts map
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadMappedPolicyWithRetry(ctx, svc.Credentials.ParentUser, stsUser, false, newCache.iamSTSPolicyMap, 3)
+		if svc, found := newCache.iamUsersMap[accessKey]; found {
+			policyKey = svc.Credentials.ParentUser
+			if err = store.ensureDerivedParentLoaded(ctx, policyKey, newCache.iamUsersMap, newCache.iamUserPolicyMap, newCache.iamSTSPolicyMap, 3); err != nil {
+				return nil, err
 			}
-		}
-
-		if !found {
+		} else {
 			err = store.loadUser(ctx, accessKey, regUser, newCache.iamUsersMap)
 			if err != nil && !errors.Is(err, errNoSuchUser) && !errors.Is(err, errConfigNotFound) {
 				return nil, err
@@ -3227,34 +3232,27 @@ func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error 
 			if _, found = newCache.iamUsersMap[accessKey]; found {
 				// NOTE: we are not worried about loading errors from policies.
 				store.loadMappedPolicyWithRetry(ctx, accessKey, regUser, false, newCache.iamUserPolicyMap, 3)
-			}
-		}
-
-		// Check for STS account
-		var stsUserCred UserIdentity
-		if !found {
-			err = store.loadUser(ctx, accessKey, stsUser, newCache.iamSTSAccountsMap)
-			if stsUserCred, found = newCache.iamSTSAccountsMap[accessKey]; found {
-				// Load mapped policy
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadMappedPolicyWithRetry(ctx, stsUserCred.Credentials.ParentUser, stsUser, false, newCache.iamSTSPolicyMap, 3)
+			} else {
+				err = store.loadUser(ctx, accessKey, stsUser, newCache.iamSTSAccountsMap)
+				if stsUserCred, found := newCache.iamSTSAccountsMap[accessKey]; found {
+					policyKey = stsUserCred.Credentials.ParentUser
+					if err = store.ensureDerivedParentLoaded(ctx, policyKey, newCache.iamUsersMap, newCache.iamUserPolicyMap, newCache.iamSTSPolicyMap, 3); err != nil {
+						return nil, err
+					}
+				} else {
+					return nil, err
+				}
 			}
 		}
 
 		// Load any associated policy definitions
-		pols, _ := newCache.iamUserPolicyMap.Load(accessKey)
-		for _, policy := range pols.toSlice() {
-			if _, found = newCache.iamPolicyDocsMap[policy]; !found {
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadPolicyDocWithRetry(ctx, policy, newCache.iamPolicyDocsMap, 3)
-			}
-		}
-
-		pols, _ = newCache.iamSTSPolicyMap.Load(stsUserCred.Credentials.AccessKey)
-		for _, policy := range pols.toSlice() {
-			if _, found = newCache.iamPolicyDocsMap[policy]; !found {
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadPolicyDocWithRetry(ctx, policy, newCache.iamPolicyDocsMap, 3)
+		for _, m := range []*xsync.MapOf[string, MappedPolicy]{newCache.iamUserPolicyMap, newCache.iamSTSPolicyMap} {
+			pols, _ := m.Load(policyKey)
+			for _, policy := range pols.toSlice() {
+				if _, ok := newCache.iamPolicyDocsMap[policy]; !ok {
+					// NOTE: we are not worried about loading errors from policies.
+					store.loadPolicyDocWithRetry(ctx, policy, newCache.iamPolicyDocsMap, 3)
+				}
 			}
 		}
 
@@ -3264,7 +3262,7 @@ func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error 
 			newCache.buildUserGroupMemberships()
 		}
 
-		return newCache, err
+		return newCache, nil
 	}
 
 	load := func() (any, error) {
@@ -3314,6 +3312,7 @@ func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error 
 			return true
 		})
 
+		cache.buildUserGroupMemberships()
 		cache.updatedAt = time.Now()
 		return nil, nil
 	}

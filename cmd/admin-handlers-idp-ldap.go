@@ -247,6 +247,8 @@ func (a adminAPIHandlers) AddServiceAccountLDAP(w http.ResponseWriter, r *http.R
 			return
 		}
 
+		targetUser = foundResult.NormDN
+
 		// In case of LDAP/OIDC we need to set `opts.claims` to ensure
 		// it is associated with the LDAP/OIDC user properly.
 		// The new credential's policy comes from the request, not the caller.
@@ -257,6 +259,7 @@ func (a adminAPIHandlers) AddServiceAccountLDAP(w http.ResponseWriter, r *http.R
 			}
 			opts.claims[k] = v
 		}
+		opts.claims[ldapUser] = targetUser
 	} else {
 		// We still need to ensure that the target user is a valid LDAP user.
 		//

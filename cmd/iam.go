@@ -1781,8 +1781,6 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 			continue
 		}
 
-		hasDiff := false
-
 		// For the parent value, we require that the parent exists in the LDAP
 		// server and is under a configured base DN.
 		validatedParent, isUnderBaseDN, err := sys.LDAPConfig.GetValidatedUserDN(conn, parent)
@@ -1795,10 +1793,7 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 			continue
 		}
 
-		if validatedParent.NormDN != parent {
-			hasDiff = true
-		}
-
+		groupsChanged := false
 		var normalizedGroups []string
 		for _, group := range groups {
 			// For a group, we store the normalized DN even if it not under a
@@ -1814,16 +1809,12 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 			}
 
 			if validatedGroup.NormDN != group {
-				hasDiff = true
+				groupsChanged = true
 			}
 			normalizedGroups = append(normalizedGroups, validatedGroup.NormDN)
 		}
 
-		if hasDiff {
-			updatedCreateReq := createReq
-			updatedCreateReq.Parent = validatedParent.NormDN
-			updatedCreateReq.Groups = normalizedGroups
-
+		if updatedCreateReq, changed := normalizeLDAPServiceAccountReq(createReq, validatedParent.NormDN, normalizedGroups, groupsChanged); changed {
 			updatedKeysMap[ak] = updatedCreateReq
 		}
 	}
@@ -1837,6 +1828,25 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 	maps.Copy(accessKeyMap, updatedKeysMap)
 
 	return skippedAccessKeys, nil
+}
+
+func normalizeLDAPServiceAccountReq(createReq madmin.SRSvcAccCreate, normParent string, normGroups []string, groupsChanged bool) (madmin.SRSvcAccCreate, bool) {
+	claimDN, _ := createReq.Claims[ldapUser].(string)
+	claimParent, _ := createReq.Claims[parentClaim].(string)
+	if !groupsChanged && createReq.Parent == normParent && claimDN == normParent && (claimParent == "" || claimParent == normParent) {
+		return createReq, false
+	}
+	updated := createReq
+	updated.Parent = normParent
+	updated.Groups = normGroups
+	claims := maps.Clone(createReq.Claims)
+	if claims == nil {
+		claims = make(map[string]any, 2)
+	}
+	claims[ldapUser] = normParent
+	claims[parentClaim] = normParent
+	updated.Claims = claims
+	return updated, true
 }
 
 func (sys *IAMSys) getStoredLDAPPolicyMappingKeys(ctx context.Context, isGroup bool) set.StringSet {
