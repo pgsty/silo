@@ -2,7 +2,7 @@ apiVersion: v1
 description: S3-Interface Libre Object Storage
 name: silo
 version: 7.3.0
-appVersion: RELEASE.2026-12-06T00-00-00Z
+appVersion: RELEASE.2026-12-07T00-00-00Z
 keywords:
   - silo
   - storage
