@@ -174,6 +174,9 @@ helm_run template silo-job "${new_chart}" "${policy_args[@]}" \
 	--set 'buckets[0].name=archive,users[0].accessKey=reader,users[0].secretKey=sample-password,users[0].policy=reader' \
 	--set 'makeUserJob.securityContext.enabled=true,makeUserJob.containerSecurityContext.runAsNonRoot=true' \
 	--show-only templates/post-job.yaml >"${work_dir}/policy-and-workers.yaml"
+helm_run template silo-job "${new_chart}" \
+	--set 'buckets[0].name=archive,makeBucketJob.containerSecurityContext.readOnlyRootFilesystem=true' \
+	--show-only templates/post-job.yaml >"${work_dir}/worker-security-only.yaml"
 SILO_HELM_RENDER_DIR="${work_dir}" go test ./buildscripts/helm-migration-guard -run '^TestRendered' -count=1
 
 # Verify Prometheus Operator Probe places interval, scrapeTimeout, and bearerTokenSecret

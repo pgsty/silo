@@ -81,4 +81,6 @@ func TestRenderedPolicyJob(t *testing.T) {
 	if err := same(t.Name(), "policy container", worker, mixed["initContainers:silo-make-policy"]); err != nil {
 		t.Fatal(err)
 	}
+	standalone := containers(object(at(renderedSpec(t, "worker-security-only"), "template", "spec")))
+	wantFields(t, "standalone worker container security context", standalone["containers:silo-make-bucket"]["securityContext"], "{readOnlyRootFilesystem: true}")
 }
