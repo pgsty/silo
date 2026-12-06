@@ -286,6 +286,10 @@ func (dm *DRWMutex) Acquire(ctx context.Context, lockLossCallback func(), id, so
 				}
 				remaining := reconnectBy.Sub(now)
 				if remaining <= 0 {
+					// The acquisition deadline can expire before its timer closes Done.
+					if deadline, _ := ctx.Deadline(); !now.Before(deadline) {
+						return context.DeadlineExceeded
+					}
 					return ErrLockQuorum
 				}
 				retryInterval = min(retryInterval, remaining)

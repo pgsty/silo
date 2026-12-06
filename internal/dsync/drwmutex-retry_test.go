@@ -137,6 +137,32 @@ func TestDRWMutexRetryDeadline(t *testing.T) {
 	}
 }
 
+// A deadline is visible to callers even while its timer is still waiting
+// to run and close Done.
+type delayedDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c delayedDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestDRWMutexDeadlineAtQuorumLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const grace = 3 * time.Second
+		start := time.Now()
+		parent, cancel := context.WithTimeout(t.Context(), grace+time.Millisecond)
+		defer cancel()
+		ctx := delayedDeadlineContext{Context: parent, deadline: start.Add(grace)}
+		dm := newRetryTestMutex([]NetLocker{nil, nil})
+		err := dm.Acquire(ctx, nil, id, source, true, Options{
+			Timeout: time.Minute, RetryInterval: time.Hour, QuorumLossGrace: grace,
+		})
+		if err != context.DeadlineExceeded || time.Since(start) != grace {
+			t.Fatalf("acquire: %v after %v, want deadline at %v", err, time.Since(start), grace)
+		}
+	})
+}
+
 func TestDRWMutexDisconnectedQuorum(t *testing.T) {
 	const grace, timeout = 3 * time.Second, time.Minute
 	rpcErr := errors.New("locker RPC failed")
