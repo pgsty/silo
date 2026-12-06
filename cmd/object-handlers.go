@@ -1601,11 +1601,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		var s3Error APIErrorCode
 		if storedSrcTags != nil {
 			s3Error = withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
-				return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, vid, *storedSrcTags)
+				return authorizeVersionedRequestWithExistingTags(ctx, authReq, policy.GetObjectAction, vid, *storedSrcTags)
 			})
 		} else {
 			s3Error = withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
-				return authorizeVersionedRequestWithUnreadTags(ctx, r, policy.GetObjectAction, vid, err)
+				return authorizeVersionedRequestWithUnreadTags(ctx, authReq, policy.GetObjectAction, vid, err)
 			})
 		}
 		if s3Error != ErrNone {
@@ -2035,7 +2035,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		finalDstTags := srcInfo.UserDefined[xhttp.AmzObjectTagging]
 		if finalDstTags != srcInfo.UserTags {
 			if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
-				return authorizeRequestWithTags(ctx, r, policy.PutObjectAction, "", &finalDstTags)
+				return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &finalDstTags)
 			}); s3Error != ErrNone {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 				return

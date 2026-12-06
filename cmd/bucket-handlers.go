@@ -1256,6 +1256,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 	}
 
+	if !globalIsTLS && (crypto.SSEC.IsRequested(formValues) || crypto.SSECopy.IsRequested(formValues)) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInsecureSSECustomerRequest), r.URL)
+		return
+	}
+
 	// Verify policy signature.
 	cred, errCode := doesPolicySignatureMatch(formValues)
 	if errCode != ErrNone {

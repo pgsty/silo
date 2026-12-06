@@ -308,6 +308,21 @@ func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 			if got := info.UserDefined[crypto.MetaKeyID]; got != keyID {
 				t.Errorf("stored key ID = %q, want %q", got, keyID)
 			}
+
+			// SSE-C form uploads must require TLS and evaluate s3:x-amz-server-side-encryption-customer-algorithm.
+			ssecFields := map[string]string{
+				xhttp.AmzServerSideEncryptionCustomerAlgorithm: xhttp.AmzEncryptionAES,
+				xhttp.AmzServerSideEncryptionCustomerKey:       "MzJieXRlc2xvbmdzZWNyZXRrZXltdXN0YmVnaXZlbjE=",
+				xhttp.AmzServerSideEncryptionCustomerKeyMD5:    "7PpPLAK26ONlVUGOWlusfg==",
+			}
+			if rec := postSignedForm(user, ssecFields); rec.Code != http.StatusForbidden {
+				t.Fatalf("SSE-C form by KMS-restricted user returned %d, want 403: %s", rec.Code, rec.Body.String())
+			}
+			globalIsTLS = false
+			if rec := postSignedForm(rootCred, ssecFields); rec.Code != http.StatusBadRequest {
+				t.Fatalf("cleartext HTTP SSE-C form returned %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			globalIsTLS = true
 		},
 	})
 }

@@ -267,6 +267,39 @@ func TestGetConditionValuesSSEFields(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("post form binds sse-c customer algorithm and ignores raw header", func(t *testing.T) {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://silo.local/reports", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", "multipart/form-data")
+		r.Header.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
+		cred := auth.Credentials{AccessKey: "writer"}
+
+		// Plaintext form must not inherit forged raw HTTP SSE-C algorithm header.
+		plainVals := getRequestConditionValues(r, "", cred, "", nil, make(http.Header))
+		if got := resolvedConditionValues(plainVals, condition.S3XAmzServerSideEncryptionCustomerAlgorithm.Name()); len(got) != 0 {
+			t.Fatalf("forged raw header leaked SSE-C algorithm condition %q", got)
+		}
+
+		// Signed form with SSE-C algorithm field must populate the condition key.
+		ssecForm := make(http.Header)
+		ssecForm.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
+		ssecVals := getRequestConditionValues(r, "", cred, "", nil, ssecForm)
+		if got := resolvedConditionValues(ssecVals, condition.S3XAmzServerSideEncryptionCustomerAlgorithm.Name()); !slices.Equal(got, []string{xhttp.AmzEncryptionAES}) {
+			t.Fatalf("form SSE-C algorithm condition = %q, want [%q]", got, xhttp.AmzEncryptionAES)
+		}
+	})
+}
+
+func TestParseBucketPolicyStrictRejectsAmbiguousWildcardResources(t *testing.T) {
+	for _, field := range []string{"Resource", "NotResource"} {
+		doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["*"]},"Action":["s3:GetObject"],"` + field + `":["?*"]}]}`
+		if _, err := parseBucketPolicyStrictBytes([]byte(doc), "reports"); err == nil {
+			t.Fatalf("expected strict bucket policy validation to reject ?* in %s", field)
+		}
+	}
 }
 
 func TestGetConditionValuesVersionIDPresence(t *testing.T) {

@@ -80,5 +80,17 @@ func parsePolicySnapshotBytes(data []byte) (*policy.Policy, error) {
 }
 
 func parseBucketPolicyStrictBytes(data []byte, bucket string) (*policy.BucketPolicy, error) {
-	return policy.ParseBucketPolicyConfig(bytes.NewReader(data), bucket)
+	p, err := policy.ParseBucketPolicyConfig(bytes.NewReader(data), bucket)
+	if err != nil {
+		return nil, err
+	}
+	for _, st := range p.Statements {
+		if err := st.Resources.ValidateStrict(); err != nil {
+			return nil, err
+		}
+		if err := st.NotResources.ValidateStrict(); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
 }
