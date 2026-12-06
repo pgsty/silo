@@ -132,12 +132,17 @@ func TestGetConditionValuesRejectsClientSuppliedServerKeys(t *testing.T) {
 func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 	for name, source := range clientSuppliedConditionKeys {
 		t.Run(name, func(t *testing.T) {
-			fromHeader := condValuesForRequest(t, "http://minio.local/bkt/obj",
-				map[string]string{name: "HEADER"})
+			hdr := map[string]string{name: "HEADER"}
+			var queryHdr map[string]string
+			if name == condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name() {
+				hdr[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionKMS
+				queryHdr = map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionKMS}
+			}
+			fromHeader := condValuesForRequest(t, "http://minio.local/bkt/obj", hdr)
 			fromQuery := condValuesForRequest(t,
-				"http://minio.local/bkt/obj?"+url.Values{name: {"QUERY"}}.Encode(), nil)
+				"http://minio.local/bkt/obj?"+url.Values{name: {"QUERY"}}.Encode(), queryHdr)
 			fromCanonicalQuery := condValuesForRequest(t,
-				"http://minio.local/bkt/obj?"+url.Values{http.CanonicalHeaderKey(name): {"QUERY"}}.Encode(), nil)
+				"http://minio.local/bkt/obj?"+url.Values{http.CanonicalHeaderKey(name): {"QUERY"}}.Encode(), queryHdr)
 			if got, want := slices.Contains(resolvedConditionValues(fromHeader, name), "HEADER"), source&conditionValueFromHeader != 0; got != want {
 				t.Errorf("header accepted=%v, want %v: %v", got, want, fromHeader)
 			}
@@ -215,6 +220,50 @@ func TestGetConditionValuesSSEFields(t *testing.T) {
 			}
 			if got, _, err := crypto.S3KMS.ParseHTTP(fields); err != nil || got != tc.wantKey {
 				t.Errorf("SSE key = %q, %v; want %q", got, err, tc.wantKey)
+			}
+		})
+	}
+
+	// Non-KMS algorithms (including AES256 or absent SSE header) and raw HTTP
+	// headers accompanying signed POST forms must never populate the KMS key ID
+	// condition.
+	for _, tc := range []struct {
+		name     string
+		fromForm bool
+		algo     string
+	}{
+		{"put aes256 with kms key header", false, xhttp.AmzEncryptionAES},
+		{"put no sse algo with kms key header", false, ""},
+		{"put unsupported algo with kms key header", false, "aws:kms:dsse"},
+		{"post aes256 form with kms key field and raw header", true, xhttp.AmzEncryptionAES},
+		{"post no sse algo form with kms key field", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "http://silo.local/reports/daily.csv", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields := r.Header
+			if tc.fromForm {
+				r.Method = http.MethodPost
+				r.Header.Set("Content-Type", "multipart/form-data")
+				r.Header.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+				r.Header.Set(xhttp.AmzServerSideEncryptionKmsID, "forged-header-key")
+				fields = make(http.Header)
+			}
+			if tc.algo != "" {
+				fields.Set(xhttp.AmzServerSideEncryption, tc.algo)
+			}
+			fields.Set(xhttp.AmzServerSideEncryptionKmsID, "spoofed-key")
+			cred := auth.Credentials{AccessKey: "writer"}
+			var values map[string][]string
+			if tc.fromForm {
+				values = getRequestConditionValues(r, "", cred, "", nil, fields)
+			} else {
+				values = getConditionValues(r, "", cred)
+			}
+			if got := resolvedConditionValues(values, condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name()); len(got) != 0 {
+				t.Fatalf("unexpected KMS key ID condition values %q for algo %q", got, tc.algo)
 			}
 		})
 	}

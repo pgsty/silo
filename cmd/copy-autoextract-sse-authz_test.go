@@ -21,12 +21,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/kms"
 	"github.com/minio/mux"
@@ -36,6 +38,36 @@ type plentySpaceStorage struct {
 	StorageAPI
 }
 
+func TestUploadRejectsCopySourceEncryptionHeaders(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PutObject", "NewMultipart"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(_ ObjectLayer, _ string, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			oldAuto, oldTLS := globalAutoEncryption, globalIsTLS
+			globalAutoEncryption, globalIsTLS = false, true
+			defer func() { globalAutoEncryption, globalIsTLS = oldAuto, oldTLS }()
+			for _, op := range []struct{ method, url string }{
+				{http.MethodPut, getPutObjectURL("", bucket, "upload")},
+				{http.MethodPost, getNewMultipartURL("", bucket, "multipart")},
+			} {
+				for _, h := range []string{xhttp.AmzServerSideEncryptionCopyCustomerAlgorithm, xhttp.AmzServerSideEncryptionCopyCustomerKey, xhttp.AmzServerSideEncryptionCopyCustomerKeyMD5} {
+					req, err := newTestSignedRequestV4(op.method, op.url, 0, nil, cred.AccessKey, cred.SecretKey, map[string]string{h: "AES256"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					var resp APIErrorResponse
+					want := errorCodes.ToAPIErr(ErrInvalidEncryptionParameters)
+					if err := xml.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != want.HTTPStatusCode || resp.Code != want.Code || resp.Message != want.Description {
+						t.Errorf("%s with %s: got %d %q, want %d %s", op.method, h, rec.Code, rec.Body.String(), want.HTTPStatusCode, want.Description)
+					}
+				}
+			}
+		},
+	})
+}
+
 func (d plentySpaceStorage) DiskInfo(ctx context.Context, opts DiskInfoOptions) (DiskInfo, error) {
 	di, err := d.StorageAPI.DiskInfo(ctx, opts)
 	if err == nil && di.Total > 0 {
@@ -43,6 +75,73 @@ func (d plentySpaceStorage) DiskInfo(ctx context.Context, opts DiskInfoOptions) 
 		di.Free = di.Total - di.Used
 	}
 	return di, err
+}
+
+func TestPutObjectExtractValidatesArchiveEncryption(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PutObject"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, instance, bucket string, _ http.Handler, cred auth.Credentials, t *testing.T) {
+			oldKMS, oldTLS := GlobalKMS, globalIsTLS
+			GlobalKMS, globalIsTLS = kms.NewStub("archive-key"), true
+			defer func() { GlobalKMS, globalIsTLS = oldKMS, oldTLS }()
+			api := objectAPIHandlers{ObjectAPI: func() ObjectLayer { return obj }}
+			router := mux.NewRouter()
+			router.Methods(http.MethodPut).Path("/{bucket}/{object:.+}").HandlerFunc(s3APIMiddleware(api.PutObjectExtractHandler))
+			var empty bytes.Buffer
+			if err := tar.NewWriter(&empty).Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name, header, value string
+				empty, ignore       bool
+				want                int
+			}{
+				{"empty-valid", xhttp.AmzServerSideEncryption, "AES256", true, false, http.StatusOK},
+				{"file-valid", xhttp.AmzServerSideEncryption, "AES256", false, true, http.StatusOK},
+				{"empty-invalid", xhttp.AmzServerSideEncryption, "aes256", true, false, http.StatusBadRequest},
+				{"file-invalid", xhttp.AmzServerSideEncryption, "aes256", false, false, http.StatusBadRequest},
+				{"file-ignore-errors", xhttp.AmzServerSideEncryption, "aes256", false, true, http.StatusBadRequest},
+				{"empty-copy-headers", xhttp.AmzServerSideEncryptionCopyCustomerAlgorithm, "AES256", true, true, http.StatusBadRequest},
+				{"file-incomplete-sse-c", xhttp.AmzServerSideEncryptionCustomerAlgorithm, "AES256", false, true, http.StatusBadRequest},
+			} {
+				t.Run(instance+"/"+tc.name, func(t *testing.T) {
+					body := empty.Bytes()
+					if !tc.empty {
+						var err error
+						if body, err = newTestTarArchive(tc.name, []byte("archive entry")); err != nil {
+							t.Fatal(err)
+						}
+					}
+					headers := map[string]string{xhttp.AmzSnowballExtract: "true", tc.header: tc.value}
+					if tc.ignore {
+						headers[xhttp.MinIOSnowballIgnoreErrors] = "true"
+					}
+					req, err := newTestSignedRequestV4(http.MethodPut, getPutObjectURL("", bucket, "archive.tar"),
+						int64(len(body)), bytes.NewReader(body), cred.AccessKey, cred.SecretKey, headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.want {
+						t.Errorf("extract returned %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+					}
+					if tc.empty {
+						return
+					}
+					info, err := obj.GetObjectInfo(t.Context(), bucket, tc.name, ObjectOptions{})
+					if tc.want == http.StatusOK {
+						if err != nil || !crypto.S3.IsEncrypted(info.UserDefined) {
+							t.Errorf("expected an SSE-S3 object, got error %v", err)
+						}
+					} else if !isErrObjectNotFound(err) {
+						t.Errorf("after rejected upload: got %v, want object not found", err)
+					}
+				})
+			}
+		},
+	})
 }
 
 func TestCopyAndAutoExtractSSEPolicyConditionUsesClientHeaders(t *testing.T) {

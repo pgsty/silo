@@ -1379,18 +1379,18 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	opts.WantChecksum = checksum
 
 	fanOutOpts := fanOutOptions{Checksum: checksum}
-	if crypto.Requested(formValues) {
-		if crypto.SSECopy.IsRequested(r.Header) {
+	if crypto.Requested(formValues) || crypto.SSECopy.IsRequested(formValues) || crypto.SSECopy.IsRequested(r.Header) {
+		if crypto.SSECopy.IsRequested(formValues) || crypto.SSECopy.IsRequested(r.Header) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
 			return
 		}
 
-		if crypto.SSEC.IsRequested(r.Header) && crypto.S3.IsRequested(r.Header) {
+		if crypto.SSEC.IsRequested(formValues) && crypto.S3.IsRequested(formValues) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
 		}
 
-		if crypto.SSEC.IsRequested(r.Header) && crypto.S3KMS.IsRequested(r.Header) {
+		if crypto.SSEC.IsRequested(formValues) && crypto.S3KMS.IsRequested(formValues) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
 		}
@@ -1402,18 +1402,26 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			kmsCtx kms.Context
 		)
 		kind, _ := crypto.IsRequested(formValues)
-		switch kind {
-		case crypto.SSEC:
-			key, err = ParseSSECustomerHeader(formValues)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-		case crypto.S3KMS:
+		if crypto.S3KMS.IsRequested(formValues) {
+			kind = crypto.S3KMS
 			keyID, kmsCtx, err = crypto.S3KMS.ParseHTTP(formValues)
 			if err != nil {
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
+			}
+		} else {
+			switch kind {
+			case crypto.SSEC:
+				key, err = ParseSSECustomerHeader(formValues)
+				if err != nil {
+					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+					return
+				}
+			case crypto.S3:
+				if err = crypto.S3.ParseHTTP(formValues); err != nil {
+					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+					return
+				}
 			}
 		}
 

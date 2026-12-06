@@ -2495,6 +2495,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	// source seal. Its bytes must be stored verbatim: default encryption would
 	// overwrite the SSE-C IV and compression would invalidate the ciphertext.
 	rawSSECReplica := isRawSSECReplica(r.Header, replicaTrusted)
+	if crypto.SSECopy.IsRequested(r.Header) {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
+		return
+	}
 
 	if !rawSSECReplica {
 		// Check if bucket encryption is enabled
@@ -2647,11 +2651,6 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	// header that would normally reach it: a trusted peer that sends an
 	// explicit public SSE header alongside a source seal must not re-encrypt.
 	if !rawSSECReplica && crypto.Requested(r.Header) {
-		if crypto.SSECopy.IsRequested(r.Header) {
-			writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
-			return
-		}
-
 		if crypto.SSEC.IsRequested(r.Header) && crypto.S3.IsRequested(r.Header) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
@@ -2888,6 +2887,21 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	authRequestBase := r.Clone(ctx)
 	authRequestBase.Trailer = nil
 
+	// These headers apply to the whole archive, including an empty archive.
+	// An invalid request must fail before any individually skippable writes.
+	switch {
+	case crypto.SSECopy.IsRequested(r.Header):
+		err = errInvalidEncryptionParameters
+	case crypto.SSEC.IsRequested(r.Header):
+		_, err = ParseSSECustomerRequest(r)
+	case crypto.S3.IsRequested(r.Header):
+		err = crypto.S3.ParseHTTP(r.Header)
+	}
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
 	// Check if bucket encryption is enabled
 	sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
 	sseConfig.Apply(r.Header, sse.ApplyOptions{
@@ -3067,17 +3081,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 
 		var objectEncryptionKey crypto.ObjectKey
-		if crypto.Requested(entryReq.Header) || crypto.SSECopy.IsRequested(entryReq.Header) {
-			if crypto.SSECopy.IsRequested(entryReq.Header) {
-				return errInvalidEncryptionParameters
-			}
-			if crypto.SSEC.IsRequested(entryReq.Header) && crypto.S3.IsRequested(entryReq.Header) {
-				return crypto.ErrIncompatibleEncryptionMethod
-			}
-			if crypto.SSEC.IsRequested(entryReq.Header) && crypto.S3KMS.IsRequested(entryReq.Header) {
-				return crypto.ErrIncompatibleEncryptionMethod
-			}
-
+		if crypto.Requested(entryReq.Header) {
 			reader, objectEncryptionKey, err = EncryptRequest(hashReader, entryReq, bucket, object, metadata)
 			if err != nil {
 				return err

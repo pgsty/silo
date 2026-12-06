@@ -192,7 +192,8 @@ func TestPostPolicyBucketHandler(t *testing.T) {
 func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy"},
-		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, rootCred auth.Credentials, t *testing.T) {
 			const keyID = "reports-key"
 			k := kms.NewStub("default-key")
 			if err := k.CreateKey(t.Context(), &kms.CreateKeyRequest{Name: keyID}); err != nil {
@@ -209,31 +210,94 @@ func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 			now := UTCNow()
 			const prefix = "reports"
 			region := globalMinioDefaultRegion
-			var form struct {
-				Expiration string `json:"expiration"`
-				Conditions []any  `json:"conditions"`
+
+			postSignedForm := func(cred auth.Credentials, fields map[string]string) *httptest.ResponseRecorder {
+				var form struct {
+					Expiration string `json:"expiration"`
+					Conditions []any  `json:"conditions"`
+				}
+				if err := json.Unmarshal(buildGenericPolicy(now, cred.AccessKey, region, bucket, prefix, false), &form); err != nil {
+					t.Fatal(err)
+				}
+				for name, value := range fields {
+					form.Conditions = append(form.Conditions, []string{"eq", "$" + strings.ToLower(name), value})
+				}
+				signedFields, err := json.Marshal(form)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req, err := newPostRequestV4Generic("", bucket, prefix, []byte("daily report"),
+					cred.AccessKey, cred.SecretKey, region, now, signedFields, fields, false, false, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				return rec
 			}
-			if err := json.Unmarshal(buildGenericPolicy(now, user.AccessKey, region, bucket, prefix, false), &form); err != nil {
-				t.Fatal(err)
+
+			// Spoofing AES256 alongside the required KMS key ID must not satisfy the
+			// IAM condition or fall back to default SSE-S3 encryption.
+			spoofRec := postSignedForm(user, map[string]string{
+				xhttp.AmzServerSideEncryption:      xhttp.AmzEncryptionAES,
+				xhttp.AmzServerSideEncryptionKmsID: keyID,
+			})
+			if spoofRec.Code != http.StatusForbidden {
+				t.Fatalf("AES256+KMS key spoof returned %d, want 403: %s", spoofRec.Code, spoofRec.Body.String())
 			}
-			fields := map[string]string{
+
+			// Even when IAM allows PutObject unconditionally, incompatible or malformed
+			// SSE form fields must be rejected with 400 Bad Request.
+			for _, bad := range []struct {
+				name   string
+				fields map[string]string
+			}{
+				{
+					name: "aes256 with kms key id",
+					fields: map[string]string{
+						xhttp.AmzServerSideEncryption:      xhttp.AmzEncryptionAES,
+						xhttp.AmzServerSideEncryptionKmsID: keyID,
+					},
+				},
+				{
+					name: "aes256 with kms context",
+					fields: map[string]string{
+						xhttp.AmzServerSideEncryption:           xhttp.AmzEncryptionAES,
+						xhttp.AmzServerSideEncryptionKmsContext: "eyJ0ZW5hbnQiOiJhIn0=",
+					},
+				},
+				{
+					name: "invalid sse algorithm",
+					fields: map[string]string{
+						xhttp.AmzServerSideEncryption: "bogus-algo",
+					},
+				},
+				{
+					name: "lowercase aes256",
+					fields: map[string]string{
+						xhttp.AmzServerSideEncryption: "aes256",
+					},
+				},
+				{
+					name: "ssec combined with sse-s3",
+					fields: map[string]string{
+						xhttp.AmzServerSideEncryption:                  xhttp.AmzEncryptionAES,
+						xhttp.AmzServerSideEncryptionCustomerAlgorithm: xhttp.AmzEncryptionAES,
+						xhttp.AmzServerSideEncryptionCustomerKey:       "MzJieXRlc2xvbmdzZWNyZXRrZXltdXN0YmVnaXZlbjE=",
+						xhttp.AmzServerSideEncryptionCustomerKeyMD5:    "7PpPLAK26ONlVUGOWlusfg==",
+					},
+				},
+			} {
+				rec := postSignedForm(rootCred, bad.fields)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("%s returned %d, want 400: %s", bad.name, rec.Code, rec.Body.String())
+				}
+			}
+
+			rec := postSignedForm(user, map[string]string{
 				xhttp.AmzServerSideEncryption:      xhttp.AmzEncryptionKMS,
 				xhttp.AmzServerSideEncryptionKmsID: keyID,
-			}
-			for name, value := range fields {
-				form.Conditions = append(form.Conditions, []string{"eq", "$" + strings.ToLower(name), value})
-			}
-			signedFields, err := json.Marshal(form)
-			if err != nil {
-				t.Fatal(err)
-			}
-			req, err := newPostRequestV4Generic("", bucket, prefix, []byte("daily report"),
-				user.AccessKey, user.SecretKey, region, now, signedFields, fields, false, false, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, req)
+			})
 			if rec.Code != http.StatusNoContent {
 				t.Fatalf("upload returned %d: %s", rec.Code, rec.Body.String())
 			}
