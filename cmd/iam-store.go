@@ -841,6 +841,11 @@ func (store *IAMStoreSys) GetUser(user string) (UserIdentity, bool) {
 		// Check the sts map
 		u, ok = cache.iamSTSAccountsMap[user]
 	}
+	if ok && u.Credentials.ParentUser == "" {
+		if _, serviceClaim := u.Credentials.Claims[iamPolicyClaimNameSA()]; serviceClaim || u.Credentials.IsTemp() {
+			return UserIdentity{}, false
+		}
+	}
 	if ok && u.Credentials.ParentUser != "" {
 		r := cache.userRevocation(u.Credentials.ParentUser)
 		if r.Deleted || !iamCredentialSurvivesRevocation(u.Credentials, r.RevokedBefore) {

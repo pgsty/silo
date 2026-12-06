@@ -46,6 +46,7 @@ import (
 	xtls "github.com/minio/minio/internal/config/identity/tls"
 	"github.com/minio/minio/internal/config/policy/opa"
 	polplugin "github.com/minio/minio/internal/config/policy/plugin"
+	"github.com/minio/minio/internal/hash/sha256"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/jwt"
 	"github.com/minio/minio/internal/logger"
@@ -2342,15 +2343,59 @@ func (sys *IAMSys) Ready() bool {
 	}
 }
 
-// resolveMappedPolicyNames resolves mapped policy names for a principal from
-// cache using loader for any cache misses. For derived credentials (STS /
-// service account), role ARN takes precedence, else parent+group mappings,
-// falling back to JWT policy claims when nothing is mapped.
+func openIDParentUser(subject, issuer string) string {
+	sum := sha256.Sum256([]byte("openid:" + subject + ":" + issuer))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// External parents have no regular user record. Bind the verified claims to
+// the same virtual parent that the issuing STS handler assigned.
+func externalParentMatches(name string, claims map[string]any, system UsersSysType) bool {
+	if dn, _ := claims[ldapUser].(string); dn != "" && dn == name && system == LDAPUsersSysType {
+		return true
+	}
+	sub, _ := claims[subClaim].(string)
+	if sub == "" {
+		return false
+	}
+	issuer, _ := claims[issClaim].(string)
+	return name == openIDParentUser(sub, issuer) ||
+		name == "tls"+getKeySeparator()+sub ||
+		(name == sub && strings.HasPrefix(name, "custom"+getKeySeparator()))
+}
+
+// resolveMappedPolicyNames uses the current local parent's own mappings and
+// memberships, or the mappings and verified claims of a virtual IdP parent.
 func (sys *IAMSys) resolveMappedPolicyNames(cache *iamCache, loader iamMappingLoader, name string, derived bool, groups []string, claims map[string]any, requireClaimFallback bool) ([]string, error) {
+	if name == "" {
+		return nil, errNoSuchPolicy
+	}
 	if name == globalActiveCred.AccessKey {
 		return nil, nil
 	}
 	if derived {
+		if cache.userRevocation(name).Deleted {
+			return nil, errNoSuchPolicy
+		}
+		if parent, ok := cache.iamUsersMap[name]; ok {
+			if !parent.Credentials.IsValid() || parent.Credentials.ParentUser != "" {
+				return nil, errNoSuchPolicy
+			}
+			names, _, err := cache.policyDBGet(loader, name, false, false)
+			return names, err
+		}
+		if !externalParentMatches(name, claims, loader.getUsersSysType()) {
+			// Older virtual identities can have an explicit STS-parent mapping
+			// without provider claims. Only that mapping identifies their scope.
+			mp, ok := cache.cachedMappedPolicy(name, stsUser, false)
+			if !ok {
+				if err := loader.loadMappedPolicy(GlobalContext, name, stsUser, false, cache.iamSTSPolicyMap); err != nil {
+					return nil, err
+				}
+				mp, _ = cache.cachedMappedPolicy(name, stsUser, false)
+			}
+			return mp.toSlice(), nil
+		}
 		if roleARN := (policy.Args{Claims: claims}).GetRoleArn(); roleARN != "" {
 			parsed, err := arn.Parse(roleARN)
 			if err != nil {
@@ -2396,7 +2441,8 @@ func (l cacheOnlyMappingLoader) loadGroup(context.Context, string, map[string]Gr
 // when present, its session policy set. When cacheOnly is true no storage reads
 // are performed and uncached policies are skipped (for candidate generation).
 func (sys *IAMSys) resolveCredentialPolicySets(cred auth.Credentials, cacheOnly bool) ([][]policy.Policy, error) {
-	derived := cred.IsTemp() || cred.IsServiceAccount()
+	_, serviceClaim := cred.Claims[iamPolicyClaimNameSA()]
+	derived := cred.IsTemp() || serviceClaim
 	name := cred.AccessKey
 	if derived {
 		name = cred.ParentUser
@@ -2407,8 +2453,11 @@ func (sys *IAMSys) resolveCredentialPolicySets(cred auth.Credentials, cacheOnly 
 	}
 	cache := sys.store.rlock()
 	names, err := sys.resolveMappedPolicyNames(cache, loader, name, derived, cred.Groups, cred.Claims, false)
-	if err != nil && !errors.Is(err, errNoSuchPolicy) {
+	if err != nil || (derived && len(names) == 0 && name != globalActiveCred.AccessKey) {
 		sys.store.runlock()
+		if errors.Is(err, errNoSuchPolicy) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	slices.Sort(names)
@@ -2446,14 +2495,11 @@ func (sys *IAMSys) resolveCredentialPolicySets(cred auth.Credentials, cacheOnly 
 }
 
 func (sys *IAMSys) resolveDerivedParentPolicy(args policy.Args, parentUser string, requireClaimFallback bool) (isOwnerDerived bool, combined policy.Policy, ok bool) {
+	if parentUser == "" {
+		return false, policy.Policy{}, false
+	}
 	if parentUser == globalActiveCred.AccessKey {
 		return true, policy.Policy{}, true
-	}
-	// A derived credential without a parent has no mappings to inherit:
-	// refuse it rather than grant it the policies of its groups or claims.
-	// A role ARN names its policies itself and never consults the parent.
-	if parentUser == "" && args.GetRoleArn() == "" {
-		return false, policy.Policy{}, false
 	}
 	cache := sys.store.rlock()
 	policies, err := sys.resolveMappedPolicyNames(cache, sys.store, parentUser, true, args.Groups, args.Claims, requireClaimFallback)

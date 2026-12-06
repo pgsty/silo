@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/minio/internal/arn"
+	"github.com/minio/minio/internal/auth"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -236,40 +238,105 @@ func TestIAMPolicyMergeSlowLoadKeepsCachedAuthorizationAvailable(t *testing.T) {
 	}
 }
 
-// A derived credential whose stored parent is empty inherits nothing: neither
-// the policies of its groups nor a policy claim may authorize it.
 func TestIAMDerivedCredentialWithoutParentIsDenied(t *testing.T) {
 	ctx, sys, _ := prepareIAMRevisionFixture(t)
-	batchAuthzPolicy(ctx, t, sys, "orphan-allow", `{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::orphan-bucket/*"]}`)
+	batchAuthzPolicy(ctx, t, sys, "orphan-allow", `{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::orphan-bucket/*"]},
+{"Effect":"Allow","Action":["admin:StartBatchJob"],"Resource":["arn:aws:s3:::*"]}`)
 	member := iamAdminUser(ctx, t, sys, "orphan-member", "")
 	_, err := sys.AddUsersToGroup(ctx, "orphan-group", []string{member.AccessKey})
 	mustIAM(t, err)
 	_, err = sys.PolicyDBSet(ctx, "orphan-group", "orphan-allow", regUser, true)
 	mustIAM(t, err)
+	noPolicy := iamAdminUser(ctx, t, sys, "parent-without-policy", "")
+	role, err := arn.NewIAMRoleARN("parent-check", "")
+	mustIAM(t, err)
+	sys.rolesMap = map[arn.ARN]string{role: "orphan-allow"}
+	const subject, issuer = "member", "https://idp.example"
 	for _, tc := range []struct {
 		name   string
 		groups []string
 		claims func() map[string]any
 	}{
-		{"group", []string{"orphan-group"}, func() map[string]any { return map[string]any{} }},
-		{"claim", nil, func() map[string]any { return map[string]any{iamPolicyClaimNameOpenID(): "orphan-allow"} }},
+		{"group", []string{"orphan-group"}, func() map[string]any { return map[string]any{subClaim: subject, issClaim: issuer} }},
+		{"claim", nil, func() map[string]any {
+			return map[string]any{subClaim: subject, issClaim: issuer, iamPolicyClaimNameOpenID(): "orphan-allow"}
+		}},
+		{"role", nil, func() map[string]any {
+			return map[string]any{subClaim: subject, issClaim: issuer, roleArnClaim: role.String()}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			allowed := func(parent string) (sts, sa bool) {
+			allowed := func(parent string) (sts, sa, batch, candidate bool) {
 				args := policy.Args{AccountName: "orphan-derived", Groups: tc.groups, Claims: tc.claims(), Action: policy.GetObjectAction, BucketName: "orphan-bucket", ObjectName: "object"}
 				sts = sys.IsAllowedSTS(args, parent)
-				args.Claims = tc.claims()
-				args.Claims[parentClaim] = parent
-				args.Claims[iamPolicyClaimNameSA()] = inheritedPolicyType
-				return sts, sys.IsAllowedServiceAccount(args, parent)
+				saClaims := tc.claims()
+				saClaims[parentClaim] = parent
+				saClaims[iamPolicyClaimNameSA()] = inheritedPolicyType
+				saArgs := args
+				saArgs.Claims = saClaims
+				sa = sys.IsAllowedServiceAccount(saArgs, parent)
+
+				p := batchJobPrincipal{
+					ctx:        ctx,
+					typ:        batchSubmitterTemporary,
+					accessKey:  "orphan-derived",
+					parentUser: parent,
+					groups:     tc.groups,
+					claims:     tc.claims(),
+					temp:       true,
+				}
+				batchErr := p.authorizeArgs(policy.Args{
+					AccountName: "orphan-derived",
+					Groups:      tc.groups,
+					Claims:      tc.claims(),
+					Action:      policy.Action(policy.StartBatchJobAction),
+				}, nil)
+				batch = batchErr == nil
+
+				cred := auth.Credentials{
+					AccessKey:    "orphan-derived",
+					ParentUser:   parent,
+					SessionToken: "synthetic-session-token",
+					Expiration:   UTCNow().Add(time.Hour),
+					Groups:       tc.groups,
+					Claims:       tc.claims(),
+					Status:       auth.AccountOn,
+				}
+				for _, cacheOnly := range []bool{false, true} {
+					sets, err := sys.resolveCredentialPolicySets(cred, cacheOnly)
+					mustIAM(t, err)
+					hasPolicy := len(sets) > 0 && len(sets[0]) > 0
+					if cacheOnly && hasPolicy != candidate {
+						t.Fatal("cached and full candidate sets disagree")
+					}
+					candidate = hasPolicy
+				}
+				return sts, sa, batch, candidate
 			}
-			// Control: with a parent the same mappings authorize.
-			if sts, sa := allowed(member.AccessKey); !sts || !sa {
-				t.Fatalf("with a parent: sts=%v service-account=%v, want both allowed", sts, sa)
+			for _, parent := range []string{member.AccessKey, openIDParentUser(subject, issuer)} {
+				if sts, sa, batch, candidate := allowed(parent); !sts || !sa || !batch || !candidate {
+					t.Errorf("parent %q: sts=%v service=%v batch=%v candidate=%v, want all allowed", parent, sts, sa, batch, candidate)
+				}
 			}
-			if sts, sa := allowed(""); sts || sa {
-				t.Fatalf("without a parent: sts=%v service-account=%v, want both denied", sts, sa)
+			for _, parent := range []string{"", "missing-internal-parent", noPolicy.AccessKey} {
+				if sts, sa, batch, candidate := allowed(parent); sts || sa || batch || candidate {
+					t.Errorf("parent %q: sts=%v service=%v batch=%v candidate=%v, want all denied", parent, sts, sa, batch, candidate)
+				}
 			}
 		})
 	}
+	t.Run("LDAP group without a local user", func(t *testing.T) {
+		store := sys.store.IAMStorageAPI.(*IAMObjectStore)
+		previous := store.usersSysType
+		store.usersSysType = LDAPUsersSysType
+		defer func() { store.usersSysType = previous }()
+		const dn = "uid=member,ou=people,dc=example,dc=org"
+		args := policy.Args{
+			Action: policy.GetObjectAction, BucketName: "orphan-bucket", ObjectName: "object",
+			Groups: []string{"orphan-group"}, Claims: map[string]any{ldapUser: dn, ldapUserN: "member"},
+		}
+		if !sys.IsAllowedSTS(args, dn) || sys.IsAllowedSTS(args, "unrelated") {
+			t.Fatal("LDAP group grant must be bound to the verified parent DN")
+		}
+	})
 }

@@ -403,11 +403,11 @@ func TestUnreadTagPolicySetsCacheOnly(t *testing.T) {
 	mustIAM(t, err)
 	sys.rolesMap = map[arn.ARN]string{role: policyName}
 	claimUser := auth.Credentials{
-		AccessKey: "unread-sts", ParentUser: "external-parent", SessionToken: "token",
-		Expiration: UTCNow().Add(time.Hour), Claims: map[string]any{iamPolicyClaimNameOpenID(): policyName},
+		AccessKey: "unread-sts", ParentUser: openIDParentUser("tag-user", "https://idp.example"), SessionToken: "token",
+		Expiration: UTCNow().Add(time.Hour), Claims: map[string]any{subClaim: "tag-user", issClaim: "https://idp.example", iamPolicyClaimNameOpenID(): policyName},
 	}
 	roleUser := claimUser
-	roleUser.Claims = map[string]any{roleArnClaim: role.String()}
+	roleUser.Claims = map[string]any{subClaim: "tag-user", issClaim: "https://idp.example", roleArnClaim: role.String()}
 	original := sys.store.IAMStorageAPI
 	defer func() { sys.store.IAMStorageAPI = original }()
 	for _, tc := range []struct {

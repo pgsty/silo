@@ -37,7 +37,6 @@ import (
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/config/identity/openid"
 	"github.com/minio/minio/internal/handlers"
-	"github.com/minio/minio/internal/hash/sha256"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
@@ -761,12 +760,7 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 	// because there will be a policy mapping stored on drives whose
 	// filename is this parentUser: therefore, it needs to have only valid
 	// filename characters and needs to have bounded length.
-	{
-		h := sha256.New()
-		h.Write([]byte("openid:" + subFromToken + ":" + issFromToken))
-		bs := h.Sum(nil)
-		cred.ParentUser = base64.RawURLEncoding.EncodeToString(bs)
-	}
+	cred.ParentUser = openIDParentUser(subFromToken, issFromToken)
 
 	// Deny this assume role request if the policy that the user intends to bind
 	// has a sts:DurationSeconds condition, which is not satisfied as well
