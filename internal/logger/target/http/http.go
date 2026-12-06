@@ -98,11 +98,10 @@ type Target struct {
 	status         atomic.Int32
 
 	// Worker control
-	workers    atomic.Int64
-	maxWorkers int64
-
-	// workerStartMu sync.Mutex
-	lastStarted time.Time
+	workers           atomic.Int64
+	maxWorkers        int64
+	workerClockOrigin time.Time
+	lastStarted       atomic.Int64 // nanoseconds since workerClockOrigin
 
 	wg sync.WaitGroup
 
@@ -210,7 +209,7 @@ func (h *Target) initDiskStore(ctx context.Context) (err error) {
 
 	h.store = queueStore
 	// The writer may immediately consume entries migrated from an old target.
-	h.lastStarted = time.Now()
+	h.lastStarted.Store(int64(time.Since(h.workerClockOrigin)))
 	h.startQueueProcessor(ctx, true)
 	store.StreamItems(h.store, h, ctx.Done(), h.config.LogOnceIf)
 
@@ -220,7 +219,7 @@ func (h *Target) initDiskStore(ctx context.Context) (err error) {
 func (h *Target) initMemoryStore(ctx context.Context) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	h.storeCtxCancel = cancel
-	h.lastStarted = time.Now()
+	h.lastStarted.Store(int64(time.Since(h.workerClockOrigin)))
 	h.startQueueProcessor(ctx, true)
 	return nil
 }
@@ -434,8 +433,9 @@ func (h *Target) runQueueProcessor(ctx context.Context, mainWorker bool) {
 		if mainWorker && len(h.logCh) > cap(h.logCh)/2 {
 			nWorkers := h.workers.Load()
 			if nWorkers < h.maxWorkers {
-				if time.Since(h.lastStarted).Milliseconds() > 10 {
-					h.lastStarted = time.Now()
+				now := time.Since(h.workerClockOrigin)
+				if (now - time.Duration(h.lastStarted.Load())).Milliseconds() > 10 {
+					h.lastStarted.Store(int64(now))
 					h.startQueueProcessor(ctx, false)
 				}
 			}
@@ -482,7 +482,7 @@ func (h *Target) runQueueProcessor(ctx context.Context, mainWorker bool) {
 		}
 
 		if !mainWorker && len(h.logCh) < cap(h.logCh)/2 {
-			if time.Since(h.lastStarted).Seconds() > 30 {
+			if time.Since(h.workerClockOrigin)-time.Duration(h.lastStarted.Load()) > 30*time.Second {
 				return
 			}
 		}
@@ -539,11 +539,12 @@ func New(config Config) (*Target, error) {
 	}
 
 	h := &Target{
-		logCh:       make(chan any, config.QueueSize),
-		config:      config,
-		batchSize:   config.BatchSize,
-		maxWorkers:  int64(maxWorkers),
-		httpTimeout: config.HTTPTimeout,
+		workerClockOrigin: time.Now(),
+		logCh:             make(chan any, config.QueueSize),
+		config:            config,
+		batchSize:         config.BatchSize,
+		maxWorkers:        int64(maxWorkers),
+		httpTimeout:       config.HTTPTimeout,
 	}
 	h.status.Store(statusOffline)
 
@@ -638,7 +639,9 @@ func (h *Target) Send(ctx context.Context, entry any) error {
 // All messages sent to the target after this function has been called will be dropped.
 func (h *Target) Cancel() {
 	h.status.Store(statusClosed)
-	h.storeCtxCancel()
+	if h.storeCtxCancel != nil {
+		h.storeCtxCancel()
+	}
 
 	// Wait for messages to be sent...
 	h.wg.Wait()

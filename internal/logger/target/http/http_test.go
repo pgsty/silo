@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio/internal/store"
@@ -207,4 +208,106 @@ func TestWebhookImmediateShutdown(t *testing.T) {
 		}
 		target.Cancel()
 	}
+}
+
+func TestWebhookCancelBeforeInit(t *testing.T) {
+	h, err := New(Config{Name: "codex-cancel-before-init", QueueSize: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		h.logCh <- i
+	}
+	h.Cancel()
+	if got := h.failedMessages.Load(); got != 4 {
+		t.Fatalf("counted %d discarded memory messages, want 4", got)
+	}
+}
+
+func TestWebhookWorkerScaleUpNoDataRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(5 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	endpoint, err := xnet.ParseURL(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := New(Config{
+		Name:        "codex-scaleup-race",
+		QueueSize:   4,
+		BatchSize:   1,
+		Endpoint:    endpoint,
+		HTTPTimeout: time.Second,
+		LogOnceIf:   func(context.Context, error, string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { logChLock.Lock(); delete(logChBuffers, target.Name()); logChLock.Unlock() })
+	if err := target.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 40 {
+		_ = target.Send(t.Context(), i)
+		time.Sleep(3 * time.Millisecond)
+	}
+	target.Cancel()
+}
+
+type gatedWebhookTransport chan struct{}
+
+func (g gatedWebhookTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	select {
+	case <-g:
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+}
+
+func TestWebhookWorkerScaleDownUsesElapsedTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(gatedWebhookTransport)
+		endpoint, err := xnet.ParseURL("http://localhost/audit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := New(Config{
+			Name: "elapsed", QueueSize: 8, BatchSize: 1, Endpoint: endpoint,
+			HTTPTimeout: time.Hour, Transport: gate, LogOnceIf: func(context.Context, error, string, ...any) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer h.Cancel()
+		h.logCh <- 0
+		synctest.Wait() // main worker is sending
+		for i := range cap(h.logCh) {
+			h.logCh <- i
+		}
+		time.Sleep(12 * time.Millisecond)
+		gate <- struct{}{}
+		synctest.Wait()
+		if h.workers.Load() != 2 || time.Duration(h.lastStarted.Load()) != 12*time.Millisecond {
+			t.Fatalf("after scale-up: workers=%d last start=%v", h.workers.Load(), time.Duration(h.lastStarted.Load()))
+		}
+		// Leave both workers sending their last entry with an empty queue.
+		for range 6 {
+			gate <- struct{}{}
+			synctest.Wait()
+		}
+		time.Sleep(31 * time.Second)
+		close(gate)
+		synctest.Wait()
+		if n := h.workers.Load(); n != 1 {
+			t.Fatalf("after idle interval: %d workers, want only main worker", n)
+		}
+	})
 }
