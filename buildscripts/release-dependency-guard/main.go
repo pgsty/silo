@@ -25,7 +25,7 @@ type module struct {
 	Replace            *module
 }
 
-const minimumPackageVersion = "v3.17.0"
+const minimumPackageVersion = "v3.17.2"
 
 func selected(m module, path string) (module, error) {
 	if m.Replace != nil {

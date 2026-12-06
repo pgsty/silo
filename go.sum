@@ -517,8 +517,8 @@ github.com/pgsty/mc v0.0.0-20261205115855-81296ef3fe79 h1:/9vNG/qnO7sUIFgsO9FE8t
 github.com/pgsty/mc v0.0.0-20261205115855-81296ef3fe79/go.mod h1:R1ZTffCmX4BNI/PUS5XV28gNhbbr4RVoOW6NBJ1zgpQ=
 github.com/pgsty/silo-console v0.0.0-20261205125258-4d0ca60d3c24 h1:nqo58SWAzC5fPasZ+pFgtlYdLeYq4X97YCqBeBaWPvE=
 github.com/pgsty/silo-console v0.0.0-20261205125258-4d0ca60d3c24/go.mod h1:Pnt3x/7QvpIo9QVPs7v430GXozksXohG5i5Rvmr7Gec=
-github.com/pgsty/silo-pkg/v3 v3.17.0 h1:UzUylHW+MuCCxO2IUqnh5Kpd5kfbpbbG/+mRWWq07Co=
-github.com/pgsty/silo-pkg/v3 v3.17.0/go.mod h1:/fVuZY92789ntVTrnkeMl+OGTI+1JDcXn22YqHAOrKo=
+github.com/pgsty/silo-pkg/v3 v3.17.2 h1:ajshGOMWq3jjYGwz+s2uEUGBltNn2oixeaY5H/8aS9Y=
+github.com/pgsty/silo-pkg/v3 v3.17.2/go.mod h1:/fVuZY92789ntVTrnkeMl+OGTI+1JDcXn22YqHAOrKo=
 github.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=
 github.com/philhofer/fwd v1.2.1/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
 github.com/pierrec/lz4/v4 v4.1.34 h1:5cPY8+z/ffHDpF6Pvv5FffjtZOJJQEiG75267Ol3QtU=

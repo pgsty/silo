@@ -483,9 +483,6 @@ func TestKMSHandlersListKeys(t *testing.T) {
 			query:  map[string]string{"pattern": "*"},
 			asRoot: false,
 
-			// It looks like this should allow listing any key that isn't "default-test-key", however
-			// the policy engine matches all Deny statements first, without regard to Resources (for KMS).
-			// This is for backwards compatibility where historically KMS statements ignored Resources.
 			policy: `{
 						"Effect": "Allow",
 						"Action": ["kms:ListKeys"]
@@ -493,6 +490,25 @@ func TestKMSHandlersListKeys(t *testing.T) {
 						"Effect": "Deny",
 						"Action": ["kms:ListKeys"],
 						"Resource": ["arn:minio:kms:::default-test-key"]
+					}`,
+
+			wantStatusCode: http.StatusOK,
+			wantKeyNames:   []string{"abc-test-key", "xyz-test-key"},
+		},
+		{
+			name:   "list keys as user set policy that denies all keys via wildcard",
+			method: http.MethodGet,
+			path:   kmsKeyListPath,
+			query:  map[string]string{"pattern": "*"},
+			asRoot: false,
+
+			policy: `{
+						"Effect": "Allow",
+						"Action": ["kms:ListKeys"]
+					},{
+						"Effect": "Deny",
+						"Action": ["kms:ListKeys"],
+						"Resource": [` + fmt.Sprintf("%q", "arn:minio:kms:::"+"*") + `]
 					}`,
 
 			wantStatusCode: http.StatusForbidden,
@@ -681,6 +697,69 @@ func TestKMSKeyAuthorization(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("admin wildcard separates S3 bucket resources", func(t *testing.T) {
+		denyBucket := `{"Effect":"Allow","Action":"admin:*"},{"Effect":"Deny","Action":"admin:*","Resource":"arn:aws:s3:::audit-logs"}`
+		excludeBucket := `{"Effect":"Allow","Action":"admin:*","NotResource":"arn:aws:s3:::audit-logs"}`
+		for _, tc := range []struct {
+			name, method, path, key, policy string
+		}{
+			{"create with S3 bucket deny", http.MethodPost, kmsAdminKeyCreate, "mixed-admin-key", denyBucket},
+			{"status with S3 bucket deny", http.MethodGet, kmsAdminKeyStatusPath, "mixed-admin-key", denyBucket},
+			{"default status with S3 bucket NotResource", http.MethodGet, kmsAdminKeyStatusPath, "", excludeBucket},
+			{"keyless admin kms status with S3 bucket deny", http.MethodPost, kmsAdminStatusPath, "", denyBucket},
+			{"keyless admin kms status with S3 bucket NotResource", http.MethodPost, kmsAdminStatusPath, "", excludeBucket},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				q := map[string]string(nil)
+				if tc.key != "" {
+					q = map[string]string{"key-id": tc.key}
+				}
+				execKMSTest(t, kmsTestCase{
+					method:         tc.method,
+					path:           tc.path,
+					query:          q,
+					policy:         tc.policy,
+					wantStatusCode: http.StatusOK,
+				}, bed)
+			})
+		}
+	})
+
+	t.Run("key-scoped deny preserves list keys and keyless status", func(t *testing.T) {
+		const keyARN = "arn:minio:kms:::"
+		for _, k := range []string{"list-allowed-key", "list-denied-key"} {
+			execKMSTest(t, kmsTestCase{
+				method:         http.MethodPost,
+				path:           kmsKeyCreatePath,
+				query:          map[string]string{"key-id": k},
+				asRoot:         true,
+				wantStatusCode: http.StatusOK,
+			}, bed)
+		}
+		denySingle := fmt.Sprintf(`{"Effect":"Allow","Action":"kms:*","Resource":%q},{"Effect":"Deny","Action":"kms:*","Resource":%q}`, keyARN+"*", keyARN+"list-denied-key")
+		execKMSTest(t, kmsTestCase{
+			method:         http.MethodGet,
+			path:           kmsKeyListPath,
+			query:          map[string]string{"pattern": "list-*"},
+			policy:         denySingle,
+			wantStatusCode: http.StatusOK,
+			wantKeyNames:   []string{"list-allowed-key"},
+		}, bed)
+		execKMSTest(t, kmsTestCase{
+			method:         http.MethodGet,
+			path:           kmsStatusPath,
+			policy:         denySingle,
+			wantStatusCode: http.StatusOK,
+		}, bed)
+		denyAdminSingle := fmt.Sprintf(`{"Effect":"Allow","Action":"admin:KMSKeyStatus","Resource":%q},{"Effect":"Deny","Action":"admin:KMSKeyStatus","Resource":%q}`, keyARN+"*", keyARN+"list-denied-key")
+		execKMSTest(t, kmsTestCase{
+			method:         http.MethodPost,
+			path:           kmsAdminStatusPath,
+			policy:         denyAdminSingle,
+			wantStatusCode: http.StatusOK,
+		}, bed)
+	})
 }
 
 // execKMSTest runs a single test case for KMS handlers
