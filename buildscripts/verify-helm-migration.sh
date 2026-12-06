@@ -219,16 +219,17 @@ helm_run template my-release "${new_chart}" \
 
 go run ./buildscripts/helm-migration-guard "${old_render}" "${new_render}"
 
-# The templates deploy values.image.tag, not appVersion; a release must move both.
+# The templates deploy values.image.tag and values.mcImage.tag, not appVersion; a release must move all three.
 chart_version="$(sed -n 's/^version: *//p' helm/silo/Chart.yaml)"
 app_version="$(sed -n 's/^appVersion: *//p' helm/silo/Chart.yaml)"
 image_tag="$(sed -n '/^image:/,/^[^ ]/s/^  tag: *//p' helm/silo/values.yaml)"
-if [ -z "${app_version}" ] || [ "${image_tag}" != "${app_version}" ]; then
-	echo "helm/silo: image.tag '${image_tag}' must equal appVersion '${app_version}'" >&2
+mc_image_tag="$(sed -n '/^mcImage:/,/^[^ ]/s/^  tag: *//p' helm/silo/values.yaml)"
+if [ -z "${app_version}" ] || [ "${image_tag}" != "${app_version}" ] || [ "${mc_image_tag}" != "${app_version}" ]; then
+	echo "helm/silo: image.tag '${image_tag}' and mcImage.tag '${mc_image_tag}' must equal appVersion '${app_version}'" >&2
 	exit 1
 fi
-if [ -n "${RELEASE_TAG:-}" ] && [ "${image_tag}" != "${RELEASE_TAG}" ]; then
-	echo "helm/silo: image.tag '${image_tag}' must equal RELEASE_TAG '${RELEASE_TAG}'" >&2
+if [ -n "${RELEASE_TAG:-}" ] && { [ "${image_tag}" != "${RELEASE_TAG}" ] || [ "${mc_image_tag}" != "${RELEASE_TAG}" ]; }; then
+	echo "helm/silo: image.tag '${image_tag}' and mcImage.tag '${mc_image_tag}' must equal RELEASE_TAG '${RELEASE_TAG}'" >&2
 	exit 1
 fi
 
