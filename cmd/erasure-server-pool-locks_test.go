@@ -24,11 +24,115 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/dsync"
 )
+
+func TestNamespaceLockQuorum(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		read          bool
+		timeout       time.Duration
+		retryInterval time.Duration
+		cancelAfter   time.Duration
+		wantErr       error
+		wantWait      time.Duration
+	}{
+		{"read outage", true, time.Minute, 0, 0, errLockReadQuorum, lockReconnectGrace},
+		{"write outage", false, time.Minute, 0, 0, errLockWriteQuorum, lockReconnectGrace},
+		{"short timeout", true, time.Second, 0, 0, OperationTimedOut{}, time.Second},
+		{"one shot", false, time.Minute, -1, 0, OperationTimedOut{}, 0},
+		{"cancel during grace", true, time.Minute, 0, time.Second, context.Canceled, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.cancelAfter > 0 {
+					timer := time.AfterFunc(tc.cancelAfter, cancel)
+					defer timer.Stop()
+				}
+				lock := newNSLock(true).NewNSLock(func() ([]dsync.NetLocker, string) {
+					return []dsync.NetLocker{nil, nil}, "test"
+				}, minioMetaBucket, batchJobPrefix+"/test")
+				timeout := newDynamicTimeoutWithOpts(dynamicTimeoutOpts{
+					timeout: tc.timeout, minimum: tc.timeout, retryInterval: tc.retryInterval,
+				})
+				acquire := lock.GetLock
+				if tc.read {
+					acquire = lock.GetRLock
+				}
+				start := time.Now()
+				_, err := acquire(ctx, timeout)
+				if err != tc.wantErr || time.Since(start) != tc.wantWait {
+					t.Fatalf("acquire: %v after %v, want %v after %v", err, time.Since(start), tc.wantErr, tc.wantWait)
+				}
+				if err != errLockReadQuorum && err != errLockWriteQuorum {
+					return
+				}
+				if timeout.entries != 0 {
+					t.Fatal("lock outage entered the adaptive timeout log")
+				}
+				wrapped := fmt.Errorf("acquire namespace lock: %w", err)
+				wantCode := "SlowDownWrite"
+				if tc.read {
+					wantCode = "SlowDownRead"
+				}
+				if api := toAPIError(ctx, wrapped); api.Code != wantCode || api.HTTPStatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("lock quorum HTTP error: %+v", api)
+				}
+				if !configRetriableErrors(wrapped) || isErrReadQuorum(wrapped) || isErrWriteQuorum(wrapped) {
+					t.Fatal("lock loss must retry bootstrap without activating storage quorum fallbacks")
+				}
+			})
+		})
+	}
+}
+
+func TestGetNSLocksQuorumLossWhileHoldingAnotherLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ns := newNSLock(true)
+		lock := func(object string, voter dsync.NetLocker) func() RWLocker {
+			return func() RWLocker {
+				return ns.NewNSLock(func() ([]dsync.NetLocker, string) {
+					return []dsync.NetLocker{voter}, "test"
+				}, "bucket", object)
+			}
+		}
+		first := lock("source", newLocker())
+		reqs := []nsLockRequest{
+			{newLock: first, write: true, atomic: true},
+			{newLock: lock("destination", nil), write: true, atomic: true},
+		}
+		timeout := newDynamicTimeout(time.Minute, time.Minute)
+		events := nsLocksEvents(t)
+		start := time.Now()
+		done := make(chan nsLocksResult, 1)
+		go func() {
+			_, unlock, err := getNSLocks(t.Context(), reqs, timeout)
+			done <- nsLocksResult{unlock, err}
+		}()
+
+		waitNSLocksEvent(t, events, "idle-wait:1")
+		synctest.Wait() // Let the asynchronous unlock reach the first voter.
+		if elapsed := time.Since(start); elapsed != nsLockTryTimeout {
+			t.Fatalf("started waiting for the second lock alone after %v", elapsed)
+		}
+		if !ldTry(t, first(), true) {
+			t.Fatal("first lock still held while waiting for the second")
+		}
+		result := <-done
+		if result.err != errLockWriteQuorum || result.unlock != nil || timeout.entries != 0 {
+			t.Fatalf("got err=%v, unlock=%t, timeout samples=%d", result.err, result.unlock != nil, timeout.entries)
+		}
+		if elapsed := time.Since(start); elapsed != nsLockTryTimeout+lockReconnectGrace {
+			t.Fatalf("quorum loss after %v", elapsed)
+		}
+	})
+}
 
 // ldTry reports whether lk can be taken now, and releases it again.
 func ldTry(t *testing.T, lk RWLocker, write bool) bool {

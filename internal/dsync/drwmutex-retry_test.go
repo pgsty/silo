@@ -19,6 +19,7 @@ package dsync
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"sync/atomic"
 	"testing"
@@ -32,7 +33,10 @@ type retryTestLocker struct {
 	NetLocker
 	acquire func(context.Context, LockArgs) (bool, error)
 	release func(context.Context, LockArgs) (bool, error)
+	online  func() bool
 }
+
+func (l retryTestLocker) IsOnline() bool { return l.online == nil || l.online() }
 
 func (l retryTestLocker) Lock(ctx context.Context, args LockArgs) (bool, error) {
 	return l.acquire(ctx, args)
@@ -131,6 +135,130 @@ func TestDRWMutexRetryDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A deadline is visible to callers even while its timer is still waiting
+// to run and close Done.
+type delayedDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c delayedDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestDRWMutexDeadlineAtQuorumLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const grace = 3 * time.Second
+		start := time.Now()
+		parent, cancel := context.WithTimeout(t.Context(), grace+time.Millisecond)
+		defer cancel()
+		ctx := delayedDeadlineContext{Context: parent, deadline: start.Add(grace)}
+		dm := newRetryTestMutex([]NetLocker{nil, nil})
+		err := dm.Acquire(ctx, nil, id, source, true, Options{
+			Timeout: time.Minute, RetryInterval: time.Hour, QuorumLossGrace: grace,
+		})
+		if err != context.DeadlineExceeded || time.Since(start) != grace {
+			t.Fatalf("acquire: %v after %v, want deadline at %v", err, time.Since(start), grace)
+		}
+	})
+}
+
+func TestDRWMutexDisconnectedQuorum(t *testing.T) {
+	const grace, timeout = 3 * time.Second, time.Minute
+	rpcErr := errors.New("locker RPC failed")
+	for _, tc := range []struct {
+		name           string
+		voters, online int
+		read, grant    bool
+		onlineErr      error
+		wantErr        error
+		wantWait       time.Duration
+	}{
+		{"both offline, read", 2, 0, true, false, nil, ErrLockQuorum, grace},
+		{"half grants read", 2, 1, true, true, nil, nil, 0},
+		{"half cannot grant write", 2, 1, false, true, nil, ErrLockQuorum, grace},
+		{"half connected but contended", 4, 2, true, false, nil, context.DeadlineExceeded, timeout},
+		{"minority and contention", 4, 2, false, false, nil, ErrLockQuorum, grace},
+		{"odd read needs majority", 3, 1, true, true, nil, ErrLockQuorum, grace},
+		{"odd write majority", 3, 2, false, true, nil, nil, 0},
+		{"connected RPC errors", 3, 2, false, false, rpcErr, context.DeadlineExceeded, timeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var grants, releases atomic.Int64
+				lockers := make([]NetLocker, tc.voters)
+				for i := range lockers {
+					online := i < tc.online
+					lockers[i] = retryTestLocker{
+						online: func() bool { return online },
+						acquire: func(context.Context, LockArgs) (bool, error) {
+							if !online {
+								return false, rpcErr
+							}
+							if tc.grant {
+								grants.Add(1)
+							}
+							return tc.grant, tc.onlineErr
+						},
+						release: func(context.Context, LockArgs) (bool, error) {
+							releases.Add(1)
+							return true, nil
+						},
+					}
+				}
+				dm := newRetryTestMutex(lockers)
+				start := time.Now()
+				err := dm.Acquire(t.Context(), nil, id, source, tc.read, Options{
+					Timeout: timeout, RetryInterval: time.Hour, QuorumLossGrace: grace,
+				})
+				if err != tc.wantErr || time.Since(start) != tc.wantWait {
+					t.Fatalf("acquire: %v after %v, want %v after %v", err, time.Since(start), tc.wantErr, tc.wantWait)
+				}
+				if err == nil {
+					if tc.read {
+						dm.RUnlock(t.Context())
+					} else {
+						dm.Unlock(t.Context())
+					}
+				}
+				synctest.Wait()
+				if grants.Load() != releases.Load() {
+					t.Fatalf("%d grants, %d releases", grants.Load(), releases.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestDRWMutexReconnectDuringContention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		// Two disjoint outages of 2s each, with ordinary contention in between.
+		online := func() bool {
+			elapsed := time.Since(start)
+			return elapsed >= 2*time.Second && elapsed < 4*time.Second || elapsed >= 6*time.Second
+		}
+		connected := retryTestLocker{
+			acquire: func(context.Context, LockArgs) (bool, error) {
+				return time.Since(start) >= 7*time.Second, nil
+			},
+			release: func(context.Context, LockArgs) (bool, error) { return true, nil },
+		}
+		// Re-read the handle for the same voter on each attempt.
+		dm := NewDRWMutex(&Dsync{Timeouts: DefaultTimeouts, GetLockers: func() ([]NetLocker, string) {
+			if online() {
+				return []NetLocker{connected}, "owner"
+			}
+			return []NetLocker{nil}, "owner"
+		}}, "resource")
+		err := dm.Acquire(t.Context(), nil, id, source, false, Options{
+			Timeout: time.Minute, RetryInterval: time.Second, QuorumLossGrace: 3 * time.Second,
+		})
+		if err != nil || time.Since(start) != 7*time.Second {
+			t.Fatalf("acquire after reconnect: %v at %v", err, time.Since(start))
+		}
+		dm.Unlock(t.Context())
+	})
 }
 
 func TestDRWMutexCanceledPartialAndLateGrants(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -323,6 +324,10 @@ func TestToAdminAPIErrCode(t *testing.T) {
 			err:            errDiskNotFound,
 			expectedAPIErr: toAPIErrorCode(GlobalContext, errDiskNotFound),
 		},
+		{err: errLockWriteQuorum, expectedAPIErr: ErrAdminConfigNoQuorum},
+		{err: errors.Join(fmt.Errorf("remove identity: %w", errLockWriteQuorum)), expectedAPIErr: ErrAdminConfigNoQuorum},
+		{err: errors.Join(errLockReadQuorum), expectedAPIErr: ErrSlowDownRead},
+		{err: errors.Join(errLockReadQuorum, errLockWriteQuorum), expectedAPIErr: ErrAdminConfigNoQuorum},
 	}
 
 	for i, test := range testCases {

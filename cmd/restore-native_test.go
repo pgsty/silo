@@ -34,10 +34,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio/internal/bucket/lifecycle"
 	"github.com/minio/minio/internal/bucket/versioning"
+	"github.com/minio/minio/internal/dsync"
 	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/pubsub"
@@ -603,6 +605,28 @@ func TestNativeRestoreKeepsObjectLockUpdate(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A queued restore must still be able to take ownership after a lock outage.
+func TestNativeRestoreQueuedDuringLockOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backOnline := time.Now().Add(lockReconnectGrace + time.Second)
+		locker := newLocker()
+		er := &erasureObjects{nsMutex: newNSLock(true), getLockers: func() ([]dsync.NetLocker, string) {
+			if time.Now().Before(backOnline) {
+				return []dsync.NetLocker{nil}, "test"
+			}
+			return []dsync.NetLocker{locker}, "test"
+		}}
+		z := &erasureServerPools{serverPools: []*erasureSets{{sets: []*erasureObjects{er}}}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		owner, err := z.takeRestoreOwner(ctx, "bucket", "object", "", nil)
+		if err != nil {
+			t.Fatalf("queued restore lost its owner: %v", err)
+		}
+		owner.release()
+	})
 }
 
 // The POST handler marks a version ongoing before its background restore

@@ -2187,7 +2187,15 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		return ErrClientDisconnected
 	}
 
-	// Unwrap the error first
+	// IAM and configuration operations can join failures from multiple objects.
+	switch {
+	case errors.Is(err, errErasureReadQuorum), errors.Is(err, errLockReadQuorum):
+		return ErrSlowDownRead
+	case errors.Is(err, errErasureWriteQuorum), errors.Is(err, errLockWriteQuorum):
+		return ErrSlowDownWrite
+	}
+
+	// Match the remaining errors by their underlying value or type.
 	err = unwrapAll(err)
 
 	switch err {
@@ -2241,10 +2249,6 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrAdminNoSecretKey
 	case errInvalidStorageClass:
 		apiErr = ErrInvalidStorageClass
-	case errErasureReadQuorum:
-		apiErr = ErrSlowDownRead
-	case errErasureWriteQuorum:
-		apiErr = ErrSlowDownWrite
 	case errMaxVersionsExceeded:
 		apiErr = ErrMaxVersionsExceeded
 	// SSE errors
@@ -2369,10 +2373,6 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrNoSuchUpload
 	case InvalidPart:
 		apiErr = ErrInvalidPart
-	case InsufficientWriteQuorum:
-		apiErr = ErrSlowDownWrite
-	case InsufficientReadQuorum:
-		apiErr = ErrSlowDownRead
 	case InvalidUploadIDKeyCombination:
 		apiErr = ErrNotImplemented
 	case MalformedUploadID:

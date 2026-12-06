@@ -36,6 +36,9 @@ import (
 // Indicator if logging is enabled.
 var dsyncLog bool
 
+// ErrLockQuorum means too few lock voters are connected to acquire the lock.
+var ErrLockQuorum = errors.New("lock quorum unavailable")
+
 // Retry unit interval
 var lockRetryMinInterval time.Duration
 
@@ -157,7 +160,7 @@ func NewDRWMutex(clnt *Dsync, names ...string) *DRWMutex {
 // blocks until the mutex is available.
 func (dm *DRWMutex) Lock(id, source string) {
 	isReadLock := false
-	dm.lockBlocking(context.Background(), nil, id, source, isReadLock, Options{
+	_ = dm.Acquire(context.Background(), nil, id, source, isReadLock, Options{
 		Timeout: drwMutexInfinite,
 	})
 }
@@ -166,6 +169,9 @@ func (dm *DRWMutex) Lock(id, source string) {
 type Options struct {
 	Timeout       time.Duration
 	RetryInterval time.Duration
+	// QuorumLossGrace allows disconnected voters time to reconnect. Zero
+	// keeps waiting for the full timeout, as required by Lock and RLock.
+	QuorumLossGrace time.Duration
 }
 
 // GetLock tries to get a write lock on dm before the timeout elapses.
@@ -175,7 +181,7 @@ type Options struct {
 // more time has passed than the timeout value and return false.
 func (dm *DRWMutex) GetLock(ctx context.Context, cancel context.CancelFunc, id, source string, opts Options) (locked bool) {
 	isReadLock := false
-	return dm.lockBlocking(ctx, cancel, id, source, isReadLock, opts)
+	return dm.Acquire(ctx, cancel, id, source, isReadLock, opts) == nil
 }
 
 // RLock holds a read lock on dm.
@@ -184,7 +190,7 @@ func (dm *DRWMutex) GetLock(ctx context.Context, cancel context.CancelFunc, id, 
 // Otherwise the calling go routine blocks until the mutex is available.
 func (dm *DRWMutex) RLock(id, source string) {
 	isReadLock := true
-	dm.lockBlocking(context.Background(), nil, id, source, isReadLock, Options{
+	_ = dm.Acquire(context.Background(), nil, id, source, isReadLock, Options{
 		Timeout: drwMutexInfinite,
 	})
 }
@@ -197,15 +203,13 @@ func (dm *DRWMutex) RLock(id, source string) {
 // value and return false.
 func (dm *DRWMutex) GetRLock(ctx context.Context, cancel context.CancelFunc, id, source string, opts Options) (locked bool) {
 	isReadLock := true
-	return dm.lockBlocking(ctx, cancel, id, source, isReadLock, opts)
+	return dm.Acquire(ctx, cancel, id, source, isReadLock, opts) == nil
 }
 
-// lockBlocking will try to acquire either a read or a write lock
-//
-// The function will loop using a built-in timing randomized back-off
-// algorithm until either the lock is acquired successfully or more
-// time has elapsed than the timeout value.
-func (dm *DRWMutex) lockBlocking(ctx context.Context, lockLossCallback func(), id, source string, isReadLock bool, opts Options) (locked bool) {
+// Acquire takes a read or write lock. It returns ErrLockQuorum if failed
+// attempts still see too few connected voters after QuorumLossGrace.
+// A one-shot miss or an expired wait returns context.DeadlineExceeded.
+func (dm *DRWMutex) Acquire(ctx context.Context, lockLossCallback func(), id, source string, isReadLock bool, opts Options) error {
 	restClnts, _ := dm.clnt.GetLockers()
 
 	// Create lock array to capture the successful lockers
@@ -234,14 +238,16 @@ func (dm *DRWMutex) lockBlocking(ctx context.Context, lockLossCallback func(), i
 
 	tolerance = len(restClnts) - quorum
 	attempt := uint(0)
+	var reconnectBy time.Time
 
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return ctx.Err()
 		default:
 			// Try to acquire the lock.
-			if locked = lock(ctx, dm.clnt, &locks, id, source, isReadLock, tolerance, quorum, dm.Names...); locked {
+			locked, voters := lock(ctx, dm.clnt, &locks, id, source, isReadLock, tolerance, quorum, dm.Names...)
+			if locked {
 				dm.m.Lock()
 
 				// If success, copy array to object
@@ -257,28 +263,60 @@ func (dm *DRWMutex) lockBlocking(ctx context.Context, lockLossCallback func(), i
 				// Refresh lock continuously and cancel if there is no quorum in the lock anymore
 				dm.startContinuousLockRefresh(lockLossCallback, id, source, quorum)
 
-				return locked
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 
 			var retryInterval time.Duration
 			switch {
 			case opts.RetryInterval < 0:
-				return false
+				return context.DeadlineExceeded
 			case opts.RetryInterval > 0:
 				retryInterval = opts.RetryInterval
 			default:
 				attempt++
 				retryInterval = lockRetryBackOff(dm.rng, attempt)
 			}
+			if opts.QuorumLossGrace > 0 && !hasOnlineLockQuorum(voters, quorum) {
+				now := time.Now()
+				if reconnectBy.IsZero() {
+					reconnectBy = now.Add(opts.QuorumLossGrace)
+				}
+				remaining := reconnectBy.Sub(now)
+				if remaining <= 0 {
+					// The acquisition deadline can expire before its timer closes Done.
+					if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+						return context.DeadlineExceeded
+					}
+					return ErrLockQuorum
+				}
+				retryInterval = min(retryInterval, remaining)
+			} else {
+				reconnectBy = time.Time{}
+			}
 			timer := time.NewTimer(retryInterval)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return false
+				return ctx.Err()
 			case <-timer.C:
 			}
 		}
 	}
+}
+
+// Sample the lock connections only after a failed round. The round may
+// return as soon as enough voters decline, before every RPC has replied.
+func hasOnlineLockQuorum(lockers []NetLocker, quorum int) bool {
+	online := 0
+	for _, locker := range lockers {
+		if locker != nil && locker.IsOnline() {
+			online++
+		}
+	}
+	return online >= quorum
 }
 
 func (dm *DRWMutex) startContinuousLockRefresh(lockLossCallback func(), id, source string, quorum int) {
@@ -425,8 +463,8 @@ func refreshLock(ctx context.Context, ds *Dsync, id, source string, quorum int) 
 	return noQuorum, nil
 }
 
-// lock tries to acquire the distributed lock, returning true or false.
-func lock(ctx context.Context, ds *Dsync, locks *[]string, id, source string, isReadLock bool, tolerance, quorum int, names ...string) bool {
+// lock tries to acquire the distributed lock and returns the voters it contacted.
+func lock(ctx context.Context, ds *Dsync, locks *[]string, id, source string, isReadLock bool, tolerance, quorum int, names ...string) (bool, []NetLocker) {
 	for i := range *locks {
 		(*locks)[i] = ""
 	}
@@ -550,7 +588,7 @@ func lock(ctx context.Context, ds *Dsync, locks *[]string, id, source string, is
 		}
 	}()
 
-	return quorumLocked
+	return quorumLocked, restClnts
 }
 
 // checkFailedUnlocks determines whether we have sufficiently unlocked all

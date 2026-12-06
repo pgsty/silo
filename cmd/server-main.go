@@ -525,6 +525,8 @@ func configRetriableErrors(err error) bool {
 	return errors.Is(err, errDiskNotFound) ||
 		errors.Is(err, errConfigNotFound) ||
 		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errLockReadQuorum) ||
+		errors.Is(err, errLockWriteQuorum) ||
 		errors.Is(err, errErasureWriteQuorum) ||
 		errors.Is(err, errErasureReadQuorum) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||

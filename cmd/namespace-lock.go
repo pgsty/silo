@@ -159,22 +159,42 @@ type distLockInstance struct {
 	opsID   string
 }
 
+// Allow a grid reconnect (normally retried every 1-2s) before reporting
+// that the lock quorum is unavailable.
+const lockReconnectGrace = 3 * time.Second
+
+var (
+	errLockReadQuorum  = errors.New("namespace read lock quorum unavailable")
+	errLockWriteQuorum = errors.New("namespace write lock quorum unavailable")
+)
+
 // Lock - block until write lock is taken or timeout has occurred.
 func (di *distLockInstance) GetLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
-	lockSource := getSource(2)
-	start := UTCNow()
+	return di.acquire(ctx, timeout, getSource(2), false)
+}
 
+func (di *distLockInstance) acquire(ctx context.Context, timeout *dynamicTimeout, source string, read bool) (LockContext, error) {
+	start := UTCNow()
 	newCtx, cancel := context.WithCancel(ctx)
-	if !di.rwMutex.GetLock(newCtx, cancel, di.opsID, lockSource, dsync.Options{
-		Timeout:       timeout.Timeout(),
-		RetryInterval: timeout.RetryInterval(),
-	}) {
-		timeout.LogFailure()
+	err := di.rwMutex.Acquire(newCtx, cancel, di.opsID, source, read, dsync.Options{
+		Timeout:         timeout.Timeout(),
+		RetryInterval:   timeout.RetryInterval(),
+		QuorumLossGrace: lockReconnectGrace,
+	})
+	if err != nil {
 		defer cancel()
-		if err := newCtx.Err(); err == context.Canceled {
-			return LockContext{ctx: ctx, cancel: func() {}}, err
+		failed := LockContext{ctx: ctx, cancel: func() {}}
+		if err == dsync.ErrLockQuorum && ctx.Err() == nil {
+			if read {
+				return failed, errLockReadQuorum
+			}
+			return failed, errLockWriteQuorum
 		}
-		return LockContext{ctx: ctx, cancel: func() {}}, OperationTimedOut{}
+		timeout.LogFailure()
+		if ctx.Err() == context.Canceled {
+			return failed, context.Canceled
+		}
+		return failed, OperationTimedOut{}
 	}
 	timeout.LogSuccess(UTCNow().Sub(start))
 	return LockContext{ctx: newCtx, cancel: cancel}, nil
@@ -190,23 +210,7 @@ func (di *distLockInstance) Unlock(lc LockContext) {
 
 // RLock - block until read lock is taken or timeout has occurred.
 func (di *distLockInstance) GetRLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
-	lockSource := getSource(2)
-	start := UTCNow()
-
-	newCtx, cancel := context.WithCancel(ctx)
-	if !di.rwMutex.GetRLock(ctx, cancel, di.opsID, lockSource, dsync.Options{
-		Timeout:       timeout.Timeout(),
-		RetryInterval: timeout.RetryInterval(),
-	}) {
-		timeout.LogFailure()
-		defer cancel()
-		if errors.Is(newCtx.Err(), context.Canceled) {
-			return LockContext{ctx: ctx, cancel: func() {}}, newCtx.Err()
-		}
-		return LockContext{ctx: ctx, cancel: func() {}}, OperationTimedOut{}
-	}
-	timeout.LogSuccess(UTCNow().Sub(start))
-	return LockContext{ctx: newCtx, cancel: cancel}, nil
+	return di.acquire(ctx, timeout, getSource(2), true)
 }
 
 // RUnlock - block until read lock is released.
