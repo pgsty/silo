@@ -126,6 +126,56 @@ expect_rendered "${custom_render}" \
 	'alias set myminio' \
 	'runCommand admin info myminio'
 
+# Verify NetworkPolicy keeps allowExternal=true open even if allowFrom is set,
+# and permits Silo peer pods, post-job pods, client pods, and allowFrom when allowExternal=false.
+np_open="${work_dir}/np-open.yaml"
+helm_run template silo-np "${new_chart}" \
+	--namespace silo \
+	--set networkPolicy.enabled=true \
+	--set networkPolicy.allowExternal=true \
+	--set 'networkPolicy.allowFrom[0].namespaceSelector.matchLabels.name=prometheus' \
+	--show-only templates/networkpolicy.yaml >"${np_open}"
+if grep -Eq '^[[:space:]]+from:' "${np_open}"; then
+	echo "allowExternal=true rendered a restrictive NetworkPolicy from block" >&2
+	exit 1
+fi
+
+np_closed="${work_dir}/np-closed.yaml"
+helm_run template silo-np "${new_chart}" \
+	--namespace silo \
+	--set networkPolicy.enabled=true \
+	--set networkPolicy.allowExternal=false \
+	--set 'networkPolicy.allowFrom[0].namespaceSelector.matchLabels.name=prometheus' \
+	--show-only templates/networkpolicy.yaml >"${np_closed}"
+expect_rendered "${np_closed}" \
+	'app: silo' \
+	'app: silo-job' \
+	'silo-client: "true"' \
+	'name: prometheus'
+
+for external in true false; do
+	helm_run template silo-np "${new_chart}" --namespace silo \
+		--set nameOverride=storage,minioAPIPort=9443 \
+		--set networkPolicy.enabled=true,networkPolicy.flavor=cilium \
+		--set "networkPolicy.allowExternal=${external}" \
+		--show-only templates/ciliumnetworkpolicy.yaml >"${work_dir}/cilium-${external}.yaml"
+done
+helm_run template silo-np "${new_chart}" \
+	--set networkPolicy.enabled=true,networkPolicy.flavor=cilium \
+	--set-json 'networkPolicy.egressEntities=[]' \
+	--show-only templates/ciliumnetworkpolicy.yaml >"${work_dir}/cilium-no-egress.yaml"
+
+policy_args=(--set 'policies[0].name=reader,postJob.containerSecurityContext.allowPrivilegeEscalation=false' \
+	--set-string 'policies[0].statements[0].actions[0]=s3:GetObject' \
+	--set-string 'policies[0].statements[0].resources[0]=arn:aws:s3:::archive/*')
+helm_run template silo-job "${new_chart}" "${policy_args[@]}" \
+	--show-only templates/post-job.yaml >"${work_dir}/policy-only.yaml"
+helm_run template silo-job "${new_chart}" "${policy_args[@]}" \
+	--set 'buckets[0].name=archive,users[0].accessKey=reader,users[0].secretKey=sample-password,users[0].policy=reader' \
+	--set 'makeUserJob.securityContext.enabled=true,makeUserJob.containerSecurityContext.runAsNonRoot=true' \
+	--show-only templates/post-job.yaml >"${work_dir}/policy-and-workers.yaml"
+SILO_HELM_RENDER_DIR="${work_dir}" go test ./buildscripts/helm-migration-guard -run '^TestRendered' -count=1
+
 old_render="${work_dir}/legacy.yaml"
 new_render="${work_dir}/candidate.yaml"
 helm_run template my-release "${old_chart}" \

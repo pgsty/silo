@@ -38,7 +38,9 @@ Alternately, use a browser, an S3 SDK, or a MinIO-compatible SDK to access Silo:
 {{- end }}
 
 {{ if and (.Values.networkPolicy.enabled) (not .Values.networkPolicy.allowExternal) }}
-Note: Since NetworkPolicy is enabled, only pods with label
-{{ template "silo.fullname" . }}-client=true
-will be able to connect to this Silo cluster.
+This chart allows inbound connections from Silo peers, post-job pods, and pods
+labelled {{ template "silo.name" . }}-client=true in this namespace.
+{{- if and (eq .Values.networkPolicy.flavor "kubernetes") .Values.networkPolicy.allowFrom }}
+It also allows the peers configured in networkPolicy.allowFrom.
+{{- end }}
 {{- end }}

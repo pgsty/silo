@@ -592,7 +592,7 @@ networkPolicy:
   flavor: kubernetes
   # Allow external access to the Silo API.
   allowExternal: true
-  # Additional from values to add to the Ingress
+  # Additional Kubernetes NetworkPolicy peers permitted when allowExternal is false (flavor: kubernetes).
   allowFrom: []
   ## E.X.
   # - namespaceSelector:
@@ -622,7 +622,9 @@ networkPolicy:
     ##    - {key: role, operator: In, values: [silo]}
     ##
     to: []
-  # only when using flavor: cilium
+  # Cilium egress allows these entities, the same release's API, and kube-dns
+  # in kube-system. Allow a custom cluster DNS resolver in a separate Cilium
+  # policy. An empty list leaves egress unmanaged by this chart.
   egressEntities:
     - kube-apiserver
 

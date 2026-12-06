@@ -26,11 +26,37 @@ spec:
     {{- if not .Values.networkPolicy.allowExternal }}
     fromEndpoints:
     - matchLabels:
+        app: {{ template "silo.name" . }}
+        release: {{ .Release.Name }}
+    - matchLabels:
+        app: {{ template "silo.name" . }}-job
+        release: {{ .Release.Name }}
+    - matchLabels:
         {{ template "silo.name" . }}-client: "true"
     {{- end }}
+  {{- if .Values.networkPolicy.egressEntities }}
   egress:
+  - toEndpoints:
+    - matchLabels:
+        app: {{ template "silo.name" . }}
+        release: {{ .Release.Name }}
+    toPorts:
+    - ports:
+      - port: "{{ .Values.minioAPIPort }}"
+        protocol: TCP
+  - toEndpoints:
+    - matchLabels:
+        "k8s:io.kubernetes.pod.namespace": kube-system
+        "k8s:k8s-app": kube-dns
+    toPorts:
+    - ports:
+      - port: "53"
+        protocol: UDP
+      - port: "53"
+        protocol: TCP
   {{- range $entity := .Values.networkPolicy.egressEntities }}
   - toEntities:
     - {{ $entity }}
+  {{- end }}
   {{- end }}
 {{- end }}

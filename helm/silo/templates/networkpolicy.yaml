@@ -22,13 +22,19 @@ spec:
           protocol: TCP
         - port: {{ .Values.minioConsolePort }}
           protocol: TCP
-      {{- if or (not .Values.networkPolicy.allowExternal) .Values.networkPolicy.allowFrom }}
+      {{- if not .Values.networkPolicy.allowExternal }}
       from:
-        {{- if not .Values.networkPolicy.allowExternal }}
+        - podSelector:
+            matchLabels:
+              app: {{ template "silo.name" . }}
+              release: {{ .Release.Name }}
+        - podSelector:
+            matchLabels:
+              app: {{ template "silo.name" . }}-job
+              release: {{ .Release.Name }}
         - podSelector:
             matchLabels:
               {{ template "silo.name" . }}-client: "true"
-        {{- end }}
         {{- with .Values.networkPolicy.allowFrom }}
           {{- tpl (toYaml .) $ | nindent 8 }}
         {{- end }}

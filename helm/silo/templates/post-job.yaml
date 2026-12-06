@@ -1,4 +1,5 @@
-{{- if or .Values.buckets .Values.users .Values.policies .Values.customCommands .Values.svcaccts }}
+{{- $hasWorkers := or .Values.buckets .Values.users .Values.customCommands .Values.svcaccts }}
+{{- if or .Values.policies $hasWorkers }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -92,10 +93,14 @@ spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
       {{- end }}
       {{- if .Values.policies }}
+      {{- if $hasWorkers }}
       initContainers:
+      {{- else }}
+      containers:
+      {{- end }}
         - name: silo-make-policy
           image: "{{ tpl .Values.mcImage.repository . }}:{{ tpl (.Values.mcImage.tag | toString) . }}"
-          {{- if .Values.makePolicyJob.securityContext.enabled }}
+          {{- if or .Values.makePolicyJob.securityContext.enabled .Values.postJob.securityContext.enabled .Values.postJob.containerSecurityContext }}
           {{- with .Values.makePolicyJob.containerSecurityContext | default .Values.postJob.containerSecurityContext }}
           securityContext: {{ toYaml . | nindent 12 }}
           {{- end }}
@@ -125,11 +130,12 @@ spec:
             {{- end }}
           resources: {{- toYaml .Values.makePolicyJob.resources | nindent 12 }}
       {{- end }}
+      {{- if $hasWorkers }}
       containers:
         {{- if .Values.buckets }}
         - name: silo-make-bucket
           image: "{{ tpl .Values.mcImage.repository . }}:{{ tpl (.Values.mcImage.tag | toString) . }}"
-          {{- if .Values.makeBucketJob.securityContext.enabled }}
+          {{- if or .Values.makeBucketJob.securityContext.enabled .Values.postJob.securityContext.enabled .Values.postJob.containerSecurityContext }}
           {{- with .Values.makeBucketJob.containerSecurityContext | default .Values.postJob.containerSecurityContext }}
           securityContext: {{ toYaml . | nindent 12 }}
           {{- end }}
@@ -162,7 +168,7 @@ spec:
         {{- if .Values.users }}
         - name: silo-make-user
           image: "{{ tpl .Values.mcImage.repository . }}:{{ tpl (.Values.mcImage.tag | toString) . }}"
-          {{- if .Values.makeUserJob.securityContext.enabled }}
+          {{- if or .Values.makeUserJob.securityContext.enabled .Values.postJob.securityContext.enabled .Values.postJob.containerSecurityContext }}
           {{- with .Values.makeUserJob.containerSecurityContext | default .Values.postJob.containerSecurityContext }}
           securityContext: {{ toYaml . | nindent 12 }}
           {{- end }}
@@ -195,7 +201,7 @@ spec:
         {{- if .Values.customCommands }}
         - name: silo-custom-command
           image: "{{ tpl .Values.mcImage.repository . }}:{{ tpl (.Values.mcImage.tag | toString) . }}"
-          {{- if .Values.customCommandJob.securityContext.enabled }}
+          {{- if or .Values.customCommandJob.securityContext.enabled .Values.postJob.securityContext.enabled .Values.postJob.containerSecurityContext }}
           {{- with .Values.customCommandJob.containerSecurityContext | default .Values.postJob.containerSecurityContext }}
           securityContext: {{ toYaml . | nindent 12 }}
           {{- end }}
@@ -231,7 +237,7 @@ spec:
         {{- if .Values.svcaccts }}
         - name: silo-make-svcacct
           image: "{{ tpl .Values.mcImage.repository . }}:{{ tpl (.Values.mcImage.tag | toString) . }}"
-          {{- if .Values.makeServiceAccountJob.securityContext.enabled }}
+          {{- if or .Values.makeServiceAccountJob.securityContext.enabled .Values.postJob.securityContext.enabled .Values.postJob.containerSecurityContext }}
           {{- with .Values.makeServiceAccountJob.containerSecurityContext | default .Values.postJob.containerSecurityContext }}
           securityContext: {{ toYaml . | nindent 12 }}
           {{- end }}
@@ -261,4 +267,5 @@ spec:
             {{- end }}
           resources: {{- toYaml .Values.makeServiceAccountJob.resources | nindent 12 }}
         {{- end }}
+      {{- end }}
 {{- end }}
