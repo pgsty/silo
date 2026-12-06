@@ -1023,7 +1023,7 @@ func (z *erasureServerPools) GetObjectNInfo(ctx context.Context, bucket, object 
 		// The lookup found this object in the pool. Unless the drives now
 		// rule out a copy, it is not absent: a configuration reader would
 		// start again from defaults.
-		if isMeta && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) && !ev.provesAbsence() {
+		if isMeta && (gr == nil || !gr.ObjInfo.DeleteMarker) && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) && !ev.provesAbsence() {
 			err = metaAbsenceUnproven(bucket, object)
 		}
 		return nil, err
@@ -1348,9 +1348,57 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 	return oi, err
 }
 
-func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string) error {
+func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, objectPrefix bool) error {
+	if objectPrefix && isMinioMetaBucketName(bucket) {
+		return z.deleteMetaPrefixObject(ctx, bucket, prefix)
+	}
 	for _, pool := range z.serverPools {
-		if _, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{DeletePrefix: true}); err != nil {
+		if _, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{
+			DeletePrefix:       true,
+			DeletePrefixObject: objectPrefix,
+			NoLock:             true,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteMetaPrefixObject removes an exact configuration key across pools. Every
+// pool without the served copy must reach write quorum before the served copy
+// is deleted, so offline drives can neither keep read quorum for an older
+// revision nor resurrect a deleted key on reconnect. The caller holds the
+// object lock.
+func (z *erasureServerPools) deleteMetaPrefixObject(ctx context.Context, bucket, object string) error {
+	object = encodeDirObject(object)
+	infos, errs := z.poolLookups(ctx, bucket, object, ObjectOptions{})
+	var copies []PoolObjInfo
+	var absent []int
+	for i, err := range errs {
+		switch {
+		case poolCopy(infos[i], err):
+			copies = append(copies, PoolObjInfo{Index: i, ObjInfo: infos[i]})
+		case isErrObjectNotFound(err) || isErrVersionNotFound(err):
+			absent = append(absent, i)
+		case isErrReadQuorum(err):
+			return toObjectErr(errErasureWriteQuorum, bucket, object)
+		default:
+			return err
+		}
+	}
+	sortPoolCopies(copies)
+	delOpts := ObjectOptions{
+		DeletePrefix:       true,
+		DeletePrefixObject: true,
+		NoLock:             true,
+	}
+	for _, p := range absent {
+		if _, err := z.serverPools[p].DeleteObject(ctx, bucket, object, delOpts); err != nil {
+			return err
+		}
+	}
+	for i := len(copies) - 1; i >= 0; i-- {
+		if _, err := z.serverPools[copies[i].Index].DeleteObject(ctx, bucket, object, delOpts); err != nil {
 			return err
 		}
 	}
@@ -1432,7 +1480,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	}
 
 	if opts.DeletePrefix {
-		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object)
+		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
 	}
 
 	if opts.DataMovement {

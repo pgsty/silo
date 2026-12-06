@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -788,4 +789,175 @@ func TestConfigFastLookup(t *testing.T) {
 	if _, err := z.GetObjectInfo(ctx, minioMetaBucket, key+"-missing", opts); !isErrObjectNotFound(err) {
 		t.Errorf("missing key err=%v, want ObjectNotFound", err)
 	}
+}
+
+// Single-pool deployments take the SinglePool fast path in GetObjectInfo,
+// GetObjectNInfo and poolLookups. They still require ceil(N/2) drives to prove
+// a configuration key absent before treating it as missing.
+func TestSinglePoolConfigAbsenceProof(t *testing.T) {
+	t.Run("corrupt holders", func(t *testing.T) {
+		holdConfigHeal(t)
+		z := configPools(t, 8)
+		ctx := t.Context()
+		const key = "config/edge/single-corrupt"
+		func() {
+			defer offlineDrives(z, 0, 0, 1, 2)()
+			seedConfigCopy(t, z, 0, key, "rev1", UTCNow())
+		}()
+		wantConfig(t, z, key, "rev1")
+
+		slot := -1
+		restore := conditionalPutSwapDisks(z.serverPools[0], key, func(d StorageAPI) StorageAPI {
+			slot++
+			if slot == 3 || slot == 4 {
+				return corruptConfigXL{StorageAPI: d, key: key}
+			}
+			return d
+		})
+		_, infoErr := z.GetObjectInfo(ctx, minioMetaBucket, key, ObjectOptions{})
+		_, readErr := readConfig(ctx, z, key)
+		restore()
+		if !isErrReadQuorum(infoErr) || !isErrReadQuorum(readErr) {
+			t.Fatalf("infoErr=%v, readErr=%v; want read quorum errors", infoErr, readErr)
+		}
+		wantConfig(t, z, key, "rev1")
+	})
+
+	t.Run("bucket metadata body read", func(t *testing.T) {
+		holdConfigHeal(t)
+		z := configPools(t, 5)
+		ctx := t.Context()
+		const bucket = "single-pool-versioning"
+		key := pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile)
+		if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer offlineDrives(z, 0, 0, 1)()
+			if _, err := globalBucketMetadataSys.Update(ctx, bucket, bucketVersioningConfig, enabledBucketVersioningConfig); err != nil {
+				t.Fatal(err)
+			}
+		}()
+
+		slot := -1
+		restore := conditionalPutSwapDisks(z.serverPools[0], key, func(d StorageAPI) StorageAPI {
+			slot++
+			if slot == 2 {
+				return configBodyErr{StorageAPI: d, key: key, err: errFileCorrupt}
+			}
+			return d
+		})
+		tags := []byte(`<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>`)
+		_, err := globalBucketMetadataSys.Update(ctx, bucket, bucketTaggingConfig, tags)
+		restore()
+		if !isErrReadQuorum(err) {
+			t.Fatalf("tag update err=%v, want read quorum error", err)
+		}
+		meta, err := loadBucketMetadata(ctx, z, bucket)
+		if err != nil || !meta.Versioning() {
+			t.Fatalf("stored versioning=%v, err=%v; want versioning preserved", meta.Versioning(), err)
+		}
+	})
+}
+
+// Deleting a configuration key with an unretired older copy on another pool
+// deletes older copies at write quorum before removing the served copy, so an
+// unavailable pool fails the delete with a write quorum error instead of
+// resurrecting the stale copy when its drives return.
+func TestConfigDeleteAcrossPools(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 4, 4)
+	ctx := t.Context()
+	const key = "config/edge/delete-across-pools"
+	at := UTCNow().Add(-2 * time.Minute)
+	seedConfigCopy(t, z, 1, key, "rev1", at)
+	seedConfigCopy(t, z, 0, key, "rev2", at.Add(time.Minute))
+
+	restore := offlineDrives(z, 1, 0, 1)
+	if err := saveConfig(ctx, z, key, []byte("rev3")); err != nil {
+		restore()
+		t.Fatal(err)
+	}
+	if err := deleteConfig(ctx, z, key); !errors.Is(err, errErasureWriteQuorum) {
+		restore()
+		t.Fatalf("deleteConfig with stale pool below write quorum: err=%v, want errErasureWriteQuorum", err)
+	}
+	restore()
+
+	// Pool 1 reconnected: rev3 on pool 0 must still win over unretired rev1.
+	wantConfig(t, z, key, "rev3")
+
+	if err := deleteConfig(ctx, z, key); err != nil {
+		t.Fatalf("deleteConfig with all pools healthy: %v", err)
+	}
+	for i, store := range []objectIO{z, z.serverPools[0], z.serverPools[1]} {
+		if got, err := readConfig(ctx, store, key); !errors.Is(err, errConfigNotFound) {
+			t.Fatalf("store %d after delete: got %q, err=%v, want errConfigNotFound", i, got, err)
+		}
+	}
+
+	// Idempotent delete succeeds while every pool reaches write quorum (3 of 4
+	// online), and refuses when offline drives could still hold read quorum (2
+	// of 4 online).
+	func() {
+		defer offlineDrives(z, 1, 0)()
+		if err := deleteConfig(ctx, z, key); err != nil {
+			t.Fatalf("idempotent deleteConfig at write quorum: %v", err)
+		}
+	}()
+	func() {
+		defer offlineDrives(z, 1, 0, 1)()
+		if err := deleteConfig(ctx, z, key); !errors.Is(err, errErasureWriteQuorum) {
+			t.Fatalf("deleteConfig below write quorum: err=%v, want errErasureWriteQuorum", err)
+		}
+	}()
+}
+
+func TestConfigExactDeletePreservesDescendants(t *testing.T) {
+	holdConfigHeal(t)
+	z := configPools(t, 4, 4)
+	ctx := t.Context()
+	const key = "config/delete-test/parent"
+	// Exercise data parts as well as inline metadata.
+	body := strings.Repeat("config data\n", 1<<16)
+	seedConfigCopy(t, z, 0, key, body, UTCNow())
+	disk := z.serverPools[0].getHashedSet(key).getDisks()[0]
+	fi, err := disk.ReadVersion(ctx, "", minioMetaBucket, key, "", ReadOptions{})
+	if err != nil || len(fi.Parts) != 1 || fi.DataDir == "" {
+		t.Fatalf("expected a stored data part: parts=%d datadir=%q err=%v", len(fi.Parts), fi.DataDir, err)
+	}
+	part := pathJoin(key, fi.DataDir, fmt.Sprintf("part.%d", fi.Parts[0].Number))
+	if _, err := disk.StatInfoFile(ctx, minioMetaBucket, part, false); err != nil {
+		t.Fatal(err)
+	}
+	nested := pathJoin(key, fi.DataDir, "nested")
+	seedConfigCopy(t, z, 0, nested, "nested", UTCNow())
+	seedConfigCopy(t, z, 0, key+"/same-pool", "same", UTCNow())
+	seedConfigCopy(t, z, 1, key+"/other-pool", "other", UTCNow())
+	seedConfigCopy(t, z, 1, key+"-sibling", "sibling", UTCNow())
+	wantConfig(t, z, key, body)
+	for range 2 {
+		if err := deleteConfig(ctx, z, key); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readConfig(ctx, z, key); !errors.Is(err, errConfigNotFound) {
+			t.Fatalf("deleted key: got %v, want missing", err)
+		}
+		wantConfig(t, z, key+"/same-pool", "same")
+		wantConfig(t, z, nested, "nested")
+		if _, err := disk.StatInfoFile(ctx, minioMetaBucket, part, false); !errors.Is(err, errPathNotFound) {
+			t.Fatalf("deleted data part: got %v, want missing", err)
+		}
+		wantConfig(t, z, key+"/other-pool", "other")
+		wantConfig(t, z, key+"-sibling", "sibling")
+	}
+	if _, err := z.DeleteObject(ctx, minioMetaBucket, key, ObjectOptions{DeletePrefix: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range []string{"/same-pool", "/other-pool"} {
+		if _, err := readConfig(ctx, z, key+child); !errors.Is(err, errConfigNotFound) {
+			t.Errorf("recursive delete of %s: got %v, want missing", child, err)
+		}
+	}
+	wantConfig(t, z, key+"-sibling", "sibling")
 }

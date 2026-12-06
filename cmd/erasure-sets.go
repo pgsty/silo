@@ -731,8 +731,16 @@ func listDeletedBuckets(ctx context.Context, storageDisks []StorageAPI, delBucke
 
 // GetObjectNInfo - returns object info and locked object ReadCloser
 func (s *erasureSets) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (gr *GetObjectReader, err error) {
+	var ev metaEvidence
+	if isMinioMetaBucketName(bucket) && opts.metaEvidence == nil {
+		opts.metaEvidence, opts.FastGetObjInfo = &ev, false
+	}
 	set := s.getHashedSet(object)
-	return set.GetObjectNInfo(ctx, bucket, object, rs, h, opts)
+	gr, err = set.GetObjectNInfo(ctx, bucket, object, rs, h, opts)
+	if opts.metaEvidence == &ev && (gr == nil || !gr.ObjInfo.DeleteMarker) && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) && !ev.provesAbsence() {
+		return nil, metaAbsenceUnproven(bucket, object)
+	}
+	return gr, err
 }
 
 // PutObject - writes an object to hashedSet based on the object name.
@@ -743,8 +751,16 @@ func (s *erasureSets) PutObject(ctx context.Context, bucket string, object strin
 
 // GetObjectInfo - reads object metadata from the hashedSet based on the object name.
 func (s *erasureSets) GetObjectInfo(ctx context.Context, bucket, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
+	var ev metaEvidence
+	if isMinioMetaBucketName(bucket) && opts.metaEvidence == nil {
+		opts.metaEvidence, opts.FastGetObjInfo = &ev, false
+	}
 	set := s.getHashedSet(object)
-	return set.GetObjectInfo(ctx, bucket, object, opts)
+	objInfo, err = set.GetObjectInfo(ctx, bucket, object, opts)
+	if opts.metaEvidence == &ev && !objInfo.DeleteMarker && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) && !ev.provesAbsence() {
+		return objInfo, metaAbsenceUnproven(bucket, object)
+	}
+	return objInfo, err
 }
 
 func (s *erasureSets) deletePrefix(ctx context.Context, bucket string, prefix string) error {

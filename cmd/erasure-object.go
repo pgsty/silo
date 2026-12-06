@@ -2083,7 +2083,41 @@ func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object
 	return reduceWriteQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, writeQuorum)
 }
 
-func (er erasureObjects) deletePrefix(ctx context.Context, bucket, prefix string) error {
+// deleteConfigShard removes only files belonging to this key on this drive.
+// A directory below the key (even one named like a data directory) may hold
+// an independent configuration object. Keep the metadata until its parts are
+// gone so a retry can still discover them.
+func deleteConfigShard(ctx context.Context, disk StorageAPI, bucket, object string) error {
+	raw, err := disk.ReadXL(ctx, bucket, object, false)
+	if err != nil && !errors.Is(err, errFileNotFound) {
+		return err
+	}
+	if err == nil {
+		versions, err := getAllFileInfoVersions(raw.Buf, bucket, object, true)
+		if err != nil {
+			return err
+		}
+		for _, fi := range versions.Versions {
+			// XLv2 encodes DataDir as a UUID. Legacy metadata may use
+			// the object directory itself or the migrated legacy directory.
+			if fi.XLV1 && fi.DataDir != "" && fi.DataDir != legacyDataDir {
+				return errFileCorrupt
+			}
+			for _, part := range fi.Parts {
+				path := pathJoin(object, fi.DataDir, fmt.Sprintf("part.%d", part.Number))
+				if err := disk.Delete(ctx, bucket, path, DeleteOptions{}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := disk.Delete(ctx, bucket, pathJoin(object, xlStorageFormatFileV1), DeleteOptions{}); err != nil {
+		return err
+	}
+	return disk.Delete(ctx, bucket, pathJoin(object, xlStorageFormatFile), DeleteOptions{})
+}
+
+func (er erasureObjects) deletePrefix(ctx context.Context, bucket, prefix string, exactConfig bool) error {
 	disks := er.getDisks()
 	// Assume (N/2 + 1) quorum for Delete()
 	// this is a theoretical assumption such that
@@ -2097,7 +2131,10 @@ func (er erasureObjects) deletePrefix(ctx context.Context, bucket, prefix string
 	for index := range disks {
 		g.Go(func() error {
 			if disks[index] == nil {
-				return nil
+				return errDiskNotFound
+			}
+			if exactConfig {
+				return deleteConfigShard(ctx, disks[index], bucket, prefix)
 			}
 			return disks[index].Delete(ctx, bucket, prefix, DeleteOptions{
 				Recursive: true,
@@ -2208,7 +2245,7 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 			}
 		} // Delete marker and any latest that qualifies shall be expired permanently.
 
-		return ObjectInfo{}, toObjectErr(er.deletePrefix(ctx, bucket, object), bucket, object)
+		return ObjectInfo{}, toObjectErr(er.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject && isMinioMetaBucketName(bucket)), bucket, object)
 	}
 
 	// An ILM version expiry that the pools checked with the versions in all
