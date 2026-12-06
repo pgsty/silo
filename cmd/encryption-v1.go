@@ -459,16 +459,23 @@ func setEncryptionMetadata(r *http.Request, bucket, object string, metadata map[
 		kmsCtx kms.Context
 	)
 	kind, _ := crypto.IsRequested(r.Header)
-	switch kind {
-	case crypto.SSEC:
-		key, err = ParseSSECustomerRequest(r)
-		if err != nil {
-			return err
-		}
-	case crypto.S3KMS:
+	if crypto.S3KMS.IsRequested(r.Header) {
+		kind = crypto.S3KMS
 		keyID, kmsCtx, err = crypto.S3KMS.ParseHTTP(r.Header)
 		if err != nil {
 			return err
+		}
+	} else {
+		switch kind {
+		case crypto.SSEC:
+			key, err = ParseSSECustomerRequest(r)
+			if err != nil {
+				return err
+			}
+		case crypto.S3:
+			if err = crypto.S3.ParseHTTP(r.Header); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = newEncryptMetadata(r.Context(), kind, keyID, key, bucket, object, metadata, kmsCtx)
@@ -492,16 +499,23 @@ func EncryptRequest(content io.Reader, r *http.Request, bucket, object string, m
 		err   error
 	)
 	kind, _ := crypto.IsRequested(r.Header)
-	if kind == crypto.SSEC {
-		key, err = ParseSSECustomerRequest(r)
-		if err != nil {
-			return nil, crypto.ObjectKey{}, err
-		}
-	}
-	if kind == crypto.S3KMS {
+	if crypto.S3KMS.IsRequested(r.Header) {
+		kind = crypto.S3KMS
 		keyID, ctx, err = crypto.S3KMS.ParseHTTP(r.Header)
 		if err != nil {
 			return nil, crypto.ObjectKey{}, err
+		}
+	} else {
+		switch kind {
+		case crypto.SSEC:
+			key, err = ParseSSECustomerRequest(r)
+			if err != nil {
+				return nil, crypto.ObjectKey{}, err
+			}
+		case crypto.S3:
+			if err = crypto.S3.ParseHTTP(r.Header); err != nil {
+				return nil, crypto.ObjectKey{}, err
+			}
 		}
 	}
 	return newEncryptReader(r.Context(), content, kind, keyID, key, bucket, object, metadata, ctx)
