@@ -92,6 +92,48 @@ func TestNamespaceLockQuorum(t *testing.T) {
 	}
 }
 
+func TestGetNSLocksQuorumLossWhileHoldingAnotherLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ns := newNSLock(true)
+		lock := func(object string, voter dsync.NetLocker) func() RWLocker {
+			return func() RWLocker {
+				return ns.NewNSLock(func() ([]dsync.NetLocker, string) {
+					return []dsync.NetLocker{voter}, "test"
+				}, "bucket", object)
+			}
+		}
+		first := lock("source", newLocker())
+		reqs := []nsLockRequest{
+			{newLock: first, write: true, atomic: true},
+			{newLock: lock("destination", nil), write: true, atomic: true},
+		}
+		timeout := newDynamicTimeout(time.Minute, time.Minute)
+		events := nsLocksEvents(t)
+		start := time.Now()
+		done := make(chan nsLocksResult, 1)
+		go func() {
+			_, unlock, err := getNSLocks(t.Context(), reqs, timeout)
+			done <- nsLocksResult{unlock, err}
+		}()
+
+		waitNSLocksEvent(t, events, "idle-wait:1")
+		synctest.Wait() // Let the asynchronous unlock reach the first voter.
+		if elapsed := time.Since(start); elapsed != nsLockTryTimeout {
+			t.Fatalf("started waiting for the second lock alone after %v", elapsed)
+		}
+		if !ldTry(t, first(), true) {
+			t.Fatal("first lock still held while waiting for the second")
+		}
+		result := <-done
+		if result.err != errLockWriteQuorum || result.unlock != nil || timeout.entries != 0 {
+			t.Fatalf("got err=%v, unlock=%t, timeout samples=%d", result.err, result.unlock != nil, timeout.entries)
+		}
+		if elapsed := time.Since(start); elapsed != nsLockTryTimeout+lockReconnectGrace {
+			t.Fatalf("quorum loss after %v", elapsed)
+		}
+	})
+}
+
 // ldTry reports whether lk can be taken now, and releases it again.
 func ldTry(t *testing.T, lk RWLocker, write bool) bool {
 	t.Helper()

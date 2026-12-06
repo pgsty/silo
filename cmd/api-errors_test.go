@@ -18,7 +18,9 @@
 package cmd
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/minio/minio/internal/crypto"
@@ -45,6 +47,11 @@ var toAPIErrorTests = []struct {
 	{err: hash.ChecksumMismatch{}, errCode: ErrContentChecksumMismatch},
 	{err: InsufficientReadQuorum{}, errCode: ErrSlowDownRead},
 	{err: InsufficientWriteQuorum{}, errCode: ErrSlowDownWrite},
+	{err: errors.Join(errLockReadQuorum), errCode: ErrSlowDownRead},
+	{err: errors.Join(errors.New("cleanup failed"), fmt.Errorf("save identity: %w", errLockWriteQuorum)), errCode: ErrSlowDownWrite},
+	{err: errors.Join(InsufficientReadQuorum{}), errCode: ErrSlowDownRead},
+	{err: errors.Join(InsufficientWriteQuorum{}), errCode: ErrSlowDownWrite},
+	{err: errors.Join(errLockReadQuorum, context.DeadlineExceeded), errCode: ErrRequestTimedout},
 	{err: InvalidUploadIDKeyCombination{}, errCode: ErrNotImplemented},
 	{err: MalformedUploadID{}, errCode: ErrNoSuchUpload},
 	{err: PartTooSmall{}, errCode: ErrEntityTooSmall},

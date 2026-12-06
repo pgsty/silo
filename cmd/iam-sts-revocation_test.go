@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -220,7 +221,7 @@ type iamSTSFailureStore struct {
 
 func (s *iamSTSFailureStore) saveIAMConfig(ctx context.Context, item any, path string, opts ...options) error {
 	if path == s.failedPath {
-		return errIAMInjectedWrite
+		return errLockWriteQuorum
 	}
 	return s.IAMStorageAPI.saveIAMConfig(ctx, item, path, opts...)
 }
@@ -242,8 +243,11 @@ func TestIAMSTSRevocationPartialFailure(t *testing.T) {
 	}
 	sys.store.IAMStorageAPI = &iamSTSFailureStore{IAMStorageAPI: sys.store.IAMStorageAPI, failedPath: getUserIdentityPath(keys[0], stsUser)}
 	revoked, err := sys.store.RevokeTokens(ctx, "sts-partial-parent", "")
-	if !errors.Is(err, errIAMInjectedWrite) || len(revoked) != 1 || revoked[0] != keys[1] {
+	if !errors.Is(err, errLockWriteQuorum) || len(revoked) != 1 || revoked[0] != keys[1] {
 		t.Fatalf("committed keys or failure lost: %v %v", revoked, err)
+	}
+	if api := toAdminAPIErr(ctx, err); api.Code != "XMinioAdminConfigNoQuorum" || api.HTTPStatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("partial revocation returned %+v", api)
 	}
 	if _, ok := sys.store.GetUser(keys[1]); ok {
 		t.Fatal("committed revocation retained cache entry")

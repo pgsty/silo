@@ -237,10 +237,9 @@ func toAdminAPIErr(ctx context.Context, err error) APIError {
 	return apiErr
 }
 
-// toAdminAPIErrCode - converts errErasureWriteQuorum error to admin API
-// specific error.
+// Admin configuration writes have their own quorum error code.
 func toAdminAPIErrCode(ctx context.Context, err error) APIErrorCode {
-	if errors.Is(err, errErasureWriteQuorum) {
+	if errors.Is(err, errErasureWriteQuorum) || errors.Is(err, errLockWriteQuorum) {
 		return ErrAdminConfigNoQuorum
 	}
 	return toAPIErrorCode(ctx, err)
