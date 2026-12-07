@@ -25,7 +25,7 @@ type module struct {
 	Replace            *module
 }
 
-const minimumPackageVersion = "v3.17.2"
+const minimumPackageVersion = "v3.17.3"
 
 func selected(m module, path string) (module, error) {
 	if m.Replace != nil {
@@ -47,7 +47,7 @@ func validate(modules map[string]module, consoleVersion, mcTag, mcCommit string)
 		return err
 	}
 	if !atLeast(pkg.Version, minimumPackageVersion) {
-		return fmt.Errorf("silo-pkg %s lacks KMS key resource authorization; need %s or newer", pkg.Version, minimumPackageVersion)
+		return fmt.Errorf("silo-pkg %s lacks strict wildcard resource and NotAction namespace separation; need %s or newer", pkg.Version, minimumPackageVersion)
 	}
 	if _, err := selected(modules["github.com/minio/console"], "github.com/pgsty/silo-console"); err != nil {
 		return err

@@ -84,13 +84,8 @@ func parseBucketPolicyStrictBytes(data []byte, bucket string) (*policy.BucketPol
 	if err != nil {
 		return nil, err
 	}
-	for _, st := range p.Statements {
-		if err := st.Resources.ValidateStrict(); err != nil {
-			return nil, err
-		}
-		if err := st.NotResources.ValidateStrict(); err != nil {
-			return nil, err
-		}
+	if err := p.ValidateStrict(); err != nil {
+		return nil, err
 	}
 	return p, nil
 }

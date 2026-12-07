@@ -815,7 +815,7 @@ func batchStatementMayApply(st policy.Statement, args policy.Args) bool {
 	}
 	for _, resources := range []policy.ResourceSet{st.Resources, st.NotResources} {
 		for r := range resources {
-			if r.Type != policy.ResourceARNS3 && r.Type != policy.ResourceARNAll {
+			if r.Type != policy.ResourceARNS3 && (r.Type != policy.ResourceARNAll || r.Pattern != "*") {
 				return true
 			}
 		}

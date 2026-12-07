@@ -4,9 +4,9 @@ go 1.27.4
 
 // Console and MC retain their historical module paths for best-effort upstream
 // compatibility. Pin the maintained PGSTY implementations used by SILO.
-replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261206150855-f240394719fc
+replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261207000234-2e9e7c17f5ef
 
-replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261206150103-85e84355259c
+replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261206235548-3713ca1e713e
 
 // v22.7.0 does not compile on NetBSD because its unix implementation uses
 // CLOCK_MONOTONIC, which is unavailable there. Keep the last portable release
@@ -81,7 +81,7 @@ require (
 	github.com/nats-io/stan.go v0.10.4
 	github.com/ncw/directio v1.0.5
 	github.com/nsqio/go-nsq v1.1.0
-	github.com/pgsty/silo-pkg/v3 v3.17.2
+	github.com/pgsty/silo-pkg/v3 v3.17.3
 	github.com/philhofer/fwd v1.2.1
 	github.com/pierrec/lz4/v4 v4.1.34
 	github.com/pkg/errors v0.9.1

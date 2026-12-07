@@ -1,10 +1,10 @@
 # Changelog
 
-## RELEASE.2026-12-07T00-00-00Z
+## RELEASE.2026-12-07T07-00-00Z
 
-Package version: `20261207000000.0.0`. This release follows the 20261112
-server (`44e848fedf8c`) and selects silo-pkg v3.17.2, Console v2.8.1 and
-mcli 20261207. Helm chart 7.3.0 selects the matching server and client
+Package version: `20261207070000.0.0`. This release follows the 20261112
+server (`44e848fedf8c`) and selects silo-pkg v3.17.3, Console v2.8.2 and
+mcli 20261207070000. Helm chart 7.3.0 selects the matching server and client
 images. [GitHub Releases](https://github.com/pgsty/silo/releases).
 
 - S3 listings resume after the full object marker before applying a page
@@ -53,9 +53,12 @@ images. [GitHub Releases](https://github.com/pgsty/silo/releases).
   copy-source encryption headers up front, archive extraction validates
   archive-level SSE headers before writing entries, and POST form uploads
   reject incompatible or malformed SSE fields. KMS management checks
-  authorization for the selected key while separating S3 and KMS resource
-  namespaces on admin wildcards and preserving `kms:ListKeys` and status
-  routes under key-scoped denies.
+  authorization for the selected key while separating S3, S3 Tables and KMS
+  resource namespaces across wildcards and `NotAction` statements, preserving
+  `kms:ListKeys` and status routes under key-scoped denies, and rejecting
+  ambiguous unqualified wildcard resources (`*-prod`, `***`) and unsupported
+  non-S3 `NotAction` entries on IAM, bucket-policy and batch job writes while
+  failing closed on stored policies.
 - Temporary and service-account credentials require a verified local or
   external IdP parent across IAM lookup, STS, candidate policy resolution and
   batch job authorization. IAM object-store loaders propagate context
@@ -76,14 +79,15 @@ images. [GitHub Releases](https://github.com/pgsty/silo/releases).
   statistics use synchronized snapshots, and HTTP, Kafka and S3 Select
   counters work on 32-bit targets. Bucket heal dry runs report per-drive
   states and check the result from each pool.
-- Embedded Console honors Go default key exchange groups on inbound HTTPS
-  listeners, sizes bucket table columns to the available width, retains dialog
-  instances through early dismissal, keeps long filenames inside the object
-  details header, downloads selected objects from deep Windows paths, and
-  saves only supported API settings that changed. Two reports closed this
-  cycle concern behavior available in earlier releases: per-bucket CORS since
-  20260903 and the Console login redirect for private deep links since
-  20260806. ([#367](https://github.com/pgsty/silo/issues/367),
+- Embedded Console v2.8.2 enforces strict custom bucket-policy validation,
+  honors Go default key exchange groups on inbound HTTPS listeners, sizes
+  bucket table columns to the available width, retains dialog instances through
+  early dismissal, keeps long filenames inside the object details header,
+  downloads selected objects from deep Windows paths, and saves only supported
+  API settings that changed. Two reports closed this cycle concern behavior
+  available in earlier releases: per-bucket CORS since 20260903 and the Console
+  login redirect for private deep links since 20260806.
+  ([#367](https://github.com/pgsty/silo/issues/367),
   [#366](https://github.com/pgsty/silo/issues/366),
   [#354](https://github.com/pgsty/silo/issues/354))
 

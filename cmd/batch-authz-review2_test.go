@@ -354,3 +354,21 @@ func TestBatchReviewPullMarkerNullLock(t *testing.T) {
 		t.Fatal("protected null data must remain present")
 	}
 }
+
+func TestBatchAmbiguousWildcardAndStrictBucketPolicy(t *testing.T) {
+	stored, err := policy.ParseConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:GetObject"],"Resource":["*-prod"],"Condition":{"IpAddress":{"aws:SourceIp":["10.0.0.0/8"]}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !batchStatementNeedsRequest(stored.Statements[0], policy.Args{Action: policy.GetObjectAction, BucketName: "finance-prod", ObjectName: "report"}, map[string]bool{}) {
+		t.Fatal("stored ambiguous wildcard Deny statement must still request condition values")
+	}
+	for _, doc := range []string{
+		`{"Version":"2012-10-17","Statement":[{"Principal":"*","Effect":"Deny","Action":["s3:GetObject"],"Resource":["*reports*"]}]}`,
+		`{"Version":"2012-10-17","Statement":[{"Principal":"*","Effect":"Allow","NotAction":["admin:CreateUser"],"Resource":["arn:aws:s3:::reports/*"]}]}`,
+	} {
+		if _, err := parseBucketPolicyStrictBytes([]byte(doc), "reports"); err == nil {
+			t.Fatalf("strict bucket policy accepted %s", doc)
+		}
+	}
+}
