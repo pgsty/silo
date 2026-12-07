@@ -1,6 +1,6 @@
 {
-  "updated": "2026-12-01T10:13:14+00:00",
-  "revision": "9e309b2d01d6a8024e9b3d48e6e8c6c8546ab929",
+  "updated": "2026-12-07T01:50:00+00:00",
+  "revision": "c124aa25b346b7943a55661e27d86d955a83f595",
   "repositories": [
     "pgsty/silo",
     "pgsty/silo-console",
@@ -20,7 +20,7 @@
       "handle": "Vonng",
       "group": "code",
       "featured": true,
-      "what": "Maintains SILO, Console, mcli, shared packages, releases, and documentation",
+      "what": "Maintains SILO, Console, mcli, KES, shared packages, releases, and documentation",
       "firstContribution": "2025-12-15",
       "cardNumber": "0001"
     },
@@ -201,6 +201,14 @@
       "cardNumber": "0092"
     },
     {
+      "handle": "HaveFun83",
+      "group": "code",
+      "featured": true,
+      "what": "Added configurable Kubernetes health probes to the SILO Helm chart",
+      "firstContribution": "2026-11-06",
+      "cardNumber": "0093"
+    },
+    {
       "handle": "treydock",
       "group": "code",
       "featured": true,
@@ -233,6 +241,46 @@
       "cardNumber": "0110"
     },
     {
+      "handle": "lroehrs",
+      "group": "code",
+      "featured": true,
+      "what": "Fixed a nil-response panic during healing and reported listing failures on split overwrites",
+      "firstContribution": "2026-11-25",
+      "cardNumber": "0113"
+    },
+    {
+      "handle": "agonizerq",
+      "group": "code",
+      "featured": true,
+      "what": "Persisted inline-data cleanup when removing abandoned data",
+      "firstContribution": "2026-11-25",
+      "cardNumber": "0115"
+    },
+    {
+      "handle": "lingyicute",
+      "group": "code",
+      "featured": true,
+      "what": "Normalized whitespace and letter case in aws-chunked Content-Encoding",
+      "firstContribution": "2026-11-28",
+      "cardNumber": "0116"
+    },
+    {
+      "handle": "wildhi",
+      "group": "code",
+      "featured": true,
+      "what": "Sized Console Buckets table columns to the available container width",
+      "firstContribution": "2026-12-03",
+      "cardNumber": "0123"
+    },
+    {
+      "handle": "veteranbv",
+      "group": "code",
+      "featured": true,
+      "what": "Honored Go default TLS key exchange groups on the inbound HTTPS Console listener",
+      "firstContribution": "2026-12-05",
+      "cardNumber": "0126"
+    },
+    {
       "handle": "klauspost",
       "group": "code",
       "featured": false,
@@ -244,7 +292,7 @@
       "handle": "jakub-zeman-scala",
       "group": "code",
       "featured": false,
-      "what": "Updated UBI 9 base-image digests for mcli and proposed the same update for the server",
+      "what": "Updated UBI 9 base-image digests across SILO Server and mcli",
       "firstContribution": "2026-11-14",
       "cardNumber": "0104"
     },
@@ -305,36 +353,28 @@
       "cardNumber": "0088"
     },
     {
-      "handle": "HaveFun83",
+      "handle": "thebrownhuman",
       "group": "proposed",
       "featured": false,
-      "what": "Proposed configurable Kubernetes health probes in the Helm chart",
-      "firstContribution": "2026-11-06",
-      "cardNumber": "0093"
+      "what": "Proposed honoring destination preconditions on S3 CopyObject",
+      "firstContribution": "2026-12-01",
+      "cardNumber": "0121"
     },
     {
-      "handle": "lroehrs",
+      "handle": "MansurPro",
       "group": "proposed",
       "featured": false,
-      "what": "Proposed a fix for a panic during healing and reported failures when listing overwritten objects",
-      "firstContribution": "2026-11-25",
-      "cardNumber": "0113"
+      "what": "Proposed MakeBucket rollback on metadata write failure and CopyObject source-condition precedence",
+      "firstContribution": "2026-12-05",
+      "cardNumber": "0124"
     },
     {
-      "handle": "agonizerq",
+      "handle": "zepinos",
       "group": "proposed",
       "featured": false,
-      "what": "Proposed persisting inline-data cleanup when removing abandoned data",
-      "firstContribution": "2026-11-25",
-      "cardNumber": "0115"
-    },
-    {
-      "handle": "lingyicute",
-      "group": "proposed",
-      "featured": false,
-      "what": "Proposed handling whitespace and letter case in the aws-chunked encoding",
-      "firstContribution": "2026-11-28",
-      "cardNumber": "0116"
+      "what": "Proposed Korean UI translation for SILO Console",
+      "firstContribution": "2026-12-05",
+      "cardNumber": "0125"
     },
     {
       "handle": "vampywiz17",
@@ -959,6 +999,14 @@
       "what": "Requested support for reading parts of in-progress multipart uploads",
       "firstContribution": "2026-11-30",
       "cardNumber": "0120"
+    },
+    {
+      "handle": "zhanggc2019",
+      "group": "reports",
+      "featured": false,
+      "what": "Requested configurable server endpoint input on the Console sign-in page",
+      "firstContribution": "2026-12-03",
+      "cardNumber": "0122"
     }
   ]
 }
