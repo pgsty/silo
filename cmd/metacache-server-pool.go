@@ -24,7 +24,6 @@ import (
 	"io"
 	"os"
 	pathutil "path"
-	"strings"
 	"sync"
 	"time"
 
@@ -58,7 +57,10 @@ func renameAllBucketMetacache(epPath string) error {
 // Other important fields are Limit, Marker.
 // List ID always derived from the Marker.
 func (z *erasureServerPools) listPath(ctx context.Context, o *listPathOptions) (entries metaCacheEntriesSorted, err error) {
-	if err := checkListObjsArgs(ctx, o.Bucket, o.Prefix, o.Marker); err != nil {
+	if invalidListBound(o.Prefix) {
+		return entries, ObjectNameInvalid{Bucket: o.Bucket, Object: o.Prefix}
+	}
+	if err := checkListObjsArgs(ctx, o.Bucket, o.BaseDir, ""); err != nil {
 		return entries, err
 	}
 
@@ -80,11 +82,8 @@ func (z *erasureServerPools) listPath(ctx context.Context, o *listPathOptions) (
 		return entries, z.listPathShortcutEOF(ctx, o.Bucket)
 	}
 
-	// For delimiter and prefix as '/' we do not list anything at all
-	// along // with the prefix. On a flat namespace with 'prefix'
-	// as '/' we don't have any entries, since all the keys are
-	// of form 'keyName/...'
-	if strings.HasPrefix(o.Prefix, SlashSeparator) {
+	// A prefix with an unrepresentable completed component has no matches.
+	if impossibleListPrefix(o.Prefix) {
 		return entries, z.listPathShortcutEOF(ctx, o.Bucket)
 	}
 
@@ -100,7 +99,9 @@ func (z *erasureServerPools) listPath(ctx context.Context, o *listPathOptions) (
 	}
 
 	// Decode and get the optional list id from the marker.
-	o.parseMarker()
+	if !o.literalMarker {
+		o.parseMarker()
+	}
 	if o.Marker != "" && !o.markerInclusive {
 		// Listings start after the marker. Convert it to the smallest
 		// greater byte string so even multiple equal entries (a directory

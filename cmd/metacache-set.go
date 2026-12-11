@@ -125,6 +125,8 @@ type listPathOptions struct {
 	// markerInclusive keeps the marker key in the listing. A versioned listing
 	// that resumes after a version marker needs the remaining versions of it.
 	markerInclusive bool `msg:"-"`
+	// StartAfter is a literal comparison key even when it ends in cache-tag text.
+	literalMarker bool `msg:"-"`
 }
 
 func init() {

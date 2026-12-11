@@ -21,7 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -133,17 +134,26 @@ func (m metacache) keepAlive(ctx context.Context, rpc *peerRESTClient) {
 // baseDirFromPrefix will return the base directory given an object path.
 // For example an object with name prefix/folder/object.ext will return `prefix/folder/`.
 func baseDirFromPrefix(prefix string) string {
-	b := path.Dir(prefix)
-	if b == "." || b == "./" || b == "/" {
-		b = ""
+	// The unfinished component is only a byte filter. Never clean it into
+	// a different directory or pass it to a filesystem call.
+	dir := prefix[:strings.LastIndexByte(prefix, '/')+1]
+	if !validListBaseDir(dir) {
+		return ""
 	}
-	if !strings.Contains(prefix, slashSeparator) {
-		b = ""
+	return dir
+}
+
+func validListBaseDir(dir string) bool {
+	if runtime.GOOS == globalWindowsOSName && strings.ContainsAny(dir, `\:*?"|<>`) {
+		return false
 	}
-	if len(b) > 0 && !strings.HasSuffix(b, slashSeparator) {
-		b += slashSeparator
-	}
-	return b
+	return dir == "" || (IsValidObjectPrefix(dir) && !strings.HasPrefix(dir, slashSeparator) && filepath.IsLocal(dir))
+}
+
+// These completed components cannot occur in the stored key namespace.
+func impossibleListPrefix(prefix string) bool {
+	dir := prefix[:strings.LastIndexByte(prefix, '/')+1]
+	return !validListBaseDir(dir)
 }
 
 // update cache with new status.

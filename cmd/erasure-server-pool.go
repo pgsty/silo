@@ -2045,7 +2045,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 }
 
 func (z *erasureServerPools) ListObjects(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int) (ListObjectsInfo, error) {
-	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true)
+	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true, false)
 }
 
 func (z *erasureServerPools) ListObjectsV2(ctx context.Context, bucket, prefix, continuationToken, delimiter string, maxKeys int, fetchOwner bool, startAfter string) (ListObjectsV2Info, error) {
@@ -2054,7 +2054,7 @@ func (z *erasureServerPools) ListObjectsV2(ctx context.Context, bucket, prefix, 
 		marker = startAfter
 	}
 
-	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, false)
+	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, false, continuationToken == "")
 	if err != nil {
 		return ListObjectsV2Info{}, err
 	}
@@ -2095,7 +2095,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 	// It requests unique blocks with a specific prefix.
 	// We skip scanning the parent directory for
 	// more objects matching the prefix.
-	if isVeeamClient(ctx) && strings.HasSuffix(prefix, ".blk") {
+	if isVeeamClient(ctx) && strings.HasSuffix(prefix, ".blk") && validListBaseDir(prefix) {
 		opts.BaseDir = prefix
 		opts.Transient = true
 	}
@@ -2157,16 +2157,17 @@ func clampListLimit(maxKeys int) int {
 	return maxKeys
 }
 
-func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1 bool) (loi ListObjectsInfo, err error) {
+func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1, literalMarker bool) (loi ListObjectsInfo, err error) {
 	opts := listPathOptions{
-		V1:          v1,
-		Bucket:      bucket,
-		Prefix:      prefix,
-		Separator:   delimiter,
-		Limit:       clampListLimit(maxKeys),
-		Marker:      marker,
-		InclDeleted: false,
-		AskDisks:    globalAPIConfig.getListQuorum(),
+		V1:            v1,
+		literalMarker: literalMarker,
+		Bucket:        bucket,
+		Prefix:        prefix,
+		Separator:     delimiter,
+		Limit:         clampListLimit(maxKeys),
+		Marker:        marker,
+		InclDeleted:   false,
+		AskDisks:      globalAPIConfig.getListQuorum(),
 	}
 	opts.setBucketMeta(ctx)
 	listFn := func(ctx context.Context, opts listPathOptions, limitTo int) (ListObjectsInfo, error) {
@@ -2226,6 +2227,10 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 			loi.NextMarker = opts.encodeMarker(loi.NextMarker)
 		}
 		return loi, nil
+	}
+	// Client-specific probes can derive object names from the prefix.
+	if !validListBaseDir(prefix) {
+		return listFn(ctx, opts, maxKeys)
 	}
 	ri := logger.GetReqInfo(ctx)
 	hadoop := ri != nil && strings.Contains(ri.UserAgent, "Hadoop ") && strings.Contains(ri.UserAgent, "scala/")
