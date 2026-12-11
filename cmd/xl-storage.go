@@ -74,7 +74,7 @@ const (
 	xlStorageFormatFileBackup = "xl.meta.bkp"
 
 	// Keeping the private volume itself avoids cross-object mkdir/rmdir races.
-	rollbackVolume = minioMetaBucket + "/undo"
+	rollbackVolume = minioMetaBucket + SlashSeparator + "undo"
 )
 
 var alignedBuf []byte
