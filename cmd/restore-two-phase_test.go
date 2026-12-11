@@ -666,8 +666,7 @@ func TestRestoreTargetDeletedDuringDownload(t *testing.T) {
 
 // With several pools, abandoned-data cleanup takes the pools lock that every
 // write of the object takes, also where a pool's sets have lockers of their
-// own: while a writer holds it, cleanup removes nothing, such as a data
-// directory that a commit moved in place and has not yet referenced.
+// own. A pending writer's staged directory must survive either way.
 func TestCheckAbandonedPartsTakesPoolsLock(t *testing.T) {
 	r := newRestoreSafetyTest(t, 2, versioning.Enabled)
 	nativeRestoreSeed(t, r, 1, false, false)
@@ -678,23 +677,32 @@ func TestCheckAbandonedPartsTakesPoolsLock(t *testing.T) {
 	}
 	disks := r.z.serverPools[1].getHashedSet(r.object).getDisks()
 	moved := mustGetUUID()
-	for _, disk := range disks {
-		dir := filepath.Join(disk.Endpoint().Path, r.bucket, r.object, moved)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	metaPath := pathJoin(r.object, xlStorageFormatFile)
+	readMeta := func(disk StorageAPI) xlMetaV2 {
+		t.Helper()
+		raw, err := disk.ReadAll(t.Context(), r.bucket, metaPath)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "part.1"), []byte("staged"), 0o644); err != nil {
+		var meta xlMetaV2
+		if err := meta.Load(raw); err != nil {
 			t.Fatal(err)
 		}
+		return meta
 	}
-	present := func() int {
-		n := 0
-		for _, disk := range disks {
-			if _, err := os.Stat(filepath.Join(disk.Endpoint().Path, r.bucket, r.object, moved)); err == nil {
-				n++
-			}
+	for _, disk := range disks {
+		meta := readMeta(disk)
+		meta.data.replace(moved, []byte("orphan inline entry"))
+		buf, err := meta.AppendTo(nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return n
+		if err := disk.WriteAll(t.Context(), r.bucket, metaPath, buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.WriteAll(t.Context(), r.bucket, pathJoin(r.object, moved, "part.1"), []byte("staged")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	lk := r.z.NewObjectNSLock(r.bucket, r.object)
 	lkctx, err := lk.GetLock(t.Context(), globalOperationTimeout)
@@ -702,18 +710,30 @@ func TestCheckAbandonedPartsTakesPoolsLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	r.z.CheckAbandonedParts(ctx, r.bucket, r.object, madmin.HealOpts{Remove: true})
+	err = r.z.CheckAbandonedParts(ctx, r.bucket, r.object, madmin.HealOpts{Remove: true})
 	cancel()
-	held := present()
 	lk.Unlock(lkctx)
-	if held != len(disks) {
-		t.Fatalf("abandoned-data cleanup removed a moved directory from %d drives while a writer held the object lock", len(disks)-held)
+	if err == nil {
+		t.Fatal("cleanup acquired a lock held by the writer")
+	}
+	for _, disk := range disks {
+		meta := readMeta(disk)
+		if meta.data.find(moved) == nil {
+			t.Fatalf("cleanup removed an inline entry on %s while the writer held the lock", disk)
+		}
 	}
 	if err := r.z.CheckAbandonedParts(t.Context(), r.bucket, r.object, madmin.HealOpts{Remove: true}); err != nil {
 		t.Fatalf("abandoned-data cleanup without a writer: %v", err)
 	}
-	if n := present(); n != 0 {
-		t.Fatalf("abandoned-data cleanup left the unreferenced directory on %d drives", n)
+	for _, disk := range disks {
+		meta := readMeta(disk)
+		if meta.data.find(moved) != nil {
+			t.Fatalf("cleanup left an orphan inline entry on %s", disk)
+		}
+		body, err := disk.ReadAll(t.Context(), r.bucket, pathJoin(r.object, moved, "part.1"))
+		if err != nil || string(body) != "staged" {
+			t.Fatalf("staged data after cleanup on %s: %q, %v", disk, body, err)
+		}
 	}
 }
 

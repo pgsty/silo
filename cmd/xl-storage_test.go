@@ -66,6 +66,51 @@ func TestRetireStoredParentParts(t *testing.T) {
 	}
 }
 
+func TestRenameDataPreservesRollbackManifest(t *testing.T) {
+	disk, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	ctx := t.Context()
+	const volume, object = "test-bucket", "rollback"
+	if err := disk.MakeVol(ctx, volume); err != nil {
+		t.Fatal(err)
+	}
+	inline := func(data string) FileInfo {
+		fi := newFileInfo(object, 2, 2)
+		fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
+		fi.Data, fi.Size = []byte(data), int64(len(data))
+		fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+		fi.SetInlineData()
+		return fi
+	}
+	first, second := inline("first"), inline("other")
+	if err := disk.WriteMetadata(ctx, "", volume, object, first); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := pathJoin(object, xlStorageFormatFile)
+	original, err := disk.ReadAll(ctx, volume, metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := disk.RenameData(ctx, volume, "staging", second, volume, object, RenameOptions{})
+	if err != nil || res.OldDataDir != first.DataDir {
+		t.Fatalf("overwrite: old data directory %q, error %v", res.OldDataDir, err)
+	}
+	backup, err := disk.ReadAll(ctx, volume, pathJoin(object, first.DataDir, xlStorageFormatFileBackup))
+	if err != nil || !bytes.Equal(backup, original) {
+		t.Fatalf("overwrite did not preserve the original manifest: %v", err)
+	}
+	if err := disk.DeleteVersion(ctx, volume, object, second, false, DeleteOptions{UndoWrite: true, OldDataDir: res.OldDataDir}); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := disk.ReadVersion(ctx, "", volume, object, "", ReadOptions{ReadData: true})
+	if err != nil || restored.DataDir != first.DataDir || !bytes.Equal(restored.Data, first.Data) {
+		t.Fatalf("rollback restored data directory %q and contents %q, error %v", restored.DataDir, restored.Data, err)
+	}
+}
+
 func TestCheckPathLength(t *testing.T) {
 	// Check path length restrictions are not same on windows/darwin
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {

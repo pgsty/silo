@@ -2814,6 +2814,10 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 				// avoid setting OldDataDir at that point.
 				res.OldDataDir = ""
 			} else {
+				// Loaded version entries can reuse dstBuf when AddVersion
+				// replaces one. Keep the pre-write manifest for rollback
+				// and for retiring the old version's parts after commit.
+				dstBuf = bytes.Clone(dstBuf)
 				xlMeta.data.remove(reqVID, dataDir)
 			}
 		}
