@@ -1206,10 +1206,24 @@ func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object st
 	versionID := normalizeVersionID(fi.VersionID)
 	inline := removed.hasInlineData(xl.data, versionID, dir)
 	xl.data.remove(versionID, dir)
-	if inline {
-		return false, nil
-	}
 	partDir := pathJoin(volumeDir, object, dir)
+	if inline {
+		if !fi.ExpireRestored || errors.Is(checkPathLength(pathJoin(partDir, "part.1")), errFileNameTooLong) {
+			return false, nil
+		}
+		// An expired inline restore can also have a disk cache. A child
+		// at the UUID may own those same root parts. Check both names in
+		// the order in which an XLv1 child's metadata is migrated.
+		for _, meta := range [...]string{xlStorageFormatFileV1, xlStorageFormatFile} {
+			_, err := Lstat(pathJoin(partDir, meta))
+			if err == nil || isSysErrNotDir(err) {
+				return false, nil
+			}
+			if !osIsNotExist(err) && !isSysErrTooLong(err) {
+				return false, osErrToFileErr(err)
+			}
+		}
+	}
 	if err := removeVersionParts(ctx, partDir, removed); err != nil {
 		return false, err
 	}

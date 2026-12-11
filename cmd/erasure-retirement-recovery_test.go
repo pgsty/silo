@@ -37,6 +37,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/versioning"
 	"github.com/minio/minio/internal/config/storageclass"
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestHealReplacesSharedInlineVersion(t *testing.T) {
@@ -585,7 +586,7 @@ func TestRetirementJournalDropsCompletedEndpoints(t *testing.T) {
 // An inline parent owns no part files. A physical XLv1 child can own a file
 // named part.1 inside that parent's old UUID, even on an old-format drive.
 func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
-	for _, mode := range []string{"lost-reply", "previous-coordinator", "delete", "bulk-delete", "tagged-directory-alias"} {
+	for _, mode := range []string{"lost-reply", "previous-coordinator", "delete", "bulk-delete", "tagged-directory-alias", "expire-legacy", "expire-migrated"} {
 		t.Run(mode, func(t *testing.T) {
 			d, _, err := newXLStorageTestSetup(t)
 			if err != nil {
@@ -601,7 +602,13 @@ func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
 			fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
 			fi.Data, fi.Size = []byte("old"), 3
 			fi.AddObjectPart(1, "", 3, 3, fi.ModTime, nil, nil)
-			// A historical inline entry has bytes, but no inline header.
+			// Historical inline values need no inline header. A completed
+			// restore also permits a separately stored disk cache.
+			if mode == "expire-legacy" || mode == "expire-migrated" {
+				fi.TransitionStatus = "complete"
+				fi.Metadata = map[string]string{xhttp.AmzRestore: completedRestoreObj(UTCNow().Add(-time.Hour)).String()}
+				fi.SetInlineData()
+			}
 			var meta xlMetaV2
 			if err := meta.AddVersion(fi); err != nil {
 				t.Fatal(err)
@@ -617,7 +624,11 @@ func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
 				t.Fatal(err)
 			}
 			child := pathJoin(key, fi.DataDir)
-			if err := d.WriteAll(ctx, bucket, pathJoin(child, xlStorageFormatFileV1), getXLMetaBytes(1)); err != nil {
+			childMeta := xlStorageFormatFileV1
+			if mode == "expire-migrated" {
+				childMeta = xlStorageFormatFile
+			}
+			if err := d.WriteAll(ctx, bucket, pathJoin(child, childMeta), getXLMetaBytes(1)); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.WriteAll(ctx, bucket, pathJoin(child, "part.1"), []byte("child shard")); err != nil {
@@ -626,6 +637,8 @@ func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
 			switch mode {
 			case "delete":
 				err = d.DeleteVersion(ctx, bucket, key, fi, false, DeleteOptions{})
+			case "expire-legacy", "expire-migrated":
+				err = d.DeleteVersion(ctx, bucket, key, FileInfo{ExpireRestored: true}, false, DeleteOptions{})
 			case "bulk-delete":
 				err = d.DeleteVersions(ctx, bucket, []FileInfoVersions{{Name: key, Versions: []FileInfo{fi}}}, DeleteOptions{})[0]
 			default:
@@ -659,6 +672,16 @@ func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "expire-legacy" || mode == "expire-migrated" {
+				raw, err := d.ReadXL(ctx, bucket, key, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				expired, err := getFileInfo(raw.Buf, bucket, key, fi.VersionID, fileInfoOpts{Data: true})
+				if err != nil || len(expired.Data) != 0 || expired.Metadata[xhttp.AmzRestore] != "" || expired.TransitionStatus != "complete" {
+					t.Fatalf("parent cache after expiry: bytes=%d, status=%q, err=%v", len(expired.Data), expired.TransitionStatus, err)
+				}
 			}
 			if got, err := d.ReadAll(ctx, bucket, pathJoin(child, "part.1")); err != nil || string(got) != "child shard" {
 				t.Fatalf("XLv1 child shard: %q, %v", got, err)
