@@ -1234,7 +1234,8 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volumeDir, dir, dataDir s
 	for _, fi := range versions.Versions {
 		// A pre-migration xl.json describes parts relative to its object.
 		// RenameData uses legacyDataDir when preserving that layout.
-		if fi.DataDir != dataDir && !(fi.XLV1 && fi.DataDir == "" && dataDir == legacyDataDir) {
+		migratedLegacy := fi.XLV1 && fi.DataDir == "" && dataDir == legacyDataDir
+		if fi.DataDir != dataDir && !migratedLegacy {
 			continue
 		}
 		if err := s.deletePartFiles(volumeDir, dir, fi.Parts); err != nil {
