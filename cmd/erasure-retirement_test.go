@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -296,50 +297,62 @@ func TestInlineUndoDeleteListsEmptyBucket(t *testing.T) {
 }
 
 func TestRetireLegacyPartsAtDeclaredLocation(t *testing.T) {
-	ctx := t.Context()
-	d, root, err := newXLStorageTestSetup(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	d.storage.Lock()
-	d.storage.formatLegacy = true
-	d.storage.Unlock()
-	const bucket, object = "test-bucket", "parent"
-	if err := d.MakeVol(ctx, bucket); err != nil {
-		t.Fatal(err)
-	}
-	for name, data := range map[string][]byte{
-		xlStorageFormatFileV1: getXLMetaBytes(2), "part.1": []byte("first"), "part.2": []byte("second"), "part.3": []byte("unlisted"),
-		"legacy/xl.json": getXLMetaBytes(1), "legacy/part.1": []byte("independent legacy object"),
-	} {
-		if err := d.WriteAll(ctx, bucket, pathJoin(object, name), data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	fi := newFileInfo(object, 2, 2)
-	fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
-	fi.Data, fi.Size = []byte("new"), 3
-	fi.AddObjectPart(1, "", 3, 3, fi.ModTime, nil, nil)
-	fi.SetInlineData()
-	tx := mustGetUUID()
-	resp, err := d.RenameData(ctx, minioMetaTmpBucket, mustGetUUID(), fi, bucket, object, RenameOptions{RetireID: tx})
-	if err != nil || resp.OldDataDir != legacyDataDir {
-		t.Fatalf("legacy migration: dir %q, %v", resp.OldDataDir, err)
-	}
-	if err = d.Delete(ctx, bucket, retainSlash(pathJoin(object, legacyDataDir)), DeleteOptions{OldDataDir: legacyDataDir, RetireID: tx}); err != nil {
-		t.Fatal(err)
-	}
-	for _, part := range []string{"part.1", "part.2"} {
-		if _, err = os.Stat(filepath.Join(root, bucket, object, part)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("old %s: %v", part, err)
-		}
-	}
-	for k, want := range map[string]string{"part.3": "unlisted", "legacy/part.1": "independent legacy object"} {
-		b, err := d.ReadAll(ctx, bucket, pathJoin(object, k))
-		if err != nil || string(b) != want {
-			t.Fatalf("read %s: %q, %v", k, b, err)
-		}
+	for _, oldCoordinator := range []bool{false, true} {
+		t.Run(fmt.Sprintf("previous-coordinator=%t", oldCoordinator), func(t *testing.T) {
+			ctx := t.Context()
+			d, root, err := newXLStorageTestSetup(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			d.storage.Lock()
+			d.storage.formatLegacy = true
+			d.storage.Unlock()
+			const bucket, object = "test-bucket", "parent"
+			if err := d.MakeVol(ctx, bucket); err != nil {
+				t.Fatal(err)
+			}
+			for name, data := range map[string][]byte{
+				xlStorageFormatFileV1: getXLMetaBytes(2), "part.1": []byte("first"), "part.2": []byte("second"), "part.3": []byte("unlisted"),
+				"legacy/xl.json": getXLMetaBytes(1), "legacy/part.1": []byte("independent legacy object"),
+			} {
+				if err := d.WriteAll(ctx, bucket, pathJoin(object, name), data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fi := newFileInfo(object, 2, 2)
+			fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
+			fi.Data, fi.Size = []byte("new"), 3
+			fi.AddObjectPart(1, "", 3, 3, fi.ModTime, nil, nil)
+			fi.SetInlineData()
+			tx := ""
+			if !oldCoordinator {
+				tx = mustGetUUID()
+			}
+			resp, err := d.RenameData(ctx, minioMetaTmpBucket, mustGetUUID(), fi, bucket, object, RenameOptions{RetireID: tx})
+			if err != nil || resp.OldDataDir != legacyDataDir {
+				t.Fatalf("legacy migration: dir %q, %v", resp.OldDataDir, err)
+			}
+			if oldCoordinator {
+				err = d.Delete(ctx, bucket, pathJoin(object, legacyDataDir), DeleteOptions{Recursive: true})
+			} else {
+				err = d.Delete(ctx, bucket, retainSlash(pathJoin(object, legacyDataDir)), DeleteOptions{OldDataDir: legacyDataDir, RetireID: tx})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, part := range []string{"part.1", "part.2"} {
+				if _, err = os.Stat(filepath.Join(root, bucket, object, part)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("old %s: %v", part, err)
+				}
+			}
+			for k, want := range map[string]string{"part.3": "unlisted", "legacy/part.1": "independent legacy object"} {
+				b, err := d.ReadAll(ctx, bucket, pathJoin(object, k))
+				if err != nil || string(b) != want {
+					t.Fatalf("read %s: %q, %v", k, b, err)
+				}
+			}
+		})
 	}
 }
 

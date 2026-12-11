@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/json"
 	"io"
 	"net/url"
 	"os"
@@ -117,10 +118,16 @@ func TestRemoteRetirementUsesManifestParts(t *testing.T) {
 	const volume, object = "foo", "parent"
 	dir := pathJoin(object, legacyDataDir)
 	backup := pathJoin(dir, xlStorageFormatFileBackup)
+	legacy := getSampleXLMeta(3)
+	legacy.DataDir = legacyDataDir
+	manifest, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// part.2 has already been removed by an interrupted retirement. The
 	// backup identifies parts 1–3. The fourth part and child are independent.
 	for name, body := range map[string][]byte{
-		backup:                         getXLMetaBytes(3),
+		backup:                         manifest,
 		pathJoin(dir, "part.1"):        []byte("first"),
 		pathJoin(dir, "part.3"):        []byte("third"),
 		pathJoin(dir, "part.4"):        []byte("unclaimed"),

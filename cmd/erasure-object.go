@@ -1251,7 +1251,16 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 	// otherwise return failure.
 	online := evalDisks(disks, errs)
 	if err == nil {
-		er.retireCommittedData(ctx, dstBucket, dstEntry, fvID, online, renamed, false)
+		r := dataRetirement{Bucket: dstBucket, Object: dstEntry, ID: fvID}
+		for i, err := range errs {
+			if err != nil && disks[i] != nil && !errors.Is(err, errCommitMetaMissing) {
+				// A missing staged xl.meta proves the drive never published.
+				// Resolve ambiguous replies against the drive after reconnection.
+				r.VersionID = metadata[i].VersionID
+				r.addTarget(disks[i], retireTarget{})
+			}
+		}
+		er.retireCommittedData(ctx, r, online, renamed, false)
 	}
 	return online, versions, err
 }

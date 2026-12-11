@@ -302,7 +302,9 @@ type restorePublication struct {
 	conv           []FileInfo
 	convKey        revisionKey
 	stageManifest  []byte
-	staged         []bool
+	targets        []StorageAPI // slots on which publication was attempted
+	old            []retireTarget
+	keepParts      bool
 }
 
 func buildRestorePublication(bucket, object string, st *restoreStage, attempt *restoreAttempt, quorum int, dist []int, gen restoreGeneration, files []FileInfo) (*restorePublication, error) {
@@ -313,7 +315,9 @@ func buildRestorePublication(bucket, object string, st *restoreStage, attempt *r
 		before:    make([]*revisionKey, n),
 		anyBefore: make(map[revisionKey]bool),
 		conv:      make([]FileInfo, n),
-		staged:    slices.Clone(st.staged),
+		targets:   make([]StorageAPI, n),
+		old:       make([]retireTarget, n),
+		keepParts: gen.keepParts,
 	}
 	if st.versionID != nullVersionID {
 		id, err := uuid.Parse(st.versionID)
@@ -336,6 +340,10 @@ func buildRestorePublication(bucket, object string, st *restoreStage, attempt *r
 			pub.anyBefore[*gen.revs[i]] = true
 		}
 		pub.conv[s] = restoreUnrestored(gen.fi, s)
+		if files[s].IsValid() {
+			pub.targets[s] = gen.disks[i]
+			pub.old[s].Dir = gen.drives[i].DataDir
+		}
 		if !pub.hasPubKey && files[s].IsValid() {
 			// The revision and part manifest refer to the same staged write.
 			pubKey, manifest, err := fileInfoRevision(files[s])
@@ -468,31 +476,39 @@ func (er erasureObjects) commitRestore(ctx context.Context, bucket, object strin
 		if perr != nil {
 			return nil, perr
 		}
+		name, _ := rollbackFileName(st.dataDir)
+		for s, resp := range renamed {
+			if errs[s] != nil {
+				continue
+			}
+			if resp.OldDataDir == "" || resp.OldDataDir != pub.old[s].Dir {
+				pub.keepParts = true
+			}
+			if resp.OldDataDir != "" && resp.RetireMode == 0 {
+				pub.old[s].Dir = resp.OldDataDir
+				pub.old[s].Unbound = !bindLegacyBackup(ctx, targets[s], bucket, pathJoin(object, resp.OldDataDir), name)
+			}
+		}
 		return pub, toObjectErr(errErasureWriteQuorum, bucket, object)
 	}
 
 	// Disagreement keeps all cached shards. The committed restore has no
 	// further use for its own rollback manifest on any successful drive.
-	old := ""
-	keepParts := false
-	for i, slot := range dist {
+	r := dataRetirement{Bucket: bucket, Object: object, ID: st.dataDir}
+	keepParts := gen.keepParts
+	for _, slot := range dist {
 		s := slot - 1
-		if errs[s] != nil {
-			targets[s] = nil
-			continue
-		}
-		resp := &renamed[s]
-		if resp.OldDataDir == "" || resp.OldDataDir == st.dataDir || (old != "" && resp.OldDataDir != old) {
+		if errs[s] == nil && (renamed[s].OldDataDir == "" || renamed[s].OldDataDir != gen.fi.DataDir || renamed[s].OldDataDir == st.dataDir) {
 			keepParts = true
 		}
-		old = resp.OldDataDir
-		if old == "" && resp.RetireMode != 0 {
-			// A tagged receipt still identifies our private backup of the
-			// drive's pre-publication manifest. Only that file can go.
-			resp.OldDataDir = gen.drives[i].DataDir
+	}
+	for i, slot := range dist {
+		s := slot - 1
+		if errs[s] != nil && targets[s] != nil && gen.drives[i].DataDir != "" {
+			r.addTarget(targets[s], retireTarget{Dir: gen.drives[i].DataDir, BackupOnly: keepParts})
 		}
 	}
-	er.retireCommittedData(ctx, bucket, object, st.dataDir, targets, renamed, keepParts)
+	er.retireCommittedData(ctx, r, evalDisks(targets, errs), renamed, keepParts)
 	if countErrs(errs, nil) < n {
 		er.addPartial(bucket, object, st.versionID)
 	}
@@ -552,19 +568,40 @@ func (pub *restorePublication) finishRestoreCleanup(ctx context.Context, slots [
 	if err != nil {
 		return err
 	}
-	for s, disk := range slots {
-		if disk == nil || !held[s] || !pub.staged[s] {
+	var wg sync.WaitGroup
+	stageFailed, oldFailed := make([]bool, len(slots)), make([]bool, len(slots))
+	for s, target := range pub.targets {
+		if target == nil {
 			continue
 		}
-		if !committed {
-			if err := stage.retireIfUnused(ctx, disk, pub.dataDir, name); err != nil {
-				stage.addTarget(disk, retireTarget{Dir: pub.dataDir})
+		wg.Go(func() {
+			disk := slots[s]
+			deliver := disk != nil && held[s]
+			stageFailed[s] = !committed && (!deliver || stage.retireIfUnused(ctx, disk, pub.dataDir, name) != nil)
+			t := pub.old[s]
+			if t.Dir == "" || t.Dir == pub.dataDir {
+				return
 			}
+			switch {
+			case !deliver || t.Unbound:
+				oldFailed[s] = true
+			case pub.keepParts:
+				volume, backup := rollbackPath(pub.bucket, pathJoin(pub.object, t.Dir), name)
+				oldFailed[s] = disk.Delete(ctx, volume, backup, DeleteOptions{}) != nil
+			default:
+				oldFailed[s] = old.retireIfUnused(ctx, disk, t.Dir, name) != nil
+			}
+		})
+	}
+	wg.Wait()
+	for s, target := range pub.targets {
+		if stageFailed[s] {
+			stage.addTarget(target, retireTarget{Dir: pub.dataDir})
 		}
-		if dir := pub.conv[s].DataDir; dir != "" && dir != pub.dataDir {
-			if err := old.retireIfUnused(ctx, disk, dir, name); err != nil {
-				old.addTarget(disk, retireTarget{Dir: dir})
-			}
+		if oldFailed[s] {
+			t := pub.old[s]
+			t.BackupOnly = pub.keepParts
+			old.addTarget(target, t)
 		}
 	}
 	return errors.Join(stage.persist(ctx, slots), old.persist(ctx, slots))
@@ -582,15 +619,16 @@ func (er erasureObjects) convergeRestore(ctx context.Context, pub *restorePublic
 		er.addPartial(pub.bucket, pub.object, pub.versionID)
 		return restoreCommitted, nil
 	}
+	writeSlots := slices.Clone(slots)
 	files := make([]FileInfo, len(slots))
 	for s := range slots {
 		if !held[s] {
-			slots[s] = nil
+			writeSlots[s] = nil
 			continue
 		}
 		files[s] = pub.conv[s]
 	}
-	_, werr := writeUniqueFileInfo(ctx, slots, "", pub.bucket, pub.object, files, pub.quorum)
+	_, werr := writeUniqueFileInfo(ctx, writeSlots, "", pub.bucket, pub.object, files, pub.quorum)
 
 	held, published, converged, err := pub.classify(ctx, disks)
 	if err != nil {

@@ -1093,6 +1093,9 @@ func (s *xlStorage) ListDir(ctx context.Context, origvolume, volume, dirPath str
 	} else {
 		entries, err = readDir(dirPathAbs)
 	}
+	if isSysErrTooLong(err) {
+		return nil, errFileNameTooLong
+	}
 	if err != nil {
 		if errors.Is(err, errFileNotFound) && !skipAccessChecks(volume) {
 			if ierr := Access(volumeDir); ierr != nil {
@@ -1147,7 +1150,7 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	if legacyJSON {
 		// Delete the meta file, if there are no more versions the
 		// top level parent is automatically removed.
-		return s.deleteLegacyObject(volumeDir, path, buf)
+		return s.deleteLegacyObject(ctx, volumeDir, path, buf)
 	}
 
 	var xlMeta xlMetaV2
@@ -1155,8 +1158,11 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 		return err
 	}
 
+	checkSnapshot := len(fis) > 1
 	for _, fi := range fis {
-		if err := s.deleteVersionParts(volumeDir, path, &xlMeta, fi); err != nil {
+		multipart, err := s.deleteVersionParts(ctx, volumeDir, path, &xlMeta, fi)
+		checkSnapshot = checkSnapshot || multipart
+		if err != nil {
 			if !fi.Deleted && (err == errFileNotFound || err == errFileVersionNotFound) {
 				continue
 			}
@@ -1164,6 +1170,11 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 		}
 	}
 
+	if checkSnapshot {
+		if err := checkDeleteSnapshot(ctx, pathJoin(volumeDir, path, xlStorageFormatFile), buf); err != nil {
+			return err
+		}
+	}
 	lastVersion := len(xlMeta.versions) == 0
 	if !lastVersion {
 		buf, err = xlMeta.AppendTo(metaDataPoolGet())
@@ -1172,30 +1183,51 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 			return err
 		}
 
-		return s.WriteAll(ctx, volume, pathJoin(path, xlStorageFormatFile), buf)
+		return s.writeAllMeta(ctx, volume, pathJoin(path, xlStorageFormatFile), buf, true)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), false, false)
 }
 
 // deleteVersionParts retires only files named by the removed version. A
 // data directory may also contain metadata or subdirectories of other keys.
-func (s *xlStorage) deleteVersionParts(volumeDir, object string, xl *xlMetaV2, fi FileInfo) error {
+func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object string, xl *xlMetaV2, fi FileInfo) (multipart bool, err error) {
 	removed, err := xl.DeleteVersion(fi)
 	if err != nil || removed == nil {
-		return err
+		return false, err
 	}
 	dir := removed.getDataDir()
 	if !validRetiredDataDir(removed.rollbackDir()) {
-		return errFileCorrupt
+		return false, errFileCorrupt
 	}
 	xl.data.remove(normalizeVersionID(fi.VersionID), dir)
 	partDir := pathJoin(volumeDir, object, dir)
-	if err := removeVersionParts(partDir, removed); err != nil {
-		return err
+	if err := removeVersionParts(ctx, partDir, removed); err != nil {
+		return false, err
 	}
 	// Only remove an empty directory. It may still contain another object.
-	return removeEmptyDataDir(partDir)
+	multipart = (removed.ObjectV2 != nil && len(removed.ObjectV2.PartNumbers) > 1) || (removed.ObjectV1 != nil && len(removed.ObjectV1.Parts) > 1)
+	return multipart, removeEmptyDataDir(partDir)
+}
+
+// A disconnected single-request peer can release its lock before our drive
+// deadline. After a long unlink loop, do not publish a snapshot superseded
+// by another writer. Ordinary one-part deletes need no additional read.
+func checkDeleteSnapshot(ctx context.Context, path string, expected []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := xioutil.ReadFile(path)
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	if !bytes.Equal(current, expected) {
+		return fmt.Errorf("metadata changed during shard deletion: %w", context.Canceled)
+	}
+	return nil
 }
 
 func removeEmptyDataDir(dir string) error {
@@ -1229,19 +1261,35 @@ func rollbackFileName(id string) (string, error) {
 }
 
 // Keep a tagged backup within the path budget already used by tmp/<UUID>/xl.meta.
-// The directory groups pending undos for the same physical data path. A scope
-// collision only adds an owner to check. The filename retains the full transaction ID.
+// Group by object so a lost RenameData reply can be recovered using the full
+// transaction ID alone. The directory prefix only narrows the search for other
+// pending undos. Their manifests must still name the complete data directory.
+func rollbackScope(bucket, object string) string {
+	sum := sha256.Sum256([]byte(pathutil.Join(bucket, object)))
+	return rollbackEncoding.EncodeToString(sum[:5])
+}
+
 func rollbackPath(volume, dataPath, name string) (string, string) {
 	if name == xlStorageFormatFileBackup {
 		return volume, pathJoin(dataPath, name)
 	}
-	scope := sha256.Sum256([]byte(pathutil.Join(volume, dataPath)))
-	return rollbackVolume, pathJoin(rollbackEncoding.EncodeToString(scope[:10]), name)
+	dataPath = pathutil.Clean(dataPath)
+	dir := pathutil.Base(dataPath)
+	suffix := dir[:min(8, len(dir))]
+	// A reverted Restore needs both its old backup and the stage manifest.
+	// Give the stage a disjoint suffix even when two UUID prefixes coincide.
+	if u, err := uuid.Parse(dir); err == nil && rollbackEncoding.EncodeToString(u[:]) == name {
+		suffix = "stage"
+	}
+	return rollbackVolume, pathJoin(rollbackScope(volume, pathutil.Dir(dataPath)), name+suffix)
 }
 
 // Each name comes from the stored manifest. A directory at a part path can
 // contain another object. Missing shards are normal after a partial retry.
-func removePart(dir string, number int) error {
+func removePart(ctx context.Context, dir string, number int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := Remove(pathJoin(dir, "part."+strconv.Itoa(number)))
 	if osIsNotExist(err) || isSysErrNotEmpty(err) {
 		return nil
@@ -1249,17 +1297,17 @@ func removePart(dir string, number int) error {
 	return osErrToFileErr(err)
 }
 
-func removeVersionParts(dir string, v *xlMetaV2Version) error {
+func removeVersionParts(ctx context.Context, dir string, v *xlMetaV2Version) error {
 	switch v.Type {
 	case ObjectType:
 		for _, n := range v.ObjectV2.PartNumbers {
-			if err := removePart(dir, n); err != nil {
+			if err := removePart(ctx, dir, n); err != nil {
 				return err
 			}
 		}
 	case LegacyType:
 		for _, part := range v.ObjectV1.Parts {
-			if err := removePart(dir, part.Number); err != nil {
+			if err := removePart(ctx, dir, part.Number); err != nil {
 				return err
 			}
 		}
@@ -1281,8 +1329,13 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volume, dataPath string, 
 		return err
 	}
 	backupVolume, backup := rollbackPath(volume, dataPath, name)
-	buf, err := s.readMetadata(ctx, pathJoin(s.drivePath, backupVolume, backup))
-	if osIsNotExist(err) {
+	var buf []byte
+	if opts.RetireID == "" {
+		buf, err = s.ReadAll(ctx, backupVolume, backup)
+	} else {
+		buf, err = s.readMetadata(ctx, pathJoin(s.drivePath, backupVolume, backup))
+	}
+	if osIsNotExist(err) || errors.Is(err, errFileNotFound) {
 		return nil // Already retired, or no manifest proving ownership.
 	}
 	if err != nil {
@@ -1291,19 +1344,59 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volume, dataPath string, 
 	defer metaDataPoolPut(buf)
 	volumeDir := pathJoin(s.drivePath, volume)
 	dir := pathutil.Join(volumeDir, dataPath)
+	if opts.Recursive && opts.RetireID == "" {
+		// The previous coordinator broadcasts one directory across the
+		// set. A different local version can still own it on this drive.
+		live, err := s.readMetadata(ctx, pathutil.Join(pathutil.Dir(dir), xlStorageFormatFile))
+		if osIsNotExist(err) {
+			return nil // No published generation identifies this fixed backup.
+		}
+		if err != nil {
+			return osErrToFileErr(err)
+		}
+		defer metaDataPoolPut(live)
+		owned := false
+		if err := walkRetiredParts(live, dataDir, func(v *xlMetaV2Version) error {
+			owned = owned || v.Type == LegacyType || v.ObjectV2.UsesDataDir()
+			return nil
+		}); err != nil || owned {
+			return err
+		}
+	}
+	if opts.RetireID == "" {
+		inline, err := retiredInlineOnly(buf, dataDir)
+		if err != nil {
+			return err
+		}
+		if inline {
+			return s.Delete(ctx, backupVolume, backup, DeleteOptions{})
+		}
+	}
+	dirErr := checkPathLength(dir)
 	if err := walkRetiredParts(buf, dataDir, func(v *xlMetaV2Version) error {
-		if opts.RetireID != "" && v.Type == LegacyType && v.ObjectV1.DataDir == "" {
+		if v.Type == ObjectType && v.ObjectV2.InlineData() {
+			return nil
+		}
+		if dirErr != nil {
+			// A transitioned version can have been entirely inline before
+			// transition. Its metadata fits even when no local shard can.
+			if errors.Is(dirErr, errFileNameTooLong) && v.Type == ObjectType && !v.ObjectV2.UsesDataDir() {
+				return nil
+			}
+			return dirErr
+		}
+		if v.Type == LegacyType && v.ObjectV1.DataDir == "" {
 			root := pathutil.Dir(dir)
-			if err := removeVersionParts(root, v); err != nil {
+			if err := removeVersionParts(ctx, root, v); err != nil {
 				return err
 			}
 			return s.pruneRetiredDir(volumeDir, root)
 		}
-		return removeVersionParts(dir, v)
+		return removeVersionParts(ctx, dir, v)
 	}); err != nil {
 		return err
 	}
-	if opts.RetireID != "" {
+	if opts.RetireID != "" && dirErr == nil {
 		if err := s.pruneRetiredDir(volumeDir, dir); err != nil {
 			return err
 		}
@@ -1321,7 +1414,7 @@ func (s *xlStorage) pruneRetiredDir(volumeDir, dir string) error {
 	return err
 }
 
-func (s *xlStorage) deleteLegacyObject(volumeDir, object string, buf []byte) error {
+func (s *xlStorage) deleteLegacyObject(ctx context.Context, volumeDir, object string, buf []byte) error {
 	var meta xlMetaV1Object
 	if err := jsoniter.Unmarshal(buf, &meta); err != nil || !meta.valid() {
 		return errFileCorrupt
@@ -1335,7 +1428,7 @@ func (s *xlStorage) deleteLegacyObject(volumeDir, object string, buf []byte) err
 		partDir = pathJoin(dir, meta.DataDir)
 	}
 	for _, part := range meta.Parts {
-		if err := removePart(partDir, part.Number); err != nil {
+		if err := removePart(ctx, partDir, part.Number); err != nil {
 			return err
 		}
 	}
@@ -1344,7 +1437,16 @@ func (s *xlStorage) deleteLegacyObject(volumeDir, object string, buf []byte) err
 			return err
 		}
 	}
-	return s.deleteFile(volumeDir, pathJoin(dir, xlStorageFormatFileV1), false, false)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path := pathJoin(dir, xlStorageFormatFileV1)
+	if len(meta.Parts) > 1 {
+		if err := checkDeleteSnapshot(ctx, path, buf); err != nil {
+			return err
+		}
+	}
+	return s.deleteFile(volumeDir, path, false, false)
 }
 
 // DeleteVersions deletes slice of versions, it can be same object
@@ -1357,7 +1459,9 @@ func (s *xlStorage) DeleteVersions(ctx context.Context, volume string, versions 
 			errs[i] = ctx.Err()
 			continue
 		}
-		errs[i] = s.deleteVersions(ctx, volume, fiv.Name, fiv.Versions...)
+		opCtx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+		errs[i] = s.deleteVersions(opCtx, volume, fiv.Name, fiv.Versions...)
+		cancel()
 		diskHealthCheckOK(ctx, errs[i])
 	}
 
@@ -1524,7 +1628,7 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		}
 		// Delete the meta file, if there are no more versions the
 		// top level parent is automatically removed.
-		return s.deleteLegacyObject(volumeDir, path, buf)
+		return s.deleteLegacyObject(ctx, volumeDir, path, buf)
 	}
 
 	var xlMeta xlMetaV2
@@ -1539,10 +1643,16 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		}
 	}
 	if opts.UndoWrite && opts.OldDataDir != "" {
-		return s.undoRenameData(ctx, volume, volumeDir, path, &xlMeta, fi, opts)
+		return s.undoRenameData(ctx, volume, volumeDir, path, &xlMeta, buf, fi, opts)
 	}
-	if err := s.deleteVersionParts(volumeDir, path, &xlMeta, fi); err != nil {
+	multipart, err := s.deleteVersionParts(ctx, volumeDir, path, &xlMeta, fi)
+	if err != nil {
 		return err
+	}
+	if multipart {
+		if err := checkDeleteSnapshot(ctx, pathJoin(filePath, xlStorageFormatFile), buf); err != nil {
+			return err
+		}
 	}
 	if len(xlMeta.versions) != 0 {
 		buf, err = xlMeta.AppendTo(metaDataPoolGet())
@@ -1553,12 +1663,15 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		return s.writeAllMeta(ctx, volume, pathJoin(path, xlStorageFormatFile), buf, true)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), false, false)
 }
 
 // Restore the overwritten version and its inline value while retaining
 // independent versions added or removed since the drive published the write.
-func (s *xlStorage) undoRenameData(ctx context.Context, volume, volumeDir, object string, xl *xlMetaV2, fi FileInfo, opts DeleteOptions) error {
+func (s *xlStorage) undoRenameData(ctx context.Context, volume, volumeDir, object string, xl *xlMetaV2, current []byte, fi FileInfo, opts DeleteOptions) error {
 	if !validRetiredDataDir(opts.OldDataDir) {
 		return errFileCorrupt
 	}
@@ -1585,13 +1698,22 @@ func (s *xlStorage) undoRenameData(ctx context.Context, volume, volumeDir, objec
 	}
 	remove := FileInfo{VersionID: fi.VersionID}
 	remove.SetSkipTierFreeVersion()
-	if err := s.deleteVersionParts(volumeDir, object, xl, remove); err != nil {
+	multipart, err := s.deleteVersionParts(ctx, volumeDir, object, xl, remove)
+	if err != nil {
 		return err
+	}
+	if multipart {
+		if err := checkDeleteSnapshot(ctx, pathJoin(volumeDir, object, xlStorageFormatFile), current); err != nil {
+			return err
+		}
 	}
 	if id := fi.TierFreeVersionID(); id != "" {
 		if i, free, err := xl.findVersionStr(id); err == nil && free.FreeVersion() {
 			xl.versions = slices.Delete(xl.versions, i, i+1)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if len(xl.versions) == 0 && len(previous.versions) == 1 {
 		return s.RenameFile(ctx, backupVolume, backup, volume, pathJoin(object, xlStorageFormatFile))
@@ -2435,6 +2557,9 @@ func (s *xlStorage) writeAllMeta(ctx context.Context, volume string, path string
 		return err
 	}
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	return renameAll(tmpFilePath, filePath, volumeDir)
 }
 
@@ -2742,15 +2867,27 @@ func (s *xlStorage) Delete(ctx context.Context, volume string, path string, dele
 		}
 	}
 
-	// Following code is needed so that we retain SlashSeparator suffix if any in
-	// path argument.
+	if deleteOpts.OldDataDir != "" {
+		return s.retireDataDir(ctx, volume, path, deleteOpts)
+	}
+	// Old coordinators use a lazy recursive Delete without a trailing slash.
+	// Intercept a fixed rollback file, while preserving explicit recursive
+	// deletion of arbitrary directories.
+	if deleteOpts.Recursive && !deleteOpts.Immediate && !HasSuffix(path, SlashSeparator) && !skipAccessChecks(volume) {
+		if dir := pathutil.Base(path); validRetiredDataDir(dir) && pathutil.Dir(path) != "." {
+			backup, err := Lstat(pathJoin(volumeDir, path, xlStorageFormatFileBackup))
+			if err == nil && backup.Mode().IsRegular() {
+				deleteOpts.OldDataDir = dir
+				return s.retireDataDir(ctx, volume, path, deleteOpts)
+			}
+			if err != nil && !osIsNotExist(err) && !isSysErrNotDir(err) {
+				return osErrToFileErr(err)
+			}
+		}
+	}
 	filePath := pathJoin(volumeDir, path)
 	if err = checkPathLength(filePath); err != nil {
 		return err
-	}
-
-	if deleteOpts.OldDataDir != "" {
-		return s.retireDataDir(ctx, volume, path, deleteOpts)
 	}
 	// Delete file and delete parent directory as well if it's empty.
 	return s.deleteFile(volumeDir, filePath, deleteOpts.Recursive, deleteOpts.Immediate)
@@ -2925,21 +3062,30 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 		if dataDir != "" && !validRetiredDataDir(dataDir) {
 			return res, errFileCorrupt
 		}
-		if dataDir != "" && (dataDir != fi.DataDir || fi.IsRemote()) {
+		replacingDir := dataDir != fi.DataDir || fi.IsRemote()
+		if dataDir != "" && (replacingDir || len(xlMeta.data) != 0) {
 			shared := xlMeta.SharedDataDirCountStr(reqVID, dataDir) > 0
-			// An ordinary overwrite also needs the old version for undo
-			// when a second version keeps its shards.
-			if !shared || (opts.RetireID != "" && !healing && !fi.IsRestoreObjReq()) {
+			// An ordinary tagged overwrite needs an undo even if another
+			// version owns the parts. Older Heal callers discard the receipt.
+			needsUndo := opts.RetireID != "" && !healing && !fi.IsRestoreObjReq()
+			if replacingDir && (needsUndo || (!shared && (!healing || opts.RetireID != ""))) {
 				res.OldDataDir = dataDir
 				res.RetireMode = retireManifestParts
 				if shared || (ver.Type == ObjectType && (ver.ObjectV2.InlineData() || xlMeta.data.find(reqVID) != nil)) {
 					res.RetireMode = retireBackupOnly
 				}
-				if shared {
-					xlMeta.data.remove(reqVID)
-				} else {
-					xlMeta.data.remove(reqVID, dataDir)
+			}
+			if shared {
+				// Old manifests can index inline bytes by directory. A heal
+				// may reuse that directory for an external replacement.
+				if dataDir == fi.DataDir && len(fi.Data) == 0 && fi.Size > 0 {
+					if err := xlMeta.splitInlineDataDir(dataDir, ver.getVersionID()); err != nil {
+						return res, err
+					}
 				}
+				xlMeta.data.remove(reqVID)
+			} else {
+				xlMeta.data.remove(reqVID, dataDir)
 			}
 		}
 	}
@@ -3014,8 +3160,17 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 		}
 
 		backupVolume, backup := rollbackPath(dstVolume, pathJoin(dstPath, res.OldDataDir), backupName)
-		if err = s.WriteAll(ctx, backupVolume, backup, dstBuf); err != nil {
+		if err = s.writeAllMeta(ctx, backupVolume, backup, dstBuf, true); err != nil {
 			return res, osErrToFileErr(err)
+		}
+		if opts.RetireID != "" {
+			defer func() {
+				if err != nil {
+					// The commit never happened. A later retry must not
+					// mistake our private backup for a pending undo.
+					storageLogIf(ctx, s.Delete(context.WithoutCancel(ctx), backupVolume, backup, DeleteOptions{}))
+				}
+			}()
 		}
 		diskHealthCheckOK(ctx, err)
 	}

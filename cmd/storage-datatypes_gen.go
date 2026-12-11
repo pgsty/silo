@@ -746,7 +746,7 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err)
 		return
 	}
-	var zb0001Mask uint8 /* 2 bits */
+	var zb0001Mask uint8 /* 3 bits */
 	_ = zb0001Mask
 	for zb0001 > 0 {
 		zb0001--
@@ -811,6 +811,13 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			zb0001Mask |= 0x2
+		case "dl":
+			z.Deadline, err = dc.ReadInt64()
+			if err != nil {
+				err = msgp.WrapError(err, "Deadline")
+				return
+			}
+			zb0001Mask |= 0x4
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -820,12 +827,15 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 		}
 	}
 	// Clear omitted fields.
-	if zb0001Mask != 0x3 {
+	if zb0001Mask != 0x7 {
 		if (zb0001Mask & 0x1) == 0 {
 			z.OldDataDir = ""
 		}
 		if (zb0001Mask & 0x2) == 0 {
 			z.RetireID = ""
+		}
+		if (zb0001Mask & 0x4) == 0 {
+			z.Deadline = 0
 		}
 	}
 	return
@@ -834,8 +844,8 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 // EncodeMsg implements msgp.Encodable
 func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 	// check for omitted fields
-	zb0001Len := uint32(6)
-	var zb0001Mask uint8 /* 6 bits */
+	zb0001Len := uint32(7)
+	var zb0001Mask uint8 /* 7 bits */
 	_ = zb0001Mask
 	if z.OldDataDir == "" {
 		zb0001Len--
@@ -844,6 +854,10 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 	if z.RetireID == "" {
 		zb0001Len--
 		zb0001Mask |= 0x20
+	}
+	if z.Deadline == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x40
 	}
 	// variable map header, size zb0001Len
 	err = en.Append(0x80 | uint8(zb0001Len))
@@ -918,6 +932,18 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 				return
 			}
 		}
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
+			// write "dl"
+			err = en.Append(0xa2, 0x64, 0x6c)
+			if err != nil {
+				return
+			}
+			err = en.WriteInt64(z.Deadline)
+			if err != nil {
+				err = msgp.WrapError(err, "Deadline")
+				return
+			}
+		}
 	}
 	return
 }
@@ -926,8 +952,8 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 func (z *DeleteOptions) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(6)
-	var zb0001Mask uint8 /* 6 bits */
+	zb0001Len := uint32(7)
+	var zb0001Mask uint8 /* 7 bits */
 	_ = zb0001Mask
 	if z.OldDataDir == "" {
 		zb0001Len--
@@ -936,6 +962,10 @@ func (z *DeleteOptions) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.RetireID == "" {
 		zb0001Len--
 		zb0001Mask |= 0x20
+	}
+	if z.Deadline == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x40
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -966,6 +996,11 @@ func (z *DeleteOptions) MarshalMsg(b []byte) (o []byte, err error) {
 			o = append(o, 0xa2, 0x72, 0x69)
 			o = msgp.AppendString(o, z.RetireID)
 		}
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
+			// string "dl"
+			o = append(o, 0xa2, 0x64, 0x6c)
+			o = msgp.AppendInt64(o, z.Deadline)
+		}
 	}
 	return
 }
@@ -980,7 +1015,7 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err)
 		return
 	}
-	var zb0001Mask uint8 /* 2 bits */
+	var zb0001Mask uint8 /* 3 bits */
 	_ = zb0001Mask
 	for zb0001 > 0 {
 		zb0001--
@@ -1045,6 +1080,13 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			zb0001Mask |= 0x2
+		case "dl":
+			z.Deadline, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Deadline")
+				return
+			}
+			zb0001Mask |= 0x4
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1054,12 +1096,15 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		}
 	}
 	// Clear omitted fields.
-	if zb0001Mask != 0x3 {
+	if zb0001Mask != 0x7 {
 		if (zb0001Mask & 0x1) == 0 {
 			z.OldDataDir = ""
 		}
 		if (zb0001Mask & 0x2) == 0 {
 			z.RetireID = ""
+		}
+		if (zb0001Mask & 0x4) == 0 {
+			z.Deadline = 0
 		}
 	}
 	o = bts
@@ -1068,7 +1113,7 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *DeleteOptions) Msgsize() (s int) {
-	s = 1 + 12 + 1 + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.StringPrefixSize + len(z.OldDataDir) + 3 + msgp.StringPrefixSize + len(z.RetireID)
+	s = 1 + 12 + 1 + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.StringPrefixSize + len(z.OldDataDir) + 3 + msgp.StringPrefixSize + len(z.RetireID) + 3 + msgp.Int64Size
 	return
 }
 

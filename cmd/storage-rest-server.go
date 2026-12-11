@@ -406,6 +406,13 @@ func (s *storageRESTServer) CreateFileHandler(w http.ResponseWriter, r *http.Req
 	done(s.getStorage().CreateFile(r.Context(), origvolume, volume, filePath, int64(fileSize), body))
 }
 
+func deleteRequestContext(opts DeleteOptions) (context.Context, context.CancelFunc) {
+	if opts.Deadline != 0 {
+		return context.WithDeadline(context.Background(), time.Unix(0, opts.Deadline))
+	}
+	return context.Background(), func() {}
+}
+
 // DeleteVersionHandler delete updated metadata.
 func (s *storageRESTServer) DeleteVersionHandler(p *DeleteVersionHandlerParams) (np grid.NoPayload, gerr *grid.RemoteErr) {
 	if !s.checkID(p.DiskID) {
@@ -415,7 +422,9 @@ func (s *storageRESTServer) DeleteVersionHandler(p *DeleteVersionHandlerParams) 
 	filePath := p.FilePath
 	forceDelMarker := p.ForceDelMarker
 
-	err := s.getStorage().DeleteVersion(context.Background(), volume, filePath, p.FI, forceDelMarker, p.Opts)
+	ctx, cancel := deleteRequestContext(p.Opts)
+	defer cancel()
+	err := s.getStorage().DeleteVersion(ctx, volume, filePath, p.FI, forceDelMarker, p.Opts)
 	return np, grid.NewRemoteErr(err)
 }
 
@@ -722,7 +731,9 @@ func (s *storageRESTServer) DeleteFileHandler(p *DeleteFileHandlerParams) (grid.
 	if !s.checkID(p.DiskID) {
 		return grid.NewNPErr(errDiskNotFound)
 	}
-	return grid.NewNPErr(s.getStorage().Delete(context.Background(), p.Volume, p.FilePath, p.Opts))
+	ctx, cancel := deleteRequestContext(p.Opts)
+	defer cancel()
+	return grid.NewNPErr(s.getStorage().Delete(ctx, p.Volume, p.FilePath, p.Opts))
 }
 
 // DeleteVersionsHandler - delete a set of a versions.

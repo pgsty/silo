@@ -750,7 +750,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 			return result, err
 		}
 		if resp.OldDataDir != "" {
-			er.retireCommittedData(ctx, bucket, object, tmpID, []StorageAPI{disk}, []RenameDataResp{resp}, false)
+			er.retireCommittedData(ctx, dataRetirement{Bucket: bucket, Object: object, ID: tmpID}, []StorageAPI{disk}, []RenameDataResp{resp}, false)
 		}
 
 		for i, v := range result.Before.Drives {

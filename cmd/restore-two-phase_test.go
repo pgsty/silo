@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -208,9 +209,6 @@ type restoreTwoPhaseFaults struct {
 	rename atomic.Value
 	// cleanupFails rejects retirement after the publication decision.
 	cleanupFails atomic.Bool
-	// oldDataDir, when set, replaces the old data directory a publication
-	// reports.
-	oldDataDir atomic.Pointer[string]
 	// writeFails fails this many metadata writes of the object.
 	writeFails atomic.Int32
 	// writes counts the metadata writes of the object.
@@ -244,11 +242,7 @@ func (d restoreTwoPhaseDisk) RenameData(ctx context.Context, sv, sp string, fi F
 		}
 		return RenameDataResp{}, errFaultyDisk
 	}
-	resp, err := d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
-	if old := d.f.oldDataDir.Load(); old != nil {
-		resp.OldDataDir = *old
-	}
-	return resp, err
+	return d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
 }
 
 func (d restoreTwoPhaseDisk) Delete(ctx context.Context, vol, path string, opts DeleteOptions) error {
@@ -556,53 +550,66 @@ func TestRestoreConvergenceStopsOnOtherWrites(t *testing.T) {
 // reports it agrees on it; a drive that does not report it, as when another
 // version shares the directory, keeps the directory everywhere.
 func TestRestoreRemovesOldDataDirOnlyWhenUnanimous(t *testing.T) {
-	for _, mixed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("mixed=%v", mixed), func(t *testing.T) {
-			r := newRestoreSafetyTest(t, 1, versioning.Enabled)
-			oi, body := nativeRestoreSeed(t, r, 0, false, true)
-			fi := r.fileInfo(oi.VersionID)
-			old := fi.DataDir
-			if old == "" {
-				t.Fatal("fixture: the transitioned version has no data directory")
-			}
-			// Leave a declared cached shard from before the transition.
-			// A mixed reply must preserve it even on the agreeing drives.
-			for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
-				shard := pathJoin(r.object, old, fmt.Sprintf("part.%d", fi.Parts[0].Number))
-				if err := d.WriteAll(t.Context(), r.bucket, shard, []byte("cached shard")); err != nil {
+	for _, lost := range []bool{false, true} {
+		for _, mixed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("mixed=%v/lost=%v", mixed, lost), func(t *testing.T) {
+				r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+				oi, body := nativeRestoreSeed(t, r, 0, false, true)
+				fi := r.fileInfo(oi.VersionID)
+				old := fi.DataDir
+				if old == "" {
+					t.Fatal("fixture: the transitioned version has no data directory")
+				}
+				// Leave a declared cached shard from before the transition.
+				// A mixed reply must preserve it even on the agreeing drives.
+				for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
+					shard := pathJoin(r.object, old, fmt.Sprintf("part.%d", fi.Parts[0].Number))
+					if err := d.WriteAll(t.Context(), r.bucket, shard, []byte("cached shard")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mixed {
+					// Only this drive has the second version which still owns the
+					// cache. Its genuine empty receipt protects the other drives.
+					owner := fi
+					owner.VersionID = mustGetUUID()
+					owner.Metadata = nil
+					owner.TransitionStatus, owner.TransitionTier, owner.TransitionedObjName = "", "", ""
+					drive := r.z.serverPools[0].getHashedSet(r.object).getDisks()[0]
+					if err := drive.WriteMetadata(t.Context(), "", r.bucket, r.object, owner); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if lost {
+					f := &restoreTwoPhaseFaults{}
+					f.rename.Store("apply-fail")
+					restoreTwoPhaseFaulty(t, r, f, f)
+				}
+				if err := r.z.RestoreTransitionedObject(t.Context(), r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID)); err != nil {
 					t.Fatal(err)
 				}
-			}
-			faults := &restoreTwoPhaseFaults{}
-			if mixed {
-				none := ""
-				faults.oldDataDir.Store(&none)
-			}
-			restoreTwoPhaseFaulty(t, r, faults)
-			if err := r.z.RestoreTransitionedObject(t.Context(), r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID)); err != nil {
-				t.Fatal(err)
-			}
-			if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
-				t.Fatalf("restored contents: %v", err)
-			}
-			name, err := rollbackFileName(r.fileInfo(oi.VersionID).DataDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			vol, backup := rollbackPath(r.bucket, pathJoin(r.object, old), name)
-			for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
-				if _, err := d.ReadAll(t.Context(), vol, backup); !errors.Is(err, errFileNotFound) {
-					t.Errorf("committed restore retained its rollback manifest: %v", err)
+				if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
+					t.Fatalf("restored contents: %v", err)
 				}
-			}
-			n := r.dataDirs(old)
-			if mixed && n != 4 {
-				t.Errorf("drives disagreed on the old data directory, but %d of 4 kept it", n)
-			}
-			if !mixed && n != 0 {
-				t.Errorf("the unanimous old data directory remained on %d drives", n)
-			}
-		})
+				name, err := rollbackFileName(r.fileInfo(oi.VersionID).DataDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vol, backup := rollbackPath(r.bucket, pathJoin(r.object, old), name)
+				for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
+					if _, err := d.ReadAll(t.Context(), vol, backup); !errors.Is(err, errFileNotFound) {
+						t.Errorf("committed restore retained its rollback manifest: %v", err)
+					}
+				}
+				n := r.dataDirs(old)
+				if mixed && n != 4 {
+					t.Errorf("drives disagreed on the old data directory, but %d of 4 kept it", n)
+				}
+				if !mixed && n != 0 {
+					t.Errorf("the unanimous old data directory remained on %d drives", n)
+				}
+			})
+		}
 	}
 }
 
@@ -1022,5 +1029,88 @@ func TestRestorePartialCommitQueuesNullVersionHeal(t *testing.T) {
 	}
 	if latest, err := r.z.GetObjectInfo(t.Context(), r.bucket, r.object, ObjectOptions{}); err != nil || latest.VersionID == "" || latest.VersionID == nullVersionID {
 		t.Fatalf("latest = %q, %v; want the newer version", latest.VersionID, err)
+	}
+}
+
+// Hide a drive after publication, so the convergence reads miss a write that
+// is already on disk. Clearing hidden simulates reconnection before replay.
+type restoreDisconnectAfterPublish struct {
+	StorageAPI
+	object string
+	hidden atomic.Bool
+}
+
+func (d *restoreDisconnectAfterPublish) RenameData(ctx context.Context, sv, sp string, fi FileInfo, dv, dp string, opts RenameOptions) (RenameDataResp, error) {
+	res, err := d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
+	if dp == d.object && sv == minioMetaTmpBucket && err == nil {
+		d.hidden.Store(true)
+		return RenameDataResp{}, errDiskNotFound
+	}
+	return res, err
+}
+
+func (d *restoreDisconnectAfterPublish) ReadXL(ctx context.Context, volume, path string, data bool) (RawFileInfo, error) {
+	if d.hidden.Load() && path == d.object {
+		return RawFileInfo{}, errDiskNotFound
+	}
+	return d.StorageAPI.ReadXL(ctx, volume, path, data)
+}
+
+func TestRestoreJournalsDisconnectedPublisher(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			ctx := t.Context()
+			r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+			oi, body := nativeRestoreSeed(t, r, 0, false, true)
+			er := r.z.serverPools[0].getHashedSet(r.object)
+			disks, swap := installListingDiskSwitch(er)
+			defer swap(disks)
+			old := r.fileInfo(oi.VersionID).DataDir
+			lost := &restoreDisconnectAfterPublish{StorageAPI: disks[0], object: r.object}
+			faulty := slices.Clone(disks)
+			faulty[0] = lost
+			f := &restoreTwoPhaseFaults{}
+			if committed {
+				f.rename.Store("apply-fail")
+			} else {
+				f.rename.Store("fail")
+			}
+			for _, i := range []int{1, 2} {
+				faulty[i] = restoreTwoPhaseDisk{StorageAPI: disks[i], bucket: r.bucket, object: r.object, f: f}
+			}
+			swap(faulty)
+			err := r.z.RestoreTransitionedObject(ctx, r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID))
+			if (err == nil) != committed {
+				t.Fatalf("restore result: %v", err)
+			}
+			published, err := disks[0].ReadVersion(ctx, "", r.bucket, r.object, oi.VersionID, ReadOptions{})
+			if err != nil || !restoreTwoPhaseRestored(published) {
+				t.Fatalf("lost drive did not publish: %v", err)
+			}
+			pending := map[string]bool{}
+			for _, record := range retirementRecords(t, disks) {
+				if target, ok := record.Targets[disks[0].Endpoint().String()]; ok {
+					pending[target.Dir] = true
+				}
+			}
+			if !pending[old] || (!committed && !pending[published.DataDir]) {
+				t.Fatalf("missing offline cleanup, dirs: %v", pending)
+			}
+			swap(disks)
+			for _, d := range disks {
+				er.retryRetirements(ctx, r.z, d)
+			}
+			name, _ := rollbackFileName(published.DataDir)
+			vol, backup := rollbackPath(r.bucket, pathJoin(r.object, old), name)
+			if _, err := disks[0].ReadAll(ctx, vol, backup); !errors.Is(err, errFileNotFound) {
+				t.Fatalf("offline drive's old backup: %v", err)
+			}
+			if len(retirementRecords(t, disks)) != 0 {
+				t.Fatal("journal did not drain")
+			}
+			if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("GET after reconnect: %d bytes, %v", len(got), err)
+			}
+		})
 	}
 }

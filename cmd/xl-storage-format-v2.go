@@ -1577,6 +1577,41 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 	return nil, errFileVersionNotFound
 }
 
+// A previous-release receipt, or a lost reply, does not report whether the
+// overwritten payload was inline. Its rollback manifest still has the bytes,
+// including the old layout which indexed them by data directory.
+func retiredInlineOnly(buf []byte, dir string) (bool, error) {
+	index, data, err := isIndexedMetaV2(buf)
+	if err != nil {
+		return false, err
+	}
+	if index == nil {
+		var xl xlMetaV2
+		if err := xl.LoadOrConvert(buf); err != nil {
+			return false, err
+		}
+		data = xl.data
+	}
+	if len(data) == 0 {
+		return false, nil // retireDataDir also honors the per-version inline flag
+	}
+	inline, external := false, false
+	err = walkRetiredParts(buf, dir, func(v *xlMetaV2Version) error {
+		id := v.getVersionID()
+		key := nullVersionID
+		if id != [16]byte{} {
+			key = uuid.UUID(id).String()
+		}
+		if v.Type == ObjectType && (v.ObjectV2.InlineData() || data.find(key) != nil || data.find(dir) != nil) {
+			inline = true
+		} else {
+			external = true
+		}
+		return nil
+	})
+	return inline && !external, err
+}
+
 // walkRetiredParts skips unrelated version bodies in indexed manifests.
 // Legacy JSON describes parts relative to the object before migration.
 func walkRetiredParts(buf []byte, dir string, visit func(*xlMetaV2Version) error) error {
@@ -1875,6 +1910,37 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 
 	// We did not find it, add it.
 	return x.addVersion(ventry)
+}
+
+// Preserve readers of the historical directory-keyed inline format when a
+// replacement uses the same directory for external parts.
+func (x *xlMetaV2) splitInlineDataDir(dir string, replacing [16]byte) error {
+	data := x.data.find(dir)
+	if data == nil {
+		return nil
+	}
+	for i, entry := range x.versions {
+		id := entry.header.VersionID
+		if entry.header.Type != ObjectType || id == replacing {
+			continue
+		}
+		v, err := x.getIdx(i)
+		if err != nil {
+			return err
+		}
+		if v.getDataDir() != dir {
+			continue
+		}
+		key := nullVersionID
+		if id != [16]byte{} {
+			key = uuid.UUID(id).String()
+		}
+		if x.data.find(key) == nil {
+			x.data.replace(key, data)
+		}
+	}
+	x.data.remove(dir)
+	return nil
 }
 
 func (x *xlMetaV2) SharedDataDirCount(versionID [16]byte, dataDir [16]byte) int {
