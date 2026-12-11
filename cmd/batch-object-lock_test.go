@@ -392,14 +392,14 @@ func TestBatchPushReads(t *testing.T) {
 			}
 			job := BatchJobReplicateV1{
 				Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: bucket},
-				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: "remote-bucket"},
+				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: "remote-bucket", Prefix: "export//daily"},
 			}
 			src := batchPutVersion(t, obj, bucket, "push/locked", batchLockMeta("COMPLIANCE"))
 			if err := job.ReplicateToTarget(t.Context(), obj, target, src, false, batchRootSubmitter(t)); err != nil {
 				t.Fatalf("%s: authorized push of a locked version: %v", instance, err)
 			}
-			if len(puts) != 1 {
-				t.Fatalf("%s: authorized push sent %d writes", instance, len(puts))
+			if len(puts) != 1 || puts[0] != "/remote-bucket/export//daily/push/locked" {
+				t.Fatalf("%s: remote PUT paths %q", instance, puts)
 			}
 
 			// A user that may list but not read.
@@ -475,5 +475,33 @@ func TestBatchProgressCursor(t *testing.T) {
 	p.finish()
 	if ri.Object != "c" || ri.VersionsSkippedLocked != 5 {
 		t.Fatalf("finished: cursor %q counts %d, want c 5", ri.Object, ri.VersionsSkippedLocked)
+	}
+}
+
+func TestBatchTargetKey(t *testing.T) {
+	for _, tc := range []struct{ prefix, source, target string }{
+		{"", "d//x", "d//x"},
+		{"p", "d//x", "p/d//x"},
+		{"p/", "d/x", "p/d/x"},
+		{"p//", "d/x", "p//d/x"},
+		{"p", "dir/", "p/dir/"},
+		{"p", "é/.hidden", "p/é/.hidden"},
+	} {
+		if got := batchTargetKey(tc.prefix, tc.source); got != tc.target {
+			t.Errorf("prefix %q, source %q: got %q, want %q", tc.prefix, tc.source, got, tc.target)
+		}
+	}
+	job := BatchJobReplicateV1{Target: BatchJobReplicateTarget{Bucket: "target-bucket", Prefix: "p"}}
+	for _, marker := range []bool{false, true} {
+		err := job.ReplicateFromSource(t.Context(), nil, nil, ObjectInfo{Name: "d//x", DeleteMarker: marker}, false, nil)
+		var invalid ObjectNameInvalid
+		if !errors.As(err, &invalid) || invalid.Object != "p/d//x" {
+			t.Fatalf("local target (marker=%v): %v", marker, err)
+		}
+	}
+	err := job.writeAsArchive(t.Context(), nil, nil, []ObjectInfo{{Name: "d//x"}}, "p", nil)
+	var invalid ObjectNameInvalid
+	if !errors.As(err, &invalid) || invalid.Object != "p/d//x" {
+		t.Fatalf("archive fallback: %v", err)
 	}
 }
