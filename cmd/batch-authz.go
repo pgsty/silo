@@ -573,7 +573,7 @@ func batchContextFree(pol *policy.Policy, args policy.Args, supplied map[string]
 func batchDeniedReason(req batchAuthzRequest) string {
 	resource := req.bucket
 	if req.object != "" {
-		resource = pathJoin(req.bucket, req.object)
+		resource = req.bucket + slashSeparator + req.object
 	}
 	if req.versionID != "" {
 		resource += " (versionId " + req.versionID + ")"
