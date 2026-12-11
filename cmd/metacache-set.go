@@ -817,15 +817,16 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions, resul
 	}
 	ctxDone := ctx.Done()
 	return listPathRaw(ctx, listPathRawOptions{
-		disks:         disks,
-		fallbackDisks: fallbackDisks,
-		bucket:        o.Bucket,
-		path:          o.BaseDir,
-		recursive:     o.Recursive,
-		filterPrefix:  o.FilterPrefix,
-		minDisks:      listingQuorum,
-		forwardTo:     o.Marker,
-		perDiskLimit:  limit,
+		disks:          disks,
+		fallbackDisks:  fallbackDisks,
+		bucket:         o.Bucket,
+		path:           o.BaseDir,
+		recursive:      o.Recursive,
+		filterPrefix:   o.FilterPrefix,
+		minDisks:       listingQuorum,
+		forwardTo:      o.Marker,
+		includeDeleted: o.InclDeleted,
+		perDiskLimit:   limit,
 		agreed: func(entry metaCacheEntry) {
 			select {
 			case <-ctxDone:
@@ -1009,10 +1010,11 @@ func (er *erasureObjects) saveMetaCacheStream(ctx context.Context, mc *metaCache
 
 //msgp:ignore listPathRawOptions
 type listPathRawOptions struct {
-	disks         []StorageAPI
-	fallbackDisks []StorageAPI
-	bucket, path  string
-	recursive     bool
+	disks          []StorageAPI
+	fallbackDisks  []StorageAPI
+	bucket, path   string
+	recursive      bool
+	includeDeleted bool
 
 	// Only return results with this prefix.
 	filterPrefix string
@@ -1118,6 +1120,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 					Bucket:         opts.bucket,
 					BaseDir:        opts.path,
 					Recursive:      opts.recursive,
+					IncludeDeleted: opts.includeDeleted,
 					ReportNotFound: opts.reportNotFound,
 					FilterPrefix:   opts.filterPrefix,
 					ForwardTo:      opts.forwardTo,
@@ -1138,6 +1141,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 					Bucket:         opts.bucket,
 					BaseDir:        opts.path,
 					Recursive:      opts.recursive,
+					IncludeDeleted: opts.includeDeleted,
 					ReportNotFound: opts.reportNotFound,
 					FilterPrefix:   opts.filterPrefix,
 					ForwardTo:      opts.forwardTo,

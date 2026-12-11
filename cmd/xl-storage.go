@@ -2651,14 +2651,34 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 	dstBuf, err := xioutil.ReadFile(dstFilePath)
 	if err != nil {
-		// handle situations when dstFilePath is 'file'
-		// for example such as someone is trying to
-		// upload an object such as `prefix/object/xl.meta`
-		// where `prefix/object` is already an object
-		if isSysErrNotDir(err) && runtime.GOOS != globalWindowsOSName {
-			// NOTE: On windows the error happens at
-			// next line and returns appropriate error.
-			return res, errFileAccessDenied
+		if isSysErrIsDir(err) || isSysErrNotDir(err) {
+			// Only a verified object occupying a reserved metadata path is
+			// a client naming conflict. Keep other disk errors distinct.
+			metadataFile := func(name string) (bool, error) {
+				buf, err := s.readMetadata(ctx, name)
+				if err != nil {
+					return false, err
+				}
+				defer metaDataPoolPut(buf)
+				var meta xlMetaV2
+				return meta.LoadOrConvert(buf) == nil, nil
+			}
+			if isSysErrIsDir(err) {
+				if ok, _ := namespaceDirectory(ctx, dstFilePath, true, formatLegacy, metadataFile); ok {
+					return res, errIsNotRegular
+				}
+			} else if runtime.GOOS != globalWindowsOSName {
+				dir := dstVolumeDir
+				for component := range strings.SplitSeq(dstPath, slashSeparator) {
+					dir = pathJoin(dir, component)
+					if component == xlStorageFormatFile || (formatLegacy && component == xlStorageFormatFileV1) {
+						if ok, _ := metadataFile(dir); ok {
+							return res, errIsNotRegular
+						}
+					}
+				}
+				return res, errFileAccessDenied
+			}
 		}
 		if !osIsNotExist(err) {
 			return res, osErrToFileErr(err)

@@ -31,6 +31,7 @@ import (
 	"testing"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/logger"
 )
 
 func TestWalkDirForwardTo(t *testing.T) {
@@ -463,5 +464,104 @@ func TestListObjectVersionsForwardPagination(t *testing.T) {
 				t.Errorf("list %v:\ngot  prefixes %q, versions %q\nwant prefixes %q, versions %q", q, prefixes, versions, tc.prefixes, tc.versions)
 			}
 		}
+	}
+}
+
+func TestListStoredParentAndChild(t *testing.T) {
+	z, bucket, _ := nullQuorumBackend(t)
+	ctx := t.Context()
+	data := bytes.Repeat([]byte("data"), 1<<18)
+	for _, key := range []string{"a", "a-", "a/x", "a0", "large"} {
+		nullQuorumPut(t, z, bucket, key, data, ObjectOptions{})
+	}
+	var keys []string
+	marker := ""
+	for range 6 {
+		page, err := z.ListObjectsV2(ctx, bucket, "", marker, "", 1, false, "")
+		if err != nil || len(page.Objects) != 1 {
+			t.Fatalf("page: %+v %v", page, err)
+		}
+		keys = append(keys, page.Objects[0].Name)
+		if !page.IsTruncated {
+			break
+		}
+		marker = page.NextContinuationToken
+	}
+	if !slices.Equal(keys, []string{"a", "a-", "a/x", "a0", "large"}) {
+		t.Fatalf("flat pages: %q", keys)
+	}
+	page, err := z.ListObjects(ctx, bucket, "", "", "/", 100)
+	if err != nil || !slices.Equal(page.Prefixes, []string{"a/"}) {
+		t.Fatalf("prefixes: %q %v", page.Prefixes, err)
+	}
+	page, err = z.ListObjects(ctx, bucket, "a/", "", "", 10)
+	if err != nil || len(page.Objects) != 1 || page.Objects[0].Name != "a/x" {
+		t.Fatalf("prefix a/: %+v %v", page, err)
+	}
+	_, err = z.DeleteObject(ctx, bucket, "a/x", ObjectOptions{Versioned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err = z.ListObjects(ctx, bucket, "", "", "/", 100)
+	if err != nil || len(page.Prefixes) != 0 {
+		t.Fatalf("deleted child in current listing: %q %v", page.Prefixes, err)
+	}
+	versions, err := z.ListObjectVersions(ctx, bucket, "", "", "", "/", 100)
+	if err != nil || !slices.Equal(versions.Prefixes, []string{"a/"}) {
+		t.Fatalf("version prefixes: %q %v", versions.Prefixes, err)
+	}
+}
+
+func TestHadoopListsStoredParent(t *testing.T) {
+	z, bucket, _ := nullQuorumBackend(t)
+	for _, key := range []string{"report.json", "report.json/details"} {
+		nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
+	}
+	ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{UserAgent: "Hadoop 3.3 scala/2.12"})
+	page, err := z.ListObjectsV2(ctx, bucket, "report.json/", "", "/", 2, false, "")
+	if err != nil || len(page.Objects) != 1 || page.Objects[0].Name != "report.json/details" {
+		t.Fatalf("directory probe: %+v %v", page, err)
+	}
+}
+
+func TestStoredMetadataNameConflict(t *testing.T) {
+	z, bucket, router := nullQuorumBackend(t)
+	for _, pair := range [][2]string{{"p/xl.meta", "p"}, {"q", "q/xl.meta"}} {
+		nullQuorumPut(t, z, bucket, pair[0], []byte("existing"), ObjectOptions{})
+		rec := nullQuorumRequest(t, router, http.MethodPut, makeTestTargetURL("", bucket, pair[1], nil))
+		var apiErr APIErrorResponse
+		if err := xml.Unmarshal(rec.Body.Bytes(), &apiErr); err != nil || rec.Code != http.StatusBadRequest || apiErr.Code != "XMinioObjectExistsAsDirectory" {
+			t.Errorf("conflicting name %q: HTTP %d, body %s", pair[1], rec.Code, rec.Body)
+		}
+		kept := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, pair[0], nil))
+		if kept.Code != http.StatusOK || kept.Body.String() != "existing" {
+			t.Fatalf("existing key %q: HTTP %d", pair[0], kept.Code)
+		}
+	}
+}
+
+func TestListInsideDataDirectory(t *testing.T) {
+	z, bucket, _ := nullQuorumBackend(t)
+	const parent = "stored"
+	nullQuorumPut(t, z, bucket, parent, bytes.Repeat([]byte("data"), 1<<20), ObjectOptions{})
+	disk := z.serverPools[0].getHashedSet(parent).getDisks()[0]
+	fi, err := disk.ReadVersion(t.Context(), "", bucket, parent, "", ReadOptions{})
+	if err != nil || fi.DataDir == "" {
+		t.Fatalf("parent data directory: %q, %v", fi.DataDir, err)
+	}
+	page, err := z.ListObjects(t.Context(), bucket, parent+"/", "", "/", 10)
+	if err != nil || len(page.Prefixes) != 0 || len(page.Objects) != 0 {
+		t.Fatalf("part-only directory: %+v, %v", page, err)
+	}
+	child := pathJoin(parent, fi.DataDir)
+	nullQuorumPut(t, z, bucket, child, nil, ObjectOptions{})
+	page, err = z.ListObjects(t.Context(), bucket, "", "", "/", 10)
+	if err != nil || !slices.Equal(page.Prefixes, []string{parent + "/"}) {
+		t.Fatalf("shared directory: %+v, %v", page, err)
+	}
+	nullQuorumPut(t, z, bucket, child+"/details", nil, ObjectOptions{})
+	flat, err := z.ListObjects(t.Context(), bucket, parent+"/", "", "", 10)
+	if err != nil || len(flat.Objects) != 2 || flat.Objects[0].Name != child || flat.Objects[1].Name != child+"/details" {
+		t.Fatalf("mixed contents: %+v, %v", flat, err)
 	}
 }

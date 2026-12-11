@@ -241,6 +241,7 @@ type cachedFolder struct {
 
 type folderScanner struct {
 	root        string
+	useDirLinks bool
 	getSize     getSizeFn
 	oldCache    dataUsageCache
 	newCache    dataUsageCache
@@ -317,6 +318,7 @@ func scanDataFolder(ctx context.Context, disks []StorageAPI, drive *xlStorage, c
 
 	s := folderScanner{
 		root:                  basePath,
+		useDirLinks:           drive.fsType == xfs || drive.fsType == ext4,
 		getSize:               getSize,
 		oldCache:              cache,
 		newCache:              dataUsageCache{Info: cache.Info},
@@ -518,7 +520,7 @@ func (f *folderScanner) scanFolder(ctx context.Context, folder cachedFolder, int
 			}
 
 			// successfully read means we have a valid object.
-			foundObjects = true
+			foundObjects = foundObjects || item.objectName == xlStorageFormatFile || item.objectName == xlStorageFormatFileV1
 			// Remove filename i.e is the meta file to construct object name
 			item.transformMetaDir()
 
@@ -540,9 +542,37 @@ func (f *folderScanner) scanFolder(ctx context.Context, folder cachedFolder, int
 			return err
 		}
 
-		if foundObjects && globalIsErasure {
-			// If we found an object in erasure mode, we skip subdirs (only datadirs)...
-			break
+		if foundObjects {
+			// The object may have independent child keys, even inside a
+			// directory also used for shards. Ignore part-only directories.
+			filter := func(folders []cachedFolder) ([]cachedFolder, error) {
+				kept := folders[:0]
+				for _, child := range folders {
+					dir := pathJoin(f.root, child.name)
+					if f.useDirLinks && partOnlyDirectory(dir, true) {
+						f.updateCache.deleteRecursive(hashPath(child.name))
+						continue
+					}
+					ok, err := namespaceDirectory(ctx, dir, true, true, nil)
+					if err != nil {
+						return nil, err
+					}
+					if ok {
+						kept = append(kept, child)
+					} else {
+						f.updateCache.deleteRecursive(hashPath(child.name))
+					}
+				}
+				return kept, nil
+			}
+			newFolders, err = filter(newFolders)
+			if err != nil {
+				return err
+			}
+			existingFolders, err = filter(existingFolders)
+			if err != nil {
+				return err
+			}
 		}
 
 		// If we have many subfolders, compact ourself.

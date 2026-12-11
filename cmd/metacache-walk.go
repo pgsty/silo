@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/minio/minio/internal/grid"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/valyala/bytebufferpool"
@@ -41,6 +42,9 @@ type WalkDirOptions struct {
 
 	// Do a full recursive scan.
 	Recursive bool
+
+	// Include descendants with a latest delete marker in delimiter listings.
+	IncludeDeleted bool `msg:"id,omitempty"`
 
 	// ReportNotFound will return errFileNotFound if all disks reports the BaseDir cannot be found.
 	ReportNotFound bool
@@ -65,6 +69,109 @@ const (
 	xfs  = "XFS"
 	ext4 = "EXT4"
 )
+
+// partOnlyDirectory proves a leaf has neither descendants nor object metadata.
+func partOnlyDirectory(dir string, legacy bool) bool {
+	if dirLinkCount(dir) != 2 {
+		return false
+	}
+	if _, err := Lstat(pathJoin(dir, xlStorageFormatFile)); !osIsNotExist(err) {
+		return false
+	}
+	if legacy {
+		_, err := Lstat(pathJoin(dir, xlStorageFormatFileV1))
+		return osIsNotExist(err)
+	}
+	return true
+}
+
+// On XFS and ext4, each immediate directory contributes one hard link. When
+// each version accounts for one distinct part-only directory, the object has
+// no child keys. Ambiguous, shared, and older layouts use directory traversal.
+func objectLeaf(dir string, links int, metadata []byte, legacy bool) bool {
+	if links == 2 {
+		return true
+	}
+	if links < 3 {
+		return false
+	}
+	index, _, err := isIndexedMetaV2(metadata)
+	if index == nil || err != nil {
+		return false
+	}
+	n, _, _, versions, err := decodeXLHeaders(index)
+	if err != nil || n != links-2 {
+		return false
+	}
+	var seen map[[16]byte]bool
+	if n > 1 {
+		seen = make(map[[16]byte]bool, n)
+	}
+	verified := 0
+	var decoded xlMetaDataDirDecoder
+	err = decodeVersions(versions, n, func(_ int, _, raw []byte) error {
+		if _, err := decoded.UnmarshalMsg(raw); err != nil || decoded.ObjectV2 == nil {
+			return errDoneForNow
+		}
+		id := decoded.ObjectV2.DataDir
+		if seen[id] || !partOnlyDirectory(pathJoin(dir, uuid.UUID(id).String()), legacy) {
+			return errDoneForNow
+		}
+		if seen != nil {
+			seen[id] = true
+		}
+		verified++
+		return nil
+	})
+	return err == nil && verified == n
+}
+
+type visibleMetadata func(string) (bool, error)
+
+// namespaceDirectory checks physical entries without assuming a UUID directory
+// is exclusively shard storage. For a recursive caller a subdirectory is
+// enough to continue walking. A delimiter caller needs one visible object.
+func namespaceDirectory(ctx context.Context, root string, includeSelf, legacy bool, visible visibleMetadata) (bool, error) {
+	pending := []string{root}
+	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		dir := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		entries, err := readDir(dir)
+		if err != nil {
+			if err == errFileNotFound {
+				continue
+			}
+			return false, err
+		}
+		for _, entry := range entries {
+			if hasSuffixByte(entry, SlashSeparatorChar) {
+				if visible == nil {
+					return true, nil
+				}
+				pending = append(pending, pathJoin(dir, strings.TrimSuffix(entry, slashSeparator)))
+				continue
+			}
+			isMetadata := entry == xlStorageFormatFile || (legacy && entry == xlStorageFormatFileV1)
+			if (dir == root && !includeSelf) || !isMetadata {
+				continue
+			}
+			if visible == nil {
+				return true, nil
+			}
+			ok, err := visible(pathJoin(dir, entry))
+			if err != nil && !osIsNotExist(err) && !isSysErrIsDir(err) && !isSysErrNotDir(err) {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
 
 // WalkDir will traverse a directory and return all entries found.
 // On success a sorted meta cache stream will be returned.
@@ -155,11 +262,6 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			// A configuration object and independent keys below it can coexist.
 			if !osIsNotExist(err) && !isSysErrNotDir(err) && !isSysErrIsDir(err) {
 				return err
-			}
-		default:
-			st, sterr := Lstat(pathJoin(volumeDir, opts.BaseDir, xlStorageFormatFile))
-			if sterr == nil && st.Mode().IsRegular() {
-				return errFileNotFound
 			}
 		}
 	}
@@ -256,16 +358,16 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				continue
 			}
 
-			// The parent scan already emitted this configuration object.
+			// The parent scan already emitted this object.
 			// A slash-terminated base also requests only its descendants.
-			if metaWalk && current != opts.BaseDir {
+			if current != opts.BaseDir {
 				continue
 			}
 			if contextCanceled(ctx) {
 				return ctx.Err()
 			}
 			// If root was an object return it as such.
-			if HasSuffix(entry, xlStorageFormatFile) {
+			if entry == xlStorageFormatFile {
 				var meta metaCacheEntry
 				if s.walkReadMu != nil {
 					s.walkReadMu.Lock()
@@ -292,13 +394,13 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				meta.name = pathJoinBuf(sb, current, meta.name)
 				meta.name = decodeDirObject(meta.name)
 
-				if err := send(meta); err != nil || !metaWalk {
+				if err := send(meta); err != nil {
 					return err
 				}
 				continue
 			}
 			// Check legacy.
-			if HasSuffix(entry, xlStorageFormatFileV1) && legacy {
+			if entry == xlStorageFormatFileV1 && legacy {
 				var meta metaCacheEntry
 				meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, current, entry))
 				diskHealthCheckOK(ctx, err)
@@ -315,7 +417,7 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				meta.name = strings.TrimSuffix(meta.name, SlashSeparator)
 				meta.name = decodeDirObject(pathJoinBuf(sb, current, meta.name))
 
-				if err := send(meta); err != nil || !metaWalk {
+				if err := send(meta); err != nil {
 					return err
 				}
 			}
@@ -377,42 +479,67 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				s.walkReadMu.Unlock()
 			}
 			diskHealthCheckOK(ctx, err)
-			switch {
-			case err == nil:
-				// It was an object
-				if err := send(meta); err != nil {
-					return err
-				}
-				if !metaWalk {
-					continue
-				}
-			case osIsNotExist(err), isSysErrIsDir(err):
-				if legacy {
-					meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFileV1))
-					diskHealthCheckOK(ctx, err)
-					if err == nil {
-						// It was an object
-						if err := send(meta); err != nil {
-							return err
-						}
-						if !metaWalk {
-							continue
-						}
-					} else if metaWalk && !osIsNotExist(err) && !isSysErrNotDir(err) && !isSysErrIsDir(err) {
-						return err
-					}
-				}
-			case isSysErrNotDir(err):
-				continue
-			default:
-				if metaWalk {
+			if (osIsNotExist(err) || isSysErrIsDir(err)) && legacy {
+				meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFileV1))
+				diskHealthCheckOK(ctx, err)
+			}
+			objectHere := err == nil
+			if !objectHere && !osIsNotExist(err) && !isSysErrIsDir(err) {
+				if metaWalk && !isSysErrNotDir(err) {
 					return err
 				}
 				continue
 			}
-			// Defer the directory until its slash sorts next. An ordinary
-			// configuration key can also be the prefix of other keys.
-			if !hasSuffixByte(entry, SlashSeparatorChar) && !isDirEmpty(pathJoinBuf(sb, volumeDir, meta.name), legacyFS) {
+			explicitDir := hasSuffixByte(entry, SlashSeparatorChar)
+			dir := pathJoinBuf(sb, volumeDir, diskName)
+			links := 0
+			if !legacyFS && !explicitDir {
+				links = dirLinkCount(dir)
+			}
+			if objectHere {
+				// Inspect the metadata before send transfers its buffer to the writer.
+				leaf := links >= 2 && objectLeaf(dir, links, meta.metadata, legacy)
+				if err := send(meta); err != nil {
+					return err
+				}
+				if leaf || explicitDir || (opts.Limit > 0 && objsReturned >= opts.Limit) {
+					continue
+				}
+			} else {
+				if explicitDir || links == 2 {
+					continue
+				}
+				if links > 2 {
+					dirStack = append(dirStack, meta.name+slashSeparator)
+					continue
+				}
+			}
+			// In a flat scan the children will be resolved by scanDir. A
+			// delimiter scan must prove a visible descendant before it emits
+			// a prefix, since it will not visit the children again.
+			var visible visibleMetadata
+			if objectHere {
+				// A parent object owns part files, so a physical directory alone
+				// cannot establish the presence of a child key.
+				if opts.Recursive {
+					visible = func(string) (bool, error) { return true, nil }
+				} else {
+					visible = func(path string) (bool, error) {
+						buf, err := s.readMetadata(ctx, path)
+						if err != nil {
+							return false, err
+						}
+						defer metaDataPoolPut(buf)
+						e := metaCacheEntry{metadata: buf}
+						return !e.isAllFreeVersions() && (opts.IncludeDeleted || !e.isLatestDeletemarker()), nil
+					}
+				}
+			}
+			branch, err := namespaceDirectory(ctx, dir, false, legacy, visible)
+			if err != nil {
+				return err
+			}
+			if branch {
 				dirStack = append(dirStack, meta.name+slashSeparator)
 			}
 		}
