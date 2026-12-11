@@ -1212,6 +1212,38 @@ func (s *xlStorage) deletePartFiles(volumeDir, dir string, parts []ObjectPartInf
 	return nil
 }
 
+// retireDataDir completes a committed overwrite on the drive. The backup
+// names the old parts and remains available for retries until they are gone.
+func (s *xlStorage) retireDataDir(ctx context.Context, volumeDir, dir, dataDir string) error {
+	if !validRetiredDataDir(dataDir) || pathutil.Base(dir) != dataDir {
+		return errFileCorrupt
+	}
+	backup := pathJoin(dir, xlStorageFormatFileBackup)
+	buf, err := s.readMetadata(ctx, backup)
+	if osIsNotExist(err) {
+		return nil // Already retired, or no manifest proving ownership.
+	}
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	defer metaDataPoolPut(buf)
+	versions, err := getAllFileInfoVersions(buf, "", "", true)
+	if err != nil {
+		return err
+	}
+	for _, fi := range versions.Versions {
+		// A pre-migration xl.json describes parts relative to its object.
+		// RenameData uses legacyDataDir when preserving that layout.
+		if fi.DataDir != dataDir && !(fi.XLV1 && fi.DataDir == "" && dataDir == legacyDataDir) {
+			continue
+		}
+		if err := s.deletePartFiles(volumeDir, dir, fi.Parts); err != nil {
+			return err
+		}
+	}
+	return s.deleteFile(volumeDir, backup, false, false)
+}
+
 func (s *xlStorage) deleteLegacyObject(volumeDir, object string, buf []byte) error {
 	var meta xlMetaV1Object
 	if err := jsoniter.Unmarshal(buf, &meta); err != nil || !meta.valid() {
@@ -2564,6 +2596,9 @@ func (s *xlStorage) Delete(ctx context.Context, volume string, path string, dele
 		return err
 	}
 
+	if deleteOpts.OldDataDir != "" {
+		return s.retireDataDir(ctx, volumeDir, filePath, deleteOpts.OldDataDir)
+	}
 	// Delete file and delete parent directory as well if it's empty.
 	return s.deleteFile(volumeDir, filePath, deleteOpts.Recursive, deleteOpts.Immediate)
 }

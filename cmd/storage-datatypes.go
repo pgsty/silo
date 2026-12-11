@@ -35,8 +35,9 @@ type DeleteOptions struct {
 	Recursive bool `msg:"r"`
 	Immediate bool `msg:"i"`
 	UndoWrite bool `msg:"u"`
-	// OldDataDir of the previous object
-	OldDataDir string `msg:"o,omitempty"` // old data dir used only when to revert a rename()
+	// OldDataDir identifies the previous generation for DeleteVersion
+	// rollback or Delete's post-commit retirement of its parts.
+	OldDataDir string `msg:"o,omitempty"`
 }
 
 // BaseOptions represents common options for all Storage API calls

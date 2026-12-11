@@ -111,6 +111,44 @@ func TestRenameDataPreservesRollbackManifest(t *testing.T) {
 	}
 }
 
+func TestRemoteRetirementUsesManifestParts(t *testing.T) {
+	disk := newStorageRESTHTTPServerClient(t)
+	ctx := t.Context()
+	const volume, object = "foo", "parent"
+	dir := pathJoin(object, legacyDataDir)
+	backup := pathJoin(dir, xlStorageFormatFileBackup)
+	// part.2 has already been removed by an interrupted retirement. The
+	// backup identifies parts 1–3. The fourth part and child are independent.
+	for name, body := range map[string][]byte{
+		backup:                         getXLMetaBytes(3),
+		pathJoin(dir, "part.1"):        []byte("first"),
+		pathJoin(dir, "part.3"):        []byte("third"),
+		pathJoin(dir, "part.4"):        []byte("unclaimed"),
+		pathJoin(dir, "child/xl.meta"): []byte("child metadata"),
+	} {
+		if err := disk.WriteAll(ctx, volume, name, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	er := erasureObjects{}
+	for range 2 {
+		if err := er.commitRenameDataDir(ctx, volume, object, legacyDataDir, []StorageAPI{disk}, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{backup, pathJoin(dir, "part.1"), pathJoin(dir, "part.3")} {
+		if _, err := disk.ReadAll(ctx, volume, name); err != errFileNotFound {
+			t.Fatalf("read retired %s: %v", name, err)
+		}
+	}
+	for name, want := range map[string]string{"part.4": "unclaimed", "child/xl.meta": "child metadata"} {
+		body, err := disk.ReadAll(ctx, volume, pathJoin(dir, name))
+		if string(body) != want || err != nil {
+			t.Fatalf("read surviving %s: %q, %v", name, body, err)
+		}
+	}
+}
+
 func TestCheckPathLength(t *testing.T) {
 	// Check path length restrictions are not same on windows/darwin
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
