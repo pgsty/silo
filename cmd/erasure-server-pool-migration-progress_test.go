@@ -49,8 +49,8 @@ func (d migrationProgressReadDisk) ReadVersion(ctx context.Context, orig, bucket
 	return d.StorageAPI.ReadVersion(ctx, orig, bucket, object, version, opts)
 }
 
-// Buffer every drive's first walk before publishing any entry. Thus deleting
-// the parent cannot accidentally let this same walk discover the child.
+// Buffer every drive's first walk before publishing any entry. Removing a
+// source version while consuming the walk cannot change that snapshot.
 type migrationSnapshotWalk struct {
 	bucket string
 	drives int32
@@ -288,16 +288,24 @@ func TestFreeVersionDecommissionRescansChildren(t *testing.T) {
 	migrationProgressPrepare(t, f.z, "decommission")
 	bi := decomBucketInfo{Name: f.bucket}
 	removed, err := f.z.decommissionPoolWalk(t.Context(), 0, f.z.serverPools[0], bi)
-	if err != nil || removed != 1 {
-		t.Fatalf("free-only parent removal: removed=%d err=%v", removed, err)
+	if err != nil || removed != 2 {
+		t.Fatalf("first walk of free-only parent and stored child: removed=%d err=%v", removed, err)
 	}
+	destination := f.z.serverPools[1].GetObjectNInfo
+	if body := migrationTestBody(t, destination, f.bucket, "k/b", ""); body != "k/b child" {
+		t.Fatalf("first walk left child unreadable on the destination: %q", body)
+	}
+	mustIAM(t, f.z.checkAfterDecomBucket(t.Context(), 0, bi))
+
+	// A write on the source after the snapshot still needs another pass.
+	f.put("k/late", "late", UTCNow())
 	if err := f.z.checkAfterDecomBucket(t.Context(), 0, bi); err == nil {
-		t.Fatal("the newly exposed child must still block completion")
+		t.Fatal("a child written after the first walk must block completion")
 	}
 	mustIAM(t, f.z.decommissionPool(t.Context(), 0, f.z.serverPools[0], bi))
 	mustIAM(t, f.z.checkAfterDecomBucket(t.Context(), 0, bi))
-	if body := migrationTestBody(t, f.z.GetObjectNInfo, f.bucket, "k/b", ""); body != "k/b child" {
-		t.Fatalf("child reads %q", body)
+	if body := migrationTestBody(t, destination, f.bucket, "k/late", ""); body != "k/late late" {
+		t.Fatalf("late child reads %q on the destination", body)
 	}
 	if !slices.Contains(f.tier.removed, f.remote("k", "parent")) {
 		t.Fatal("free version cleanup did not delete its remote object")
