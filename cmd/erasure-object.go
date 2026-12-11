@@ -2068,15 +2068,42 @@ func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object
 	if dataDir == "" {
 		return nil
 	}
+	if !validRetiredDataDir(dataDir) {
+		return errFileCorrupt
+	}
+	dir := pathJoin(object, dataDir)
+	backup := pathJoin(dir, xlStorageFormatFileBackup)
 	g := errgroup.WithNErrs(len(onlineDisks))
 	for index := range onlineDisks {
 		g.Go(func() error {
 			if onlineDisks[index] == nil {
 				return nil
 			}
-			return onlineDisks[index].Delete(ctx, bucket, pathJoin(object, dataDir), DeleteOptions{
-				Recursive: true,
-			})
+			disk := onlineDisks[index]
+			buf, err := disk.ReadAll(ctx, bucket, backup)
+			if errors.Is(err, errFileNotFound) {
+				return nil // Already retired, or no manifest proving ownership.
+			}
+			if err != nil {
+				return err
+			}
+			defer metaDataPoolPut(buf)
+			versions, err := getAllFileInfoVersions(buf, bucket, object, true)
+			if err != nil {
+				return err
+			}
+			for _, fi := range versions.Versions {
+				if fi.DataDir != dataDir {
+					continue
+				}
+				for _, part := range fi.Parts {
+					if err := disk.Delete(ctx, bucket, pathJoin(dir, fmt.Sprintf("part.%d", part.Number)), DeleteOptions{}); err != nil {
+						return err
+					}
+				}
+			}
+			// Keep the manifest until cleanup succeeds so a retry can finish.
+			return disk.Delete(ctx, bucket, backup, DeleteOptions{})
 		}, index)
 	}
 

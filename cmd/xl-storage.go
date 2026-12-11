@@ -1141,7 +1141,7 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	if legacyJSON {
 		// Delete the meta file, if there are no more versions the
 		// top level parent is automatically removed.
-		return s.deleteFile(volumeDir, pathJoin(volumeDir, path), true, false)
+		return s.deleteLegacyObject(volumeDir, path, buf)
 	}
 
 	var xlMeta xlMetaV2
@@ -1150,38 +1150,11 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	}
 
 	for _, fi := range fis {
-		dataDir, err := xlMeta.DeleteVersion(fi)
-		if err != nil {
+		if err := s.deleteVersionParts(volumeDir, path, &xlMeta, fi); err != nil {
 			if !fi.Deleted && (err == errFileNotFound || err == errFileVersionNotFound) {
-				// Ignore these since they do not exist
 				continue
 			}
 			return err
-		}
-		if dataDir != "" {
-			versionID := fi.VersionID
-			if versionID == "" {
-				versionID = nullVersionID
-			}
-
-			// PR #11758 used DataDir, preserve it
-			// for users who might have used master
-			// branch
-			xlMeta.data.remove(versionID, dataDir)
-
-			// We need to attempt delete "dataDir" on the disk
-			// due to a CopyObject() bug where it might have
-			// inlined the data incorrectly, to avoid a situation
-			// where we potentially leave "DataDir"
-			filePath := pathJoin(volumeDir, path, dataDir)
-			if err = checkPathLength(filePath); err != nil {
-				return err
-			}
-			if err = s.moveToTrash(filePath, true, false); err != nil {
-				if err != errFileNotFound {
-					return err
-				}
-			}
 		}
 	}
 
@@ -1196,7 +1169,59 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 		return s.WriteAll(ctx, volume, pathJoin(path, xlStorageFormatFile), buf)
 	}
 
-	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), true, false)
+	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), false, false)
+}
+
+// deleteVersionParts retires only files named by the removed version. A
+// data directory may also contain metadata or subdirectories of other keys.
+func (s *xlStorage) deleteVersionParts(volumeDir, object string, xl *xlMetaV2, fi FileInfo) error {
+	_, old, _ := xl.findVersionStr(fi.VersionID)
+	dir, err := xl.DeleteVersion(fi)
+	if err != nil || dir == "" {
+		return err
+	}
+	if old == nil || old.getDataDir() != dir || !validRetiredDataDir(dir) {
+		return errFileCorrupt
+	}
+	id := fi.VersionID
+	if id == "" {
+		id = nullVersionID
+	}
+	xl.data.remove(id, dir)
+	stored, err := old.ToFileInfo("", object, true)
+	if err != nil {
+		return err
+	}
+	return s.deletePartFiles(volumeDir, pathJoin(volumeDir, object, dir), stored.Parts)
+}
+
+func validRetiredDataDir(dir string) bool {
+	if dir == legacyDataDir {
+		return true
+	}
+	id, err := uuid.Parse(dir)
+	return err == nil && id.String() == dir
+}
+
+func (s *xlStorage) deletePartFiles(volumeDir, dir string, parts []ObjectPartInfo) error {
+	for _, part := range parts {
+		if err := s.deleteFile(volumeDir, pathJoin(dir, fmt.Sprintf("part.%d", part.Number)), false, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *xlStorage) deleteLegacyObject(volumeDir, object string, buf []byte) error {
+	var meta xlMetaV1Object
+	if err := jsoniter.Unmarshal(buf, &meta); err != nil || !meta.valid() {
+		return errFileCorrupt
+	}
+	dir := pathJoin(volumeDir, object)
+	if err := s.deletePartFiles(volumeDir, dir, meta.Parts); err != nil {
+		return err
+	}
+	return s.deleteFile(volumeDir, pathJoin(dir, xlStorageFormatFileV1), false, false)
 }
 
 // DeleteVersions deletes slice of versions, it can be same object
@@ -1376,7 +1401,7 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		}
 		// Delete the meta file, if there are no more versions the
 		// top level parent is automatically removed.
-		return s.deleteFile(volumeDir, pathJoin(volumeDir, path), true, false)
+		return s.deleteLegacyObject(volumeDir, path, buf)
 	}
 
 	var xlMeta xlMetaV2
@@ -1384,33 +1409,8 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		return err
 	}
 
-	dataDir, err := xlMeta.DeleteVersion(fi)
-	if err != nil {
+	if err := s.deleteVersionParts(volumeDir, path, &xlMeta, fi); err != nil {
 		return err
-	}
-	if dataDir != "" {
-		versionID := fi.VersionID
-		if versionID == "" {
-			versionID = nullVersionID
-		}
-		// PR #11758 used DataDir, preserve it
-		// for users who might have used master
-		// branch
-		xlMeta.data.remove(versionID, dataDir)
-
-		// We need to attempt delete "dataDir" on the disk
-		// due to a CopyObject() bug where it might have
-		// inlined the data incorrectly, to avoid a situation
-		// where we potentially leave "DataDir"
-		filePath := pathJoin(volumeDir, path, dataDir)
-		if err = checkPathLength(filePath); err != nil {
-			return err
-		}
-		if err = s.moveToTrash(filePath, true, false); err != nil {
-			if err != errFileNotFound {
-				return err
-			}
-		}
 	}
 
 	if len(xlMeta.versions) != 0 {
@@ -1428,7 +1428,7 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		return renameAll(pathJoin(filePath, opts.OldDataDir, xlStorageFormatFileBackup), pathJoin(filePath, xlStorageFormatFile), filePath)
 	}
 
-	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), true, false)
+	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), false, false)
 }
 
 // Updates only metadata for a given version.
@@ -2743,7 +2743,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 				// legacy data dir means its old content, honor system umask.
 				if err = mkdirAll(legacyDataPath, 0o777, dstVolumeDir); err != nil {
 					// any failed mkdir-calls delete them.
-					s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+					s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 					return res, osErrToFileErr(err)
 				}
 				for _, entry := range legacyEntries {
@@ -2754,7 +2754,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 					if err = Rename(pathJoin(currentDataPath, entry), pathJoin(legacyDataPath, entry)); err != nil {
 						// Any failed rename calls un-roll previous transaction.
-						s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+						s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 
 						return res, osErrToFileErr(err)
 					}
@@ -2822,7 +2822,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	if err = xlMeta.AddVersion(fi); err != nil {
 		if legacyPreserved {
 			// Any failed rename calls un-roll previous transaction.
-			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+			s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 		}
 		return res, err
 	}
@@ -2843,7 +2843,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	defer metaDataPoolPut(newDstBuf)
 	if err != nil {
 		if legacyPreserved {
-			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+			s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 		}
 		return res, errFileCorrupt
 	}
@@ -2854,7 +2854,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 	if err = s.WriteAll(ctx, srcVolume, pathJoin(srcPath, xlStorageFormatFile), newDstBuf); err != nil {
 		if legacyPreserved {
-			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+			s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 		}
 		return res, osErrToFileErr(err)
 	}
@@ -2862,26 +2862,26 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 	notInline := srcDataPath != "" && len(fi.Data) == 0 && fi.Size > 0
 	if notInline {
-		if healing {
-			// renameAll only for objects that have xl.meta not saved inline.
-			// this must be done in healing only, otherwise it is expected
-			// that for fresh PutObject() call dstDataPath can never exist.
-			// if its an overwrite then the caller deletes the DataDir
-			// in a separate RPC call.
-			s.moveToTrash(dstDataPath, true, false)
-
-			// If we are healing we should purge any legacyDataPath content,
-			// that was previously preserved during PutObject() call
-			// on a versioned bucket.
-			s.moveToTrash(legacyDataPath, true, false)
-		}
 		if contextCanceled(ctx) {
 			return res, ctx.Err()
 		}
-		if err = renameAll(srcDataPath, dstDataPath, skipParent); err != nil {
+		if healing {
+			// Heal only the parts we have staged. Other objects may share
+			// the physical directory with these parts.
+			for _, part := range fi.Parts {
+				name := fmt.Sprintf("part.%d", part.Number)
+				err = renameAll(pathJoin(srcDataPath, name), pathJoin(dstDataPath, name), skipParent)
+				if err != nil {
+					break
+				}
+			}
+		} else {
+			err = renameAll(srcDataPath, dstDataPath, skipParent)
+		}
+		if err != nil {
 			if legacyPreserved {
 				// Any failed rename calls un-roll previous transaction.
-				s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+				s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 			}
 			// if its a partial rename() do not attempt to delete recursively.
 			s.deleteFile(dstVolumeDir, dstDataPath, false, false)
@@ -2905,7 +2905,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 		// preserve current xl.meta inside the oldDataDir.
 		if err = s.writeAll(ctx, dstVolume, pathJoin(dstPath, res.OldDataDir, xlStorageFormatFileBackup), dstBuf, true, skipParent); err != nil {
 			if legacyPreserved {
-				s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+				s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 			}
 			return res, osErrToFileErr(err)
 		}
@@ -2920,7 +2920,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	if err = renameAll(srcFilePath, dstFilePath, skipParent); err != nil {
 		if legacyPreserved {
 			// Any failed rename calls un-roll previous transaction.
-			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+			s.deleteFile(dstVolumeDir, legacyDataPath, false, false)
 		}
 		// if its a partial rename() do not attempt to delete recursively.
 		// this can be healed since all parts are available.
@@ -3270,9 +3270,9 @@ func (s *xlStorage) StatInfoFile(ctx context.Context, volume, path string, glob 
 	return stat, nil
 }
 
-// CleanAbandonedData will read metadata of the object on disk
-// and delete any data directories and inline data that isn't referenced in metadata.
-// Metadata itself is not modified, only inline data.
+// CleanAbandonedData removes unreferenced inline entries from this object's metadata.
+// A directory absent from the manifest has no ownership information. It may hold
+// independent objects or belong to a pending write or rollback.
 func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path string) error {
 	if volume == "" || path == "" {
 		return nil // Ignore
@@ -3298,58 +3298,22 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	if err != nil {
 		return err
 	}
-	foundDirs := make(map[string]struct{}, len(xl.versions))
-	err = readDirFn(baseDir, func(name string, typ os.FileMode) error {
-		if !typ.IsDir() {
-			return nil
-		}
-		// See if directory has a UUID name.
-		base := filepath.Base(name)
-		_, err := uuid.Parse(base)
-		if err == nil {
-			foundDirs[base] = struct{}{}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
 	wantDirs, err := xl.getDataDirs()
 	if err != nil {
 		return err
 	}
-
-	// Delete all directories we expect to be there.
-	for _, dir := range wantDirs {
-		delete(foundDirs, dir)
-	}
-
-	// Delete excessive directories.
-	// Do not abort on context errors.
-	for dir := range foundDirs {
-		toRemove := pathJoin(volumeDir, path, dir+SlashSeparator)
-		err = s.deleteFile(volumeDir, toRemove, true, true)
-		diskHealthCheckOK(ctx, err)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Do the same for inline data
 	dirs, err := xl.data.list()
 	if err != nil {
 		return err
 	}
-
-	// Clear and repopulate
-	clear(foundDirs)
+	foundDirs := make(map[string]struct{}, len(dirs))
 
 	// Populate into map
 	for _, k := range dirs {
 		foundDirs[k] = struct{}{}
 	}
 
-	// Delete all directories we expect to be there.
+	// Retain inline entries referenced by a stored version.
 	for _, dir := range wantDirs {
 		delete(foundDirs, dir)
 	}

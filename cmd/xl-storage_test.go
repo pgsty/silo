@@ -32,6 +32,40 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestRetireStoredParentParts(t *testing.T) {
+	for _, op := range []string{"overwrite", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			z, bucket, router := nullQuorumBackend(t)
+			const parent = "stored-parent"
+			nullQuorumPut(t, z, bucket, parent, bytes.Repeat([]byte("data"), 1<<20), ObjectOptions{})
+			disk := z.serverPools[0].getHashedSet(parent).getDisks()[0]
+			fi, err := disk.ReadVersion(t.Context(), "", bucket, parent, "", ReadOptions{})
+			if err != nil || len(fi.Parts) != 1 {
+				t.Fatalf("parent metadata: parts=%d, err=%v", len(fi.Parts), err)
+			}
+			part := pathJoin(parent, fi.DataDir, "part.1")
+			if _, err = disk.StatInfoFile(t.Context(), bucket, part, false); err != nil {
+				t.Fatal(err)
+			}
+			child := pathJoin(parent, fi.DataDir, "details")
+			content := []byte("independent object")
+			nullQuorumPut(t, z, bucket, child, content, ObjectOptions{})
+			if op == "overwrite" {
+				nullQuorumPut(t, z, bucket, parent, []byte("new parent"), ObjectOptions{})
+			} else if _, err := z.DeleteObject(t.Context(), bucket, parent, ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = disk.StatInfoFile(t.Context(), bucket, part, false); err != errPathNotFound {
+				t.Fatalf("retired part: got %v, want %v", err, errPathNotFound)
+			}
+			rec := nullQuorumRequest(t, router, "GET", makeTestTargetURL("", bucket, child, nil))
+			if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), content) {
+				t.Fatalf("child after %s: HTTP %d, body %q", op, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestCheckPathLength(t *testing.T) {
 	// Check path length restrictions are not same on windows/darwin
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
@@ -1694,9 +1728,20 @@ func TestXLStorageCleanAbandonedInlineData(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Disk entries have independent ownership from inline map entries.
+	child := pathJoin(object, orphan, "child")
+	childInfo := newFileInfo(child, 2, 2)
+	childInfo.Erasure.Index, childInfo.ModTime = 1, UTCNow()
+	if err := disk.WriteMetadata(ctx, "", volume, child, childInfo); err != nil {
+		t.Fatal(err)
+	}
+
 	for pass := 1; pass <= 2; pass++ {
 		if err := disk.CleanAbandonedData(ctx, volume, object); err != nil {
 			t.Fatalf("cleanup %d: %v", pass, err)
+		}
+		if _, err := disk.ReadVersion(ctx, "", volume, child, "", ReadOptions{}); err != nil {
+			t.Fatalf("child metadata after cleanup %d: %v", pass, err)
 		}
 		raw, err := disk.ReadAll(ctx, volume, metaPath)
 		if err != nil {
