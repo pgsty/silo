@@ -206,6 +206,8 @@ type restoreTwoPhaseFaults struct {
 	// rename: "" passes the publication through, "fail" fails it without
 	// applying it, "apply-fail" applies it and then reports a failure.
 	rename atomic.Value
+	// cleanupFails rejects retirement after the publication decision.
+	cleanupFails atomic.Bool
 	// oldDataDir, when set, replaces the old data directory a publication
 	// reports.
 	oldDataDir atomic.Pointer[string]
@@ -247,6 +249,13 @@ func (d restoreTwoPhaseDisk) RenameData(ctx context.Context, sv, sp string, fi F
 		resp.OldDataDir = *old
 	}
 	return resp, err
+}
+
+func (d restoreTwoPhaseDisk) Delete(ctx context.Context, vol, path string, opts DeleteOptions) error {
+	if vol == d.bucket && opts.OldDataDir != "" && d.f.cleanupFails.Load() {
+		return errFaultyDisk
+	}
+	return d.StorageAPI.Delete(ctx, vol, path, opts)
 }
 
 func (d restoreTwoPhaseDisk) WriteMetadata(ctx context.Context, orig, vol, path string, fi FileInfo) error {
@@ -319,7 +328,7 @@ func restoreTwoPhaseDelays(t *testing.T, delays ...time.Duration) {
 
 // A publication that reaches fewer drives than the write quorum is brought
 // back to the unrestored version on every drive, under the same lock hold.
-// No directory is deleted: the staged one is left to abandoned-data cleanup.
+// A converged rollback retires each staged shard and its rollback manifest.
 // The version restores again once the drives work.
 func TestRestorePublicationBelowQuorumReverts(t *testing.T) {
 	for _, multipart := range []bool{false, true} {
@@ -340,20 +349,15 @@ func TestRestorePublicationBelowQuorumReverts(t *testing.T) {
 						i, fi.Metadata[xhttp.AmzRestore], fi.IsRemote(), fi.DataDir, before[i].DataDir)
 				}
 			}
-			// The drives that published keep the staged directory.
-			for i := 2; i < len(disks); i++ {
-				entries, err := os.ReadDir(filepath.Join(disks[i].Endpoint().Path, r.bucket, r.object))
+			for i, disk := range disks {
+				entries, err := os.ReadDir(filepath.Join(disk.Endpoint().Path, r.bucket, r.object))
 				if err != nil {
 					t.Fatal(err)
 				}
-				dirs := 0
 				for _, e := range entries {
-					if e.IsDir() && e.Name() != before[i].DataDir {
-						dirs++
+					if e.Name() != xlStorageFormatFile {
+						t.Errorf("drive %d retained %s after convergence", i, e.Name())
 					}
-				}
-				if dirs == 0 {
-					t.Errorf("drive %d: the published data directory was deleted", i)
 				}
 			}
 			faults.rename.Store("")
@@ -385,6 +389,63 @@ func TestRestorePublicationUncertainCommits(t *testing.T) {
 	}
 	if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("restored contents: %v", err)
+	}
+}
+
+func TestRestoreConvergenceRetriesRetirement(t *testing.T) {
+	for _, mode := range []string{"fail", "apply-fail"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+			oi, body := nativeRestoreSeed(t, r, 0, false, true)
+			fault := &restoreTwoPhaseFaults{}
+			fault.rename.Store(mode)
+			flaky := &restoreTwoPhaseFaults{}
+			flaky.cleanupFails.Store(true)
+			disks := restoreTwoPhaseFaulty(t, r, fault, fault, flaky)
+			er := r.z.serverPools[0].getHashedSet(r.object)
+			committed := mode == "apply-fail"
+			ctx := t.Context()
+			err := r.z.RestoreTransitionedObject(ctx, r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID))
+			if (err == nil) != committed {
+				t.Fatalf("restore result: %v", err)
+			}
+			var records int
+			for _, disk := range disks {
+				items, err := disk.ListDir(ctx, "", minioMetaBucket, dataRetirementDir, -1)
+				if err != nil && !errors.Is(err, errFileNotFound) {
+					t.Fatal(err)
+				}
+				records += len(items)
+			}
+			if records == 0 {
+				t.Fatal("failed cleanup did not leave a retry record")
+			}
+			flaky.cleanupFails.Store(false)
+			for _, disk := range disks {
+				er.retryRetirements(ctx, r.z, disk)
+				if items, _ := disk.ListDir(ctx, "", minioMetaBucket, dataRetirementDir, -1); len(items) != 0 {
+					t.Fatalf("pending retirement: %v", items)
+				}
+			}
+			for i, fi := range restoreTwoPhaseEntries(t, r, disks, oi.VersionID) {
+				root := filepath.Join(disks[i].Endpoint().Path, r.bucket, r.object)
+				items, err := os.ReadDir(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range items {
+					if entry.Name() != xlStorageFormatFile && (!committed || entry.Name() != fi.DataDir) {
+						t.Errorf("drive %d retained %s", i, entry.Name())
+					}
+				}
+				if restoreTwoPhaseRestored(fi) != committed {
+					t.Errorf("drive %d restore status %q", i, fi.Metadata[xhttp.AmzRestore])
+				}
+			}
+			if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(body, got) {
+				t.Fatalf("contents after retirement: %v", err)
+			}
+		})
 	}
 }
 
@@ -747,7 +808,7 @@ func TestRestorePublishedRevisionAcrossExpiry(t *testing.T) {
 	expiry := time.Now().Add(2 * time.Second).Truncate(time.Second).Add(time.Second)
 	st := &restoreStage{dataDir: mustGetUUID(), expiry: expiry}
 	published := restorePublished(fi, fi, st, 0)
-	key, err := fileInfoRevision(published)
+	key, _, err := fileInfoRevision(published)
 	if err != nil {
 		t.Fatal(err)
 	}

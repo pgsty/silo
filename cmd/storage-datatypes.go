@@ -38,14 +38,17 @@ type DeleteOptions struct {
 	// OldDataDir identifies the previous generation for DeleteVersion
 	// rollback or Delete's post-commit retirement of its parts.
 	OldDataDir string `msg:"o,omitempty"`
+	// RetireID binds cleanup and rollback to the backup of one transaction.
+	RetireID string `msg:"ri,omitempty"`
 }
 
 // BaseOptions represents common options for all Storage API calls
 type BaseOptions struct{}
 
-// RenameOptions represents rename API options, currently its same as BaseOptions
+// RenameOptions identifies the rollback manifest for this publication.
 type RenameOptions struct {
 	BaseOptions
+	RetireID string `msg:"ri,omitempty"`
 }
 
 // DiskInfoOptions options for requesting custom results.
@@ -505,6 +508,11 @@ type WriteAllHandlerParams struct {
 	Buf      []byte `msg:"b"`
 }
 
+const (
+	retireManifestParts = 1
+	retireBackupOnly    = 2
+)
+
 // RenameDataResp - RenameData()'s response.
 // Provides information about the final state of Rename()
 //   - on xl.meta (array of versions) on disk to check for version disparity
@@ -513,7 +521,8 @@ type WriteAllHandlerParams struct {
 //     hang-around in-case we need some form of recovery.
 type RenameDataResp struct {
 	Sign       []byte `msg:"s"`
-	OldDataDir string `msg:"od"` // contains '<uuid>', it is designed to be passed as value to Delete(bucket, pathJoin(object, dataDir))
+	RetireMode uint8  `msg:"rm,omitempty"` // zero for peers that use an untagged backup
+	OldDataDir string `msg:"od"`           // contains '<uuid>', it is designed to be passed as value to Delete(bucket, pathJoin(object, dataDir))
 }
 
 const (

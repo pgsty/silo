@@ -130,9 +130,8 @@ func TestRemoteRetirementUsesManifestParts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	er := erasureObjects{}
 	for range 2 {
-		if err := er.commitRenameDataDir(ctx, volume, object, legacyDataDir, []StorageAPI{disk}, 1); err != nil {
+		if err := disk.Delete(ctx, volume, retainSlash(dir), DeleteOptions{OldDataDir: legacyDataDir}); err != nil {
 			t.Fatal(err)
 		}
 	}

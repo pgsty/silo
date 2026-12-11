@@ -265,23 +265,23 @@ func (er erasureObjects) stageRestore(ctx context.Context, bucket, object string
 // fileInfoRevision returns the canonical revisionKey produced when fi is
 // written to xl.meta. Because versionRevision zeroes Erasure.Index and
 // normalizes UsesDataDir, every slot of the same write yields the same key.
-func fileInfoRevision(fi FileInfo) (revisionKey, error) {
+func fileInfoRevision(fi FileInfo) (revisionKey, []byte, error) {
 	var x xlMetaV2
 	if err := x.AddVersion(fi); err != nil {
-		return revisionKey{}, err
+		return revisionKey{}, nil, err
 	}
 	buf, err := x.AppendTo(nil)
 	if err != nil {
-		return revisionKey{}, err
+		return revisionKey{}, nil, err
 	}
 	var y xlMetaV2
 	if err := y.Load(buf); err != nil {
-		return revisionKey{}, err
+		return revisionKey{}, nil, err
 	}
 	if len(y.versions) != 1 {
-		return revisionKey{}, errFileCorrupt
+		return revisionKey{}, nil, errFileCorrupt
 	}
-	return versionRevision(y.versions[0], y.metaV), nil
+	return versionRevision(y.versions[0], y.metaV), buf, nil
 }
 
 // restorePublication records a failed commit's pre-commit, published, and
@@ -301,6 +301,8 @@ type restorePublication struct {
 	hasPubKey      bool
 	conv           []FileInfo
 	convKey        revisionKey
+	stageManifest  []byte
+	staged         []bool
 }
 
 func buildRestorePublication(bucket, object string, st *restoreStage, attempt *restoreAttempt, quorum int, dist []int, gen restoreGeneration, files []FileInfo) (*restorePublication, error) {
@@ -311,6 +313,7 @@ func buildRestorePublication(bucket, object string, st *restoreStage, attempt *r
 		before:    make([]*revisionKey, n),
 		anyBefore: make(map[revisionKey]bool),
 		conv:      make([]FileInfo, n),
+		staged:    slices.Clone(st.staged),
 	}
 	if st.versionID != nullVersionID {
 		id, err := uuid.Parse(st.versionID)
@@ -321,7 +324,7 @@ func buildRestorePublication(bucket, object string, st *restoreStage, attempt *r
 	}
 	// versionRevision ignores Erasure.Index, so compute the convergence and
 	// published revision keys once instead of N times.
-	convKey, err := fileInfoRevision(restoreUnrestored(gen.fi, 0))
+	convKey, _, err := fileInfoRevision(restoreUnrestored(gen.fi, 0))
 	if err != nil {
 		return nil, toObjectErr(err, bucket, object)
 	}
@@ -334,11 +337,12 @@ func buildRestorePublication(bucket, object string, st *restoreStage, attempt *r
 		}
 		pub.conv[s] = restoreUnrestored(gen.fi, s)
 		if !pub.hasPubKey && files[s].IsValid() {
-			pubKey, err := fileInfoRevision(files[s])
+			// The revision and part manifest refer to the same staged write.
+			pubKey, manifest, err := fileInfoRevision(files[s])
 			if err != nil {
 				return nil, toObjectErr(err, bucket, object)
 			}
-			pub.pubKey, pub.hasPubKey = pubKey, true
+			pub.pubKey, pub.hasPubKey, pub.stageManifest = pubKey, true, manifest
 		}
 	}
 	return pub, nil
@@ -443,7 +447,7 @@ func (er erasureObjects) commitRestore(ctx context.Context, bucket, object strin
 	}
 
 	errs := make([]error, n)
-	olds := make([]string, n)
+	renamed := make([]RenameDataResp, n)
 	var wg sync.WaitGroup
 	for s, disk := range targets {
 		if disk == nil {
@@ -453,8 +457,8 @@ func (er erasureObjects) commitRestore(ctx context.Context, bucket, object strin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, err := disk.RenameData(ctx, minioMetaTmpBucket, st.tmpID, files[s], bucket, object, RenameOptions{})
-			olds[s], errs[s] = resp.OldDataDir, err
+			resp, err := disk.RenameData(ctx, minioMetaTmpBucket, st.tmpID, files[s], bucket, object, RenameOptions{RetireID: st.dataDir})
+			renamed[s], errs[s] = resp, err
 		}()
 	}
 	wg.Wait()
@@ -473,15 +477,15 @@ func (er erasureObjects) commitRestore(ctx context.Context, bucket, object strin
 		if errs[s] != nil {
 			continue
 		}
-		if olds[s] == "" || (old != "" && olds[s] != old) {
+		if renamed[s].OldDataDir == "" || (old != "" && renamed[s].OldDataDir != old) {
 			old = ""
 			break
 		}
-		old = olds[s]
+		old = renamed[s].OldDataDir
 		cleanup[s] = targets[s]
 	}
 	if old != "" && old != st.dataDir {
-		er.commitRenameDataDir(ctx, bucket, object, old, cleanup, 1)
+		er.retireCommittedData(ctx, bucket, object, st.dataDir, cleanup, renamed)
 	}
 	if countErrs(errs, nil) < n {
 		er.addPartial(bucket, object, st.versionID)
@@ -532,17 +536,46 @@ func (pub *restorePublication) classify(ctx context.Context, disks []StorageAPI)
 	return held, published, converged, nil
 }
 
+// finishRestoreCleanup is called under the publication lock after observing
+// the outcome on disk. The stage UUID and its manifest belong to this restore.
+func (pub *restorePublication) finishRestoreCleanup(ctx context.Context, slots []StorageAPI, held []bool, committed bool) error {
+	old := dataRetirement{Bucket: pub.bucket, Object: pub.object, ID: pub.dataDir}
+	stage := old
+	stage.StageManifest = pub.stageManifest
+	name, err := rollbackFileName(pub.dataDir)
+	if err != nil {
+		return err
+	}
+	for s, disk := range slots {
+		if disk == nil || !held[s] || !pub.staged[s] {
+			continue
+		}
+		if !committed {
+			if err := stage.retireIfUnused(ctx, disk, pub.dataDir, name); err != nil {
+				stage.addTarget(disk, retireTarget{Dir: pub.dataDir})
+			}
+		}
+		if dir := pub.conv[s].DataDir; dir != "" && dir != pub.dataDir {
+			if err := old.retireIfUnused(ctx, disk, dir, name); err != nil {
+				old.addTarget(disk, retireTarget{Dir: dir})
+			}
+		}
+	}
+	return errors.Join(stage.persist(ctx, slots), old.persist(ctx, slots))
+}
+
 func (er erasureObjects) convergeRestore(ctx context.Context, pub *restorePublication) (restoreConvergence, error) {
 	disks := er.getDisks()
 	held, published, _, err := pub.classify(ctx, disks)
 	if err != nil {
 		return restoreStopped, err
 	}
+	slots := shuffleDisks(disks, pub.dist)
 	if published >= pub.quorum {
+		storageLogIf(ctx, pub.finishRestoreCleanup(ctx, slots, held, true))
 		er.addPartial(pub.bucket, pub.object, pub.versionID)
 		return restoreCommitted, nil
 	}
-	slots := shuffleDisks(disks, pub.dist)
 	files := make([]FileInfo, len(slots))
 	for s := range slots {
 		if !held[s] {
@@ -564,6 +597,9 @@ func (er erasureObjects) convergeRestore(ctx context.Context, pub *restorePublic
 		}
 	}
 	if published == 0 && converged == holding && converged >= pub.quorum {
+		if err := pub.finishRestoreCleanup(ctx, slots, held, false); err != nil {
+			return restoreIncomplete, err
+		}
 		return restoreConverged, nil
 	}
 	if werr == nil {

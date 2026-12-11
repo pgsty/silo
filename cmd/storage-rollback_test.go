@@ -42,7 +42,7 @@ func TestStorageTimeoutCoordinatorCancellation(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			_, _, _, err := renameData(ctx, disks, minioMetaTmpBucket, "staged", metadata, "bucket", "object", 3)
+			_, _, err := (erasureObjects{}).renameData(ctx, disks, minioMetaTmpBucket, "staged", metadata, "bucket", "object", 3)
 			done <- err
 		}()
 		for range disks {

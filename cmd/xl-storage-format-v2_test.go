@@ -396,8 +396,9 @@ func TestDeleteVersionWithSharedDataDir(t *testing.T) {
 	count := len(testCases)
 	for i := 4; i < len(testCases); i++ {
 		tc := testCases[i]
-		dataDir, err := xl.DeleteVersion(fileInfos[i])
+		removed, err := xl.DeleteVersion(fileInfos[i])
 		failOnErr(count+1, err)
+		dataDir := removed.getDataDir()
 		if dataDir != tc.expectedDataDir {
 			t.Fatalf("Expected %s but got %s", tc.expectedDataDir, dataDir)
 		}

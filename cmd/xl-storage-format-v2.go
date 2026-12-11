@@ -320,8 +320,8 @@ func (x xlMetaV2VersionHeader) sortsBefore(o xlMetaV2VersionHeader) bool {
 	return false
 }
 
-func (j xlMetaV2Version) getDataDir() string {
-	if j.Valid() {
+func (j *xlMetaV2Version) getDataDir() string {
+	if j != nil && j.Valid() {
 		switch j.Type {
 		case LegacyType:
 			return j.ObjectV1.DataDir
@@ -330,6 +330,14 @@ func (j xlMetaV2Version) getDataDir() string {
 		}
 	}
 	return ""
+}
+
+// Rollback manifests for root-layout XLv1 objects live under legacy/.
+func (j *xlMetaV2Version) rollbackDir() string {
+	if j.Type == LegacyType && j.ObjectV1.DataDir == "" {
+		return legacyDataDir
+	}
+	return j.getDataDir()
 }
 
 // Valid xl meta xlMetaV2Version is valid
@@ -1291,7 +1299,8 @@ func (x *xlMetaV2) setIdx(idx int, ver xlMetaV2Version) (err error) {
 	}
 	update := &x.versions[idx]
 	prevMod := update.header.ModTime
-	update.meta, err = ver.MarshalMsg(update.meta[:0:len(update.meta)])
+	// Loaded entries alias the on-disk manifest kept for rollback.
+	update.meta, err = ver.MarshalMsg(nil)
 	if err != nil {
 		update.meta = nil
 		return err
@@ -1354,9 +1363,8 @@ func (x *xlMetaV2) sortByModTime() {
 }
 
 // DeleteVersion deletes the version specified by version id.
-// returns to the caller which dataDir to delete, also
-// indicates if this is the last version.
-func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
+// It returns the stored version whose local parts can be retired.
+func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 	// This is a situation where versionId is explicitly
 	// specified as "null", as we do not save "null"
 	// string it is considered empty. But empty also
@@ -1370,41 +1378,51 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 	if fi.VersionID != "" {
 		uv, err = uuid.Parse(fi.VersionID)
 		if err != nil {
-			return "", errFileVersionNotFound
+			return nil, errFileVersionNotFound
 		}
 	}
 
 	if fi.TierFreeVersion() {
 		_, ver, err := x.findVersion(uv)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if ver.Type != DeleteType || !ver.DeleteMarker.FreeVersion() ||
 			string(ver.DeleteMarker.MetaSys[metaTierName]) != fi.TransitionTier ||
 			string(ver.DeleteMarker.MetaSys[metaTierObjName]) != fi.TransitionedObjName ||
 			string(ver.DeleteMarker.MetaSys[metaTierVersionID]) != fi.TransitionVersionID {
-			return "", errFileVersionNotFound
+			return nil, errFileVersionNotFound
 		}
+	}
+
+	// A version's inline value is private. Its external shards and the
+	// legacy inline alias keyed by data directory can belong to another version.
+	unshared := func(ver *xlMetaV2Version, err error) (*xlMetaV2Version, error) {
+		if err != nil {
+			return nil, err
+		}
+		if x.SharedDataDirCount(ver.ObjectV2.VersionID, ver.ObjectV2.DataDir) > 0 {
+			x.data.remove(normalizeVersionID(fi.VersionID))
+			return nil, nil
+		}
+		return ver, nil
 	}
 
 	if fi.ExpireRestored {
 		i, ver, err := x.findVersion(uv)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		// Check the stored type and transition before any marker, legacy or
 		// replication mutation. Only completed tiered objects own a cache.
 		if ver.Type != ObjectType || string(ver.ObjectV2.MetaSys[metaTierStatus]) != lifecycle.TransitionComplete {
-			return "", nil
+			return nil, nil
 		}
 		ver.ObjectV2.RemoveRestoreHdrs()
 		if err := x.setIdx(i, *ver); err != nil {
-			return "", err
+			return nil, err
 		}
-		if x.SharedDataDirCount(ver.ObjectV2.VersionID, ver.ObjectV2.DataDir) > 0 {
-			return "", nil
-		}
-		return uuid.UUID(ver.ObjectV2.DataDir).String(), nil
+		return unshared(ver, nil)
 	}
 
 	var ventry xlMetaV2Version
@@ -1419,7 +1437,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 			WrittenByVersion: globalVersionUnix,
 		}
 		if !ventry.Valid() {
-			return "", errors.New("internal error: invalid version entry generated")
+			return nil, errors.New("internal error: invalid version entry generated")
 		}
 	}
 	updateVersion := false
@@ -1465,18 +1483,18 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 		case LegacyType:
 			ver, err := x.getIdx(i)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 			x.versions = append(x.versions[:i], x.versions[i+1:]...)
 			if fi.Deleted {
 				err = x.addVersion(ventry)
 			}
-			return ver.ObjectV1.DataDir, err
+			return ver, err
 		case DeleteType:
 			if updateVersion {
 				ver, err := x.getIdx(i)
 				if err != nil {
-					return "", err
+					return nil, err
 				}
 				if len(ver.DeleteMarker.MetaSys) == 0 {
 					ver.DeleteMarker.MetaSys = make(map[string][]byte)
@@ -1498,27 +1516,27 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 					ver.DeleteMarker.MetaSys[k] = []byte(v)
 				}
 				err = x.setIdx(i, *ver)
-				return "", err
+				return nil, err
 			}
 			x.versions = append(x.versions[:i], x.versions[i+1:]...)
 			if fi.MarkDeleted && (fi.VersionPurgeStatus().Empty() || (fi.VersionPurgeStatus() != replication.VersionPurgeComplete)) {
 				err = x.addVersion(ventry)
 			} else if fi.Deleted && uv.String() == emptyUUID {
-				return "", x.addVersion(ventry)
+				return nil, x.addVersion(ventry)
 			}
-			return "", err
+			return nil, err
 		case ObjectType:
 			if updateVersion && !fi.Deleted {
 				ver, err := x.getIdx(i)
 				if err != nil {
-					return "", err
+					return nil, err
 				}
 				ver.ObjectV2.MetaSys[VersionPurgeStatusKey] = []byte(fi.ReplicationState.VersionPurgeStatusInternal)
 				for k, v := range fi.ReplicationState.ResetStatusesMap {
 					ver.ObjectV2.MetaSys[k] = []byte(v)
 				}
 				err = x.setIdx(i, *ver)
-				return uuid.UUID(ver.ObjectV2.DataDir).String(), err
+				return unshared(ver, err)
 			}
 		}
 	}
@@ -1529,7 +1547,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 		}
 		ver, err := x.getIdx(i)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		switch fi.TransitionStatus {
 		case lifecycle.TransitionComplete:
@@ -1549,19 +1567,83 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 		if fi.Deleted {
 			err = x.addVersion(ventry)
 		}
-		if x.SharedDataDirCount(ver.ObjectV2.VersionID, ver.ObjectV2.DataDir) > 0 {
-			// Found that another version references the same dataDir
-			// we shouldn't remove it, and only remove the version instead
-			return "", nil
-		}
-		return uuid.UUID(ver.ObjectV2.DataDir).String(), err
+		return unshared(ver, err)
 	}
 
 	if fi.Deleted {
 		err = x.addVersion(ventry)
-		return "", err
+		return nil, err
 	}
-	return "", errFileVersionNotFound
+	return nil, errFileVersionNotFound
+}
+
+// walkRetiredParts skips unrelated version bodies in indexed manifests.
+// Legacy JSON describes parts relative to the object before migration.
+func walkRetiredParts(buf []byte, dir string, visit func(*xlMetaV2Version) error) error {
+	id, err := uuid.Parse(dir)
+	if err != nil && dir != legacyDataDir {
+		return errFileCorrupt
+	}
+	var decoded xlMetaDataDirDecoder
+	match := func(kind VersionType, metaV uint8, raw []byte) error {
+		switch kind {
+		case ObjectType:
+			if dir == legacyDataDir {
+				return nil
+			}
+			if _, err := decoded.UnmarshalMsg(raw); err != nil {
+				return err
+			}
+			if decoded.ObjectV2 == nil {
+				return errFileCorrupt
+			}
+			if decoded.ObjectV2.DataDir != id {
+				return nil
+			}
+		case LegacyType:
+			// The legacy version records its physical layout as a string.
+		default:
+			return nil
+		}
+		var v xlMetaV2Version
+		if _, err := v.unmarshalV(metaV, raw); err != nil || !v.Valid() || v.Type != kind {
+			return errFileCorrupt
+		}
+		if kind == LegacyType && v.rollbackDir() != dir {
+			return nil
+		}
+		if kind == ObjectType && v.ObjectV2.DataDir != id {
+			return errFileCorrupt
+		}
+		return visit(&v)
+	}
+	index, _, err := isIndexedMetaV2(buf)
+	if err != nil {
+		return err
+	}
+	if index != nil {
+		n, hv, mv, entries, err := decodeXLHeaders(index)
+		if err != nil {
+			return err
+		}
+		return decodeVersions(entries, n, func(_ int, hdr, body []byte) error {
+			var h xlMetaV2VersionHeader
+			if _, err := h.unmarshalV(hv, hdr); err != nil {
+				return err
+			}
+			return match(h.Type, mv, body)
+		})
+	}
+	var xl xlMetaV2
+	if err := xl.LoadOrConvert(buf); err != nil {
+		return err
+	}
+	for _, e := range xl.versions {
+		if err := match(e.header.Type, xl.metaV, e.meta); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // xlMetaDataDirDecoder is a shallow decoder for decoding object datadir only.
@@ -1796,10 +1878,6 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 }
 
 func (x *xlMetaV2) SharedDataDirCount(versionID [16]byte, dataDir [16]byte) int {
-	// v2 object is inlined, if it is skip dataDir share check.
-	if x.data.entries() > 0 && x.data.find(uuid.UUID(versionID).String()) != nil {
-		return 0
-	}
 	var sameDataDirCount int
 	var decoded xlMetaDataDirDecoder
 	for _, version := range x.versions {
