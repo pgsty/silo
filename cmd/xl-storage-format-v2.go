@@ -1577,6 +1577,12 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 	return nil, errFileVersionNotFound
 }
 
+// Inline versions have no physical shards. Older metadata can store its
+// bytes under either the version ID or the data directory, without a flag.
+func (v *xlMetaV2Version) hasInlineData(data xlMetaInlineData, versionID, dir string) bool {
+	return v.Type == ObjectType && (v.ObjectV2.InlineData() || data.find(versionID) != nil || data.find(dir) != nil)
+}
+
 // A previous-release receipt, or a lost reply, does not report whether the
 // overwritten payload was inline. Its rollback manifest still has the bytes,
 // including the old layout which indexed them by data directory.
@@ -1602,7 +1608,7 @@ func retiredInlineOnly(buf []byte, dir string) (bool, error) {
 		if id != [16]byte{} {
 			key = uuid.UUID(id).String()
 		}
-		if v.Type == ObjectType && (v.ObjectV2.InlineData() || data.find(key) != nil || data.find(dir) != nil) {
+		if v.hasInlineData(data, key, dir) {
 			inline = true
 		} else {
 			external = true

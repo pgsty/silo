@@ -585,8 +585,8 @@ func TestRetirementJournalDropsCompletedEndpoints(t *testing.T) {
 // An inline parent owns no part files. A physical XLv1 child can own a file
 // named part.1 inside that parent's old UUID, even on an old-format drive.
 func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
-	for _, legacy := range []bool{true, false} {
-		t.Run(fmt.Sprintf("previous-coordinator=%t", legacy), func(t *testing.T) {
+	for _, mode := range []string{"lost-reply", "previous-coordinator", "delete", "bulk-delete", "tagged-directory-alias"} {
+		t.Run(mode, func(t *testing.T) {
 			d, _, err := newXLStorageTestSetup(t)
 			if err != nil {
 				t.Fatal(err)
@@ -602,7 +602,18 @@ func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
 			fi.Data, fi.Size = []byte("old"), 3
 			fi.AddObjectPart(1, "", 3, 3, fi.ModTime, nil, nil)
 			// A historical inline entry has bytes, but no inline header.
-			if err := d.WriteMetadata(ctx, "", bucket, key, fi); err != nil {
+			var meta xlMetaV2
+			if err := meta.AddVersion(fi); err != nil {
+				t.Fatal(err)
+			}
+			if (mode == "tagged-directory-alias" || mode == "bulk-delete") && !meta.data.rename(nullVersionID, fi.DataDir) {
+				t.Fatal("missing inline value for the legacy directory alias")
+			}
+			buf, err := meta.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.WriteAll(ctx, bucket, pathJoin(key, xlStorageFormatFile), buf); err != nil {
 				t.Fatal(err)
 			}
 			child := pathJoin(key, fi.DataDir)
@@ -612,23 +623,39 @@ func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
 			if err := d.WriteAll(ctx, bucket, pathJoin(child, "part.1"), []byte("child shard")); err != nil {
 				t.Fatal(err)
 			}
-			next := fi
-			next.DataDir, next.Data = mustGetUUID(), []byte("new")
-			next.SetInlineData()
-			tx := mustGetUUID()
-			if legacy {
-				tx = ""
-			}
-			_, err = d.RenameData(ctx, minioMetaTmpBucket, mustGetUUID(), next, bucket, key, RenameOptions{RetireID: tx})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if legacy {
-				err = d.Delete(ctx, bucket, child, DeleteOptions{Recursive: true})
-			} else {
-				r := dataRetirement{Bucket: bucket, Object: key, ID: tx}
-				name, _ := rollbackFileName(tx)
-				err = r.retireIfUnused(ctx, d, fi.DataDir, name)
+			switch mode {
+			case "delete":
+				err = d.DeleteVersion(ctx, bucket, key, fi, false, DeleteOptions{})
+			case "bulk-delete":
+				err = d.DeleteVersions(ctx, bucket, []FileInfoVersions{{Name: key, Versions: []FileInfo{fi}}}, DeleteOptions{})[0]
+			default:
+				next := fi
+				next.DataDir, next.Data = mustGetUUID(), []byte("new")
+				next.SetInlineData()
+				tx := mustGetUUID()
+				if mode == "previous-coordinator" {
+					tx = ""
+				}
+				var resp RenameDataResp
+				resp, err = d.RenameData(ctx, minioMetaTmpBucket, mustGetUUID(), next, bucket, key, RenameOptions{RetireID: tx})
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch mode {
+				case "previous-coordinator":
+					err = d.Delete(ctx, bucket, child, DeleteOptions{Recursive: true})
+				case "tagged-directory-alias":
+					if resp.RetireMode != retireBackupOnly {
+						t.Fatalf("inline receipt authorized deleting external parts: %+v", resp)
+					}
+					name, _ := rollbackFileName(tx)
+					volume, backup := rollbackPath(bucket, child, name)
+					err = d.Delete(ctx, volume, backup, DeleteOptions{})
+				default:
+					r := dataRetirement{Bucket: bucket, Object: key, ID: tx}
+					name, _ := rollbackFileName(tx)
+					err = r.retireIfUnused(ctx, d, fi.DataDir, name)
+				}
 			}
 			if err != nil {
 				t.Fatal(err)

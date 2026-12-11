@@ -1203,7 +1203,12 @@ func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object st
 	if !validRetiredDataDir(removed.rollbackDir()) {
 		return false, errFileCorrupt
 	}
-	xl.data.remove(normalizeVersionID(fi.VersionID), dir)
+	versionID := normalizeVersionID(fi.VersionID)
+	inline := removed.hasInlineData(xl.data, versionID, dir)
+	xl.data.remove(versionID, dir)
+	if inline {
+		return false, nil
+	}
 	partDir := pathJoin(volumeDir, object, dir)
 	if err := removeVersionParts(ctx, partDir, removed); err != nil {
 		return false, err
@@ -3071,7 +3076,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 			if replacingDir && (needsUndo || (!shared && (!healing || opts.RetireID != ""))) {
 				res.OldDataDir = dataDir
 				res.RetireMode = retireManifestParts
-				if shared || (ver.Type == ObjectType && (ver.ObjectV2.InlineData() || xlMeta.data.find(reqVID) != nil)) {
+				if shared || ver.hasInlineData(xlMeta.data, reqVID, dataDir) {
 					res.RetireMode = retireBackupOnly
 				}
 			}
