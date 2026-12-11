@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/minio/minio/internal/grid"
 )
@@ -63,14 +64,16 @@ func TestStorageTimeoutCoordinatorCancellation(t *testing.T) {
 
 type rollbackOptionsDisk struct {
 	StorageAPI
-	mu   sync.Mutex
-	opts DeleteOptions
+	mu       sync.Mutex
+	opts     DeleteOptions
+	deadline time.Time
 }
 
-func (d *rollbackOptionsDisk) DeleteVersion(_ context.Context, _, _ string, _ FileInfo, _ bool, opts DeleteOptions) error {
+func (d *rollbackOptionsDisk) DeleteVersion(ctx context.Context, _, _ string, _ FileInfo, _ bool, opts DeleteOptions) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.opts = opts
+	d.deadline, _ = ctx.Deadline()
 	return nil
 }
 
@@ -102,12 +105,19 @@ func TestStorageRollbackRPCOptions(t *testing.T) {
 	}
 	client := &storageRESTClient{gridConn: tg.Managers[0].Connection(tg.Hosts[1]).Subroute(route)}
 	client.diskID.Store(new(string))
-	want := DeleteOptions{UndoWrite: true, OldDataDir: mustGetUUID()}
-	if err := client.DeleteVersion(t.Context(), "bucket", "object", FileInfo{}, false, want); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), globalDriveConfig.GetMaxTimeout()/2)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	want := DeleteOptions{UndoWrite: true, OldDataDir: mustGetUUID(), RetireID: mustGetUUID()}
+	if err := client.DeleteVersion(ctx, "bucket", "object", FileInfo{}, false, want); err != nil {
 		t.Fatal(err)
 	}
 	disk.mu.Lock()
 	defer disk.mu.Unlock()
+	want.Deadline = deadline.UnixNano()
+	if !disk.deadline.Equal(deadline) {
+		t.Fatalf("remote disk deadline: got %v, want %v", disk.deadline, deadline)
+	}
 	if disk.opts != want {
 		t.Fatalf("remote handler lost rollback options: got %+v, want %+v", disk.opts, want)
 	}
