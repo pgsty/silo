@@ -129,6 +129,62 @@ type xlStorage struct {
 	walkReadMu *sync.Mutex
 }
 
+const (
+	linuxNameMax = 255
+	linuxPathMax = 4096
+)
+
+// objectPathError translates a Linux component-length failure at its source,
+// before RPC serialization or quorum voting. A mount path, staging path or
+// full-path limit is a storage error, not evidence of an invalid object key.
+func (s *xlStorage) objectPathError(err error, volume, object string) error {
+	if runtime.GOOS != "linux" || err == nil || !isSysErrTooLong(err) {
+		return err
+	}
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	var failed string
+	switch {
+	case errors.As(err, &pathErr):
+		failed = pathErr.Path
+	case errors.As(err, &linkErr):
+		// The kernel can report the same errno for either operand.
+		if len(linkErr.Old) >= linuxPathMax || hasLongComponent(linkErr.Old) {
+			return err
+		}
+		failed = linkErr.New
+	default:
+		return err
+	}
+	root := pathJoin(s.drivePath, volume)
+	relative, ok := strings.CutPrefix(failed, root+slashSeparator)
+	if !ok || len(failed) >= linuxPathMax || hasLongComponent(root) {
+		return err
+	}
+	// Mkdir may report an ancestor; open may report an internal metadata
+	// file below the key. Only a component common to both paths counts.
+	for component := range strings.SplitSeq(object, slashSeparator) {
+		var actual string
+		actual, relative, _ = strings.Cut(relative, slashSeparator)
+		if actual != component {
+			break
+		}
+		if len(component) > linuxNameMax {
+			return errFileNameTooLong
+		}
+	}
+	return err
+}
+
+func hasLongComponent(path string) bool {
+	for component := range strings.SplitSeq(path, slashSeparator) {
+		if len(component) > linuxNameMax {
+			return true
+		}
+	}
+	return false
+}
+
 // checkPathLength - returns error if given path name length more than 255
 func checkPathLength(pathName string) error {
 	// Apple OS X path length is limited to 1016
@@ -1099,7 +1155,8 @@ func (s *xlStorage) ListDir(ctx context.Context, origvolume, volume, dirPath str
 	return entries, nil
 }
 
-func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis ...FileInfo) error {
+func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis ...FileInfo) (err error) {
+	defer func() { err = s.objectPathError(err, volume, path) }()
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {
 		return err
@@ -1318,6 +1375,7 @@ func (s *xlStorage) moveToTrash(filePath string, recursive, immediatePurge bool)
 // DeleteVersion - deletes FileInfo metadata for path at `xl.meta`. forceDelMarker
 // will force creating a new `xl.meta` to create a new delete marker
 func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi FileInfo, forceDelMarker bool, opts DeleteOptions) (err error) {
+	defer func() { err = s.objectPathError(err, volume, path) }()
 	if HasSuffix(path, SlashSeparator) {
 		return s.Delete(ctx, volume, path, DeleteOptions{
 			Recursive: false,
@@ -1433,6 +1491,7 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 
 // Updates only metadata for a given version.
 func (s *xlStorage) UpdateMetadata(ctx context.Context, volume, path string, fi FileInfo, opts UpdateMetadataOpts) (err error) {
+	defer func() { err = s.objectPathError(err, volume, path) }()
 	if len(fi.Metadata) == 0 {
 		return errInvalidArgument
 	}
@@ -1481,6 +1540,7 @@ func (s *xlStorage) UpdateMetadata(ctx context.Context, volume, path string, fi 
 
 // WriteMetadata - writes FileInfo metadata for path at `xl.meta`
 func (s *xlStorage) WriteMetadata(ctx context.Context, origvolume, volume, path string, fi FileInfo) (err error) {
+	defer func() { err = s.objectPathError(err, volume, path) }()
 	if fi.Fresh {
 		if origvolume != "" {
 			origvolumeDir, err := s.getVolDir(origvolume)
@@ -1643,7 +1703,8 @@ func (s *xlStorage) readRaw(ctx context.Context, volume, volumeDir, filePath str
 
 // ReadXL reads from path/xl.meta, does not interpret the data it read. This
 // is a raw call equivalent of ReadVersion().
-func (s *xlStorage) ReadXL(ctx context.Context, volume, path string, readData bool) (RawFileInfo, error) {
+func (s *xlStorage) ReadXL(ctx context.Context, volume, path string, readData bool) (info RawFileInfo, err error) {
+	defer func() { err = s.objectPathError(err, volume, path) }()
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {
 		return RawFileInfo{}, err
@@ -1672,6 +1733,7 @@ type ReadOptions struct {
 // for all objects less than `32KiB` this call returns data as well
 // along with metadata.
 func (s *xlStorage) ReadVersion(ctx context.Context, origvolume, volume, path, versionID string, opts ReadOptions) (fi FileInfo, err error) {
+	defer func() { err = s.objectPathError(err, volume, path) }()
 	if origvolume != "" {
 		origvolumeDir, err := s.getVolDir(origvolume)
 		if err != nil {
@@ -2545,6 +2607,7 @@ func (s *xlStorage) DeleteBulk(ctx context.Context, volume string, paths ...stri
 
 // Delete - delete a file at path.
 func (s *xlStorage) Delete(ctx context.Context, volume string, path string, deleteOpts DeleteOptions) (err error) {
+	defer func() { err = s.objectPathError(err, volume, path) }()
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {
 		return err
@@ -2574,6 +2637,7 @@ func skipAccessChecks(volume string) (ok bool) {
 
 // RenameData - rename source path to destination path atomically, metadata and data directory.
 func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (res RenameDataResp, err error) {
+	defer func() { err = s.objectPathError(err, dstVolume, dstPath) }()
 	defer func() {
 		ignoredErrs := []error{
 			errFileNotFound,
