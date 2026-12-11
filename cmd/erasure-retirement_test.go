@@ -91,7 +91,11 @@ func TestCommittedOverwriteRetirement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			child := pathJoin(object, fi.DataDir, "details")
+			childName := "details"
+			if !tc.oldPeer {
+				childName = xlStorageFormatFileBackup // a legitimate key component
+			}
+			child := pathJoin(object, fi.DataDir, childName)
 			nullQuorumPut(t, z, bucket, child, []byte("independent child"), ObjectOptions{})
 			withFault := slices.Clone(disks)
 			for i := range tc.faults {
@@ -154,7 +158,7 @@ func TestCommittedOverwriteRetirement(t *testing.T) {
 			for _, d := range disks {
 				root := filepath.Join(d.Endpoint().Path, bucket, object, fi.DataDir)
 				entries, err := os.ReadDir(root)
-				if err != nil || len(entries) != 1 || entries[0].Name() != "details" {
+				if err != nil || len(entries) != 1 || entries[0].Name() != childName {
 					t.Fatalf("after retry: %v, %v", entries, err)
 				}
 			}
@@ -247,12 +251,18 @@ func TestInlineUndoDeleteListsEmptyBucket(t *testing.T) {
 	disks, swap := installListingDiskSwitch(set)
 	ctx := t.Context()
 	nullQuorumPut(t, z, bucket, key, []byte("first value"), ObjectOptions{})
+	prior, err := disks[0].ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	fault := &restoreTwoPhaseFaults{}
 	fault.rename.Store("fail")
 	failed := slices.Clone(disks)
 	for i := range len(failed) / 2 {
 		failed[i] = restoreTwoPhaseDisk{StorageAPI: disks[i], bucket: bucket, object: key, f: fault}
 	}
+	// One successful drive wrote the old fixed backup and upgraded before Undo.
+	failed[len(disks)-1] = retirementFaultDisk{disks[len(disks)-1], true}
 	swap(failed)
 	defer swap(disks)
 	data := []byte("replacement")
@@ -260,6 +270,12 @@ func TestInlineUndoDeleteListsEmptyBucket(t *testing.T) {
 		t.Fatal("overwrite reached quorum")
 	}
 	swap(disks)
+	for _, d := range disks {
+		got, err := d.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+		if err != nil || got.DataDir != prior.DataDir {
+			t.Fatalf("drive did not restore its previous generation: %q, %v", got.DataDir, err)
+		}
+	}
 	get := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, key, nil))
 	if get.Code != http.StatusOK || get.Body.String() != "first value" {
 		t.Fatalf("rolled back GET: %d %q", get.Code, get.Body.String())
@@ -477,6 +493,107 @@ func TestUndoOverwritePreservesVersionHistory(t *testing.T) {
 	}
 }
 
+// A path that accommodated the original backup must still support overwrite,
+// rollback and committed retirement, including on Darwin's deep drive roots.
+func TestDeepObjectRetirement(t *testing.T) {
+	d, root, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := t.Context()
+	const bucket = "deep-retirement"
+	if err := d.MakeVol(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	oldDir := mustGetUUID()
+	keyLen := 1010 - len(filepath.Join(root, bucket, oldDir, xlStorageFormatFileBackup)) - 1
+	if keyLen < 1 {
+		t.Skip("temporary drive exceeds the path budget for the fixture")
+	}
+	key := strings.Repeat(strings.Repeat("d", 79)+"/", keyLen/80) + strings.Repeat("k", keyLen%80)
+	key = strings.TrimSuffix(key, "/")
+	old := newFileInfo(key, 2, 2)
+	old.DataDir, old.Erasure.Index, old.ModTime = oldDir, 1, UTCNow()
+	old.Size = 5
+	old.AddObjectPart(1, "", 5, 5, old.ModTime, nil, nil)
+	shard := pathJoin(key, oldDir, "part.1")
+	if err := d.WriteAll(ctx, bucket, shard, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteMetadata(ctx, "", bucket, key, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, undo := range []bool{true, false} {
+		next := old
+		next.DataDir, next.ModTime, next.Data = mustGetUUID(), UTCNow(), []byte("other")
+		next.SetInlineData()
+		tx := mustGetUUID()
+		res, err := d.RenameData(ctx, minioMetaTmpBucket, mustGetUUID(), next, bucket, key, RenameOptions{RetireID: tx})
+		if err != nil || res.OldDataDir != oldDir {
+			t.Fatalf("overwrite (undo=%t): %q, %v", undo, res.OldDataDir, err)
+		}
+		opts := DeleteOptions{OldDataDir: oldDir, RetireID: tx, UndoWrite: undo}
+		want := "other"
+		if undo {
+			err = d.DeleteVersion(ctx, bucket, key, next, false, opts)
+			want = "first"
+		} else {
+			err = d.Delete(ctx, bucket, retainSlash(pathJoin(key, oldDir)), opts)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.ReadVersion(ctx, "", bucket, key, "", ReadOptions{ReadData: true})
+		if err != nil || string(got.Data) != want {
+			t.Fatalf("read after undo=%t: %q, %v", undo, got.Data, err)
+		}
+	}
+	if _, err := d.ReadAll(ctx, bucket, shard); !errors.Is(err, errFileNotFound) {
+		t.Fatalf("retired shard: %v", err)
+	}
+}
+
+func TestRetirementRetryRequiresManifestConsumption(t *testing.T) {
+	d, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := t.Context()
+	const bucket, key = "test-bucket", "parent"
+	if err := d.MakeVol(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	const dir = legacyDataDir
+	r := dataRetirement{Bucket: bucket, Object: key, ID: mustGetUUID()}
+	name, err := rollbackFileName(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume, backup := rollbackPath(bucket, pathJoin(key, dir), name)
+	if len(pathJoin(volume, backup)) > len(pathJoin(minioMetaTmpBucket, r.ID, xlStorageFormatFile)) {
+		t.Fatal("private backup exceeds the temporary manifest's path budget")
+	}
+	// With no public directory the old peer's generic Delete returns success.
+	buf := getXLMetaBytes(1)
+	if err := d.WriteAll(ctx, volume, backup, buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.retireIfUnused(ctx, retirementFaultDisk{d, true}, dir, name); err == nil {
+		t.Fatal("old peer acknowledged retirement without consuming the manifest")
+	}
+	if got, err := d.ReadAll(ctx, volume, backup); err != nil || !bytes.Equal(got, buf) {
+		t.Fatalf("pending backup lost: %v", err)
+	}
+	if err := r.retireIfUnused(ctx, d, dir, name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ReadAll(ctx, volume, backup); !errors.Is(err, errFileNotFound) {
+		t.Fatalf("upgraded peer kept completed backup: %v", err)
+	}
+}
+
 func TestRetirementRetryPreservesLaterOwner(t *testing.T) {
 	for _, mode := range []string{"live version", "pending undo"} {
 		t.Run(mode, func(t *testing.T) {
@@ -530,7 +647,8 @@ func TestRetirementRetryPreservesLaterOwner(t *testing.T) {
 			if err := r.retireIfUnused(ctx, d, old.DataDir, name); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = d.ReadAll(ctx, bucket, pathJoin(object, old.DataDir, name)); !errors.Is(err, errFileNotFound) {
+			volume, backup := rollbackPath(bucket, pathJoin(object, old.DataDir), name)
+			if _, err = d.ReadAll(ctx, volume, backup); !errors.Is(err, errFileNotFound) {
 				t.Fatalf("obsolete backup: %v", err)
 			}
 			if mode == "pending undo" {

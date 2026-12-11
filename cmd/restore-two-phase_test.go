@@ -560,9 +560,18 @@ func TestRestoreRemovesOldDataDirOnlyWhenUnanimous(t *testing.T) {
 		t.Run(fmt.Sprintf("mixed=%v", mixed), func(t *testing.T) {
 			r := newRestoreSafetyTest(t, 1, versioning.Enabled)
 			oi, body := nativeRestoreSeed(t, r, 0, false, true)
-			old := r.fileInfo(oi.VersionID).DataDir
+			fi := r.fileInfo(oi.VersionID)
+			old := fi.DataDir
 			if old == "" {
 				t.Fatal("fixture: the transitioned version has no data directory")
+			}
+			// Leave a declared cached shard from before the transition.
+			// A mixed reply must preserve it even on the agreeing drives.
+			for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
+				shard := pathJoin(r.object, old, fmt.Sprintf("part.%d", fi.Parts[0].Number))
+				if err := d.WriteAll(t.Context(), r.bucket, shard, []byte("cached shard")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			faults := &restoreTwoPhaseFaults{}
 			if mixed {
@@ -575,6 +584,16 @@ func TestRestoreRemovesOldDataDirOnlyWhenUnanimous(t *testing.T) {
 			}
 			if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
 				t.Fatalf("restored contents: %v", err)
+			}
+			name, err := rollbackFileName(r.fileInfo(oi.VersionID).DataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vol, backup := rollbackPath(r.bucket, pathJoin(r.object, old), name)
+			for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
+				if _, err := d.ReadAll(t.Context(), vol, backup); !errors.Is(err, errFileNotFound) {
+					t.Errorf("committed restore retained its rollback manifest: %v", err)
+				}
 			}
 			n := r.dataDirs(old)
 			if mixed && n != 4 {

@@ -22,7 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	pathutil "path"
+	"slices"
 	"sync"
 )
 
@@ -49,7 +50,7 @@ func (r *dataRetirement) addTarget(d StorageAPI, t retireTarget) {
 }
 
 // retireCommittedData runs after the write decision and under its object lock.
-func (er erasureObjects) retireCommittedData(ctx context.Context, bucket, object, id string, disks []StorageAPI, renamed []RenameDataResp) {
+func (er erasureObjects) retireCommittedData(ctx context.Context, bucket, object, id string, disks []StorageAPI, renamed []RenameDataResp, keepParts bool) {
 	r := dataRetirement{Bucket: bucket, Object: object, ID: id}
 	name, err := rollbackFileName(id)
 	if err != nil {
@@ -67,21 +68,22 @@ func (er erasureObjects) retireCommittedData(ctx context.Context, bucket, object
 			continue
 		}
 		d := disks[i]
-		t := retireTarget{Dir: resp.OldDataDir, BackupOnly: resp.RetireMode == retireBackupOnly}
+		t := retireTarget{Dir: resp.OldDataDir, BackupOnly: keepParts || resp.RetireMode == retireBackupOnly}
 		wg.Go(func() {
 			path := pathJoin(object, t.Dir)
-			switch resp.RetireMode {
-			case 0:
+			backupVolume, backup := rollbackPath(bucket, path, name)
+			switch {
+			case resp.RetireMode == 0:
 				// A legacy peer wrote a fixed-name backup and has no
 				// manifest-aware Delete. Bind its backup while we still
 				// hold the publishing lock, and replay after upgrade.
-				err := d.RenameFile(ctx, bucket, pathJoin(path, xlStorageFormatFileBackup), bucket, pathJoin(path, name))
+				err := d.RenameFile(ctx, bucket, pathJoin(path, xlStorageFormatFileBackup), backupVolume, backup)
 				storageLogIf(ctx, err)
-			case retireBackupOnly:
-				if err := d.Delete(ctx, bucket, pathJoin(path, name), DeleteOptions{}); err == nil {
+			case t.BackupOnly:
+				if err := d.Delete(ctx, backupVolume, backup, DeleteOptions{}); err == nil {
 					return
 				}
-			case retireManifestParts:
+			case resp.RetireMode == retireManifestParts:
 				if err := d.Delete(ctx, bucket, retainSlash(path), DeleteOptions{OldDataDir: t.Dir, RetireID: id}); err == nil {
 					return
 				}
@@ -195,7 +197,8 @@ func (r dataRetirement) retry(ctx context.Context, z *erasureServerPools, disks 
 				return
 			}
 			if target.BackupOnly {
-				errs[i] = disk.Delete(ctx, r.Bucket, pathJoin(r.Object, target.Dir, name), DeleteOptions{})
+				volume, backup := rollbackPath(r.Bucket, pathJoin(r.Object, target.Dir), name)
+				errs[i] = disk.Delete(ctx, volume, backup, DeleteOptions{})
 			} else {
 				errs[i] = r.retireIfUnused(ctx, disk, target.Dir, name)
 			}
@@ -225,59 +228,71 @@ func (r dataRetirement) retireIfUnused(ctx context.Context, disk StorageAPI, dir
 		live = live || v.Type == LegacyType || v.ObjectV2.UsesDataDir()
 		return nil
 	}
+	path := pathJoin(r.Object, dir)
+	volume, backup := rollbackPath(r.Bucket, path, name)
 	raw, err := disk.ReadXL(ctx, r.Bucket, r.Object, false)
 	if err == nil {
 		err = walkRetiredParts(raw.Buf, dir, checkOwner)
 	}
 	if errors.Is(err, errVolumeNotFound) {
-		return nil
+		return disk.Delete(ctx, volume, backup, DeleteOptions{})
 	}
 	if err != nil && !errors.Is(err, errFileNotFound) {
 		return err
 	}
-	path := pathJoin(r.Object, dir)
 	if !live {
-		// Another unfinished overwrite can still need these same shards
-		// for undo, even when the current version is remote.
-		entries, err := disk.ListDir(ctx, "", r.Bucket, path, -1)
-		if errors.Is(err, errFileNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if entry == name {
-				continue
-			}
-			if entry != xlStorageFormatFileBackup {
-				id, ok := strings.CutPrefix(entry, xlStorageFormatFileBackup+".")
-				if !ok || id == "" {
-					continue
-				}
-				if _, err := rollbackFileName(id); err != nil {
-					continue
-				}
-			}
-			backup, err := disk.ReadAll(ctx, r.Bucket, pathJoin(path, entry))
+		checkBackup := func(vol, file string) error {
+			buf, err := disk.ReadAll(ctx, vol, file)
 			if err != nil {
 				return err
 			}
-			if err := walkRetiredParts(backup, dir, checkOwner); err != nil {
+			return walkRetiredParts(buf, dir, checkOwner)
+		}
+		// A previous-release coordinator can still be using its fixed
+		// backup. ListDir distinguishes the regular file from a child key
+		// whose directory happens to have the same name.
+		entries, err := disk.ListDir(ctx, "", r.Bucket, path, -1)
+		if err != nil && !errors.Is(err, errFileNotFound) {
+			return err
+		}
+		if slices.Contains(entries, xlStorageFormatFileBackup) {
+			if err := checkBackup(r.Bucket, pathJoin(path, xlStorageFormatFileBackup)); err != nil {
 				return err
 			}
-			if live {
-				break
+		}
+		scope := pathutil.Dir(backup)
+		entries, err = disk.ListDir(ctx, "", volume, scope, -1)
+		if err != nil && !errors.Is(err, errFileNotFound) {
+			return err
+		}
+		for _, entry := range entries {
+			if live || entry == name {
+				continue
+			}
+			if err := checkBackup(volume, pathJoin(scope, entry)); err != nil {
+				return err
 			}
 		}
 	}
 	if live {
-		return disk.Delete(ctx, r.Bucket, pathJoin(path, name), DeleteOptions{})
+		return disk.Delete(ctx, volume, backup, DeleteOptions{})
 	}
 	if len(r.StageManifest) != 0 {
-		if err := disk.WriteAll(ctx, r.Bucket, pathJoin(path, name), r.StageManifest); err != nil {
+		if err := disk.WriteAll(ctx, volume, backup, r.StageManifest); err != nil {
 			return err
 		}
 	}
-	return disk.Delete(ctx, r.Bucket, retainSlash(path), DeleteOptions{OldDataDir: dir, RetireID: r.ID})
+	if err := disk.Delete(ctx, r.Bucket, retainSlash(path), DeleteOptions{OldDataDir: dir, RetireID: r.ID}); err != nil {
+		return err
+	}
+	// A peer that has not upgraded can acknowledge removal of an empty
+	// public directory without consuming the private manifest.
+	entries, err := disk.ListDir(ctx, "", volume, pathutil.Dir(backup), -1)
+	if errors.Is(err, errFileNotFound) {
+		return nil
+	}
+	if err == nil && slices.Contains(entries, name) {
+		return fmt.Errorf("drive %s still holds rollback manifest %s", disk.Endpoint(), r.ID)
+	}
+	return err
 }

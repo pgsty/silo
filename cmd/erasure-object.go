@@ -1218,10 +1218,14 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 			// caller this dangling object will be now scheduled to be removed
 			// via active healing.
 			dg.Go(func() error {
+				id := fvID
+				if renamed[index].RetireMode == 0 {
+					id = "" // The drive wrote the previous release's fixed backup.
+				}
 				return disks[index].DeleteVersion(context.Background(), dstBucket, dstEntry, metadata[index], false, DeleteOptions{
 					UndoWrite:  true,
 					OldDataDir: renamed[index].OldDataDir,
-					RetireID:   fvID,
+					RetireID:   id,
 				})
 			}, index)
 		}
@@ -1247,7 +1251,7 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 	// otherwise return failure.
 	online := evalDisks(disks, errs)
 	if err == nil {
-		er.retireCommittedData(ctx, dstBucket, dstEntry, fvID, online, renamed)
+		er.retireCommittedData(ctx, dstBucket, dstEntry, fvID, online, renamed, false)
 	}
 	return online, versions, err
 }

@@ -332,7 +332,7 @@ func (j *xlMetaV2Version) getDataDir() string {
 	return ""
 }
 
-// Rollback manifests for root-layout XLv1 objects live under legacy/.
+// Use the legacy directory identifier for root-layout XLv1 rollback manifests.
 func (j *xlMetaV2Version) rollbackDir() string {
 	if j.Type == LegacyType && j.ObjectV1.DataDir == "" {
 		return legacyDataDir

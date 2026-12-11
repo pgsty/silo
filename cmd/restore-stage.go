@@ -471,22 +471,28 @@ func (er erasureObjects) commitRestore(ctx context.Context, bucket, object strin
 		return pub, toObjectErr(errErasureWriteQuorum, bucket, object)
 	}
 
+	// Disagreement keeps all cached shards. The committed restore has no
+	// further use for its own rollback manifest on any successful drive.
 	old := ""
-	cleanup := make([]StorageAPI, n)
-	for s := range targets {
+	keepParts := false
+	for i, slot := range dist {
+		s := slot - 1
 		if errs[s] != nil {
+			targets[s] = nil
 			continue
 		}
-		if renamed[s].OldDataDir == "" || (old != "" && renamed[s].OldDataDir != old) {
-			old = ""
-			break
+		resp := &renamed[s]
+		if resp.OldDataDir == "" || resp.OldDataDir == st.dataDir || (old != "" && resp.OldDataDir != old) {
+			keepParts = true
 		}
-		old = renamed[s].OldDataDir
-		cleanup[s] = targets[s]
+		old = resp.OldDataDir
+		if old == "" && resp.RetireMode != 0 {
+			// A tagged receipt still identifies our private backup of the
+			// drive's pre-publication manifest. Only that file can go.
+			resp.OldDataDir = gen.drives[i].DataDir
+		}
 	}
-	if old != "" && old != st.dataDir {
-		er.retireCommittedData(ctx, bucket, object, st.dataDir, cleanup, renamed)
-	}
+	er.retireCommittedData(ctx, bucket, object, st.dataDir, targets, renamed, keepParts)
 	if countErrs(errs, nil) < n {
 		er.addPartial(bucket, object, st.versionID)
 	}
