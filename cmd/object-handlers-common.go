@@ -93,7 +93,6 @@ func checkCopyObjectPartPreconditions(ctx context.Context, w http.ResponseWriter
 //	x-amz-copy-source-if-match
 //	x-amz-copy-source-if-none-match
 func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Request, objInfo ObjectInfo) bool {
-	// Return false for methods other than GET and HEAD.
 	if r.Method != http.MethodPut {
 		return false
 	}
@@ -130,12 +129,11 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 		}
 	}
 
-	// x-amz-copy-source-if-unmodified-since : Return the object only if it has not been
-	// modified since the specified time, otherwise return a 412 (precondition failed).
-	// S3 ignores it when x-amz-copy-source-if-match is also present and true;
-	// a false if-match is rejected below.
+	// For both CopyObject and UploadPartCopy, a matching source ETag takes
+	// precedence over If-Unmodified-Since. A mismatch still fails below.
+	ifMatchETagHeader := r.Header.Get(xhttp.AmzCopySourceIfMatch)
 	ifUnmodifiedSinceHeader := r.Header.Get(xhttp.AmzCopySourceIfUnmodifiedSince)
-	if ifUnmodifiedSinceHeader != "" && r.Header.Get(xhttp.AmzCopySourceIfMatch) == "" {
+	if ifUnmodifiedSinceHeader != "" && ifMatchETagHeader == "" {
 		if givenTime, err := amztime.ParseHeader(ifUnmodifiedSinceHeader); err == nil {
 			if ifModifiedSince(objInfo.ModTime, givenTime) {
 				// If the object is modified since the specified time.
@@ -148,7 +146,6 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 
 	// x-amz-copy-source-if-match : Return the object only if its entity tag (ETag) is the
 	// same as the one specified; otherwise return a 412 (precondition failed).
-	ifMatchETagHeader := r.Header.Get(xhttp.AmzCopySourceIfMatch)
 	if ifMatchETagHeader != "" {
 		if !isETagEqual(objInfo.ETag, ifMatchETagHeader) {
 			// If the object ETag does not match with the specified ETag.
@@ -158,8 +155,7 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 		}
 	}
 
-	// If-None-Match : Return the object only if its entity tag (ETag) is different from the
-	// one specified otherwise, return a 304 (not modified).
+	// x-amz-copy-source-if-none-match fails with 412 when the ETag matches.
 	ifNoneMatchETagHeader := r.Header.Get(xhttp.AmzCopySourceIfNoneMatch)
 	if ifNoneMatchETagHeader != "" {
 		if isETagEqual(objInfo.ETag, ifNoneMatchETagHeader) {
