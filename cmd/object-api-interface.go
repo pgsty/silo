@@ -93,6 +93,7 @@ type ObjectOptions struct {
 	NoDecryption                        bool      // indicates if the stream must be decrypted.
 	PreserveETag                        string    // preserves this etag during a PUT call.
 	NoLock                              bool      // indicates to lower layers if the caller is expecting to hold locks.
+	putLookup                           bool      // single-pool PUT preflight before taking a write lock on the same key
 	HasIfMatch                          bool      // indicates if the request has If-Match header
 	ProxyRequest                        bool      // only set for GET/HEAD in active-active replication scenario
 	ProxyHeaderSet                      bool      // only set for GET/HEAD in active-active replication scenario

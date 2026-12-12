@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -688,5 +689,188 @@ func TestLockDomainCopyLookupEndsWithLease(t *testing.T) {
 	}
 	if c := <-code; c == http.StatusOK {
 		t.Error("COPY succeeded after losing its lock")
+	}
+}
+
+// Delay only read release. Count lock attempts rather than timing
+// the randomized backoff after a write collides with its own lookup.
+type putLookupLocker struct {
+	*localLocker
+	delay         time.Duration
+	reads, writes atomic.Int32
+}
+
+func (l *putLookupLocker) RUnlock(ctx context.Context, args dsync.LockArgs) (bool, error) {
+	l.reads.Add(1)
+	time.Sleep(l.delay)
+	return l.localLocker.RUnlock(ctx, args)
+}
+
+func (l *putLookupLocker) Lock(ctx context.Context, args dsync.LockArgs) (bool, error) {
+	l.writes.Add(1)
+	return l.localLocker.Lock(ctx, args)
+}
+
+func TestSinglePoolPutLookupUnlock(t *testing.T) {
+	z, bucket := ldPool(t, ldDsync)
+	key := ldKey(t, z, "lookup", 1)
+	set := z.serverPools[0].getHashedSet(key)
+	synctest.Test(t, func(t *testing.T) {
+		l := &putLookupLocker{localLocker: newLocker(), delay: time.Millisecond}
+		set.getLockers = func() ([]dsync.NetLocker, string) { return []dsync.NetLocker{l}, "lookup" }
+		ldMustPut(t, z, bucket, key, "inline")
+		synctest.Wait()
+		if r, w := l.reads.Load(), l.writes.Load(); r != 1 || w != 1 {
+			t.Fatalf("PUT made %d read releases and %d write attempts, want one of each", r, w)
+		}
+	})
+}
+
+// A remote disk can return cached capacity even after the request expires.
+type putLookupCachedDisk struct{ StorageAPI }
+
+func (putLookupCachedDisk) DiskInfo(context.Context, DiskInfoOptions) (DiskInfo, error) {
+	return DiskInfo{Total: 1 << 40, Free: 1 << 40}, nil
+}
+
+// Hold a live capacity probe until the request expires.
+type putLookupPendingDisk struct {
+	StorageAPI
+	started *atomic.Bool
+}
+
+func (d putLookupPendingDisk) DiskInfo(ctx context.Context, _ DiskInfoOptions) (DiskInfo, error) {
+	if ctx.Err() == nil {
+		d.started.Store(true)
+	}
+	<-ctx.Done()
+	return DiskInfo{}, ctx.Err()
+}
+
+func TestSinglePoolPutLookupCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		cached, inCapacity bool
+		want               error
+		code               APIErrorCode
+	}{
+		{"deadline", false, false, context.DeadlineExceeded, ErrRequestTimedout},
+		{"deadline cached", true, false, context.DeadlineExceeded, ErrRequestTimedout},
+		{"cancel", false, false, context.Canceled, ErrClientDisconnected},
+		{"cancel cached", true, false, context.Canceled, ErrClientDisconnected},
+		{"deadline during capacity", false, true, context.DeadlineExceeded, ErrRequestTimedout},
+		{"deadline during capacity with partial cache", true, true, context.DeadlineExceeded, ErrRequestTimedout},
+		{"cancel during capacity", false, true, context.Canceled, ErrClientDisconnected},
+		{"cancel during capacity with partial cache", true, true, context.Canceled, ErrClientDisconnected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			z, bucket := ldPool(t, ldDsync)
+			key := ldKey(t, z, "lookup-cancel", 1)
+			set := z.serverPools[0].getHashedSet(key)
+			var started atomic.Bool
+			if tc.cached || tc.inCapacity {
+				disks := set.getDisks
+				set.getDisks = func() []StorageAPI {
+					ds := disks()
+					for i, d := range ds {
+						if tc.inCapacity && i < len(ds)/2 {
+							ds[i] = putLookupPendingDisk{d, &started}
+						} else if tc.cached {
+							ds[i] = putLookupCachedDisk{d}
+						}
+					}
+					return ds
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				// Vary whether the request expires during release or the subsequent capacity probe.
+				slow := &putLookupLocker{localLocker: newLocker(), delay: time.Second}
+				if tc.inCapacity {
+					slow.delay = time.Millisecond
+				}
+				voters := []dsync.NetLocker{slow, newLocker(), newLocker(), newLocker()}
+				set.getLockers = func() ([]dsync.NetLocker, string) { return voters, "lookup" }
+				const budget = 2 * time.Millisecond
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if tc.want == context.Canceled {
+					ctx, cancel = context.WithCancel(t.Context())
+					timer := time.AfterFunc(budget, cancel)
+					defer timer.Stop()
+				} else {
+					ctx, cancel = context.WithTimeout(t.Context(), budget)
+				}
+				defer cancel()
+
+				body := strings.NewReader("inline")
+				start := time.Now()
+				_, err := z.PutObject(ctx, bucket, key, ldReader(body, body.Size()), ObjectOptions{})
+				if !errors.Is(err, tc.want) || toAPIErrorCode(ctx, err) != tc.code {
+					t.Errorf("PUT returned %v (%s), want %v", err, toAPIError(ctx, err).Code, tc.want)
+				}
+				if elapsed := time.Since(start); elapsed != budget || slow.reads.Load() != 1 {
+					t.Errorf("PUT took %v with %d read releases, want cancellation at the request deadline", elapsed, slow.reads.Load())
+				}
+				if started.Load() != tc.inCapacity {
+					t.Errorf("capacity probe started with a live request = %v, want %v", started.Load(), tc.inCapacity)
+				}
+				if body.Len() != int(body.Size()) || slow.writes.Load() != 0 {
+					t.Error("PUT consumed the body or attempted a write lock after cancellation")
+				}
+				if _, err := z.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{NoLock: true}); !isErrObjectNotFound(err) {
+					t.Errorf("lookup after canceled PUT returned %v, want object not found", err)
+				}
+				time.Sleep(slow.delay)
+				synctest.Wait()
+				if len(slow.DupLockMap()) != 0 {
+					t.Error("lookup lock survived request cancellation")
+				}
+			})
+		})
+	}
+}
+
+func TestPutLookupReleaseBound(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		put, cancel bool
+		wait        time.Duration
+	}{
+		{"read", false, false, 0},
+		{"put", true, false, 5 * time.Millisecond},
+		{"canceled put", true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				voter := &putLookupLocker{localLocker: newLocker(), delay: time.Second}
+				lk := newNSLock(true).NewNSLock(func() ([]dsync.NetLocker, string) {
+					return []dsync.NetLocker{voter}, "lookup"
+				}, "bucket", "key")
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				held, err := lk.GetRLock(ctx, globalOperationTimeout)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.cancel {
+					cancel()
+				}
+				start := time.Now()
+				if tc.put {
+					lk.(*distLockInstance).rUnlockBeforeWrite(ctx, held)
+				} else {
+					lk.RUnlock(held)
+				}
+				if elapsed := time.Since(start); elapsed != tc.wait {
+					t.Fatalf("release waited %v, want %v", elapsed, tc.wait)
+				}
+				// Returning to the caller must not cancel the release RPC.
+				time.Sleep(voter.delay)
+				synctest.Wait()
+				if len(voter.DupLockMap()) != 0 {
+					t.Fatal("read lock survived the delayed release")
+				}
+			})
+		})
 	}
 }
