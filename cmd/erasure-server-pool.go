@@ -1591,8 +1591,11 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		opts.CheckPrecondFn = nil
 	}
 
-	// Delete marker already present we are not going to create new delete markers.
-	if pinfo.ObjInfo.DeleteMarker && opts.VersionID == "" {
+	// A version pending purge also reads as a delete marker. Once the
+	// purge completes it can no longer hide earlier versions, so a new
+	// versioned DELETE needs its own marker.
+	purging := !pinfo.ObjInfo.VersionPurgeStatus.Empty() || pinfo.ObjInfo.VersionPurgeStatusInternal != ""
+	if pinfo.ObjInfo.DeleteMarker && opts.VersionID == "" && (!opts.Versioned || !purging) {
 		pinfo.ObjInfo.Name = decodeDirObject(object)
 		return pinfo.ObjInfo, nil
 	}

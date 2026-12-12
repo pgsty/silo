@@ -208,6 +208,46 @@ func TestDeleteMarkerPurgeReceivingPool(t *testing.T) {
 	}
 }
 
+func TestPoolsDeleteDuringPurge(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	defer replicationTestCapacity(z)()
+	ctx := t.Context()
+	const name = "pending"
+	v0 := putConsistencyObject(t, z, bucket, name, 0, "old", ObjectOptions{Versioned: true})
+	v1 := putConsistencyObject(t, z, bucket, name, 1, "new", ObjectOptions{Versioned: true})
+	opts := ObjectOptions{Versioned: true, VersionID: v1.VersionID}
+	opts.DeleteReplication.VersionPurgeStatusInternal = string(replication.VersionPurgePending)
+	if _, err := z.DeleteObject(ctx, bucket, name, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	checked := false
+	_, err := z.DeleteObject(ctx, bucket, name, ObjectOptions{
+		Versioned: true, HasIfMatch: true, CheckPrecondFn: func(oi ObjectInfo) bool {
+			checked = oi.VersionID == v1.VersionID && oi.DeleteMarker
+			return true
+		},
+	})
+	if !checked || !isErrPreconditionFailed(err) {
+		t.Fatalf("conditional DELETE checked=%v err=%v", checked, err)
+	}
+	m, err := z.DeleteObject(ctx, bucket, name, ObjectOptions{Versioned: true})
+	if err != nil || !m.DeleteMarker || m.VersionID == "" || m.VersionID == v1.VersionID || !m.VersionPurgeStatus.Empty() {
+		t.Fatalf("expected independent marker: %+v %v", m, err)
+	}
+	opts.DeleteReplication.VersionPurgeStatusInternal = string(replication.VersionPurgeComplete)
+	if _, err := z.DeleteObject(ctx, bucket, name, opts); err != nil {
+		t.Fatal(err)
+	}
+	oi, err := z.GetObjectInfo(ctx, bucket, name, ObjectOptions{Versioned: true})
+	if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.VersionID != m.VersionID {
+		t.Fatalf("latest after purge: %+v %v", oi, err)
+	}
+	if _, err := z.GetObjectInfo(ctx, bucket, name, ObjectOptions{Versioned: true, VersionID: v0.VersionID}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDeleteMarkerPurgeCallbackIntent(t *testing.T) {
 	for _, loseCopies := range []bool{false, true} {
 		t.Run(fmt.Sprintf("missing_after_callback_%v", loseCopies), func(t *testing.T) {

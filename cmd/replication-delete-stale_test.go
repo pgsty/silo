@@ -25,7 +25,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
@@ -57,9 +56,9 @@ func TestReplicationDeleteMarkerCreationRevalidated(t *testing.T) {
 		{name: "unreadable", unreadable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"DeleteObject", "GetObject", "HeadObject"}, objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
-				testReplicationDeleteMarkerCreationRevalidated(t, obj, backend, bucket, router, creds, tc)
-			}})
+			runMarkerReplicationTest(t, func(f markerReplicationFixture) {
+				testReplicationDeleteMarkerCreationRevalidated(t, f, tc)
+			})
 		})
 	}
 }
@@ -70,27 +69,43 @@ type staleCreationTarget struct {
 	purges      atomic.Int32
 }
 
-func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, tc staleCreationCase) {
+type markerReplicationFixture struct {
+	ctx                            context.Context
+	obj                            ObjectLayer
+	backend, bucket, name, initial string
+	router                         http.Handler
+	target                         *staleCreationTarget
+	pool                           *ReplicationPool
+}
+
+func runMarkerReplicationTest(t *testing.T, test func(markerReplicationFixture)) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"DeleteObject", "GetObject", "HeadObject"}, objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		withDeleteReplicationTarget(t, markerReplicationFixture{obj: obj, backend: backend, bucket: bucket, name: "marker", router: router}, test)
+	}})
+}
+
+func withDeleteReplicationTarget(t *testing.T, f markerReplicationFixture, test func(markerReplicationFixture)) {
+	obj, bucket, name := f.obj, f.bucket, f.name
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	defer replicationTestCapacity(obj)()
-	stats := NewReplicationStats(ctx, nil)
+	stats := newDeleteTestStats()
 	oldStats := globalReplicationStats.Swap(stats)
 	defer globalReplicationStats.Store(oldStats)
 	oldPool := globalReplicationPool
 	defer func() { globalReplicationPool = oldPool }()
-	const name = "marker"
 	if _, err := globalBucketMetadataSys.Update(ctx, bucket, bucketVersioningConfig, enabledBucketVersioningConfig); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := obj.PutObject(ctx, bucket, name, mustGetPutObjReader(t, bytes.NewReader([]byte("data")), 4, "", ""), ObjectOptions{Versioned: true}); err != nil {
+	initial, err := obj.PutObject(ctx, bucket, name, mustGetPutObjReader(t, bytes.NewReader([]byte("data")), 4, "", ""), ObjectOptions{Versioned: true})
+	if err != nil {
 		t.Fatal(err)
 	}
 	target := &staleCreationTarget{arn: "arn:minio:replication::" + mustGetUUID() + ":bucket", bucket: getRandomBucketName()}
 	if err := obj.MakeBucket(ctx, target.bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := obj.PutObject(ctx, target.bucket, name, mustGetPutObjReader(t, bytes.NewReader([]byte("data")), 4, "", ""), ObjectOptions{Versioned: true}); err != nil {
+	if _, err := obj.PutObject(ctx, target.bucket, name, mustGetPutObjReader(t, bytes.NewReader([]byte("data")), 4, "", ""), ObjectOptions{Versioned: true, VersionID: initial.VersionID}); err != nil {
 		t.Fatal(err)
 	}
 	// The remote behaves like a real receiver: a marker lookup and a
@@ -151,30 +166,31 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 	p := &ReplicationPool{ctx: ctx, objLayer: obj, workers: []chan ReplicationWorkerOperation{make(chan ReplicationWorkerOperation, 8)}, stats: stats, mrfSaveCh: make(chan MRFReplicateEntry, 8)}
 	globalReplicationPool = once.NewSingleton[ReplicationPool]()
 	globalReplicationPool.Set(p)
+	f.ctx, f.initial, f.target, f.pool = ctx, initial.VersionID, target, p
+	test(f)
+}
 
-	// The real DELETE handler creates the pending marker and queues the
-	// creation task that a worker would later run.
-	deleteKey := func() string {
-		t.Helper()
-		req, err := newTestSignedRequestV4(http.MethodDelete, "/"+bucket+"/"+name, 0, nil, creds.AccessKey, creds.SecretKey, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		if w.Code != http.StatusNoContent || strings.Join(w.Header()[xhttp.AmzDeleteMarker], "") != "true" {
-			t.Fatalf("source DELETE status %d, headers %v: %s", w.Code, w.Header(), w.Body)
-		}
-		return strings.Join(w.Header()[xhttp.AmzVersionID], "")
+func (f markerReplicationFixture) delete(t *testing.T, id string) string {
+	t.Helper()
+	w := consistencyRequest(t, f.router, http.MethodDelete, f.bucket, f.name, id)
+	if w.Code != http.StatusNoContent || (id == "" && strings.Join(w.Header()[xhttp.AmzDeleteMarker], "") != "true") {
+		t.Fatalf("DELETE %q: %d %v", id, w.Code, w.Header())
 	}
-	version := deleteKey()
-	var creation DeletedObjectReplicationInfo
-	select {
-	case op := <-p.workers[0]:
-		creation = op.(DeletedObjectReplicationInfo)
-	case <-time.After(3 * time.Second):
-		t.Fatal("handler queued no creation task")
+	return strings.Join(w.Header()[xhttp.AmzVersionID], "")
+}
+
+func (f markerReplicationFixture) next(t *testing.T) DeletedObjectReplicationInfo {
+	t.Helper()
+	if n := len(f.pool.workers[0]); n != 1 {
+		t.Fatalf("got %d tasks, want one", n)
 	}
+	return (<-f.pool.workers[0]).(DeletedObjectReplicationInfo)
+}
+
+func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, f markerReplicationFixture, tc staleCreationCase) {
+	ctx, obj, bucket, name, target, p := f.ctx, f.obj, f.bucket, f.name, f.target, f.pool
+	version := f.delete(t, "")
+	creation := f.next(t)
 	if version == "" || creation.DeleteMarkerVersionID != version || creation.VersionID != "" || !creation.DeleteMarker {
 		t.Fatalf("handler queued a non-creation task: %+v", creation)
 	}
@@ -186,7 +202,7 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 	// The fixture owns the only worker queue, so the first task stays
 	// pending until we run it below. Reusing its marker needs no new task.
 	if tc.repeat {
-		if got := deleteKey(); got != version {
+		if got := f.delete(t, ""); got != version {
 			t.Fatalf("repeated DELETE returned version %q, want %q", got, version)
 		}
 		if n := len(p.workers[0]); n != 0 {
@@ -276,29 +292,140 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 			// Work queued before the first task completed must not remove
 			// the now completed marker or expose the older data version.
 			checkDeleteReplicationWithoutTargets(t, obj, creation, target.arn)
-			for _, b := range []string{bucket, target.bucket} {
-				oi, err := obj.GetObjectInfo(ctx, b, name, ObjectOptions{Versioned: true})
-				if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.VersionID != version {
-					t.Fatalf("%s: expected latest marker %s, got %+v, err=%v", b, version, oi, err)
-				}
-				list, err := obj.ListObjectVersions(ctx, b, name, "", "", "", 10)
-				if err != nil || len(list.Objects) != 2 || list.Objects[0].VersionID != version ||
-					!list.Objects[0].DeleteMarker || !list.Objects[0].IsLatest || list.Objects[1].DeleteMarker || list.Objects[1].IsLatest {
-					t.Fatalf("%s: unexpected version history: %+v, err=%v", b, list.Objects, err)
-				}
-				for _, method := range []string{http.MethodGet, http.MethodHead} {
-					if r := consistencyRequest(t, router, method, b, name, ""); r.Code != http.StatusNotFound {
-						t.Fatalf("%s: %s returned %d, want 404", b, method, r.Code)
-					}
-				}
-				oldID := list.Objects[1].VersionID
-				if r := consistencyRequest(t, router, http.MethodGet, b, name, oldID); r.Code != http.StatusOK || r.Body.String() != "data" {
-					t.Fatalf("%s: GET of historical version %s returned %d: %s", b, oldID, r.Code, r.Body)
-				}
+			f.checkHistory(t, bucket, version)
+			f.checkHistory(t, target.bucket, version)
+		}
+	}
+	t.Logf("%s: %s checked; creations=%d purges=%d", f.backend, tc.name, target.creations.Load(), target.purges.Load())
+}
+
+func (f markerReplicationFixture) checkHistory(t *testing.T, bucket, marker string) {
+	t.Helper()
+	count, status := 1, http.StatusOK
+	if marker != "" {
+		count, status = 2, http.StatusNotFound
+	}
+	if marker != "" {
+		oi, err := f.obj.GetObjectInfo(f.ctx, bucket, f.name, ObjectOptions{Versioned: true})
+		if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.VersionID != marker {
+			t.Fatalf("%s: expected latest marker %s, got %+v, err=%v", bucket, marker, oi, err)
+		}
+	}
+	list, err := f.obj.ListObjectVersions(f.ctx, bucket, f.name, "", "", "", 10)
+	if err != nil || len(list.Objects) != count {
+		t.Fatalf("%s history: %+v %v", bucket, list.Objects, err)
+	}
+	latest, old := list.Objects[0], list.Objects[count-1]
+	if !latest.IsLatest || latest.DeleteMarker != (marker != "") || marker != "" && latest.VersionID != marker ||
+		old.VersionID != f.initial || old.DeleteMarker || old.IsLatest != (marker == "") {
+		t.Fatalf("%s unexpected history: %+v", bucket, list.Objects)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		if w := consistencyRequest(t, f.router, method, bucket, f.name, ""); w.Code != status {
+			t.Fatalf("%s %s returned %d, want %d", bucket, method, w.Code, status)
+		}
+	}
+	if w := consistencyRequest(t, f.router, http.MethodGet, bucket, f.name, f.initial); w.Code != http.StatusOK || w.Body.String() != "data" {
+		t.Fatalf("%s lost historical version: %d", bucket, w.Code)
+	}
+}
+
+type deleteDuringPurgeCase struct {
+	name                                                string
+	purgeFirst, oldMarker, localOnly, purgeOnly, failed bool
+}
+
+// A pending purge hides the object only until the target acknowledges it.
+// A subsequent DELETE without a version must survive that acknowledgement.
+func TestReplicationDeleteDuringPurge(t *testing.T) {
+	for _, tc := range []deleteDuringPurgeCase{
+		{name: "purge-first", purgeFirst: true},
+		{name: "creation-first"},
+		{name: "purging-marker", oldMarker: true},
+		{name: "marker-replication-disabled", localOnly: true},
+		{name: "purge-only", purgeOnly: true},
+		{name: "failed-purge", failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runMarkerReplicationTest(t, func(f markerReplicationFixture) {
+				testDeleteDuringPurge(t, f, tc)
+			})
+		})
+	}
+}
+
+func testDeleteDuringPurge(t *testing.T, f markerReplicationFixture, tc deleteDuringPurgeCase) {
+	ctx, obj, bucket, name, target := f.ctx, f.obj, f.bucket, f.name, f.target
+	if tc.localOnly {
+		meta, err := globalBucketMetadataSys.Get(bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule := meta.replicationConfig.Rules[0]
+		rule.DeleteMarkerReplication.Status = replication.Disabled
+		meta.replicationConfig = &replication.Config{RoleArn: target.arn, Rules: []replication.Rule{rule}}
+		globalBucketMetadataSys.Set(bucket, meta)
+	}
+	var purgedID string
+	if tc.oldMarker {
+		purgedID = f.delete(t, "")
+		replicateDelete(ctx, f.next(t), obj)
+	} else {
+		purgedID = mustGetUUID()
+		for _, b := range []string{bucket, target.bucket} {
+			if _, err := obj.PutObject(ctx, b, name, mustGetPutObjReader(t, bytes.NewReader([]byte("new")), 3, "", ""), ObjectOptions{Versioned: true, VersionID: purgedID}); err != nil {
+				t.Fatal(err)
 			}
 		}
 	}
-	t.Logf("%s: %s checked; creations=%d purges=%d", backend, tc.name, target.creations.Load(), target.purges.Load())
+	f.delete(t, purgedID)
+	purge := f.next(t)
+	if purge.VersionID != purgedID || !purge.isVersionPurge() {
+		t.Fatalf("wrong purge: %+v", purge)
+	}
+	if tc.failed {
+		state := &purge.ReplicationState
+		state.VersionPurgeStatusInternal = target.arn + "=FAILED;"
+		state.PurgeTargets = versionPurgeStatusesMap(state.VersionPurgeStatusInternal)
+		if _, err := obj.DeleteObject(ctx, bucket, name, ObjectOptions{Versioned: true, VersionID: purgedID, DeleteReplication: *state}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var marker string
+	var create DeletedObjectReplicationInfo
+	if !tc.purgeOnly {
+		marker = f.delete(t, "")
+		if marker == "" || marker == purgedID || marker == f.initial {
+			t.Fatalf("DELETE reused version %q", marker)
+		}
+		if !tc.localOnly {
+			create = f.next(t)
+			if create.DeleteMarkerVersionID != marker || create.isVersionPurge() || create.ToMRFEntry().versionID == purge.ToMRFEntry().versionID {
+				t.Fatalf("wrong creation: %+v", create)
+			}
+		}
+		if f.delete(t, "") != marker || len(f.pool.workers[0]) != 0 {
+			t.Fatal("unexpected marker or extra task on retry")
+		}
+		oi, err := obj.GetObjectInfo(ctx, bucket, name, ObjectOptions{Versioned: true, VersionID: purgedID})
+		if !isErrMethodNotAllowed(err) || oi.VersionPurgeStatusInternal != purge.ReplicationState.VersionPurgeStatusInternal {
+			t.Fatalf("original purge changed: %q %v", oi.VersionPurgeStatusInternal, err)
+		}
+	}
+	if tc.purgeFirst {
+		replicateDelete(ctx, purge, obj)
+	}
+	if !tc.localOnly && !tc.purgeOnly {
+		replicateDelete(ctx, create, obj)
+	}
+	if !tc.purgeFirst {
+		replicateDelete(ctx, purge, obj)
+	}
+	f.checkHistory(t, bucket, marker)
+	if tc.localOnly {
+		marker = ""
+	}
+	f.checkHistory(t, target.bucket, marker)
 }
 
 // No target results means no writeback or completion event, even when
