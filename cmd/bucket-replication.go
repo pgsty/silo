@@ -368,6 +368,7 @@ func checkReplicateDelete(ctx context.Context, bucket string, dobj ObjectToDelet
 		OpType:       replication.DeleteReplicationType,
 	}
 	tgtArns := rcfg.FilterTargetArns(opts)
+	dsc.roleArn = rcfg.RoleArn
 	dsc.targetsMap = make(map[string]replicateTargetDecision, len(tgtArns))
 	if len(tgtArns) == 0 {
 		return dsc
@@ -451,18 +452,24 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		DeleteMarker: dobj.DeleteMarker,
 	}
 
-	rcfg, err := getReplicationConfig(ctx, bucket)
-	if err != nil || rcfg == nil {
-		replLogOnceIf(ctx, fmt.Errorf("unable to obtain replication config for bucket: %s: err: %s", bucket, err), bucket)
-		sendReplicationNotTrackedEvent(bucket, delObjInfo)
-		return replicatedInfos{}
-	}
 	dsc, err := parseReplicateDecision(ctx, bucket, dobj.ReplicationState.ReplicateDecisionStr)
 	if err != nil {
 		replLogOnceIf(ctx, fmt.Errorf("unable to parse replication decision parameters for bucket: %s, err: %s, decision: %s",
 			bucket, err, dobj.ReplicationState.ReplicateDecisionStr), dobj.ReplicationState.ReplicateDecisionStr)
 		sendReplicationNotTrackedEvent(bucket, delObjInfo)
 		return replicatedInfos{}
+	}
+
+	if versionID == "" || (dobj.VersionID != "" && dobj.VersionID != versionID) ||
+		(!isPurge && dobj.ReplicationState.VersionPurgeStatusInternal != "") {
+		sendReplicationNotTrackedEvent(bucket, delObjInfo)
+		return replicatedInfos{}
+	}
+	for arn, entry := range dsc.targetsMap {
+		if arn == "" || entry.Arn != arn {
+			sendReplicationNotTrackedEvent(bucket, delObjInfo)
+			return replicatedInfos{}
+		}
 	}
 
 	// Lock the object name before starting replication operation.
@@ -492,6 +499,35 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		}
 	}
 
+	rcfg, err := getReplicationConfig(ctx, bucket)
+	if err != nil || rcfg == nil {
+		replLogOnceIf(ctx, fmt.Errorf("unable to obtain replication config for bucket: %s: err: %s", bucket, err), bucket)
+		sendReplicationNotTrackedEvent(bucket, delObjInfo)
+		return replicatedInfos{}
+	}
+
+	// A queued target may have been retired while the task was waiting.
+	// Keep its obligation, but never dispatch to a removed destination.
+	active := make(map[string]bool)
+	for _, rule := range rcfg.Rules {
+		if rule.Status != replication.Enabled || !strings.HasPrefix(dobj.ObjectName, rule.Prefix()) ||
+			dobj.OpType == replication.ExistingObjectReplicationType && rule.ExistingObjectReplication.Status == replication.Disabled {
+			continue
+		}
+		if isPurge && rule.DeleteReplication.Status != replication.Enabled ||
+			!isPurge && rule.DeleteMarkerReplication.Status != replication.Enabled {
+			continue
+		}
+		arn := rule.Destination.ARN
+		if rcfg.RoleArn != "" {
+			arn = rcfg.RoleArn
+		}
+		active[arn] = true
+	}
+	update := deleteReplicationUpdate{
+		purge: isPurge, role: rcfg.RoleArn, queued: dobj.ReplicationState,
+		selected: make(map[string]bool, len(dsc.targetsMap)),
+	}
 	rinfos := replicatedInfos{Targets: make([]replicatedTargetInfo, 0, len(dsc.targetsMap))}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -503,17 +539,30 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		if dobj.TargetArn != "" && dobj.TargetArn != tgtEntry.Arn {
 			continue
 		}
-		tgtClnt := globalBucketTargetSys.GetRemoteTargetClient(bucket, tgtEntry.Arn)
+		arn := tgtEntry.Arn
+		update.selected[arn] = active[arn]
+		// A shortcut based on the queued snapshot is not a new receipt.
+		if !active[arn] || dobj.hasDeleteReceipt(arn) {
+			continue
+		}
+		tgtClnt := globalBucketTargetSys.GetRemoteTargetClient(bucket, arn)
 		if tgtClnt == nil {
 			// Skip stale targets if any and log them to be missing at least once.
 			replLogOnceIf(ctx, fmt.Errorf("failed to get target for bucket:%s arn:%s", bucket, tgtEntry.Arn), tgtEntry.Arn)
 			sendReplicationNotTrackedEvent(bucket, delObjInfo)
 			continue
 		}
+		if dobj.ResetID != "" && tgtClnt.ResetID != "" && dobj.ResetID != tgtClnt.ResetID {
+			update.selected[arn] = false // A newer reset superseded this task.
+			continue
+		}
 		wg.Add(1)
 		go func(tgt *TargetClient) {
 			defer wg.Done()
 			tgtInfo := replicateDeleteToTarget(ctx, dobj, tgt)
+			if dobj.OpType != replication.ExistingObjectReplicationType || tgt.ResetID == "" {
+				tgtInfo.ResyncTimestamp = ""
+			}
 
 			mu.Lock()
 			rinfos.Targets = append(rinfos.Targets, tgtInfo)
@@ -528,60 +577,55 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		return rinfos
 	}
 
-	replicationStatus = rinfos.ReplicationStatus()
-	prevStatus := dobj.DeleteMarkerReplicationStatus()
-
+	// Only the object write lock protects the source against foreground
+	// deletes. Pass the delta down and decide completion after it commits.
+	update.results = rinfos
+	opts := ObjectOptions{
+		VersionID:        versionID,
+		deleteUpdate:     &update,
+		Versioned:        globalBucketVersioningSys.PrefixEnabled(bucket, dobj.ObjectName),
+		VersionSuspended: globalBucketVersioningSys.Suspended(bucket),
+	}
 	if isPurge {
-		prevStatus = purgeReplicationStatus(dobj.VersionPurgeStatus())
-		replicationStatus = purgeReplicationStatus(rinfos.VersionPurgeStatus())
+		opts.DeleteReplication.VersionPurgeStatusInternal = dobj.ReplicationState.VersionPurgeStatusInternal
+		opts.DeleteReplication.PurgeTargets = dobj.ReplicationState.PurgeTargets
+	}
+	dobjInfo, err := objectAPI.DeleteObject(ctx, bucket, dobj.ObjectName, opts)
+	if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+		return rinfos
+	}
+	if err != nil || len(update.after) == 0 {
+		replicationStatus = replication.Failed
+		dobj.RetryCount++
+		globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
+		sendReplicationEvent(event.ObjectReplicationFailed, bucket, delObjInfo)
+		return rinfos
 	}
 
-	// to decrement pending count later.
-	for _, rinfo := range rinfos.Targets {
-		status, previous := rinfo.ReplicationStatus, rinfo.PrevReplicationStatus
-		if isPurge {
-			status = purgeReplicationStatus(rinfo.VersionPurgeStatus)
-			previous = purgeReplicationStatus(dobj.ReplicationState.PurgeTargets[rinfo.Arn])
+	replicationStatus = getCompositeReplicationStatus(update.after)
+	failed := false
+	for _, result := range rinfos.Targets {
+		failed = failed || result.Err != nil && (dobj.OpType == replication.ExistingObjectReplicationType || update.after[result.Arn] == replication.Failed)
+		status, previous := update.after[result.Arn], update.before[result.Arn]
+		if previous.Empty() {
+			previous = replication.Pending
 		}
 		if status != previous {
-			globalReplicationStats.Load().Update(dobj.Bucket, rinfo, status, previous)
+			globalReplicationStats.Load().Update(bucket, result, status, previous)
 		}
 	}
-
-	eventName := event.ObjectReplicationComplete
-	if replicationStatus == replication.Failed {
-		eventName = event.ObjectReplicationFailed
+	if update.retry {
 		dobj.RetryCount++
 		globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
 	}
-	drs := getReplicationState(rinfos, dobj.ReplicationState, dobj.VersionID)
-	if isPurge {
-		// A purge must not rewrite the marker's creation/replica metadata.
-		// Multiple serialized empty target statuses can parse as nonempty,
-		// so explicitly send an empty creation update to the metadata writer.
-		drs.ReplicationStatusInternal = ""
-		drs.Targets = nil
-		drs.ReplicaStatus = ""
-	}
-	if replicationStatus != prevStatus {
-		drs.ReplicationTimeStamp = UTCNow()
-	}
-
-	dobjInfo, err := objectAPI.DeleteObject(ctx, bucket, dobj.ObjectName, ObjectOptions{
-		VersionID:         versionID,
-		MTime:             dobj.DeleteMarkerMTime.Time,
-		DeleteReplication: drs,
-		Versioned:         globalBucketVersioningSys.PrefixEnabled(bucket, dobj.ObjectName),
-		// Objects matching prefixes should not leave delete markers,
-		// dramatically reduces namespace pollution while keeping the
-		// benefits of replication, make sure to apply version suspension
-		// only at bucket level instead.
-		VersionSuspended: globalBucketVersioningSys.Suspended(bucket),
-	})
-	if err != nil && !isErrVersionNotFound(err) { // VersionNotFound would be reported by pool that object version is missing on.
-		sendReplicationEvent(eventName, bucket, delObjInfo)
-	} else {
-		sendReplicationEvent(eventName, bucket, dobjInfo)
+	switch {
+	case failed:
+		// A failed reset must not masquerade as a successful attempt in
+		// the audit log just because the original operation succeeded.
+		replicationStatus = replication.Failed
+		sendReplicationEvent(event.ObjectReplicationFailed, bucket, dobjInfo)
+	case replicationStatus == replication.Completed && getCompositeReplicationStatus(update.before) != replication.Completed:
+		sendReplicationEvent(event.ObjectReplicationComplete, bucket, dobjInfo)
 	}
 	return rinfos
 }
@@ -598,6 +642,18 @@ func sendReplicationEvent(eventName event.Name, bucket string, obj ObjectInfo) {
 
 func sendReplicationNotTrackedEvent(bucket string, obj ObjectInfo) {
 	sendReplicationEvent(event.ObjectReplicationNotTracked, bucket, obj)
+}
+
+// A reset must establish its own result, even for a target that already
+// acknowledged the original operation.
+func (di DeletedObjectReplicationInfo) hasDeleteReceipt(arn string) bool {
+	if di.OpType == replication.ExistingObjectReplicationType {
+		return false
+	}
+	if di.isVersionPurge() {
+		return di.ReplicationState.PurgeTargets[arn] == replication.VersionPurgeComplete
+	}
+	return di.ReplicationState.Targets[arn] == replication.Completed
 }
 
 func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationInfo, tgt *TargetClient) (rinfo replicatedTargetInfo) {
@@ -619,16 +675,16 @@ func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationI
 		if isPurge {
 			completed = rinfo.VersionPurgeStatus == replication.VersionPurgeComplete
 		}
-		if completed && tgt.ResetID != "" && dobj.OpType == replication.ExistingObjectReplicationType {
+		if completed && tgt.ResetID != "" && dobj.OpType == replication.ExistingObjectReplicationType &&
+			(dobj.ResetID == "" || dobj.ResetID == tgt.ResetID) {
 			rinfo.ResyncTimestamp = fmt.Sprintf("%s;%s", UTCNow().Format(http.TimeFormat), tgt.ResetID)
 		}
 	}()
 
-	if !isPurge && rinfo.PrevReplicationStatus == replication.Completed && dobj.OpType != replication.ExistingObjectReplicationType {
-		rinfo.ReplicationStatus = rinfo.PrevReplicationStatus
-		return rinfo
-	}
-	if isPurge && rinfo.VersionPurgeStatus == replication.VersionPurgeComplete {
+	if dobj.hasDeleteReceipt(tgt.ARN) {
+		if !isPurge {
+			rinfo.ReplicationStatus = rinfo.PrevReplicationStatus
+		}
 		return rinfo
 	}
 	if globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
@@ -2291,6 +2347,7 @@ func (p *ReplicationPool) queueReplicaTask(ri ReplicateObjectInfo) {
 }
 
 func queueReplicateDeletesWrapper(doi DeletedObjectReplicationInfo, existingObjectResync ResyncDecision) {
+	doi.OpType = replication.ExistingObjectReplicationType
 	for k, v := range existingObjectResync.targets {
 		if v.Replicate {
 			doi.ResetID = v.ResetID
@@ -2727,7 +2784,8 @@ func (c replicationConfig) Resync(ctx context.Context, oi ObjectInfo, dsc Replic
 		opts := replication.ObjectOpts{
 			Name:           oi.Name,
 			DeleteMarker:   oi.DeleteMarker,
-			VersionID:      oi.VersionID,
+			VersionID:      deleteRuleVersion(oi),
+			UserTags:       oi.UserTags,
 			OpType:         replication.DeleteReplicationType,
 			ExistingObject: true,
 		}
@@ -2737,9 +2795,11 @@ func (c replicationConfig) Resync(ctx context.Context, oi ObjectInfo, dsc Replic
 		if len(tgtArns) == 0 {
 			return r
 		}
+		// Existing-object rules must not overwrite normal recovery choices
+		// in the caller's shared decision map.
+		dsc.targetsMap = make(map[string]replicateTargetDecision, len(tgtArns))
 		for _, t := range tgtArns {
 			opts.TargetArn = t
-			// Update replication decision for target based on existing object replciation rule.
 			dsc.Set(newReplicateTargetDecision(t, c.Replicate(opts), false))
 		}
 		return c.resync(oi, dsc, tgtStatuses)
@@ -3244,6 +3304,8 @@ func (s *replicationResyncer) resyncBucket(ctx context.Context, objectAPI Object
 						Bucket:    roi.Bucket,
 						OpType:    replication.ExistingObjectReplicationType,
 						EventType: ReplicateExistingDelete,
+						TargetArn: opts.arn,
+						ResetID:   tgt.ResetID,
 					}
 					rinfos = replicateDelete(ctx, doi, objectAPI)
 				} else {

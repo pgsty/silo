@@ -84,6 +84,7 @@ type ObjectOptions struct {
 	Transition          TransitionOptions
 	Expiration          ExpirationOptions
 	LifecycleAuditEvent lcAuditEvent
+	deleteUpdate        *deleteReplicationUpdate // Resolved once under the object write lock
 
 	WantChecksum     *hash.Checksum // x-amz-checksum-XXX checksum sent to PutObject/ CompleteMultipartUpload.
 	wantChecksumType string         // explicit x-amz-checksum-type value on CompleteMultipartUpload.

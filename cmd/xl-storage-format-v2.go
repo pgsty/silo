@@ -1491,7 +1491,9 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 			}
 			return ver, err
 		case DeleteType:
-			if updateVersion {
+			// Source-side marker progress updates the existing marker in
+			// place. Rebuilding it drops replica metadata and other resets.
+			if updateVersion || fi.MarkDeleted && fi.Deleted && len(fi.ReplicationState.Targets) > 0 {
 				ver, err := x.getIdx(i)
 				if err != nil {
 					return nil, err

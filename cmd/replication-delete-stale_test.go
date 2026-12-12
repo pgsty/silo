@@ -74,7 +74,7 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	defer replicationTestCapacity(obj)()
-	stats := NewReplicationStats(ctx, nil)
+	stats := newDeleteTestStats()
 	oldStats := globalReplicationStats.Swap(stats)
 	defer globalReplicationStats.Store(oldStats)
 	oldPool := globalReplicationPool
