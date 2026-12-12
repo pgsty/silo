@@ -23,6 +23,8 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"reflect"
@@ -395,6 +397,222 @@ func TestListTiersConcurrentSnapshot(t *testing.T) {
 		checkTierList(t, mgr.ListTiers())
 		if t.Failed() {
 			return
+		}
+	}
+}
+
+func tierEditFixture() map[string]madmin.TierConfig {
+	tiers := tierListFixture("FIXTURE_ORIGINAL")
+	// The Azure SDK validates the shared key even when constructing a driver offline.
+	az := tiers["AZ-KEY"].Azure
+	az.Endpoint = "https://fixture.invalid"
+	az.AccountName = "fixtureaccount"
+	az.AccountKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x58}, 32))
+	tiers["GCS"].GCS.Creds = base64.URLEncoding.EncodeToString([]byte(`{"type":"authorized_user","client_id":"FIXTURE_ID","client_secret":"FIXTURE_SECRET","refresh_token":"FIXTURE_TOKEN"}`))
+	tiers["S3"].S3.Region = "us-east-1"
+	tiers["S3"].S3.StorageClass = "STANDARD_IA"
+	// Give a second editor an independent target, even when the first edit is for S3.
+	other := tiers["S3"]
+	other.Name = "OTHER"
+	other.S3 = new(*other.S3)
+	other.S3.Bucket = "fixture-other"
+	tiers[other.Name] = other
+	return tiers
+}
+
+// Use local credential validation and intercept all S3 and MinIO probes.
+func mockTierProbe(t *testing.T, reject string) {
+	t.Helper()
+	// A configured GCS emulator would skip validation of the malformed JSON.
+	t.Setenv("STORAGE_EMULATOR_HOST", "")
+	prev := globalRemoteTargetTransport
+	t.Cleanup(func() { globalRemoteTargetTransport = prev })
+	globalRemoteTargetTransport = batchLockTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+			r.Body.Close()
+		}
+		code, body := http.StatusOK, ""
+		switch {
+		case r.URL.Query().Has("location"):
+			body = `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`
+		case r.Method == reject:
+			code, body = http.StatusForbidden, `<Error><Code>AccessDenied</Code></Error>`
+		case r.Method == http.MethodGet:
+			body = "Silo!"
+		case r.Method == http.MethodDelete:
+			code = http.StatusNoContent
+		}
+		header := make(http.Header)
+		header.Set("Last-Modified", time.Unix(1234, 0).UTC().Format(http.TimeFormat))
+		return &http.Response{
+			Request: r, StatusCode: code, Header: header,
+			ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+}
+
+type rejectedTierEdit struct {
+	name, tier string
+	creds      madmin.TierCreds
+	deny       string
+	want       error
+}
+
+func (tc rejectedTierEdit) checkFailure(t *testing.T, err error) {
+	t.Helper()
+	if tc.deny != "" {
+		var probe tierPermErr
+		if !errors.As(err, &probe) || probe.Op.String() != tc.deny {
+			t.Fatalf("expected %s probe rejection, got %v", tc.deny, err)
+		}
+	} else if !errors.Is(err, tc.want) {
+		t.Fatalf("got %v, want %v", err, tc.want)
+	}
+}
+
+func rejectedTierEdits() []rejectedTierEdit {
+	keys := madmin.TierCreds{AccessKey: "FIXTURE_NEW_ID", SecretKey: "FIXTURE_NEW_SECRET"}
+	return []rejectedTierEdit{
+		{"AzureMixedAuth", "AZ-KEY", madmin.TierCreds{AzSP: madmin.ServicePrincipalAuth{TenantID: "FIXTURE_NEW_TENANT"}}, "", errTierInvalidConfig},
+		{"S3MixedAuth", "S3", madmin.TierCreds{AWSRole: true}, "", errTierInvalidConfig},
+		{"GCSInvalidJSON", "GCS", madmin.TierCreds{CredsJSON: []byte("invalid-json")}, "", errTierInvalidConfig},
+		{"MinIOPut", "MINIO", keys, http.MethodPut, nil},
+		{"S3Get", "S3", keys, http.MethodGet, nil},
+		{"S3Delete", "S3", keys, http.MethodDelete, nil},
+	}
+}
+
+func TestTierEditFailurePreservesConfig(t *testing.T) {
+	cases := append(rejectedTierEdits(),
+		rejectedTierEdit{"GCSEmpty", "GCS", madmin.TierCreds{CredsJSON: []byte{}}, "", errTierInvalidConfig},
+		rejectedTierEdit{"GCSMissing", "GCS", madmin.TierCreds{}, "", errTierMissingCredentials},
+		rejectedTierEdit{"MinIOMissing", "MINIO", madmin.TierCreds{AccessKey: "FIXTURE_ID"}, "", errTierMissingCredentials},
+		rejectedTierEdit{"MissingTier", "MISSING", madmin.TierCreds{}, "", errTierNotFound},
+	)
+	for _, tc := range cases {
+		for _, cache := range []string{"empty", "cached"} {
+			t.Run(tc.name+"/"+cache, func(t *testing.T) {
+				mockTierProbe(t, tc.deny)
+				mgr := NewTierConfigMgr()
+				mgr.Tiers = tierEditFixture()
+				want := tierEditFixture()
+				original, exists := mgr.Tiers[tc.tier]
+				if cache == "cached" && exists {
+					mgr.drivercache[tc.tier] = &tierExpiryTestBackend{}
+				}
+				drivers := maps.Clone(mgr.drivercache)
+				refreshed := time.Unix(1234, 0)
+				mgr.lastRefreshedAt = refreshed
+
+				tc.checkFailure(t, mgr.Edit(t.Context(), tc.tier, tc.creds))
+				if !reflect.DeepEqual(mgr.Tiers, want) || !reflect.DeepEqual(original, want[tc.tier]) {
+					t.Error("rejected edit changed the configuration or its original backend")
+				}
+				if !maps.Equal(mgr.drivercache, drivers) || mgr.refreshedAt() != refreshed {
+					t.Error("rejected edit changed the driver cache or refresh time")
+				}
+				data, err := mgr.Bytes()
+				mustIAM(t, err)
+				snapshot := NewTierConfigMgr()
+				_, err = snapshot.UnmarshalMsg(data[4:])
+				mustIAM(t, err)
+				if !reflect.DeepEqual(snapshot.Tiers, want) {
+					t.Error("snapshot contains a rejected edit")
+				}
+			})
+		}
+	}
+}
+
+func TestTierEditPreservesOmittedCredentials(t *testing.T) {
+	mockTierProbe(t, "")
+	mgr := NewTierConfigMgr()
+	mgr.Tiers = tierEditFixture()
+	// S3 only rotates a complete key pair. Keep both original values on a partial update.
+	mustIAM(t, mgr.Edit(t.Context(), "S3", madmin.TierCreds{AccessKey: "FIXTURE_UNPAIRED"}))
+	if !reflect.DeepEqual(mgr.Tiers, tierEditFixture()) {
+		t.Fatal("partial S3 edit changed stored credentials or unrelated fields")
+	}
+}
+
+func TestTierEditSaveAfterRejectedEdit(t *testing.T) {
+	prevMgr, prevObj, prevKMS := globalTierConfigMgr, newObjectLayerFn(), GlobalKMS
+	t.Cleanup(func() {
+		globalTierConfigMgr, GlobalKMS = prevMgr, prevKMS
+		setObjectLayer(prevObj)
+	})
+	ctx, sys, obj := prepareIAMRevisionFixture(t)
+	GlobalKMS = nil
+	store := &tierConfigStore{ObjectLayer: obj}
+	setObjectLayer(store)
+	writer := iamAdminUser(ctx, t, sys, "tier-writer", "infraAdmin")
+	const path = adminPathPrefix + adminAPIVersionPrefix + "/tier/"
+	handler := adminAPIHandlers{}.EditTierHandler
+
+	for _, tc := range rejectedTierEdits() {
+		for _, order := range []string{"overlapping", "sequential"} {
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				mockTierProbe(t, tc.deny)
+				mgr := NewTierConfigMgr()
+				globalTierConfigMgr = mgr
+				mgr.Tiers = tierEditFixture()
+				mustIAM(t, mgr.Save(ctx, store))
+				before, err := readConfig(ctx, store, tierConfigPath)
+				mustIAM(t, err)
+				writes := store.writes
+
+				// Pause B after its reload. A's handler then reloads and rejects A.
+				// In the sequential control, B starts only after A has returned.
+				if order == "overlapping" {
+					mustIAM(t, mgr.Reload(ctx, store))
+				}
+				vars := map[string]string{"tier": tc.tier}
+				rec := iamAdminCall(t, writer, http.MethodPost, path+tc.tier, tc.creds, vars, handler)
+				var reply APIErrorResponse
+				mustIAM(t, json.Unmarshal(rec.Body.Bytes(), &reply))
+				code := errTierInvalidConfig.Code
+				if tc.deny != "" {
+					code = "XMinioAdminTierInsufficientPermissions"
+				}
+				if rec.Code != http.StatusBadRequest || reply.Code != code {
+					t.Fatalf("unexpected rejection: %d %s", rec.Code, reply.Code)
+				}
+				want := tierEditFixture()
+				if !reflect.DeepEqual(mgr.Tiers, want) || len(mgr.drivercache) != 0 {
+					t.Error("failed request changed the reloaded configuration or populated the cache")
+				}
+				after, err := readConfig(ctx, store, tierConfigPath)
+				mustIAM(t, err)
+				if store.writes != writes || !bytes.Equal(before, after) {
+					t.Error("failed request rewrote the stored configuration")
+				}
+
+				if order == "sequential" {
+					mustIAM(t, mgr.Reload(ctx, store))
+				}
+				mockTierProbe(t, "")
+				old := mgr.Tiers["OTHER"].S3
+				driver, err := mgr.getDriver(ctx, "OTHER")
+				mustIAM(t, err)
+				keys := madmin.TierCreds{AccessKey: "FIXTURE_ACCEPTED_ID", SecretKey: "FIXTURE_ACCEPTED_SECRET"}
+				mustIAM(t, mgr.Edit(ctx, "OTHER", keys))
+				if *old != *want["OTHER"].S3 {
+					t.Error("successful edit mutated the original backend")
+				}
+				if d := mgr.drivercache["OTHER"]; d == nil || d == driver {
+					t.Error("successful edit did not replace the driver")
+				}
+				mustIAM(t, mgr.Save(ctx, store))
+				want["OTHER"].S3.AccessKey, want["OTHER"].S3.SecretKey = keys.AccessKey, keys.SecretKey
+				if !reflect.DeepEqual(mgr.Tiers, want) {
+					t.Error("expected only B's credentials to change in memory")
+				}
+				mustIAM(t, mgr.Reload(ctx, store))
+				if store.writes != writes+1 || !reflect.DeepEqual(mgr.Tiers, want) {
+					t.Error("expected only B's credentials to change on disk")
+				}
+			})
 		}
 	}
 }
