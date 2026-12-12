@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -723,6 +724,78 @@ func TestSinglePoolPutLookupUnlock(t *testing.T) {
 			t.Fatalf("PUT made %d read releases and %d write attempts, want one of each", r, w)
 		}
 	})
+}
+
+// A remote disk can return cached capacity even after the request expires.
+type putLookupCachedDisk struct{ StorageAPI }
+
+func (putLookupCachedDisk) DiskInfo(context.Context, DiskInfoOptions) (DiskInfo, error) {
+	return DiskInfo{Total: 1 << 40, Free: 1 << 40}, nil
+}
+
+func TestSinglePoolPutLookupCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cached bool
+		want   error
+		code   APIErrorCode
+	}{
+		{"deadline", false, context.DeadlineExceeded, ErrRequestTimedout},
+		{"deadline cached", true, context.DeadlineExceeded, ErrRequestTimedout},
+		{"cancel", false, context.Canceled, ErrClientDisconnected},
+		{"cancel cached", true, context.Canceled, ErrClientDisconnected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			z, bucket := ldPool(t, ldDsync)
+			key := ldKey(t, z, "lookup-cancel", 1)
+			set := z.serverPools[0].getHashedSet(key)
+			if tc.cached {
+				disks := set.getDisks
+				set.getDisks = func() []StorageAPI {
+					ds := disks()
+					for i, d := range ds {
+						ds[i] = putLookupCachedDisk{d}
+					}
+					return ds
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				// One slow release delays the lookup but leaves a write quorum.
+				slow := &putLookupLocker{localLocker: newLocker(), delay: time.Second}
+				voters := []dsync.NetLocker{slow, newLocker(), newLocker(), newLocker()}
+				set.getLockers = func() ([]dsync.NetLocker, string) { return voters, "lookup" }
+				const budget = 2 * time.Millisecond
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if tc.want == context.Canceled {
+					ctx, cancel = context.WithCancel(t.Context())
+					timer := time.AfterFunc(budget, cancel)
+					defer timer.Stop()
+				} else {
+					ctx, cancel = context.WithTimeout(t.Context(), budget)
+				}
+				defer cancel()
+
+				body := strings.NewReader("inline")
+				start := time.Now()
+				_, err := z.PutObject(ctx, bucket, key, ldReader(body, body.Size()), ObjectOptions{})
+				if !errors.Is(err, tc.want) || toAPIErrorCode(ctx, err) != tc.code {
+					t.Errorf("PUT returned %v (%s), want %v", err, toAPIError(ctx, err).Code, tc.want)
+				}
+				if elapsed := time.Since(start); elapsed != budget || slow.reads.Load() != 1 {
+					t.Errorf("PUT took %v with %d read releases, want cancellation during release", elapsed, slow.reads.Load())
+				}
+				if body.Len() != int(body.Size()) || slow.writes.Load() != 0 {
+					t.Error("PUT consumed the body or attempted a write lock after cancellation")
+				}
+				time.Sleep(slow.delay)
+				synctest.Wait()
+				if len(slow.DupLockMap()) != 0 {
+					t.Error("lookup lock survived request cancellation")
+				}
+			})
+		})
+	}
 }
 
 func TestPutLookupReleaseBound(t *testing.T) {

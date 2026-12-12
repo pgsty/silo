@@ -647,6 +647,11 @@ func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket
 	if err != nil && !isErrObjectNotFound(err) {
 		return -1, err
 	}
+	// The request can expire while releasing the lookup lock. A canceled
+	// capacity check can otherwise make a healthy pool look full.
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
 
 	idx = pinfo.Index
 	if isErrObjectNotFound(err) || pinfo.Err == nil {
