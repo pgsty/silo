@@ -522,8 +522,8 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 	}
 	wg.Wait()
 
-	// All targets may have been skipped. Writing back empty replication
-	// state with a version ID would purge that version on the source.
+	// Even a nonempty decision can yield no target results. Writing back
+	// a version ID with empty replication state can purge the source version.
 	if len(rinfos.Targets) == 0 {
 		return rinfos
 	}

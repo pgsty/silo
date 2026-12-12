@@ -57,7 +57,7 @@ func TestReplicationDeleteMarkerCreationRevalidated(t *testing.T) {
 		{name: "unreadable", unreadable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"DeleteObject"}, objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"DeleteObject", "GetObject", "HeadObject"}, objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
 				testReplicationDeleteMarkerCreationRevalidated(t, obj, backend, bucket, router, creds, tc)
 			}})
 		})
@@ -192,6 +192,8 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 		if n := len(p.workers[0]); n != 0 {
 			t.Fatalf("repeated DELETE queued %d extra tasks", n)
 		}
+		// An older queued task can also run before the real creation.
+		checkDeleteReplicationWithoutTargets(t, obj, creation, target.arn)
 	}
 
 	// Meanwhile the user purges the marker through another path. The purge is
@@ -273,7 +275,7 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 		if tc.repeat {
 			// Work queued before the first task completed must not remove
 			// the now completed marker or expose the older data version.
-			checkDeleteReplicationWithoutTargets(t, obj, creation)
+			checkDeleteReplicationWithoutTargets(t, obj, creation, target.arn)
 			for _, b := range []string{bucket, target.bucket} {
 				oi, err := obj.GetObjectInfo(ctx, b, name, ObjectOptions{Versioned: true})
 				if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.VersionID != version {
@@ -284,15 +286,24 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 					!list.Objects[0].DeleteMarker || !list.Objects[0].IsLatest || list.Objects[1].DeleteMarker || list.Objects[1].IsLatest {
 					t.Fatalf("%s: unexpected version history: %+v, err=%v", b, list.Objects, err)
 				}
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					if r := consistencyRequest(t, router, method, b, name, ""); r.Code != http.StatusNotFound {
+						t.Fatalf("%s: %s returned %d, want 404", b, method, r.Code)
+					}
+				}
+				oldID := list.Objects[1].VersionID
+				if r := consistencyRequest(t, router, http.MethodGet, b, name, oldID); r.Code != http.StatusOK || r.Body.String() != "data" {
+					t.Fatalf("%s: GET of historical version %s returned %d: %s", b, oldID, r.Code, r.Body)
+				}
 			}
 		}
 	}
 	t.Logf("%s: %s checked; creations=%d purges=%d", backend, tc.name, target.creations.Load(), target.purges.Load())
 }
 
-// A delete replication task can have no results even with a nonempty
-// decision, e.g. when a resync selects a different target.
-func checkDeleteReplicationWithoutTargets(t *testing.T, obj ObjectLayer, task DeletedObjectReplicationInfo) {
+// No target results means no writeback or completion event, even when
+// the task was queued with a valid decision.
+func checkDeleteReplicationWithoutTargets(t *testing.T, obj ObjectLayer, task DeletedObjectReplicationInfo, arn string) {
 	t.Helper()
 	if task.ReplicationState.ReplicateDecisionStr == "" {
 		t.Fatal("expected a replication decision from the handler")
@@ -303,15 +314,33 @@ func checkDeleteReplicationWithoutTargets(t *testing.T, obj ObjectLayer, task De
 	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectReplicationComplete), events, done, nil); err != nil {
 		t.Fatal(err)
 	}
-	empty, filtered := task, task
-	empty.ReplicationState.ReplicateDecisionStr = ""
-	filtered.TargetArn = "other-target"
-	for _, op := range []DeletedObjectReplicationInfo{empty, filtered} {
+	check := func(op DeletedObjectReplicationInfo) {
+		t.Helper()
 		got := replicateDelete(t.Context(), op, noDeleteWriteback{ObjectLayer: obj, t: t})
 		if len(got.Targets) != 0 || len(events) != 0 {
 			t.Fatalf("unexpected replication results or completion without targets: %+v, events=%d", got, len(events))
 		}
 	}
+	empty := task
+	empty.ReplicationState.ReplicateDecisionStr = ""
+	check(empty)
+	filtered := task
+	filtered.TargetArn = "other-target"
+	check(filtered)
+
+	// Keep the original decision but make its only client unavailable
+	// without triggering a lazy reload of the bucket's target configuration.
+	sys := globalBucketTargetSys
+	sys.Lock()
+	saved := sys.arnRemotesMap[arn]
+	sys.arnRemotesMap[arn] = arnTarget{lastRefresh: UTCNow()}
+	sys.Unlock()
+	defer func() {
+		sys.Lock()
+		sys.arnRemotesMap[arn] = saved
+		sys.Unlock()
+	}()
+	check(task)
 }
 
 type noDeleteWriteback struct {

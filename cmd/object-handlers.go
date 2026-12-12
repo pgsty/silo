@@ -3407,8 +3407,8 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		Host:         handlers.GetSourceIP(r),
 	})
 
-	// Reusing a pending delete marker returns its stored status without
-	// making a new replication decision for this request.
+	// A reused marker can still be pending from an earlier DELETE.
+	// Only schedule work selected by this request.
 	if objInfo.replicationDecision != "" && (objInfo.ReplicationStatus == replication.Pending ||
 		objInfo.VersionPurgeStatus == replication.VersionPurgePending) {
 		dmVersionID := ""
