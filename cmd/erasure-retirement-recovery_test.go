@@ -227,7 +227,7 @@ func TestDeepTieredObjectRetirement(t *testing.T) {
 		t.Fatalf("private manifest: %v", err)
 	}
 	// Deleting a deep transitioned object must also succeed via single and bulk
-	// DeleteVersion, since no local shards can exist at its UUID path.
+	// DeleteVersion when its data directory was never created.
 	for _, op := range []string{"delete", "bulk-delete"} {
 		t.Run(op, func(t *testing.T) {
 			if err := d.WriteMetadata(ctx, "", bucket, key, old); err != nil {
@@ -243,6 +243,77 @@ func TestDeepTieredObjectRetirement(t *testing.T) {
 			}
 			if derr != nil {
 				t.Fatalf("deep transitioned %s: %v", op, derr)
+			}
+		})
+	}
+}
+
+// RenameData publishes the entire staged directory. On Darwin its shard can
+// exist even if a subsequent lookup by absolute pathname is too long.
+func TestPublishedShardsAtDarwinPathBoundary(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin path budget")
+	}
+	for _, op := range []string{"transition", "delete", "transition-with-child"} {
+		t.Run(op, func(t *testing.T) {
+			d, drive, err := newXLStorageTestSetup(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			ctx := t.Context()
+			const bucket = "cache-boundary"
+			if err := d.MakeVol(ctx, bucket); err != nil {
+				t.Fatal(err)
+			}
+			fi := newFileInfo("", 2, 2)
+			fi.DataDir, fi.ModTime, fi.Erasure.Index = mustGetUUID(), UTCNow(), 1
+			n := 1013 - len(filepath.Join(drive, bucket, fi.DataDir)) - 1
+			key := strings.TrimSuffix(strings.Repeat(strings.Repeat("d", 79)+"/", n/80)+strings.Repeat("k", n%80), "/")
+			fi.Name, fi.Size = key, 5
+			fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+			stage := mustGetUUID()
+			if err := d.WriteAll(ctx, minioMetaTmpBucket, pathJoin(stage, fi.DataDir, "part.1"), []byte("shard")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.RenameData(ctx, minioMetaTmpBucket, stage, fi, bucket, key, RenameOptions{RetireID: mustGetUUID()}); err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(filepath.Join(drive, bucket, key, fi.DataDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			if got, err := root.ReadFile("part.1"); err != nil || string(got) != "shard" {
+				t.Fatalf("published shard: %q, %v", got, err)
+			}
+			if op == "transition-with-child" {
+				if err := root.WriteFile(xlStorageFormatFileV1, getXLMetaBytes(1), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			del := FileInfo{}
+			if op != "delete" {
+				del = FileInfo{TransitionStatus: "complete", TransitionTier: "WARM", TransitionedObjName: "remote"}
+			}
+			if err := d.DeleteVersion(ctx, bucket, key, del, false, DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			parent, err := d.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+			if op == "delete" {
+				if !errors.Is(err, errFileNotFound) {
+					t.Fatalf("deleted parent: %v", err)
+				}
+			} else if err != nil || parent.TransitionStatus != "complete" {
+				t.Fatalf("parent transition: %q, %v", parent.TransitionStatus, err)
+			}
+			got, err := root.ReadFile("part.1")
+			if op == "transition-with-child" {
+				if err != nil || string(got) != "shard" {
+					t.Fatalf("independent child shard: %q, %v", got, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("retired shard is still accessible: %q, %v", got, err)
 			}
 		})
 	}

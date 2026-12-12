@@ -1192,29 +1192,36 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), false, false)
 }
 
+// A whole staged directory can be renamed under a long object key even when
+// a child's absolute pathname exceeds the OS limit. Open it from the object
+// directory so the fixed shard and metadata names remain addressable.
+func openShardDir(dir string) (*os.Root, error) {
+	object, err := os.OpenRoot(pathutil.Dir(dir))
+	if err != nil {
+		return nil, err
+	}
+	defer object.Close()
+	return object.OpenRoot(pathutil.Base(dir))
+}
+
 // A transitioned version can still have cached shards. Its UUID can also
 // be the root of a child object. Check both metadata names in migration
-// order before removing residual parts. An inaccessible path cannot prove
-// ownership of a cache.
+// order before removing residual parts.
 func removeResidualParts(ctx context.Context, dir string, v *xlMetaV2Version) (bool, error) {
-	if errors.Is(checkPathLength(pathJoin(dir, "part.1")), errFileNameTooLong) {
+	root, err := openShardDir(dir)
+	if osIsNotExist(err) || isSysErrNotDir(err) {
 		return false, nil
 	}
+	if err != nil {
+		return false, osErrToFileErr(err)
+	}
+	defer root.Close()
 	for _, meta := range [...]string{xlStorageFormatFileV1, xlStorageFormatFile} {
-		_, err := Lstat(pathJoin(dir, meta))
-		if err == nil || isSysErrNotDir(err) || isSysErrTooLong(err) {
-			return false, nil
-		}
-		if !osIsNotExist(err) {
-			return false, osErrToFileErr(err)
+		if _, err := root.Lstat(meta); !osIsNotExist(err) {
+			return false, osErrToFileErr(err) // A child keeps its root shards.
 		}
 	}
-	for _, n := range v.ObjectV2.PartNumbers {
-		if err := removePart(ctx, dir, n); err != nil && !isSysErrTooLong(err) {
-			return false, err
-		}
-	}
-	return true, nil
+	return true, unlinkVersionParts(ctx, v, root.Remove)
 }
 
 // deleteVersionParts retires only files named by the removed version. A
@@ -1318,30 +1325,45 @@ func rollbackPath(volume, dataPath, name string) (string, string) {
 	return rollbackVolume, pathJoin(rollbackScope(volume, pathutil.Dir(dataPath)), name+suffix)
 }
 
-// Each name comes from the stored manifest. A directory at a part path can
-// contain another object. Missing shards are normal after a partial retry.
-func removePart(ctx context.Context, dir string, number int) error {
-	if err := ctx.Err(); err != nil {
+func removeVersionParts(ctx context.Context, dir string, v *xlMetaV2Version) error {
+	err := unlinkVersionParts(ctx, v, func(name string) error { return Remove(pathJoin(dir, name)) })
+	if !isSysErrTooLong(err) {
 		return err
 	}
-	err := Remove(pathJoin(dir, "part."+strconv.Itoa(number)))
-	if osIsNotExist(err) || isSysErrNotEmpty(err) {
+	root, err := openShardDir(dir)
+	if osIsNotExist(err) {
 		return nil
 	}
-	return osErrToFileErr(err)
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	defer root.Close()
+	return unlinkVersionParts(ctx, v, root.Remove)
 }
 
-func removeVersionParts(ctx context.Context, dir string, v *xlMetaV2Version) error {
+// Each name comes from the stored manifest. A directory at a part path can
+// contain another object. Missing shards are normal after a partial retry.
+func unlinkVersionParts(ctx context.Context, v *xlMetaV2Version, remove func(string) error) error {
+	removePart := func(number int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := remove("part." + strconv.Itoa(number))
+		if osIsNotExist(err) || isSysErrNotEmpty(err) {
+			return nil
+		}
+		return osErrToFileErr(err)
+	}
 	switch v.Type {
 	case ObjectType:
 		for _, n := range v.ObjectV2.PartNumbers {
-			if err := removePart(ctx, dir, n); err != nil {
+			if err := removePart(n); err != nil {
 				return err
 			}
 		}
 	case LegacyType:
 		for _, part := range v.ObjectV1.Parts {
-			if err := removePart(ctx, dir, part.Number); err != nil {
+			if err := removePart(part.Number); err != nil {
 				return err
 			}
 		}
@@ -1460,10 +1482,8 @@ func (s *xlStorage) deleteLegacyObject(ctx context.Context, volumeDir, object st
 		}
 		partDir = pathJoin(dir, meta.DataDir)
 	}
-	for _, part := range meta.Parts {
-		if err := removePart(ctx, partDir, part.Number); err != nil {
-			return err
-		}
+	if err := removeVersionParts(ctx, partDir, &xlMetaV2Version{Type: LegacyType, ObjectV1: &meta}); err != nil {
+		return err
 	}
 	if partDir != dir {
 		if err := removeEmptyDataDir(partDir); err != nil {
