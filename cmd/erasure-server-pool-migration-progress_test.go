@@ -32,6 +32,36 @@ import (
 	"github.com/minio/minio/internal/bucket/lifecycle"
 )
 
+// A misplaced version must neither count as removed nor authorize work on
+// the same key in its hash set. Leave the bucket queued for repair.
+func TestDecommissionRejectsMisplacedObject(t *testing.T) {
+	z := configPools(t, 32, 16)
+	defer r5Capacity(z)()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const bucket, key, data = "misplaced-bucket", "object", "misplaced"
+	mustIAM(t, z.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}))
+	source := z.serverPools[0]
+	other := source.sets[1-source.getHashedSetIndex(key)]
+	oi, err := other.PutObject(ctx, bucket, key, mustGetPutObjReader(t, bytes.NewBufferString(data), int64(len(data)), "", ""), ObjectOptions{Versioned: true})
+	mustIAM(t, err)
+	mustIAM(t, z.StartDecommission(ctx, 0))
+	if n, err := z.decommissionPoolWalk(ctx, 0, source, decomBucketInfo{Name: bucket}); n != 0 || err == nil {
+		t.Fatalf("misplaced object: removed=%d err=%v", n, err)
+	}
+	if err := z.decommissionInBackground(ctx, 0); err == nil || ctx.Err() != nil {
+		t.Fatalf("expected a bounded failure, got %v", err)
+	}
+	status, err := z.Status(ctx, 0)
+	mustIAM(t, err)
+	if status.Decommission.Complete || !slices.Contains(status.Decommission.QueuedBuckets, bucket) {
+		t.Fatalf("misplaced object did not keep bucket queued: %+v", status.Decommission)
+	}
+	if body := migrationTestBody(t, other.GetObjectNInfo, bucket, key, oi.VersionID); body != data {
+		t.Fatalf("misplaced version changed: %q", body)
+	}
+}
+
 // The walk has already captured the version when its data read reaches this
 // hook. Metadata-only checks made by a concurrent DELETE do not reenter it.
 type migrationProgressReadDisk struct {

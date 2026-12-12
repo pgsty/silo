@@ -26,12 +26,14 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/google/uuid"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/lifecycle"
 	"github.com/minio/minio/internal/logger"
@@ -272,6 +274,10 @@ type decomBucketInfo struct {
 
 func (db decomBucketInfo) String() string {
 	return pathJoin(db.Name, db.Prefix)
+}
+
+func (db decomBucketInfo) isBucketMetadata() bool {
+	return db.Name == minioMetaBucket && db.Prefix == bucketMetaPrefix
 }
 
 func (p *poolMeta) QueueBuckets(idx int, buckets []decomBucketInfo) {
@@ -618,6 +624,43 @@ func (v versionsSorter) reverse() {
 	})
 }
 
+// isSetLocalCache identifies rebuildable objects written directly to a set.
+// The scanner writes on every set. listAndSave selects a set by listing ID.
+// Neither can be migrated or checked for absence by hashing its object path.
+func isSetLocalCache(bucket, object string) bool {
+	if bucket != minioMetaBucket {
+		return false
+	}
+	name, ok := strings.CutPrefix(object, bucketMetaPrefix+SlashSeparator)
+	if !ok {
+		return false
+	}
+	b, leaf, nested := strings.Cut(name, SlashSeparator)
+	if !nested {
+		return strings.TrimSuffix(name, ".bkp") == dataUsageCacheName
+	}
+	if strings.TrimSuffix(leaf, ".bkp") == dataUsageCacheName {
+		return !isReservedOrInvalidBucket(b, false)
+	}
+	rest, ok := strings.CutPrefix(leaf, metacachePrefix+SlashSeparator)
+	if !ok || isReservedOrInvalidBucket(b, false) {
+		return false
+	}
+	// Round-trip through the writer's format. Never exempt a whole prefix,
+	// a nonstandard listing ID or a persistent key below a cache block.
+	id, part, ok := strings.Cut(rest, SlashSeparator+"block-")
+	if !ok {
+		return false
+	}
+	u, err := uuid.Parse(id)
+	if err != nil || u.Version() != 4 || u.Variant() != uuid.RFC4122 {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(part, ".s2"))
+	o := listPathOptions{Bucket: b, ID: u.String()}
+	return err == nil && n >= 0 && o.objectPath(n) == object
+}
+
 func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi decomBucketInfo, fn func(entry metaCacheEntry)) error {
 	disks, _ := set.getOnlineDisksWithHealing(false)
 	if len(disks) == 0 {
@@ -639,6 +682,7 @@ func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi dec
 		bucket:         bi.Name,
 		path:           bi.Prefix,
 		recursive:      true,
+		skipSetCaches:  bi.isBucketMetadata(),
 		forwardTo:      "",
 		minDisks:       listingQuorum,
 		reportNotFound: false,
@@ -654,13 +698,8 @@ func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi dec
 	return err
 }
 
-// decommissionPool moves bucket bi out of pool idx. A key below another key
-// ("k/b" under "k") is a directory inside the directory of that key, and the
-// listing does not descend into the directory of an object: a walk sees "k/b"
-// only once "k" has left the pool. The walk is repeated while it removes
-// source versions, so each pass moves the keys that the previous one
-// uncovered. Each repeat needs a version removed from the pool, which takes
-// no new writes, so the repeats end.
+// decommissionPool repeats the walk while persistent versions leave the
+// source. A pass can miss a late child or one hidden by an older peer's walk.
 func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool *erasureSets, bi decomBucketInfo) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -712,10 +751,6 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 	for setIdx, set := range pool.sets {
 		decommissionEntry := func(entry metaCacheEntry) {
 			defer wk.Give()
-
-			if entry.isDir() {
-				return
-			}
 
 			fivs, err := entry.fileInfoVersions(bi.Name)
 			if err != nil {
@@ -836,15 +871,6 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 						stopFn(0, nil)
 						break
 					}
-					if err != nil && !ignore {
-						// if usage-cache.bin is not readable log and ignore it.
-						if bi.Name == minioMetaBucket && strings.Contains(version.Name, dataUsageCacheName) {
-							ignore = true
-							stopFn(version.Size, err)
-							decomLogIf(ctx, err)
-							break
-						}
-					}
 					if err != nil {
 						failure = true
 						decomLogIf(ctx, err)
@@ -893,9 +919,7 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 				snapshot := slices.Concat(fivs.Versions, fivs.FreeVersions)
 				n, countErr := z.countAbsentMigrationVersions(ctx, bi.Name, entry.name, idx, snapshot)
 				removed.Add(int64(n))
-				// The disposable usage cache is also excluded by the final
-				// verification. Its unreadability still never counts as progress.
-				if countErr != nil && (bi.Name != minioMetaBucket || !strings.Contains(entry.name, dataUsageCacheName)) {
+				if countErr != nil {
 					verifyOnce.Do(func() { verifyErr = countErr })
 					if err == nil {
 						err = countErr
@@ -920,17 +944,35 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 		wk.Take()
 		go func(setIdx int) {
 			defer wk.Give()
-			// We will perpetually retry listing if it fails, since we cannot
-			// possibly give up in this matter
 			for !contextCanceled(ctx) {
 				err := set.listObjectsToDecommission(ctx, bi,
 					func(entry metaCacheEntry) {
+						// Older peers can still send cache entries.
+						if entry.isDir() || isSetLocalCache(bi.Name, entry.name) {
+							return
+						}
+						// Copy checks, retirement and progress all use the hash set.
+						// Never let a version found elsewhere act on that set's key.
+						if want := pool.getHashedSetIndex(encodeDirObject(entry.name)); want != setIdx {
+							verifyOnce.Do(func() {
+								verifyErr = fmt.Errorf("cannot decommission %s/%s: found on set %d, expected set %d", bi.Name, entry.name, setIdx+1, want+1)
+							})
+							return
+						}
 						wk.Take()
 						go decommissionEntry(entry)
 					},
 				)
 				if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errVolumeNotFound) {
 					break
+				}
+				// Older peers can stop at the same corrupt cache on every
+				// walk. Leave this prefix queued for retry after recovery.
+				if bi.isBucketMetadata() {
+					verifyOnce.Do(func() {
+						verifyErr = fmt.Errorf("cannot list %s on set %d: %w", bi, setIdx+1, err)
+					})
+					return
 				}
 				setN := humanize.Ordinal(setIdx + 1)
 				retryDur := time.Duration(rand.Float64() * float64(5*time.Second))
@@ -1102,8 +1144,8 @@ func (z *erasureServerPools) removeFreeVersions(ctx context.Context, bucket, obj
 	return nil
 }
 
-// checkAfterDecomBucket verifies that a source bucket's online drives are empty
-// before it is removed from the resumable decommission queue. ILM decisions
+// checkAfterDecomBucket verifies that no persistent objects remain on the
+// online source drives before removing a bucket from the queue. ILM decisions
 // are deliberately not treated as an exemption: an expired version remains
 // until the expiry path has performed its logical delete, replication, and
 // tier cleanup.
@@ -1149,10 +1191,11 @@ func (z *erasureServerPools) checkAfterDecomBucket(ctx context.Context, idx int,
 				}
 				for _, entry := range entries {
 					name := pathJoin(dir, entry)
-					if bi.Name == minioMetaBucket && strings.Contains(name, dataUsageCacheName) {
-						continue
-					}
 					if entry == xlStorageFormatFile || entry == xlStorageFormatFileV1 {
+						// Exempt only the cache's own metadata, never its descendants.
+						if isSetLocalCache(bi.Name, strings.TrimSuffix(dir, SlashSeparator)) {
+							continue
+						}
 						return fmt.Errorf("object metadata %s remains in bucket %s after decommissioning", name, bi.Name)
 					}
 					if strings.HasSuffix(entry, SlashSeparator) {

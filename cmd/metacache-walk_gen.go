@@ -78,6 +78,12 @@ func (z *WalkDirOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "DiskID")
 				return
 			}
+		case "SkipSetCaches":
+			z.SkipSetCaches, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "SkipSetCaches")
+				return
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -92,12 +98,16 @@ func (z *WalkDirOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 // EncodeMsg implements msgp.Encodable
 func (z *WalkDirOptions) EncodeMsg(en *msgp.Writer) (err error) {
 	// check for omitted fields
-	zb0001Len := uint32(9)
-	var zb0001Mask uint16 /* 9 bits */
+	zb0001Len := uint32(10)
+	var zb0001Mask uint16 /* 10 bits */
 	_ = zb0001Mask
 	if z.IncludeDeleted == false {
 		zb0001Len--
 		zb0001Mask |= 0x8
+	}
+	if z.SkipSetCaches == false {
+		zb0001Len--
+		zb0001Mask |= 0x200
 	}
 	// variable map header, size zb0001Len
 	err = en.Append(0x80 | uint8(zb0001Len))
@@ -199,6 +209,18 @@ func (z *WalkDirOptions) EncodeMsg(en *msgp.Writer) (err error) {
 			err = msgp.WrapError(err, "DiskID")
 			return
 		}
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
+			// write "SkipSetCaches"
+			err = en.Append(0xad, 0x53, 0x6b, 0x69, 0x70, 0x53, 0x65, 0x74, 0x43, 0x61, 0x63, 0x68, 0x65, 0x73)
+			if err != nil {
+				return
+			}
+			err = en.WriteBool(z.SkipSetCaches)
+			if err != nil {
+				err = msgp.WrapError(err, "SkipSetCaches")
+				return
+			}
+		}
 	}
 	return
 }
@@ -207,12 +229,16 @@ func (z *WalkDirOptions) EncodeMsg(en *msgp.Writer) (err error) {
 func (z *WalkDirOptions) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(9)
-	var zb0001Mask uint16 /* 9 bits */
+	zb0001Len := uint32(10)
+	var zb0001Mask uint16 /* 10 bits */
 	_ = zb0001Mask
 	if z.IncludeDeleted == false {
 		zb0001Len--
 		zb0001Mask |= 0x8
+	}
+	if z.SkipSetCaches == false {
+		zb0001Len--
+		zb0001Mask |= 0x200
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -248,6 +274,11 @@ func (z *WalkDirOptions) MarshalMsg(b []byte) (o []byte, err error) {
 		// string "DiskID"
 		o = append(o, 0xa6, 0x44, 0x69, 0x73, 0x6b, 0x49, 0x44)
 		o = msgp.AppendString(o, z.DiskID)
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
+			// string "SkipSetCaches"
+			o = append(o, 0xad, 0x53, 0x6b, 0x69, 0x70, 0x53, 0x65, 0x74, 0x43, 0x61, 0x63, 0x68, 0x65, 0x73)
+			o = msgp.AppendBool(o, z.SkipSetCaches)
+		}
 	}
 	return
 }
@@ -324,6 +355,12 @@ func (z *WalkDirOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "DiskID")
 				return
 			}
+		case "SkipSetCaches":
+			z.SkipSetCaches, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "SkipSetCaches")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -338,6 +375,6 @@ func (z *WalkDirOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *WalkDirOptions) Msgsize() (s int) {
-	s = 1 + 7 + msgp.StringPrefixSize + len(z.Bucket) + 8 + msgp.StringPrefixSize + len(z.BaseDir) + 10 + msgp.BoolSize + 3 + msgp.BoolSize + 15 + msgp.BoolSize + 13 + msgp.StringPrefixSize + len(z.FilterPrefix) + 10 + msgp.StringPrefixSize + len(z.ForwardTo) + 6 + msgp.IntSize + 7 + msgp.StringPrefixSize + len(z.DiskID)
+	s = 1 + 7 + msgp.StringPrefixSize + len(z.Bucket) + 8 + msgp.StringPrefixSize + len(z.BaseDir) + 10 + msgp.BoolSize + 3 + msgp.BoolSize + 15 + msgp.BoolSize + 13 + msgp.StringPrefixSize + len(z.FilterPrefix) + 10 + msgp.StringPrefixSize + len(z.ForwardTo) + 6 + msgp.IntSize + 7 + msgp.StringPrefixSize + len(z.DiskID) + 14 + msgp.BoolSize
 	return
 }

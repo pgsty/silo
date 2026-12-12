@@ -63,6 +63,9 @@ type WalkDirOptions struct {
 	// DiskID contains the disk ID of the disk.
 	// Leave empty to not check disk ID.
 	DiskID string
+
+	// SkipSetCaches omits set-local cache objects during decommission.
+	SkipSetCaches bool `msg:"SkipSetCaches,omitempty"`
 }
 
 // supported FS for Nlink optimization in readdir.
@@ -423,7 +426,7 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 
 			// The parent scan already emitted this object.
 			// A slash-terminated base also requests only its descendants.
-			if current != opts.BaseDir {
+			if current != opts.BaseDir || opts.SkipSetCaches && isSetLocalCache(opts.Bucket, current) {
 				continue
 			}
 			if entry != xlStorageFormatFile && (!legacy || entry != xlStorageFormatFileV1) {
@@ -483,9 +486,13 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			// Check it by attempting to read metadata.
 			diskName := encodeDirObject(meta.name)
 
-			meta.metadata, err = read(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFile), true)
-			if err != nil {
-				return err
+			// A truncated cache must not end the walk. Treat it like a
+			// directory without its own object and still visit its children.
+			if !opts.SkipSetCaches || !isSetLocalCache(opts.Bucket, meta.name) {
+				meta.metadata, err = read(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFile), true)
+				if err != nil {
+					return err
+				}
 			}
 			objectHere := meta.metadata != nil
 			explicitDir := hasSuffixByte(entry, SlashSeparatorChar)

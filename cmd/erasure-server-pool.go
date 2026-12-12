@@ -25,7 +25,6 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
-	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -1244,14 +1243,9 @@ func (z *erasureServerPools) metaWritePool(ctx context.Context, bucket, object s
 			return -1, errs[unanswered]
 		}
 	}
-	// Each set keeps its scanner cache under one name in every pool: a move
-	// of one is not a newer revision of the others.
-	name := path.Base(object)
-	if !opts.DataMovement || name != dataUsageCacheName && name != dataUsageCacheName+".bkp" {
-		for _, p := range stale {
-			// A copy that cannot be deleted now is not newer than this write.
-			_, _ = z.serverPools[p].DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: nullVersionID, NoLock: true, NoAuditLog: true})
-		}
+	for _, p := range stale {
+		// A copy that cannot be deleted now is not newer than this write.
+		_, _ = z.serverPools[p].DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: nullVersionID, NoLock: true, NoAuditLog: true})
 	}
 	// A copy that a failed delete left on offline drives returns with them.
 	// Moves, replicas and addressed versions keep their own time.
