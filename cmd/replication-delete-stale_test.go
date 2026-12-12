@@ -31,13 +31,16 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/bucket/replication"
+	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/once"
+	"github.com/minio/minio/internal/pubsub"
 )
 
 type staleCreationCase struct {
 	name                             string
 	purged, pendingPurge, unreadable bool
+	repeat                           bool
 }
 
 // A queued delete-marker creation must be checked against the source marker
@@ -48,6 +51,7 @@ type staleCreationCase struct {
 func TestReplicationDeleteMarkerCreationRevalidated(t *testing.T) {
 	for _, tc := range []staleCreationCase{
 		{name: "current"},
+		{name: "repeated-delete", repeat: true},
 		{name: "purged", purged: true},
 		{name: "purge-pending", pendingPurge: true},
 		{name: "unreadable", unreadable: true},
@@ -150,15 +154,20 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 
 	// The real DELETE handler creates the pending marker and queues the
 	// creation task that a worker would later run.
-	req, err := newTestSignedRequestV4(http.MethodDelete, "/"+bucket+"/"+name, 0, nil, creds.AccessKey, creds.SecretKey, nil)
-	if err != nil {
-		t.Fatal(err)
+	deleteKey := func() string {
+		t.Helper()
+		req, err := newTestSignedRequestV4(http.MethodDelete, "/"+bucket+"/"+name, 0, nil, creds.AccessKey, creds.SecretKey, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent || strings.Join(w.Header()[xhttp.AmzDeleteMarker], "") != "true" {
+			t.Fatalf("source DELETE status %d, headers %v: %s", w.Code, w.Header(), w.Body)
+		}
+		return strings.Join(w.Header()[xhttp.AmzVersionID], "")
 	}
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("source DELETE status %d: %s", w.Code, w.Body)
-	}
+	version := deleteKey()
 	var creation DeletedObjectReplicationInfo
 	select {
 	case op := <-p.workers[0]:
@@ -166,13 +175,23 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 	case <-time.After(3 * time.Second):
 		t.Fatal("handler queued no creation task")
 	}
-	version := creation.DeleteMarkerVersionID
-	if version == "" || creation.VersionID != "" || !creation.DeleteMarker {
+	if version == "" || creation.DeleteMarkerVersionID != version || creation.VersionID != "" || !creation.DeleteMarker {
 		t.Fatalf("handler queued a non-creation task: %+v", creation)
 	}
 	before, err := obj.GetObjectInfo(ctx, bucket, name, ObjectOptions{VersionID: version, Versioned: true})
 	if !isErrMethodNotAllowed(err) || !before.DeleteMarker || before.ReplicationStatus != replication.Pending {
 		t.Fatalf("source marker not pending: %+v %v", before, err)
+	}
+
+	// The fixture owns the only worker queue, so the first task stays
+	// pending until we run it below. Reusing its marker needs no new task.
+	if tc.repeat {
+		if got := deleteKey(); got != version {
+			t.Fatalf("repeated DELETE returned version %q, want %q", got, version)
+		}
+		if n := len(p.workers[0]); n != 0 {
+			t.Fatalf("repeated DELETE queued %d extra tasks", n)
+		}
 	}
 
 	// Meanwhile the user purges the marker through another path. The purge is
@@ -251,8 +270,58 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 		if len(p.mrfSaveCh) != 0 {
 			t.Fatal("completed creation queued MRF work")
 		}
+		if tc.repeat {
+			// Work queued before the first task completed must not remove
+			// the now completed marker or expose the older data version.
+			checkDeleteReplicationWithoutTargets(t, obj, creation)
+			for _, b := range []string{bucket, target.bucket} {
+				oi, err := obj.GetObjectInfo(ctx, b, name, ObjectOptions{Versioned: true})
+				if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.VersionID != version {
+					t.Fatalf("%s: expected latest marker %s, got %+v, err=%v", b, version, oi, err)
+				}
+				list, err := obj.ListObjectVersions(ctx, b, name, "", "", "", 10)
+				if err != nil || len(list.Objects) != 2 || list.Objects[0].VersionID != version ||
+					!list.Objects[0].DeleteMarker || !list.Objects[0].IsLatest || list.Objects[1].DeleteMarker || list.Objects[1].IsLatest {
+					t.Fatalf("%s: unexpected version history: %+v, err=%v", b, list.Objects, err)
+				}
+			}
+		}
 	}
 	t.Logf("%s: %s checked; creations=%d purges=%d", backend, tc.name, target.creations.Load(), target.purges.Load())
+}
+
+// A delete replication task can have no results even with a nonempty
+// decision, e.g. when a resync selects a different target.
+func checkDeleteReplicationWithoutTargets(t *testing.T, obj ObjectLayer, task DeletedObjectReplicationInfo) {
+	t.Helper()
+	if task.ReplicationState.ReplicateDecisionStr == "" {
+		t.Fatal("expected a replication decision from the handler")
+	}
+	events := make(chan event.Event, 1)
+	done := make(chan struct{})
+	defer close(done)
+	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectReplicationComplete), events, done, nil); err != nil {
+		t.Fatal(err)
+	}
+	empty, filtered := task, task
+	empty.ReplicationState.ReplicateDecisionStr = ""
+	filtered.TargetArn = "other-target"
+	for _, op := range []DeletedObjectReplicationInfo{empty, filtered} {
+		got := replicateDelete(t.Context(), op, noDeleteWriteback{ObjectLayer: obj, t: t})
+		if len(got.Targets) != 0 || len(events) != 0 {
+			t.Fatalf("unexpected replication results or completion without targets: %+v, events=%d", got, len(events))
+		}
+	}
+}
+
+type noDeleteWriteback struct {
+	ObjectLayer
+	t *testing.T
+}
+
+func (l noDeleteWriteback) DeleteObject(_ context.Context, _, _ string, opts ObjectOptions) (ObjectInfo, error) {
+	l.t.Fatalf("delete replication without targets wrote back version %q", opts.VersionID)
+	return ObjectInfo{}, nil
 }
 
 // staleLookupLayer cannot confirm the source marker: the read fails without

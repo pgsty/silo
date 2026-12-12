@@ -3407,7 +3407,10 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		Host:         handlers.GetSourceIP(r),
 	})
 
-	if objInfo.ReplicationStatus == replication.Pending || objInfo.VersionPurgeStatus == replication.VersionPurgePending {
+	// Reusing a pending delete marker returns its stored status without
+	// making a new replication decision for this request.
+	if objInfo.replicationDecision != "" && (objInfo.ReplicationStatus == replication.Pending ||
+		objInfo.VersionPurgeStatus == replication.VersionPurgePending) {
 		dmVersionID := ""
 		versionID := ""
 		if objInfo.DeleteMarker && objInfo.VersionPurgeStatus.Empty() {
