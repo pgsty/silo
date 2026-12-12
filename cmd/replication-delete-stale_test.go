@@ -600,6 +600,10 @@ func checkDeleteReplicationWithoutTargets(t *testing.T, obj ObjectLayer, task De
 	filtered := task
 	filtered.TargetArn = "other-target"
 	check(filtered)
+	retries := globalReplicationPool.Get().mrfSaveCh
+	if len(retries) != 0 {
+		t.Fatal("empty or out-of-scope decision queued a retry")
+	}
 
 	// Keep the original decision but make its only client unavailable
 	// without triggering a lazy reload of the bucket's target configuration.
@@ -614,6 +618,18 @@ func checkDeleteReplicationWithoutTargets(t *testing.T, obj ObjectLayer, task De
 		sys.Unlock()
 	}()
 	check(task)
+	// An unavailable client still owes a receipt. Consume its retry here
+	// so subsequent checks cover only the successful creation task.
+	if len(retries) != 1 {
+		t.Fatalf("missing client queued %d retries", len(retries))
+	}
+	wantVersion := task.DeleteMarkerVersionID
+	if wantVersion == "" {
+		wantVersion = task.VersionID
+	}
+	if e := <-retries; e.versionID != wantVersion || e.RetryCount != task.RetryCount+1 {
+		t.Fatalf("wrong delete retry: %+v", e)
+	}
 }
 
 type noDeleteWriteback struct {
