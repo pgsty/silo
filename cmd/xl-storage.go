@@ -1195,13 +1195,14 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 // A whole staged directory can be renamed under a long object key even when
 // a child's absolute pathname exceeds the OS limit. Open it from the object
 // directory so the fixed shard and metadata names remain addressable.
+// Trailing slashes make a regular file report ENOTDIR.
 func openShardDir(dir string) (*os.Root, error) {
-	object, err := os.OpenRoot(pathutil.Dir(dir))
+	object, err := os.OpenRoot(retainSlash(pathutil.Dir(dir)))
 	if err != nil {
 		return nil, err
 	}
 	defer object.Close()
-	return object.OpenRoot(pathutil.Base(dir))
+	return object.OpenRoot(retainSlash(pathutil.Base(dir)))
 }
 
 // A transitioned version can still have cached shards. Its UUID can also
