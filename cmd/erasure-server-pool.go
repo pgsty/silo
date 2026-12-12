@@ -2172,183 +2172,65 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		AskDisks:    globalAPIConfig.getListQuorum(),
 	}
 	opts.setBucketMeta(ctx)
-	listFn := func(ctx context.Context, opts listPathOptions, limitTo int) (ListObjectsInfo, error) {
-		var loi ListObjectsInfo
-		merged, err := z.listPath(ctx, &opts)
-		if err != nil && err != io.EOF {
-			if !isErrBucketNotFound(err) {
-				storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
-			}
-			return loi, toObjectErr(err, bucket)
-		}
-		defer merged.truncate(0) // Release when returning
 
-		if contextCanceled(ctx) {
-			return ListObjectsInfo{}, ctx.Err()
+	// A stored parent, including a deleted S3A _SUCCESS marker, cannot
+	// establish whether a prefix has visible children. Use the same walk
+	// for directory probes and ordinary listings.
+	merged, err := z.listPath(ctx, &opts)
+	if err != nil && err != io.EOF {
+		if !isErrBucketNotFound(err) {
+			storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
 		}
-
-		// Default is recursive, if delimiter is set then list non recursive.
-		objects := merged.fileInfos(bucket, prefix, delimiter)
-		loi.IsTruncated = err == nil && len(objects) > 0
-		if limitTo > 0 && len(objects) > limitTo {
-			objects = objects[:limitTo]
-			loi.IsTruncated = true
-		}
-		for _, obj := range objects {
-			if obj.IsDir && obj.ModTime.IsZero() && delimiter != "" {
-				// Only add each once.
-				// With slash delimiter we only get the directory once.
-				found := false
-				if delimiter != slashSeparator {
-					for _, p := range loi.Prefixes {
-						if found {
-							break
-						}
-						found = p == obj.Name
-					}
-				}
-				if !found {
-					loi.Prefixes = append(loi.Prefixes, obj.Name)
-				}
-			} else {
-				loi.Objects = append(loi.Objects, obj)
-			}
-		}
-		if loi.IsTruncated {
-			last := objects[len(objects)-1]
-			loi.NextMarker = last.Name
-		}
-
-		if loi.IsTruncated && merged.lastSkippedEntry > loi.NextMarker {
-			// An object hidden by ILM was found during a truncated listing. Set the next marker
-			// as the last skipped entry if it is lexically higher loi.NextMarker as an optimization
-			loi.NextMarker = merged.lastSkippedEntry
-		}
-
-		if loi.NextMarker != "" {
-			loi.NextMarker = opts.encodeMarker(loi.NextMarker)
-		}
-		return loi, nil
+		return loi, toObjectErr(err, bucket)
 	}
-	ri := logger.GetReqInfo(ctx)
-	hadoop := ri != nil && strings.Contains(ri.UserAgent, "Hadoop ") && strings.Contains(ri.UserAgent, "scala/")
-	matches := func() bool {
-		if prefix == "" {
-			return false
-		}
-		// List of standard files supported by s3a
-		// that involves a List() on a directory
-		// where directory is actually an object on
-		// namespace.
-		for _, k := range []string{
-			"_SUCCESS/",
-			".parquet/",
-			".csv/",
-			".json/",
-			".avro/",
-			".orc/",
-			".txt/",
-			// Add any other files in future
-		} {
-			if strings.HasSuffix(prefix, k) {
-				return true
-			}
-		}
-		return false
+	defer merged.truncate(0) // Release when returning
+
+	if contextCanceled(ctx) {
+		return ListObjectsInfo{}, ctx.Err()
 	}
 
-	if hadoop && delimiter == SlashSeparator && maxKeys == 2 && marker == "" {
-		// Optimization for Spark/Hadoop workload where spark sends a garbage
-		// request of this kind
-		//
-		// GET /testbucket/?list-type=2&delimiter=%2F&max-keys=2&prefix=parquet%2F_SUCCESS%2F&fetch-owner=false
-		//
-		// Here spark is expecting that the List() return empty instead, so from MinIO's point
-		// of view if we simply do a GetObjectInfo() on this prefix by treating it as an object
-		// We save a lot of calls over the network.
-		//
-		// This happens repeatedly for all objects that are created concurrently() avoiding this
-		// as a List() call is an important performance improvement.
-		//
-		// Spark based s3a committers are a  big enough use-case to have this optimization.
-		//
-		// A sample code to see the improvements is as follows, this sample code is
-		// simply a read on JSON from MinIO and write it back as "parquet".
-		//
-		// import org.apache.spark.sql.SparkSession
-		// import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
-		// object SparkJSONRead {
-		//   def main(args: Array[String]): Unit = {
-		//     val spark:SparkSession = SparkSession.builder()
-		//       .appName("SparkByExample")
-		//       .master("local[1]").getOrCreate()
-		//
-		//     spark.sparkContext.setLogLevel("ERROR")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.endpoint", "http://minio-lb:9000")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.path.style.access", "true")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.access.key", "minioadmin")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.secret.key", "minioadmin")
-		//
-		//     val df = spark.read.json("s3a://testbucket/s3.json")
-		//
-		//     df.write.parquet("s3a://testbucket/parquet/")
-		//   }
-		// }
-		if matches() {
-			objInfo, err := z.GetObjectInfo(ctx, bucket, path.Dir(prefix), ObjectOptions{NoLock: true})
-			if err == nil || objInfo.IsLatest && objInfo.DeleteMarker {
-				if opts.Lifecycle != nil {
-					evt := evalActionFromLifecycle(ctx, *opts.Lifecycle, opts.Retention, opts.Replication.Config, objInfo)
-					if evt.Action.Delete() {
-						globalExpiryState.enqueueByDays(objInfo, evt, lcEventSrc_s3ListObjects)
-						if !evt.Action.DeleteRestored() {
-							// Skip entry if ILM action was DeleteVersionAction or DeleteAction
-							return loi, nil
-						}
+	// Default is recursive, if delimiter is set then list non recursive.
+	objects := merged.fileInfos(bucket, prefix, delimiter)
+	loi.IsTruncated = err == nil && len(objects) > 0
+	if maxKeys > 0 && len(objects) > maxKeys {
+		objects = objects[:maxKeys]
+		loi.IsTruncated = true
+	}
+	for _, obj := range objects {
+		if obj.IsDir && obj.ModTime.IsZero() && delimiter != "" {
+			// Only add each once.
+			// With slash delimiter we only get the directory once.
+			found := false
+			if delimiter != slashSeparator {
+				for _, p := range loi.Prefixes {
+					if found {
+						break
 					}
+					found = p == obj.Name
 				}
-				return loi, nil
 			}
-			if isErrBucketNotFound(err) {
-				return loi, err
+			if !found {
+				loi.Prefixes = append(loi.Prefixes, obj.Name)
 			}
-			if contextCanceled(ctx) {
-				return ListObjectsInfo{}, ctx.Err()
-			}
-		}
-		// Hadoop makes the max-keys=2 listing call just to find if the directory is empty or not, or in the case
-		// of an object to check for object existence. For versioned buckets, MinIO's non-recursive
-		// call will report top level prefixes in deleted state, whereas spark/hadoop interpret this as non-empty
-		// and throw a 404 exception. This is especially a problem for spark jobs overwriting the same partition
-		// repeatedly. This workaround recursively lists the top 3 entries including delete markers to reflect the
-		// correct state of the directory in the list results.
-		if strings.HasSuffix(opts.Prefix, SlashSeparator) {
-			li, err := listFn(ctx, opts, maxKeys)
-			if err != nil {
-				return loi, err
-			}
-			if len(li.Objects) == 0 {
-				prefixes := li.Prefixes[:0]
-				for _, prefix := range li.Prefixes {
-					objInfo, _ := z.GetObjectInfo(ctx, bucket, pathJoin(prefix, "_SUCCESS"), ObjectOptions{NoLock: true})
-					if objInfo.IsLatest && objInfo.DeleteMarker {
-						continue
-					}
-					prefixes = append(prefixes, prefix)
-				}
-				if len(prefixes) > 0 {
-					objInfo, _ := z.GetObjectInfo(ctx, bucket, pathJoin(opts.Prefix, "_SUCCESS"), ObjectOptions{NoLock: true})
-					if objInfo.IsLatest && objInfo.DeleteMarker {
-						return loi, nil
-					}
-				}
-				li.Prefixes = prefixes
-			}
-			return li, nil
+		} else {
+			loi.Objects = append(loi.Objects, obj)
 		}
 	}
+	if loi.IsTruncated {
+		last := objects[len(objects)-1]
+		loi.NextMarker = last.Name
+	}
 
-	return listFn(ctx, opts, maxKeys)
+	if loi.IsTruncated && merged.lastSkippedEntry > loi.NextMarker {
+		// An object hidden by ILM was found during a truncated listing. Set the next marker
+		// as the last skipped entry if it is lexically higher loi.NextMarker as an optimization
+		loi.NextMarker = merged.lastSkippedEntry
+	}
+
+	if loi.NextMarker != "" {
+		loi.NextMarker = opts.encodeMarker(loi.NextMarker)
+	}
+	return loi, nil
 }
 
 func (z *erasureServerPools) ListMultipartUploads(ctx context.Context, bucket, prefix, keyMarker, uploadIDMarker, delimiter string, maxUploads int) (ListMultipartsInfo, error) {

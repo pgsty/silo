@@ -45,6 +45,10 @@ var (
 
 	// Current version being written.
 	xlVersionCurrent [4]byte
+
+	// A reader may be older than the file. Don't classify a version
+	// it cannot interpret as damaged data.
+	errUnsupportedXLVersion = errors.New("unsupported XL metadata version")
 )
 
 //msgp:clearomitted
@@ -748,7 +752,9 @@ func readXLMetaNoData(r io.Reader, size int64) ([]byte, error) {
 			return nil
 		}
 		if hasFull || n > size {
-			return io.ErrUnexpectedEOF
+			// Only the on-disk length is inconsistent here. A short read
+			// from the reader below is still a storage error.
+			return fmt.Errorf("%w: metadata length %d exceeds file size %d: %w", errFileCorrupt, n, size, io.ErrUnexpectedEOF)
 		}
 		extra := n - has
 		if int64(cap(buf)) >= n {
@@ -768,12 +774,17 @@ func readXLMetaNoData(r io.Reader, size int64) ([]byte, error) {
 		return nil
 	}
 	tmp, major, minor, err := checkXL2V1(buf)
+	if major > xlVersionMajor {
+		return nil, fmt.Errorf("%w: %d.%d", errUnsupportedXLVersion, major, minor)
+	}
 	if err != nil {
+		if len(buf) <= 8 && bytes.HasPrefix(buf, xlHeader[:]) {
+			return nil, fmt.Errorf("%w: truncated XL header", errFileCorrupt)
+		}
 		err = readMore(size)
 		return buf, err
 	}
-	switch major {
-	case 1:
+	if major == 1 {
 		switch minor {
 		case 0:
 			err = readMore(size)
@@ -781,7 +792,7 @@ func readXLMetaNoData(r io.Reader, size int64) ([]byte, error) {
 		case 1, 2, 3:
 			sz, tmp, err := msgp.ReadBytesHeader(tmp)
 			if err != nil {
-				return nil, fmt.Errorf("readXLMetaNoData(read_meta): unknown metadata version %w", err)
+				return nil, fmt.Errorf("%w: invalid XL metadata length: %w", errFileCorrupt, err)
 			}
 			want := int64(sz) + int64(len(buf)-len(tmp))
 
@@ -806,18 +817,14 @@ func readXLMetaNoData(r io.Reader, size int64) ([]byte, error) {
 			tmp = buf[want:]
 			_, after, err := msgp.ReadUint32Bytes(tmp)
 			if err != nil {
-				return nil, fmt.Errorf("readXLMetaNoData(read_meta): unknown metadata version %w", err)
+				return nil, fmt.Errorf("%w: invalid XL metadata checksum field: %w", errFileCorrupt, err)
 			}
 			want += int64(len(tmp) - len(after))
 
-			return buf[:want], err
-
-		default:
-			return nil, errors.New("unknown minor metadata version")
+			return buf[:want], nil
 		}
-	default:
-		return nil, errors.New("unknown major metadata version")
 	}
+	return nil, fmt.Errorf("%w: %d.%d", errUnsupportedXLVersion, major, minor)
 }
 
 func decodeXLHeaders(buf []byte) (versions int, headerV, metaV uint8, b []byte, err error) {

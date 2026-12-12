@@ -42,6 +42,12 @@ func (z *WalkDirOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "Recursive")
 				return
 			}
+		case "id":
+			z.IncludeDeleted, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "IncludeDeleted")
+				return
+			}
 		case "ReportNotFound":
 			z.ReportNotFound, err = dc.ReadBool()
 			if err != nil {
@@ -85,86 +91,114 @@ func (z *WalkDirOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *WalkDirOptions) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 8
-	// write "Bucket"
-	err = en.Append(0x88, 0xa6, 0x42, 0x75, 0x63, 0x6b, 0x65, 0x74)
+	// check for omitted fields
+	zb0001Len := uint32(9)
+	var zb0001Mask uint16 /* 9 bits */
+	_ = zb0001Mask
+	if z.IncludeDeleted == false {
+		zb0001Len--
+		zb0001Mask |= 0x8
+	}
+	// variable map header, size zb0001Len
+	err = en.Append(0x80 | uint8(zb0001Len))
 	if err != nil {
 		return
 	}
-	err = en.WriteString(z.Bucket)
-	if err != nil {
-		err = msgp.WrapError(err, "Bucket")
-		return
-	}
-	// write "BaseDir"
-	err = en.Append(0xa7, 0x42, 0x61, 0x73, 0x65, 0x44, 0x69, 0x72)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.BaseDir)
-	if err != nil {
-		err = msgp.WrapError(err, "BaseDir")
-		return
-	}
-	// write "Recursive"
-	err = en.Append(0xa9, 0x52, 0x65, 0x63, 0x75, 0x72, 0x73, 0x69, 0x76, 0x65)
-	if err != nil {
-		return
-	}
-	err = en.WriteBool(z.Recursive)
-	if err != nil {
-		err = msgp.WrapError(err, "Recursive")
-		return
-	}
-	// write "ReportNotFound"
-	err = en.Append(0xae, 0x52, 0x65, 0x70, 0x6f, 0x72, 0x74, 0x4e, 0x6f, 0x74, 0x46, 0x6f, 0x75, 0x6e, 0x64)
-	if err != nil {
-		return
-	}
-	err = en.WriteBool(z.ReportNotFound)
-	if err != nil {
-		err = msgp.WrapError(err, "ReportNotFound")
-		return
-	}
-	// write "FilterPrefix"
-	err = en.Append(0xac, 0x46, 0x69, 0x6c, 0x74, 0x65, 0x72, 0x50, 0x72, 0x65, 0x66, 0x69, 0x78)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.FilterPrefix)
-	if err != nil {
-		err = msgp.WrapError(err, "FilterPrefix")
-		return
-	}
-	// write "ForwardTo"
-	err = en.Append(0xa9, 0x46, 0x6f, 0x72, 0x77, 0x61, 0x72, 0x64, 0x54, 0x6f)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.ForwardTo)
-	if err != nil {
-		err = msgp.WrapError(err, "ForwardTo")
-		return
-	}
-	// write "Limit"
-	err = en.Append(0xa5, 0x4c, 0x69, 0x6d, 0x69, 0x74)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt(z.Limit)
-	if err != nil {
-		err = msgp.WrapError(err, "Limit")
-		return
-	}
-	// write "DiskID"
-	err = en.Append(0xa6, 0x44, 0x69, 0x73, 0x6b, 0x49, 0x44)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.DiskID)
-	if err != nil {
-		err = msgp.WrapError(err, "DiskID")
-		return
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// write "Bucket"
+		err = en.Append(0xa6, 0x42, 0x75, 0x63, 0x6b, 0x65, 0x74)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.Bucket)
+		if err != nil {
+			err = msgp.WrapError(err, "Bucket")
+			return
+		}
+		// write "BaseDir"
+		err = en.Append(0xa7, 0x42, 0x61, 0x73, 0x65, 0x44, 0x69, 0x72)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.BaseDir)
+		if err != nil {
+			err = msgp.WrapError(err, "BaseDir")
+			return
+		}
+		// write "Recursive"
+		err = en.Append(0xa9, 0x52, 0x65, 0x63, 0x75, 0x72, 0x73, 0x69, 0x76, 0x65)
+		if err != nil {
+			return
+		}
+		err = en.WriteBool(z.Recursive)
+		if err != nil {
+			err = msgp.WrapError(err, "Recursive")
+			return
+		}
+		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// write "id"
+			err = en.Append(0xa2, 0x69, 0x64)
+			if err != nil {
+				return
+			}
+			err = en.WriteBool(z.IncludeDeleted)
+			if err != nil {
+				err = msgp.WrapError(err, "IncludeDeleted")
+				return
+			}
+		}
+		// write "ReportNotFound"
+		err = en.Append(0xae, 0x52, 0x65, 0x70, 0x6f, 0x72, 0x74, 0x4e, 0x6f, 0x74, 0x46, 0x6f, 0x75, 0x6e, 0x64)
+		if err != nil {
+			return
+		}
+		err = en.WriteBool(z.ReportNotFound)
+		if err != nil {
+			err = msgp.WrapError(err, "ReportNotFound")
+			return
+		}
+		// write "FilterPrefix"
+		err = en.Append(0xac, 0x46, 0x69, 0x6c, 0x74, 0x65, 0x72, 0x50, 0x72, 0x65, 0x66, 0x69, 0x78)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.FilterPrefix)
+		if err != nil {
+			err = msgp.WrapError(err, "FilterPrefix")
+			return
+		}
+		// write "ForwardTo"
+		err = en.Append(0xa9, 0x46, 0x6f, 0x72, 0x77, 0x61, 0x72, 0x64, 0x54, 0x6f)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.ForwardTo)
+		if err != nil {
+			err = msgp.WrapError(err, "ForwardTo")
+			return
+		}
+		// write "Limit"
+		err = en.Append(0xa5, 0x4c, 0x69, 0x6d, 0x69, 0x74)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt(z.Limit)
+		if err != nil {
+			err = msgp.WrapError(err, "Limit")
+			return
+		}
+		// write "DiskID"
+		err = en.Append(0xa6, 0x44, 0x69, 0x73, 0x6b, 0x49, 0x44)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.DiskID)
+		if err != nil {
+			err = msgp.WrapError(err, "DiskID")
+			return
+		}
 	}
 	return
 }
@@ -172,31 +206,49 @@ func (z *WalkDirOptions) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *WalkDirOptions) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 8
-	// string "Bucket"
-	o = append(o, 0x88, 0xa6, 0x42, 0x75, 0x63, 0x6b, 0x65, 0x74)
-	o = msgp.AppendString(o, z.Bucket)
-	// string "BaseDir"
-	o = append(o, 0xa7, 0x42, 0x61, 0x73, 0x65, 0x44, 0x69, 0x72)
-	o = msgp.AppendString(o, z.BaseDir)
-	// string "Recursive"
-	o = append(o, 0xa9, 0x52, 0x65, 0x63, 0x75, 0x72, 0x73, 0x69, 0x76, 0x65)
-	o = msgp.AppendBool(o, z.Recursive)
-	// string "ReportNotFound"
-	o = append(o, 0xae, 0x52, 0x65, 0x70, 0x6f, 0x72, 0x74, 0x4e, 0x6f, 0x74, 0x46, 0x6f, 0x75, 0x6e, 0x64)
-	o = msgp.AppendBool(o, z.ReportNotFound)
-	// string "FilterPrefix"
-	o = append(o, 0xac, 0x46, 0x69, 0x6c, 0x74, 0x65, 0x72, 0x50, 0x72, 0x65, 0x66, 0x69, 0x78)
-	o = msgp.AppendString(o, z.FilterPrefix)
-	// string "ForwardTo"
-	o = append(o, 0xa9, 0x46, 0x6f, 0x72, 0x77, 0x61, 0x72, 0x64, 0x54, 0x6f)
-	o = msgp.AppendString(o, z.ForwardTo)
-	// string "Limit"
-	o = append(o, 0xa5, 0x4c, 0x69, 0x6d, 0x69, 0x74)
-	o = msgp.AppendInt(o, z.Limit)
-	// string "DiskID"
-	o = append(o, 0xa6, 0x44, 0x69, 0x73, 0x6b, 0x49, 0x44)
-	o = msgp.AppendString(o, z.DiskID)
+	// check for omitted fields
+	zb0001Len := uint32(9)
+	var zb0001Mask uint16 /* 9 bits */
+	_ = zb0001Mask
+	if z.IncludeDeleted == false {
+		zb0001Len--
+		zb0001Mask |= 0x8
+	}
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "Bucket"
+		o = append(o, 0xa6, 0x42, 0x75, 0x63, 0x6b, 0x65, 0x74)
+		o = msgp.AppendString(o, z.Bucket)
+		// string "BaseDir"
+		o = append(o, 0xa7, 0x42, 0x61, 0x73, 0x65, 0x44, 0x69, 0x72)
+		o = msgp.AppendString(o, z.BaseDir)
+		// string "Recursive"
+		o = append(o, 0xa9, 0x52, 0x65, 0x63, 0x75, 0x72, 0x73, 0x69, 0x76, 0x65)
+		o = msgp.AppendBool(o, z.Recursive)
+		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// string "id"
+			o = append(o, 0xa2, 0x69, 0x64)
+			o = msgp.AppendBool(o, z.IncludeDeleted)
+		}
+		// string "ReportNotFound"
+		o = append(o, 0xae, 0x52, 0x65, 0x70, 0x6f, 0x72, 0x74, 0x4e, 0x6f, 0x74, 0x46, 0x6f, 0x75, 0x6e, 0x64)
+		o = msgp.AppendBool(o, z.ReportNotFound)
+		// string "FilterPrefix"
+		o = append(o, 0xac, 0x46, 0x69, 0x6c, 0x74, 0x65, 0x72, 0x50, 0x72, 0x65, 0x66, 0x69, 0x78)
+		o = msgp.AppendString(o, z.FilterPrefix)
+		// string "ForwardTo"
+		o = append(o, 0xa9, 0x46, 0x6f, 0x72, 0x77, 0x61, 0x72, 0x64, 0x54, 0x6f)
+		o = msgp.AppendString(o, z.ForwardTo)
+		// string "Limit"
+		o = append(o, 0xa5, 0x4c, 0x69, 0x6d, 0x69, 0x74)
+		o = msgp.AppendInt(o, z.Limit)
+		// string "DiskID"
+		o = append(o, 0xa6, 0x44, 0x69, 0x73, 0x6b, 0x49, 0x44)
+		o = msgp.AppendString(o, z.DiskID)
+	}
 	return
 }
 
@@ -234,6 +286,12 @@ func (z *WalkDirOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			z.Recursive, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "Recursive")
+				return
+			}
+		case "id":
+			z.IncludeDeleted, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "IncludeDeleted")
 				return
 			}
 		case "ReportNotFound":
@@ -280,6 +338,6 @@ func (z *WalkDirOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *WalkDirOptions) Msgsize() (s int) {
-	s = 1 + 7 + msgp.StringPrefixSize + len(z.Bucket) + 8 + msgp.StringPrefixSize + len(z.BaseDir) + 10 + msgp.BoolSize + 15 + msgp.BoolSize + 13 + msgp.StringPrefixSize + len(z.FilterPrefix) + 10 + msgp.StringPrefixSize + len(z.ForwardTo) + 6 + msgp.IntSize + 7 + msgp.StringPrefixSize + len(z.DiskID)
+	s = 1 + 7 + msgp.StringPrefixSize + len(z.Bucket) + 8 + msgp.StringPrefixSize + len(z.BaseDir) + 10 + msgp.BoolSize + 3 + msgp.BoolSize + 15 + msgp.BoolSize + 13 + msgp.StringPrefixSize + len(z.FilterPrefix) + 10 + msgp.StringPrefixSize + len(z.ForwardTo) + 6 + msgp.IntSize + 7 + msgp.StringPrefixSize + len(z.DiskID)
 	return
 }
