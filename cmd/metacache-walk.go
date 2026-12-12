@@ -201,6 +201,9 @@ func namespaceDirectory(ctx context.Context, root string, includeSelf, legacy bo
 // Metadata has data stripped, if any.
 // The function tries to quit as fast as the context is canceled to avoid further drive IO
 func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writer) (err error) {
+	if !validListBaseDir(opts.BaseDir) {
+		return errFileAccessDenied
+	}
 	legacyFS := s.fsType != xfs && s.fsType != ext4
 	metaWalk := opts.Bucket == minioMetaBucket
 

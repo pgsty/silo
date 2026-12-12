@@ -529,7 +529,7 @@ func (m metaCacheEntriesSorted) shallowClone() metaCacheEntriesSorted {
 
 // fileInfoVersions converts the metadata to FileInfoVersions where possible.
 // Metadata that cannot be decoded is skipped.
-func (m *metaCacheEntriesSorted) fileInfoVersions(bucket, prefix, delimiter, afterV string) (versions []ObjectInfo) {
+func (m *metaCacheEntriesSorted) fileInfoVersions(bucket, prefix, delimiter, keyMarker, afterV string) (versions []ObjectInfo) {
 	versions = make([]ObjectInfo, 0, m.len())
 	prevPrefix := ""
 	vcfg, _ := globalBucketVersioningSys.Get(bucket)
@@ -560,12 +560,13 @@ func (m *metaCacheEntriesSorted) fileInfoVersions(bucket, prefix, delimiter, aft
 			}
 
 			fiVersions := fiv.Versions
-			if afterV != "" {
+			// A missing marker key must not consume a version of the next
+			// key. In particular, many keys can have a "null" version.
+			if afterV != "" && entry.name == keyMarker {
 				vidMarkerIdx := fiv.findVersionIndex(afterV)
 				if vidMarkerIdx >= 0 {
 					fiVersions = fiVersions[vidMarkerIdx+1:]
 				}
-				afterV = ""
 			}
 
 			for _, version := range fiVersions {

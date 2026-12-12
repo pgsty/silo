@@ -208,10 +208,25 @@ func (o *listPathOptions) shouldSkip(ctx context.Context, entry metaCacheEntry) 
 	return false
 }
 
-// A directory object and its directory both represent the same common prefix
-// in a slash-delimited listing. Only one of them can consume a page slot.
-func (o *listPathOptions) duplicateCommonPrefix(entries metaCacheEntries, name string) bool {
-	return o.IncludeDirectories && !o.Recursive && len(entries) > 0 && entries[len(entries)-1].name == name
+// skipCommonPrefix applies the marker and page limit to logical results.
+// Keys sharing a common prefix are contiguous in both the walk and cache.
+func (o *listPathOptions) skipCommonPrefix(entries metaCacheEntries, name string) bool {
+	if o.Separator == slashSeparator {
+		// A directory object and its directory share one page slot.
+		if !o.IncludeDirectories || o.Recursive || name == o.Prefix || !strings.HasSuffix(name, slashSeparator) {
+			return false
+		}
+		return name <= o.Marker || len(entries) > 0 && entries[len(entries)-1].name == name
+	}
+	if o.Separator == "" {
+		return false
+	}
+	i := strings.Index(strings.TrimPrefix(name, o.Prefix), o.Separator)
+	if i < 0 {
+		return false
+	}
+	group := name[:len(o.Prefix)+i+len(o.Separator)]
+	return group <= o.Marker || len(entries) > 0 && strings.HasPrefix(entries[len(entries)-1].name, group)
 }
 
 // gatherResults will collect all results on the input channel and filter results according
@@ -246,7 +261,7 @@ func (o *listPathOptions) gatherResults(ctx context.Context, in <-chan metaCache
 				}
 				continue
 			}
-			if o.duplicateCommonPrefix(results.o, entry.name) {
+			if o.skipCommonPrefix(results.o, entry.name) {
 				continue
 			}
 			if o.Limit > 0 && results.len() >= o.Limit {
@@ -397,7 +412,7 @@ func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSort
 	o.debugln("forwarded to ", o.Prefix, "marker:", o.Marker, "sep:", o.Separator)
 
 	// Filter
-	if !o.Recursive {
+	if !o.Recursive || o.Separator != slashSeparator && o.Separator != "" {
 		pastPrefix := false
 		err := r.readFn(func(entry metaCacheEntry) bool {
 			if o.Prefix != "" && !strings.HasPrefix(entry.name, o.Prefix) {
@@ -408,7 +423,7 @@ func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSort
 			if !o.IncludeDirectories && (entry.isDir() || (!o.Versioned && entry.isObjectDir() && entry.isLatestDeletemarker())) {
 				return true
 			}
-			if !entry.isInDir(o.Prefix, o.Separator) {
+			if !o.Recursive && !entry.isInDir(o.Prefix, o.Separator) {
 				return true
 			}
 			if !o.InclDeleted && entry.isObject() && entry.isLatestDeletemarker() && !entry.isObjectDir() {
@@ -417,7 +432,7 @@ func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSort
 			if !o.InclDeleted && entry.isAllFreeVersions() {
 				return true
 			}
-			if o.duplicateCommonPrefix(entries.o, entry.name) {
+			if o.skipCommonPrefix(entries.o, entry.name) {
 				return true
 			}
 			entries.o = append(entries.o, entry)

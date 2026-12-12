@@ -2069,16 +2069,11 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 }
 
 func (z *erasureServerPools) ListObjects(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int) (ListObjectsInfo, error) {
-	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true)
+	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true, "")
 }
 
 func (z *erasureServerPools) ListObjectsV2(ctx context.Context, bucket, prefix, continuationToken, delimiter string, maxKeys int, fetchOwner bool, startAfter string) (ListObjectsV2Info, error) {
-	marker := continuationToken
-	if marker == "" {
-		marker = startAfter
-	}
-
-	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, false)
+	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, continuationToken, delimiter, maxKeys, false, startAfter)
 	if err != nil {
 		return ListObjectsV2Info{}, err
 	}
@@ -2109,6 +2104,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		AskDisks:    globalAPIConfig.getListQuorum(),
 		Versioned:   true,
 	}
+	opts.parseMarker()
 	if opts.Limit > 0 && versionMarker != "" {
 		// The marker key can still have versions to return.
 		opts.markerInclusive = true
@@ -2119,7 +2115,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 	// It requests unique blocks with a specific prefix.
 	// We skip scanning the parent directory for
 	// more objects matching the prefix.
-	if isVeeamClient(ctx) && strings.HasSuffix(prefix, ".blk") {
+	if isVeeamClient(ctx) && strings.HasSuffix(prefix, ".blk") && validListBaseDir(prefix) {
 		opts.BaseDir = prefix
 		opts.Transient = true
 	}
@@ -2140,7 +2136,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		return ListObjectVersionsInfo{}, ctx.Err()
 	}
 
-	objects := merged.fileInfoVersions(bucket, prefix, delimiter, versionMarker)
+	objects := merged.fileInfoVersions(bucket, prefix, delimiter, opts.Marker, versionMarker)
 	loi.IsTruncated = err == nil && len(objects) > 0
 	if maxKeys > 0 && len(objects) > maxKeys {
 		objects = objects[:maxKeys]
@@ -2181,7 +2177,7 @@ func clampListLimit(maxKeys int) int {
 	return maxKeys
 }
 
-func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1 bool) (loi ListObjectsInfo, err error) {
+func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1 bool, startAfter string) (loi ListObjectsInfo, err error) {
 	opts := listPathOptions{
 		V1:          v1,
 		Bucket:      bucket,
@@ -2191,6 +2187,13 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		Marker:      marker,
 		InclDeleted: false,
 		AskDisks:    globalAPIConfig.getListQuorum(),
+	}
+	// Only V1 markers and V2 continuation tokens carry cache information.
+	// StartAfter is always a literal key, even when it ends in a cache tag.
+	if marker != "" {
+		opts.parseMarker()
+	} else {
+		opts.Marker = startAfter
 	}
 	opts.setBucketMeta(ctx)
 
