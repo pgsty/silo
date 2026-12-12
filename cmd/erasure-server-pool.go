@@ -1591,10 +1591,31 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		opts.CheckPrecondFn = nil
 	}
 
-	// Delete marker already present we are not going to create new delete markers.
 	if pinfo.ObjInfo.DeleteMarker && opts.VersionID == "" {
-		pinfo.ObjInfo.Name = decodeDirObject(object)
-		return pinfo.ObjInfo, nil
+		// A queued current-version expiry no longer applies to a marker.
+		// Returning success here would announce an expiry that never ran.
+		if opts.Versioned && opts.Expiration.Expire {
+			return ObjectInfo{}, errLifecycleNotApplicable
+		}
+
+		// A pending purge reads as a marker but disappears on completion.
+		// A local DELETE needs its own marker. Reuse a real one even when
+		// its creation is still pending replication.
+		objInfo = pinfo.ObjInfo
+		purging := !objInfo.VersionPurgeStatus.Empty() || objInfo.VersionPurgeStatusInternal != ""
+		if opts.Versioned && !opts.ReplicationRequest && purging {
+			// A marker older than the purging version would be missed on
+			// retries. Advancing it past the local clock could hide later PUTs.
+			opts.MTime = UTCNow()
+			if !opts.MTime.After(objInfo.ModTime) {
+				return ObjectInfo{}, SlowDown{}
+			}
+			// Evaluate replication against the latest version's tags, even
+			// when another pool holds an older version of the same key.
+			objInfo, err = z.serverPools[pinfo.Index].DeleteObject(ctx, bucket, object, opts)
+		}
+		objInfo.Name = decodeDirObject(object)
+		return objInfo, err
 	}
 
 	// Retire older copies before the newest copy for unversioned objects.
