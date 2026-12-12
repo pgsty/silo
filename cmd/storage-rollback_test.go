@@ -133,6 +133,27 @@ func TestStorageRollbackRPCOptions(t *testing.T) {
 	if gotOpts != want {
 		t.Fatalf("remote handler lost rollback options: got %+v, want %+v", gotOpts, want)
 	}
+	// Sender and receiver wall clocks can differ by more than a full disk
+	// timeout. Only the duration computed on the sender crosses the wire.
+	for _, skew := range []time.Duration{-31 * time.Second, 31 * time.Second} {
+		before = time.Now()
+		senderNow := before.Add(skew)
+		const remaining = 250 * time.Millisecond
+		opts := DeleteOptions{Timeout: remainingDeleteTimeout(senderNow.Add(remaining), senderNow)}
+		_, err := storageDeleteVersionRPC.Call(t.Context(), client.gridConn, &DeleteVersionHandlerParams{
+			DiskID: *client.diskID.Load(), Volume: "bucket", FilePath: "object", Opts: opts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		after = time.Now()
+		disk.mu.Lock()
+		dl, ctxErr := disk.deadline, disk.ctxErr
+		disk.mu.Unlock()
+		if ctxErr != nil || dl.Before(before.Add(remaining)) || dl.After(after.Add(remaining)) {
+			t.Fatalf("sender skew %v: remote deadline %v, ctx error %v", skew, dl, ctxErr)
+		}
+	}
 	// An oversized relative timeout from a peer is clamped to the drive limit,
 	// and a negative relative timeout arrives already expired.
 	before = time.Now()

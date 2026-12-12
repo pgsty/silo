@@ -26,7 +26,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 )
 
 const dataRetirementDir = ".heal/data-retirement"
@@ -44,7 +43,6 @@ type dataRetirement struct {
 	VersionID          string                  `json:",omitempty"` // overwritten version for a missing RenameData receipt
 	Targets            map[string]retireTarget // endpoint -> its own old data directory
 	StageManifest      []byte                  `json:",omitempty"` // only a reverted Restore needs to supply a manifest
-	UnboundSince       time.Time               `json:",omitzero"`  // journal-host clock time preserved across partial rewrites
 }
 
 func (r *dataRetirement) addTarget(d StorageAPI, t retireTarget) {
@@ -111,6 +109,14 @@ func (er erasureObjects) retireCommittedData(ctx context.Context, r dataRetireme
 
 // Only the publishing lock hold proves whose fixed backup we may move.
 func bindLegacyBackup(ctx context.Context, disk StorageAPI, bucket, path, name string) bool {
+	if lease, ok := ctx.Value(writeLockLeaseKey{}).(context.Context); ok {
+		ctx = lease
+	}
+	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	defer cancel()
+	if ctx.Err() != nil {
+		return false
+	}
 	volume, backup := rollbackPath(bucket, path, name)
 	fixed := pathJoin(path, xlStorageFormatFileBackup)
 	err := disk.RenameFile(ctx, bucket, fixed, volume, backup)
@@ -120,28 +126,15 @@ func bindLegacyBackup(ctx context.Context, disk StorageAPI, bucket, path, name s
 	return err == nil
 }
 
-func (r dataRetirement) hasUnbound() bool {
-	for _, t := range r.Targets {
-		if t.Unbound {
-			return true
-		}
-	}
-	return false
-}
-
 func (r dataRetirement) persist(ctx context.Context, disks []StorageAPI) error {
 	if len(r.Targets) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), globalDriveConfig.GetMaxTimeout())
 	defer cancel()
-	id, err := rollbackFileName(mustGetUUID())
-	if err != nil {
-		return err
-	}
-	// Keep journal paths within the same 59-byte budget as tmp/<UUID>/xl.meta.
-	name := pathJoin(dataRetirementDir, id)
-	err = errDiskNotFound
+	// Use the same 59-byte drive-relative budget as staged metadata.
+	name := pathJoin(dataRetirementDir, rollbackEncoding.EncodeToString(mustGetUUIDBytes()))
+	var err error = errDiskNotFound
 	// Prefer this server so a rolling upgrade can process the journal.
 	for _, local := range []bool{true, false} {
 		for _, d := range disks {
@@ -169,7 +162,7 @@ func (r dataRetirement) writeJournal(ctx context.Context, disk StorageAPI, path 
 		return err
 	}
 	if err = disk.RenameFile(ctx, minioMetaTmpBucket, tmp, minioMetaBucket, path); err != nil {
-		storageLogIf(ctx, disk.Delete(context.WithoutCancel(ctx), minioMetaTmpBucket, tmp, DeleteOptions{}))
+		storageLogIf(ctx, disk.Delete(ctx, minioMetaTmpBucket, tmp, DeleteOptions{}))
 		return err
 	}
 	return nil
@@ -195,20 +188,8 @@ func (er erasureObjects) retryRetirements(ctx context.Context, z *erasureServerP
 			var r dataRetirement
 			if err = json.Unmarshal(buf, &r); err == nil {
 				before := len(r.Targets)
-				since := r.UnboundSince
-				if r.hasUnbound() && since.IsZero() {
-					if st, serr := journal.StatInfoFile(ctx, minioMetaBucket, path, false); serr == nil && len(st) > 0 {
-						since = st[0].ModTime.UTC()
-					}
-				}
-				expiredUnbound := !since.IsZero() && time.Since(since) > 2*globalDriveConfig.GetMaxTimeout()
-				err = r.retry(ctx, z, er.getDisks(), expiredUnbound)
+				err = r.retry(ctx, z, er.getDisks())
 				if err != nil && len(r.Targets) < before {
-					if r.hasUnbound() {
-						r.UnboundSince = since
-					} else {
-						r.UnboundSince = time.Time{}
-					}
 					err = errors.Join(err, r.writeJournal(ctx, journal, path))
 				}
 			}
@@ -222,7 +203,7 @@ func (er erasureObjects) retryRetirements(ctx context.Context, z *erasureServerP
 	}
 }
 
-func (r dataRetirement) retry(ctx context.Context, z *erasureServerPools, disks []StorageAPI, expiredUnbound bool) error {
+func (r dataRetirement) retry(ctx context.Context, z *erasureServerPools, disks []StorageAPI) error {
 	name, err := rollbackFileName(r.ID)
 	if err != nil || r.ID == "" || guardObjectPaths(r.Bucket, r.Object) != nil || len(r.Targets) == 0 {
 		return errFileCorrupt
@@ -261,13 +242,13 @@ func (r dataRetirement) retry(ctx context.Context, z *erasureServerPools, disks 
 			if target.Unbound {
 				// A lost RenameFile reply may already have created our private
 				// file. A fixed-name file alone cannot authorize a later replay.
-				// Once the local journal outlives any in-flight bind RPC and the
-				// drive answers not-found, drop the unproven entry so it cannot
-				// lock and fail on every cleanup cycle indefinitely.
-				if _, err := disk.StatInfoFile(ctx, volume, backup, false); err != nil {
-					if expiredUnbound && (errors.Is(err, errPathNotFound) || errors.Is(err, errFileNotFound)) {
-						return
-					}
+				// Keep an unconfirmed binding even if the peer currently
+				// reports no file. A timed-out rename can still complete.
+				entries, err := disk.ListDir(ctx, "", volume, pathutil.Dir(backup), -1)
+				if err == nil && !slices.Contains(entries, pathutil.Base(backup)) {
+					err = errFileNotFound
+				}
+				if err != nil {
 					errs[i] = err
 					return
 				}

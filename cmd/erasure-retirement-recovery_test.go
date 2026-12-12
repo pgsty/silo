@@ -268,6 +268,61 @@ func (d *retirementBindFault) RenameFile(ctx context.Context, sv, sp, dv, dp str
 	return d.StorageAPI.RenameFile(ctx, sv, sp, dv, dp)
 }
 
+// A client can disconnect after the write quorum. Its publishing lock is
+// still held until the caller unlocks or the distributed lease is lost.
+func TestLegacyBackupBindingFollowsWriteLock(t *testing.T) {
+	d, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	const bucket = "binding"
+	if err := d.MakeVol(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	locks := newNSLock(false)
+	for _, released := range []bool{false, true} {
+		t.Run(fmt.Sprintf("released=%t", released), func(t *testing.T) {
+			ctx, disconnect := context.WithCancel(t.Context())
+			defer disconnect()
+			key, dir := "parent", mustGetUUID()
+			path := pathJoin(key, dir)
+			fixed := pathJoin(path, xlStorageFormatFileBackup)
+			name, _ := rollbackFileName(mustGetUUID())
+			vol, private := rollbackPath(bucket, path, name)
+			if err := d.WriteAll(ctx, bucket, fixed, []byte("original")); err != nil {
+				t.Fatal(err)
+			}
+			lock := locks.NewNSLock(nil, bucket, key)
+			held, err := lock.GetLock(ctx, globalOperationTimeout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disconnect()
+			if released {
+				lock.Unlock(held)
+				if err := d.WriteAll(t.Context(), bucket, fixed, []byte("successor")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				defer lock.Unlock(held)
+			}
+			bound := bindLegacyBackup(held.Context(), d, bucket, path, name)
+			if released {
+				got, err := d.ReadAll(t.Context(), bucket, fixed)
+				if bound || err != nil || string(got) != "successor" {
+					t.Fatalf("released lock took successor backup: bound=%t, fixed=%q, err=%v", bound, got, err)
+				}
+				return
+			}
+			got, err := d.ReadAll(t.Context(), vol, private)
+			if !bound || err != nil || string(got) != "original" {
+				t.Fatalf("live lock lost original backup after disconnect: bound=%t, private=%q, err=%v", bound, got, err)
+			}
+		})
+	}
+}
+
 func retirementRecords(t *testing.T, disks []StorageAPI) []dataRetirement {
 	t.Helper()
 	var records []dataRetirement
@@ -349,38 +404,46 @@ func TestRetirementWithMissingReplies(t *testing.T) {
 						t.Fatalf("unproven backup on drive %d: %v", i, err)
 					}
 				}
-				// Age the journal beyond the in-flight bind RPC window: an offline
-				// drive stays queued, while online drives reporting not-found drain
-				// without touching their unproven fixed backups.
-				stale := time.Now().Add(-(2*globalDriveConfig.GetMaxTimeout() + time.Minute))
+				// A delayed bind can still publish its private file after both
+				// RenameFile calls timed out. Age and an earlier negative stat
+				// cannot prove the endpoint has finished.
+				stale := time.Now().Add(-24 * time.Hour)
 				for _, d := range disks {
-					items, _ := d.ListDir(ctx, "", minioMetaBucket, dataRetirementDir, -1)
-					for _, name := range items {
-						p := filepath.Join(d.Endpoint().Path, minioMetaBucket, dataRetirementDir, name)
-						if err := os.Chtimes(p, stale, stale); err != nil {
+					items, err := d.ListDir(ctx, "", minioMetaBucket, dataRetirementDir, -1)
+					if err != nil && !errors.Is(err, errFileNotFound) {
+						t.Fatal(err)
+					}
+					for _, item := range items {
+						path := filepath.Join(d.Endpoint().Path, minioMetaBucket, dataRetirementDir, item)
+						if err := os.Chtimes(path, stale, stale); err != nil {
 							t.Fatal(err)
 						}
 					}
 				}
-				offline := slices.Clone(disks)
-				offline[0] = nil
-				swap(offline)
 				for _, d := range disks {
 					er.retryRetirements(ctx, z, d)
 				}
-				if got := retirementRecords(t, disks); len(got) != 1 || len(got[0].Targets) != 1 || got[0].Targets[disks[0].Endpoint().String()].Dir != old.DataDir {
-					t.Fatalf("aged unbound replay dropped offline drive or kept online ones: %+v", got)
+				name, _ := rollbackFileName(records[0].ID)
+				vol, private := rollbackPath(bucket, pathJoin(key, old.DataDir), name)
+				fixed := pathJoin(key, old.DataDir, xlStorageFormatFileBackup)
+				if err := disks[0].RenameFile(ctx, bucket, fixed, vol, private); err != nil {
+					t.Fatal(err)
 				}
-				swap(disks)
 				for _, d := range disks {
 					er.retryRetirements(ctx, z, d)
 				}
-				if got := retirementRecords(t, disks); len(got) != 0 {
-					t.Fatalf("aged unbound journal did not drain after all drives answered not-found: %+v", got)
+				if _, err := disks[0].ReadAll(ctx, vol, private); !errors.Is(err, errFileNotFound) {
+					t.Fatalf("delayed private backup never retired: %v", err)
 				}
-				for i := range count {
-					if _, err := disks[i].ReadAll(ctx, bucket, pathJoin(key, old.DataDir, xlStorageFormatFileBackup)); err != nil {
-						t.Fatalf("unproven backup removed after draining aged journal on drive %d: %v", i, err)
+				if _, err := disks[0].ReadAll(ctx, bucket, pathJoin(key, old.DataDir, "part.1")); !errors.Is(err, errFileNotFound) {
+					t.Fatalf("delayed old shard never retired: %v", err)
+				}
+				if got := retirementRecords(t, disks); len(got) != 1 || len(got[0].Targets) != count-1 {
+					t.Fatalf("unproved bindings lost: %+v", got)
+				}
+				for i := 1; i < count; i++ {
+					if _, err := disks[i].ReadAll(ctx, bucket, fixed); err != nil {
+						t.Fatalf("fixed backup on drive %d: %v", i, err)
 					}
 				}
 				return
@@ -538,6 +601,11 @@ func TestHealSharedDirectoryInlineAlias(t *testing.T) {
 			if err := xl.AddVersion(history); err != nil {
 				t.Fatal(err)
 			}
+			private := old
+			private.VersionID, private.Data = mustGetUUID(), []byte("private bytes")
+			if err := xl.AddVersion(private); err != nil {
+				t.Fatal(err)
+			}
 			// Older metadata stored a single value for shared versions under DataDir.
 			xl.data.remove(old.VersionID, nullVersionID)
 			xl.data.replace(old.DataDir, old.Data)
@@ -570,6 +638,9 @@ func TestHealSharedDirectoryInlineAlias(t *testing.T) {
 			}
 			if xl.data.find(old.DataDir) != nil || xl.data.find(old.VersionID) != nil || !bytes.Equal(xl.data.find(nullVersionID), old.Data) {
 				t.Fatal("replacement or sibling resolves the wrong inline value")
+			}
+			if got := xl.data.find(private.VersionID); !bytes.Equal(got, private.Data) {
+				t.Fatalf("overwrote version-specific inline data: %q", got)
 			}
 		})
 	}
@@ -873,41 +944,53 @@ func TestTransitionedInlineParentPreservesLegacyChildShard(t *testing.T) {
 // old shards and private rollback manifest. Journaling the ambiguous drive lets
 // retirement replay reclaim them without a second overwrite.
 func TestHealJournalsLostRenameReply(t *testing.T) {
-	ctx := t.Context()
-	r := newRestoreSafetyTest(t, 1, "")
-	set := r.z.serverPools[0].getHashedSet(r.object)
-	disks, swap := installListingDiskSwitch(set)
-	defer swap(disks)
-	oldBody := bytes.Repeat([]byte("old external"), 1<<17)
-	nullQuorumPut(t, r.z, r.bucket, r.object, oldBody, ObjectOptions{})
-	oldFI, err := disks[0].ReadVersion(ctx, "", r.bucket, r.object, "", ReadOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	offline := slices.Clone(disks)
-	offline[0] = nil
-	swap(offline)
-	newBody := bytes.Repeat([]byte("new external"), 1<<17)
-	nullQuorumPut(t, r.z, r.bucket, r.object, newBody, ObjectOptions{})
-	f := &restoreTwoPhaseFaults{}
-	f.rename.Store("apply-fail")
-	faulty := slices.Clone(disks)
-	faulty[0] = restoreTwoPhaseDisk{StorageAPI: disks[0], bucket: r.bucket, object: r.object, f: f}
-	swap(faulty)
-	if _, err := r.z.HealObject(ctx, r.bucket, r.object, "", madmin.HealOpts{ScanMode: madmin.HealDeepScan}); err == nil {
-		t.Fatal("expected heal error on lost RenameData reply")
-	}
-	swap(disks)
-	if recs := retirementRecords(t, disks); len(recs) != 1 || len(recs[0].Targets) != 1 {
-		t.Fatalf("expected one lost-reply heal journal, got %+v", recs)
-	}
-	for _, d := range disks {
-		set.retryRetirements(ctx, r.z, d)
-	}
-	if recs := retirementRecords(t, disks); len(recs) != 0 {
-		t.Fatalf("heal journal did not drain: %+v", recs)
-	}
-	if _, err := disks[0].ReadAll(ctx, r.bucket, pathJoin(r.object, oldFI.DataDir, "part.1")); !errors.Is(err, errFileNotFound) {
-		t.Fatalf("old healed shard remained: %v", err)
+	for _, mode := range []string{"apply-fail", "fail"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			r := newRestoreSafetyTest(t, 1, "")
+			set := r.z.serverPools[0].getHashedSet(r.object)
+			disks, swap := installListingDiskSwitch(set)
+			defer swap(disks)
+			oldBody := bytes.Repeat([]byte("old external"), 1<<17)
+			nullQuorumPut(t, r.z, r.bucket, r.object, oldBody, ObjectOptions{})
+			oldFI, err := disks[0].ReadVersion(ctx, "", r.bucket, r.object, "", ReadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			offline := slices.Clone(disks)
+			offline[0] = nil
+			swap(offline)
+			newBody := bytes.Repeat([]byte("new external"), 1<<17)
+			nullQuorumPut(t, r.z, r.bucket, r.object, newBody, ObjectOptions{})
+			f := &restoreTwoPhaseFaults{}
+			f.rename.Store(mode)
+			faulty := slices.Clone(disks)
+			faulty[0] = restoreTwoPhaseDisk{StorageAPI: disks[0], bucket: r.bucket, object: r.object, f: f}
+			swap(faulty)
+			if _, err := r.z.HealObject(ctx, r.bucket, r.object, "", madmin.HealOpts{ScanMode: madmin.HealDeepScan}); err == nil {
+				t.Fatal("expected heal error on lost RenameData reply")
+			}
+			swap(disks)
+			if recs := retirementRecords(t, disks); len(recs) != 1 || len(recs[0].Targets) != 1 {
+				t.Fatalf("expected one lost-reply heal journal, got %+v", recs)
+			}
+			for _, d := range disks {
+				set.retryRetirements(ctx, r.z, d)
+			}
+			if recs := retirementRecords(t, disks); len(recs) != 0 {
+				t.Fatalf("heal journal did not drain: %+v", recs)
+			}
+			_, err = disks[0].ReadAll(ctx, r.bucket, pathJoin(r.object, oldFI.DataDir, "part.1"))
+			if mode == "fail" {
+				if err != nil {
+					t.Fatalf("failed heal removed the original shard: %v", err)
+				}
+			} else if !errors.Is(err, errFileNotFound) {
+				t.Fatalf("committed heal left its old shard: %v", err)
+			}
+			if _, actual, err := r.read(""); err != nil || !bytes.Equal(actual, newBody) {
+				t.Fatalf("GET after replay: %d bytes, %v", len(actual), err)
+			}
+		})
 	}
 }

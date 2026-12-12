@@ -1920,10 +1920,18 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 
 // Preserve readers of the historical directory-keyed inline format when a
 // replacement uses the same directory for external parts.
-func (x *xlMetaV2) splitInlineDataDir(dir string, replacing [16]byte) error {
+func (x *xlMetaV2) splitInlineDataDir(dir, versionID string) error {
 	data := x.data.find(dir)
 	if data == nil {
 		return nil
+	}
+	var replacing uuid.UUID
+	if versionID != nullVersionID {
+		var err error
+		replacing, err = uuid.Parse(versionID)
+		if err != nil {
+			return errFileCorrupt
+		}
 	}
 	for i, entry := range x.versions {
 		id := entry.header.VersionID

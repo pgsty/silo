@@ -435,8 +435,8 @@ func (client *storageRESTClient) UpdateMetadata(ctx context.Context, volume, pat
 	return toStorageErr(err)
 }
 
-func remainingDeleteTimeout(deadline time.Time) time.Duration {
-	if remaining := time.Until(deadline); remaining > 0 {
+func remainingDeleteTimeout(deadline, now time.Time) time.Duration {
+	if remaining := deadline.Sub(now); remaining > 0 {
 		return remaining
 	}
 	return -1
@@ -447,7 +447,7 @@ func (client *storageRESTClient) DeleteVersion(ctx context.Context, volume, path
 	defer cancel()
 
 	deadline, _ := ctx.Deadline()
-	opts.Timeout = remainingDeleteTimeout(deadline)
+	opts.Timeout = remainingDeleteTimeout(deadline, time.Now())
 	_, err = storageDeleteVersionRPC.Call(ctx, client.gridConn, &DeleteVersionHandlerParams{
 		DiskID:         *client.diskID.Load(),
 		Volume:         volume,
@@ -710,7 +710,7 @@ func (client *storageRESTClient) Delete(ctx context.Context, volume string, path
 	}
 
 	if deadline, ok := ctx.Deadline(); ok && deleteOpts.OldDataDir != "" {
-		deleteOpts.Timeout = remainingDeleteTimeout(deadline)
+		deleteOpts.Timeout = remainingDeleteTimeout(deadline, time.Now())
 	}
 	_, err := storageDeleteFileRPC.Call(ctx, client.gridConn, &DeleteFileHandlerParams{
 		DiskID:   *client.diskID.Load(),
