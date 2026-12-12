@@ -27,11 +27,13 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/grid"
+	"github.com/minio/mux"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 
 	"github.com/minio/minio/internal/amztime"
@@ -359,6 +361,27 @@ func hasMultipleAuth(r *http.Request) bool {
 	return authTypeCount > 1
 }
 
+// listComparisonParam recognizes only parameters consumed as key comparisons
+// by the selected S3 route. Other handlers keep the path-component checks.
+func listComparisonParam(route *mux.Route, key string) bool {
+	if route == nil {
+		return false
+	}
+	switch route.GetName() {
+	case "ListObjectsV1":
+		return key == "prefix" || key == "marker"
+	case "ListObjectsV2":
+		return key == "prefix" || key == "start-after"
+	case "ListObjectVersions":
+		return key == "prefix" || key == "key-marker"
+	}
+	return false
+}
+
+func invalidListBound(s string) bool {
+	return len(s) > 32<<10 || !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0
+}
+
 // requestValidityHandler validates all the incoming paths for
 // any malicious requests.
 func setRequestValidityMiddleware(h http.Handler) http.Handler {
@@ -396,7 +419,11 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			if k == "delimiter" { // delimiters are allowed to have `.` or `..`
 				continue
 			}
-			if slices.ContainsFunc(vv, hasBadPathComponent) {
+			invalid := hasBadPathComponent
+			if listComparisonParam(mux.CurrentRoute(r), k) {
+				invalid = invalidListBound
+			}
+			if slices.ContainsFunc(vv, invalid) {
 				if ok {
 					tc.FuncName = "handler.ValidRequest"
 					tc.ResponseRecorder.LogErrBody = true

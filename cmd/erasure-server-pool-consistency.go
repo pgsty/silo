@@ -400,7 +400,7 @@ func (z *erasureServerPools) retireReplicaCopies(ctx context.Context, bucket, ob
 func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
 	copies, err := z.objectPoolInfos(ctx, bucket, object, opts)
 	if err != nil {
-		if opts.isVersionPurge() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
+		if opts.needsPurgeProof() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
 			if quorumErr := z.checkPurgeAbsent(ctx, bucket, object, opts.VersionID); quorumErr != nil {
 				return ObjectInfo{}, quorumErr
 			}
@@ -476,10 +476,15 @@ func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket,
 			if err != nil {
 				return ObjectInfo{}, err
 			}
-			if decision.ReplicateAny() {
-				opts.SetDeleteReplicationState(decision, opts.VersionID)
+			if err := opts.registerDeleteReplication(decision, logical, copies[1:]...); err != nil {
+				return ObjectInfo{}, err
 			}
 			opts.EvalMetadataFn = nil
+		}
+	}
+	if opts.deleteUpdate != nil {
+		if err := opts.resolveDeleteReplication(primary.ObjInfo, copies[1:]...); err != nil {
+			return ObjectInfo{}, err
 		}
 	}
 	if opts.isVersionPurge() {
@@ -637,10 +642,19 @@ func (z *erasureServerPools) deleteObjectsReconciled(ctx context.Context, bucket
 	return deleted, errs
 }
 
+// An unresolved worker update cannot authorize removal, but a missing
+// version still requires the same proof as an ordinary physical purge.
+func (o ObjectOptions) needsPurgeProof() bool {
+	if o.deleteUpdate != nil {
+		return o.deleteUpdate.purge && o.VersionID != "" && o.VersionID != nullVersionID
+	}
+	return o.isVersionPurge()
+}
+
 // isVersionPurge distinguishes physical removal from marker creation and
 // replication-state updates. Call again after metadata callbacks.
 func (o ObjectOptions) isVersionPurge() bool {
-	if o.VersionID == "" || o.VersionID == nullVersionID || o.DeleteMarker ||
+	if o.deleteUpdate != nil || o.VersionID == "" || o.VersionID == nullVersionID || o.DeleteMarker ||
 		o.DeletePrefix || o.DataMovement || o.InclFreeVersions || o.Expiration.Expire ||
 		o.Transition != (TransitionOptions{}) {
 		return false

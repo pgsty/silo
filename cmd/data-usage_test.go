@@ -629,3 +629,45 @@ func equalAsJSON(a, b any) bool {
 	}
 	return bytes.Equal(aj, bj)
 }
+
+func TestScannerCountsObjectsBelowStoredParent(t *testing.T) {
+	base := t.TempDir()
+	const bucket = "usage-bucket"
+	shards, mixed := mustGetUUID(), mustGetUUID()
+	createUsageTestFiles(t, base, bucket, []usageTestFile{
+		{name: "a/xl.meta", size: 3},
+		{name: "a/" + shards + "/part.1", size: 20},
+		{name: "a/" + mixed + "/part.1", size: 20},
+		{name: "a/" + mixed + "/nested/xl.meta", size: 5},
+		{name: "a/x/xl.meta", size: 7},
+	})
+	xls := xlStorage{drivePath: base, diskInfoCache: cachevalue.New[DiskInfo]()}
+	xls.diskInfoCache.InitOnce(time.Second, cachevalue.Opts{}, func(context.Context) (DiskInfo, error) {
+		return DiskInfo{Total: 1 << 40, Free: 1 << 40}, nil
+	})
+	prev := globalIsErasure
+	globalIsErasure = true
+	defer func() { globalIsErasure = prev }()
+	count := func(item scannerItem) (sizeSummary, error) {
+		if filepath.Base(item.Path) != xlStorageFormatFile {
+			return sizeSummary{}, errSkipFile
+		}
+		st, err := os.Stat(item.Path)
+		if err != nil {
+			return sizeSummary{}, err
+		}
+		return sizeSummary{totalSize: st.Size(), versions: 1}, nil
+	}
+	cache := dataUsageCache{Info: dataUsageCacheInfo{Name: bucket, SkipHealing: true}}
+	for range 2 {
+		var err error
+		cache, err = scanDataFolder(t.Context(), nil, &xls, cache, count, 0, func() bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := cache.sizeRecursive(bucket)
+		if sum == nil || sum.Objects != 3 || sum.Size != 15 {
+			t.Fatalf("scanner totals: %+v", sum)
+		}
+	}
+}

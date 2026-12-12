@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/minio/minio/internal/grid"
+	xioutil "github.com/minio/minio/internal/ioutil"
 )
 
 // TrackDiskHealth makes the first lookup. Pause the real disk worker at its
@@ -62,6 +63,21 @@ func TestStorageTimeoutLocal(t *testing.T) {
 			if err := disk.WriteMetadata(t.Context(), "", "bucket", "object", fi); err != nil {
 				t.Fatal(err)
 			}
+			if operation == "undo" {
+				// Undo writes the surviving version's metadata. Keep enough
+				// inline data to pause at the disk writer's health callback.
+				// The caller now establishes its deadline before starting it.
+				history := fi
+				history.VersionID, history.DataDir = mustGetUUID(), mustGetUUID()
+				history.Metadata = nil
+				history.Data = make([]byte, xioutil.DirectioAlignSize+1)
+				history.Size = int64(len(history.Data))
+				history.AddObjectPart(1, "", history.Size, history.Size, history.ModTime, nil, nil)
+				history.SetInlineData()
+				if err := disk.WriteMetadata(t.Context(), "", "bucket", "object", history); err != nil {
+					t.Fatal(err)
+				}
+			}
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -69,7 +85,7 @@ func TestStorageTimeoutLocal(t *testing.T) {
 				gate := &timeoutDiskContext{
 					Context: ctx, entered: make(chan struct{}), release: make(chan struct{}),
 					tracker:       healthDiskCtxValue{lastSuccess: &lastSuccess},
-					pauseDeadline: operation != "rename" && operation != "rename-cancel",
+					pauseDeadline: operation == "write-metadata" || operation == "update-metadata",
 				}
 				unblock := sync.OnceFunc(func() { close(gate.release) })
 				defer unblock()
@@ -111,12 +127,20 @@ func TestStorageTimeoutLocal(t *testing.T) {
 				}
 				// A timed-out worker must not leave a new physical mutation lock
 				// preventing subsequent work on this object.
-				if err := disk.WriteMetadata(t.Context(), "", "bucket", "object", fi); err != nil {
+				next := fi
+				next.Metadata = map[string]string{"test": "subsequent"}
+				if err := disk.WriteMetadata(t.Context(), "", "bucket", "object", next); err != nil {
 					t.Fatalf("subsequent metadata write: %v", err)
 				}
 				unblock()
 				// synctest waits for the released worker before disk teardown.
 			})
+			if operation == "undo" {
+				next, err := disk.ReadVersion(t.Context(), "", "bucket", "object", nullVersionID, ReadOptions{})
+				if err != nil || next.Metadata["test"] != "subsequent" {
+					t.Fatalf("acknowledged write after the undo worker returned: %v, %v", next.Metadata, err)
+				}
+			}
 		})
 	}
 }

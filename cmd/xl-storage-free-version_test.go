@@ -146,7 +146,7 @@ func TestFreeVersion(t *testing.T) {
 		vol          string
 		name         string
 		inclFreeVers bool
-		afterFn      func(fi FileInfo) (string, error)
+		afterFn      func(fi FileInfo) (*xlMetaV2Version, error)
 		expectedFree bool
 		expectedErr  error
 	}{

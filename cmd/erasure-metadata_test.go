@@ -480,3 +480,24 @@ func TestListObjectParities(t *testing.T) {
 		})
 	}
 }
+
+func TestReplicationMetadataTimestamps(t *testing.T) {
+	stamp := UTCNow()
+	values := map[string]string{
+		ReservedMetadataPrefixLower + ReplicationStatus:    "a=COMPLETED;",
+		ReservedMetadataPrefixLower + ReplicationTimestamp: stamp.Format(time.RFC3339Nano),
+	}
+	rs := getInternalReplicationState(values)
+	if !rs.ReplicationTimeStamp.Equal(stamp) || !rs.ReplicaTimeStamp.IsZero() || rs.CompositeReplicationStatus() != "COMPLETED" {
+		t.Fatalf("source completion lost on read: %+v", rs)
+	}
+	values[ReservedMetadataPrefixLower+ReplicaStatus] = "REPLICA"
+	for _, delta := range []time.Duration{-time.Second, time.Second} {
+		replica := stamp.Add(delta)
+		values[ReservedMetadataPrefixLower+ReplicaTimestamp] = replica.Format(time.RFC3339Nano)
+		rs = getInternalReplicationState(values)
+		if !rs.ReplicationTimeStamp.Equal(stamp) || !rs.ReplicaTimeStamp.Equal(replica) || (rs.CompositeReplicationStatus() == "REPLICA") != (delta > 0) {
+			t.Fatalf("replica and source timestamps confused: %+v", rs)
+		}
+	}
+}

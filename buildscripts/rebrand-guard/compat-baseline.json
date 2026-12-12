@@ -925,7 +925,8 @@
     ".minio.sys/multipart/bucket/object/uploads.json",
     ".minio.sys/tmp",
     ".minio.sys/tmp-old",
-    ".minio.sys/tmp/.trash"
+    ".minio.sys/tmp/.trash",
+    ".minio.sys/undo"
   ],
   "policy_values": [
     "arn:minio:",

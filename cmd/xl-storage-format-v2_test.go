@@ -21,16 +21,20 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
 	"reflect"
 	"sort"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,6 +44,45 @@ import (
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/tinylib/msgp/msgp"
 )
+
+func TestReadXLMetaNoDataErrorClassification(t *testing.T) {
+	header := append(xlHeader[:], xlVersionCurrent[:]...)
+	for _, invalid := range [][]byte{
+		{0xc6, 0},             // truncated bytes header
+		{0xc1},                // invalid bytes header
+		{0xc4, 16, 0},         // declared length exceeds file size
+		{0xc4, 1, 0, 0xce, 1}, // truncated CRC
+		{0xc4, 1, 0, 0xc1},    // invalid CRC type
+	} {
+		buf := bytes.Clone(header)
+		buf = append(buf, invalid...)
+		if _, err := readXLMetaNoData(bytes.NewReader(buf), int64(len(buf))); !errors.Is(err, errFileCorrupt) {
+			t.Errorf("payload %x: %v, want metadata corruption", invalid, err)
+		}
+	}
+	for _, version := range [][4]byte{{}, {1, 0, 0xff, 0}, {2, 0, 0, 0}} {
+		buf := append(xlHeader[:], version[:]...)
+		buf = append(buf, 0)
+		_, err := readXLMetaNoData(bytes.NewReader(buf), int64(len(buf)))
+		if !errors.Is(err, errUnsupportedXLVersion) || errors.Is(err, errFileCorrupt) {
+			t.Errorf("version %x: %v, want unsupported XL version", version, err)
+		}
+	}
+	// Failure to read bytes that stat said existed is not a format error.
+	for _, failure := range []error{syscall.EIO, context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF, io.EOF} {
+		_, err := readXLMetaNoData(iotest.ErrReader(failure), 10)
+		if !errors.Is(err, failure) || errors.Is(err, errFileCorrupt) {
+			t.Errorf("initial read %v: %v", failure, err)
+		}
+	}
+	buf := bytes.Clone(header)
+	buf = append(buf, 0xc6, 0, 0, 0x20, 0)
+	buf = append(buf, make([]byte, metaDataReadDefault-len(buf))...)
+	r := io.MultiReader(bytes.NewReader(buf), iotest.ErrReader(syscall.EIO))
+	if _, err := readXLMetaNoData(r, 10000); !errors.Is(err, syscall.EIO) || errors.Is(err, errFileCorrupt) {
+		t.Errorf("second read: %v", err)
+	}
+}
 
 func TestReadXLMetaNoData(t *testing.T) {
 	f, err := os.Open("testdata/xl.meta-corrupt.gz")
@@ -396,8 +439,9 @@ func TestDeleteVersionWithSharedDataDir(t *testing.T) {
 	count := len(testCases)
 	for i := 4; i < len(testCases); i++ {
 		tc := testCases[i]
-		dataDir, err := xl.DeleteVersion(fileInfos[i])
+		removed, err := xl.DeleteVersion(fileInfos[i])
 		failOnErr(count+1, err)
+		dataDir := removed.getDataDir()
 		if dataDir != tc.expectedDataDir {
 			t.Fatalf("Expected %s but got %s", tc.expectedDataDir, dataDir)
 		}

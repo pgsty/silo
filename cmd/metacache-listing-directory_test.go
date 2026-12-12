@@ -132,9 +132,6 @@ func TestListingRecoveryDeletedDirectoryKeepsCommonPrefix(t *testing.T) {
 func TestListingRecoveryDirectoryCollisionOrdering(t *testing.T) {
 	for _, object := range []string{"dir", "dir/"} {
 		for _, present := range []bool{false, true} {
-			if present && object == "dir" {
-				continue
-			}
 			for source := range 3 {
 				t.Run(fmt.Sprintf("object=%s/present=%t/source=%d", object, present, source), func(t *testing.T) {
 					in := make([]chan metaCacheEntry, 6)
@@ -166,11 +163,14 @@ func TestListingRecoveryDirectoryCollisionOrdering(t *testing.T) {
 					var names []string
 					for entry := range out {
 						names = append(names, entry.name)
-						if entry.name == "dir/" && entry.isObject() != present {
+						if entry.name == "dir/" && entry.isObject() != (present && object == "dir/") {
 							t.Fatalf("directory collision returned the wrong entry type: %+v", entry)
 						}
 					}
 					want := []string{"dir-", "dir.ext", "dir/", "dir0"}
+					if present && object == "dir" {
+						want = append([]string{"dir"}, want...)
+					}
 					if !slices.Equal(names, want) {
 						t.Fatalf("names=%v, want %v", names, want)
 					}

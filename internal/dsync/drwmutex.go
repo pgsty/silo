@@ -700,6 +700,13 @@ func (dm *DRWMutex) Unlock(ctx context.Context) {
 //
 // It is a run-time error if dm is not locked on entry to RUnlock.
 func (dm *DRWMutex) RUnlock(ctx context.Context) {
+	dm.RUnlockNotify(ctx, nil)
+}
+
+// RUnlockNotify starts the same asynchronous release as RUnlock. If supplied,
+// first is closed after the first round of RPCs, even if retries are needed.
+// It says nothing about ownership. A writer must still acquire its own quorum.
+func (dm *DRWMutex) RUnlockNotify(ctx context.Context, first chan<- struct{}) {
 	dm.m.Lock()
 	dm.cancelRefresh()
 	dm.m.Unlock()
@@ -729,7 +736,14 @@ func (dm *DRWMutex) RUnlock(ctx context.Context) {
 	// Do async unlocking.
 	// This means unlock will no longer block on the network or missing quorum.
 	go func() {
-		for !releaseAll(ctx, dm.clnt, tolerance, owner, &locks, isReadLock, restClnts, dm.Names...) {
+		for notify := first; ; notify = nil {
+			released := releaseAll(ctx, dm.clnt, tolerance, owner, &locks, isReadLock, restClnts, dm.Names...)
+			if notify != nil {
+				close(notify)
+			}
+			if released {
+				return
+			}
 			time.Sleep(time.Duration(dm.rng.Float64() * float64(dm.lockRetryMinInterval)))
 			// If we have been waiting for more than the force unlock timeout, return
 			// Remotes will have canceled due to the missing refreshes anyway.

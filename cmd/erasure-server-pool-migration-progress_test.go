@@ -32,6 +32,36 @@ import (
 	"github.com/minio/minio/internal/bucket/lifecycle"
 )
 
+// A misplaced version must neither count as removed nor authorize work on
+// the same key in its hash set. Leave the bucket queued for repair.
+func TestDecommissionRejectsMisplacedObject(t *testing.T) {
+	z := configPools(t, 32, 16)
+	defer r5Capacity(z)()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const bucket, key, data = "misplaced-bucket", "object", "misplaced"
+	mustIAM(t, z.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}))
+	source := z.serverPools[0]
+	other := source.sets[1-source.getHashedSetIndex(key)]
+	oi, err := other.PutObject(ctx, bucket, key, mustGetPutObjReader(t, bytes.NewBufferString(data), int64(len(data)), "", ""), ObjectOptions{Versioned: true})
+	mustIAM(t, err)
+	mustIAM(t, z.StartDecommission(ctx, 0))
+	if n, err := z.decommissionPoolWalk(ctx, 0, source, decomBucketInfo{Name: bucket}); n != 0 || err == nil {
+		t.Fatalf("misplaced object: removed=%d err=%v", n, err)
+	}
+	if err := z.decommissionInBackground(ctx, 0); err == nil || ctx.Err() != nil {
+		t.Fatalf("expected a bounded failure, got %v", err)
+	}
+	status, err := z.Status(ctx, 0)
+	mustIAM(t, err)
+	if status.Decommission.Complete || !slices.Contains(status.Decommission.QueuedBuckets, bucket) {
+		t.Fatalf("misplaced object did not keep bucket queued: %+v", status.Decommission)
+	}
+	if body := migrationTestBody(t, other.GetObjectNInfo, bucket, key, oi.VersionID); body != data {
+		t.Fatalf("misplaced version changed: %q", body)
+	}
+}
+
 // The walk has already captured the version when its data read reaches this
 // hook. Metadata-only checks made by a concurrent DELETE do not reenter it.
 type migrationProgressReadDisk struct {
@@ -49,8 +79,8 @@ func (d migrationProgressReadDisk) ReadVersion(ctx context.Context, orig, bucket
 	return d.StorageAPI.ReadVersion(ctx, orig, bucket, object, version, opts)
 }
 
-// Buffer every drive's first walk before publishing any entry. Thus deleting
-// the parent cannot accidentally let this same walk discover the child.
+// Buffer every drive's first walk before publishing any entry. Removing a
+// source version while consuming the walk cannot change that snapshot.
 type migrationSnapshotWalk struct {
 	bucket string
 	drives int32
@@ -288,16 +318,24 @@ func TestFreeVersionDecommissionRescansChildren(t *testing.T) {
 	migrationProgressPrepare(t, f.z, "decommission")
 	bi := decomBucketInfo{Name: f.bucket}
 	removed, err := f.z.decommissionPoolWalk(t.Context(), 0, f.z.serverPools[0], bi)
-	if err != nil || removed != 1 {
-		t.Fatalf("free-only parent removal: removed=%d err=%v", removed, err)
+	if err != nil || removed != 2 {
+		t.Fatalf("first walk of free-only parent and stored child: removed=%d err=%v", removed, err)
 	}
+	destination := f.z.serverPools[1].GetObjectNInfo
+	if body := migrationTestBody(t, destination, f.bucket, "k/b", ""); body != "k/b child" {
+		t.Fatalf("first walk left child unreadable on the destination: %q", body)
+	}
+	mustIAM(t, f.z.checkAfterDecomBucket(t.Context(), 0, bi))
+
+	// A write on the source after the snapshot still needs another pass.
+	f.put("k/late", "late", UTCNow())
 	if err := f.z.checkAfterDecomBucket(t.Context(), 0, bi); err == nil {
-		t.Fatal("the newly exposed child must still block completion")
+		t.Fatal("a child written after the first walk must block completion")
 	}
 	mustIAM(t, f.z.decommissionPool(t.Context(), 0, f.z.serverPools[0], bi))
 	mustIAM(t, f.z.checkAfterDecomBucket(t.Context(), 0, bi))
-	if body := migrationTestBody(t, f.z.GetObjectNInfo, f.bucket, "k/b", ""); body != "k/b child" {
-		t.Fatalf("child reads %q", body)
+	if body := migrationTestBody(t, destination, f.bucket, "k/late", ""); body != "k/late late" {
+		t.Fatalf("late child reads %q on the destination", body)
 	}
 	if !slices.Contains(f.tier.removed, f.remote("k", "parent")) {
 		t.Fatal("free version cleanup did not delete its remote object")

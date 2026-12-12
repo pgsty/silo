@@ -208,6 +208,113 @@ func TestDeleteMarkerPurgeReceivingPool(t *testing.T) {
 	}
 }
 
+func TestPoolsDeleteDuringPurge(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	defer replicationTestCapacity(z)()
+	ctx := t.Context()
+	const name = "pending"
+	v0 := putConsistencyObject(t, z, bucket, name, 0, "old", ObjectOptions{Versioned: true})
+	v1 := putConsistencyObject(t, z, bucket, name, 1, "new", ObjectOptions{Versioned: true})
+	opts := ObjectOptions{Versioned: true, VersionID: v1.VersionID}
+	opts.DeleteReplication.VersionPurgeStatusInternal = string(replication.VersionPurgePending)
+	if _, err := z.DeleteObject(ctx, bucket, name, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	checked := false
+	_, err := z.DeleteObject(ctx, bucket, name, ObjectOptions{
+		Versioned: true, HasIfMatch: true, CheckPrecondFn: func(oi ObjectInfo) bool {
+			checked = oi.VersionID == v1.VersionID && oi.DeleteMarker
+			return true
+		},
+	})
+	if !checked || !isErrPreconditionFailed(err) {
+		t.Fatalf("conditional DELETE checked=%v err=%v", checked, err)
+	}
+	m, err := z.DeleteObject(ctx, bucket, name, ObjectOptions{Versioned: true})
+	if err != nil || !m.DeleteMarker || m.VersionID == "" || m.VersionID == v1.VersionID || !m.VersionPurgeStatus.Empty() {
+		t.Fatalf("expected independent marker: %+v %v", m, err)
+	}
+	if retry, err := z.DeleteObject(ctx, bucket, name, ObjectOptions{Versioned: true}); err != nil || retry.VersionID != m.VersionID {
+		t.Fatalf("retry got %q, want marker %q: %v", retry.VersionID, m.VersionID, err)
+	}
+	opts.DeleteReplication.VersionPurgeStatusInternal = string(replication.VersionPurgeComplete)
+	if _, err := z.DeleteObject(ctx, bucket, name, opts); err != nil {
+		t.Fatal(err)
+	}
+	oi, err := z.GetObjectInfo(ctx, bucket, name, ObjectOptions{Versioned: true})
+	if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.VersionID != m.VersionID {
+		t.Fatalf("latest after purge: %+v %v", oi, err)
+	}
+	if _, err := z.GetObjectInfo(ctx, bucket, name, ObjectOptions{Versioned: true, VersionID: v0.VersionID}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A high-priority tag rule suppresses marker replication, while the default
+// rule allows it. Swapping the tags must produce opposite decisions, even
+// when the first pool has an older version than the one being purged.
+func TestPoolsDeleteDuringPurgeRules(t *testing.T) {
+	for _, tagged := range []string{"v0", "v1"} {
+		t.Run(tagged, func(t *testing.T) {
+			z, _ := consistencyPools(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			bucket, router, err := initAPIHandlerTest(ctx, z, nil, MakeBucketOptions{VersioningEnabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const name = "tagged"
+			opts := func(version string) ObjectOptions {
+				o := ObjectOptions{Versioned: true}
+				if version == tagged {
+					o.UserDefined = map[string]string{xhttp.AmzObjectTagging: "color=red"}
+				}
+				return o
+			}
+			v0 := putConsistencyObject(t, z, bucket, name, 0, "data", opts("v0"))
+			f := markerReplicationFixture{obj: z, bucket: bucket, router: router, name: name, initial: v0.VersionID}
+			withDeleteReplicationTarget(t, f, func(f markerReplicationFixture) {
+				v1 := putConsistencyObject(t, z, bucket, name, 1, "new", opts("v1"))
+				putConsistencyObject(t, z, f.target.bucket, name, 1, "new", ObjectOptions{Versioned: true, VersionID: v1.VersionID})
+				f.delete(t, v1.VersionID)
+				purge := f.next(t)
+
+				// Change the rule after queuing the purge, before the ordinary DELETE.
+				meta, err := globalBucketMetadataSys.Get(bucket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				base := meta.replicationConfig.Rules[0]
+				override := base
+				override.ID, override.Priority = "red", base.Priority+1
+				override.Filter.Tag = replication.Tag{Key: "color", Value: "red"}
+				override.DeleteMarkerReplication.Status = replication.Disabled
+				meta.replicationConfig = &replication.Config{Rules: []replication.Rule{base, override}}
+				if err := meta.replicationConfig.Validate(bucket, false); err != nil {
+					t.Fatal(err)
+				}
+				globalBucketMetadataSys.Set(bucket, meta)
+
+				marker := f.delete(t, "")
+				if marker == "" || marker == v1.VersionID || f.delete(t, "") != marker {
+					t.Fatalf("unexpected marker %q or retry", marker)
+				}
+				replicateDelete(ctx, purge, z)
+				var remoteMarker string
+				if tagged == "v0" {
+					replicateDelete(ctx, f.next(t), z)
+					remoteMarker = marker
+				} else if len(f.pool.workers[0]) != 0 {
+					t.Fatal("marker queued despite disabled replication for the latest version")
+				}
+				f.checkHistory(t, bucket, marker)
+				f.checkHistory(t, f.target.bucket, remoteMarker)
+			})
+		})
+	}
+}
+
 func TestDeleteMarkerPurgeCallbackIntent(t *testing.T) {
 	for _, loseCopies := range []bool{false, true} {
 		t.Run(fmt.Sprintf("missing_after_callback_%v", loseCopies), func(t *testing.T) {

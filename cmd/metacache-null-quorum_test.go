@@ -873,6 +873,61 @@ func mustReadNullQuorumMeta(t *testing.T, disk StorageAPI, bucket, object string
 
 func scanNullQuorumAbandoned(t *testing.T, z *erasureServerPools, bucket, object string, oldTime time.Time) {
 	t.Helper()
+	flat := scanAbandonedObject(t, z, bucket, object, oldTime)
+	if flat == nil || flat.Objects != 1 || flat.Size != 8192 {
+		t.Fatalf("scanner lost the healed object from usage: %+v", flat)
+	}
+}
+
+// A missing directory on the scan drive is expected here. The scanner must
+// queue even a single remaining copy for the normal dangling-object checks.
+func TestScannerAbandonedObject(t *testing.T) {
+	for _, copies := range []int{2, 1} {
+		t.Run(fmt.Sprintf("%d-of-4", copies), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			obj, dirs, err := prepareErasure(ctx, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := newObjectLayerFn()
+			setObjectLayer(obj)
+			defer setObjectLayer(previous)
+			defer removeRoots(dirs)
+			defer obj.Shutdown(context.Background())
+			z := obj.(*erasureServerPools)
+			const bucket, key = "scanner-missing", "k"
+			if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			mtime := UTCNow().Add(-time.Hour)
+			nullQuorumPut(t, z, bucket, key, bytes.Repeat([]byte("x"), 8192), ObjectOptions{MTime: mtime, MaxParity: true})
+			disks := z.serverPools[0].sets[0].getDisks()
+			for _, disk := range disks[copies:] {
+				if err := os.RemoveAll(filepath.Join(disk.Endpoint().Path, bucket, key)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if copies == 2 {
+				scanNullQuorumAbandoned(t, z, bucket, key, mtime)
+			} else {
+				scanAbandonedObject(t, z, bucket, key, mtime)
+			}
+			for i, disk := range disks {
+				fi, err := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{Healing: true})
+				if copies == 2 && (err != nil || !fi.ModTime.Equal(mtime)) {
+					t.Errorf("missing repair on drive %d: %v, %v", i, fi.ModTime, err)
+				}
+				if copies == 1 && err != errFileNotFound {
+					t.Errorf("expected dangling copy removed on drive %d, got %v", i, err)
+				}
+			}
+		})
+	}
+}
+
+func scanAbandonedObject(t *testing.T, z *erasureServerPools, bucket, object string, oldTime time.Time) *dataUsageEntry {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	disks := z.serverPools[0].sets[0].getDisks()
@@ -919,9 +974,9 @@ func scanNullQuorumAbandoned(t *testing.T, z *erasureServerPools, bucket, object
 	cache.replace(bucket, "", dataUsageEntry{})
 	cache.replace(bucket+"/"+object, bucket, dataUsageEntry{Size: 8192, Objects: 1, Versions: 1})
 	scanner := folderScanner{
-		root: disks[15].Endpoint().Path, oldCache: cache,
+		root: disks[len(disks)-1].Endpoint().Path, oldCache: cache,
 		newCache: dataUsageCache{Info: cache.Info}, updateCache: dataUsageCache{Info: cache.Info},
-		disks: disks, disksQuorum: 8, healObjectSelect: 1,
+		disks: disks, disksQuorum: len(disks) / 2, healObjectSelect: 1,
 		weSleep: func() bool { return false }, shouldHeal: func() bool { return true }, updateCurrentPath: func(string) {},
 		getSize: func(item scannerItem) (sizeSummary, error) {
 			if filepath.Base(item.Path) != xlStorageFormatFile {
@@ -949,9 +1004,6 @@ func scanNullQuorumAbandoned(t *testing.T, z *erasureServerPools, bucket, object
 	if err != nil || len(healed) != 1 || healed[0] != object+"/"+nullVersionID && healed[0] != object+"/" {
 		t.Fatalf("scanner did not queue a name-based heal: %v, %v", healed, err)
 	}
-	flat := scanner.newCache.sizeRecursive(bucket)
-	if flat == nil || flat.Objects != 1 || flat.Size != 8192 {
-		t.Fatalf("scanner lost the healed object from usage: %+v", flat)
-	}
-	t.Logf("scanner queued %v; healed old quorum, repaired minority/missing copies, and retained one 8192-byte object", healed)
+	t.Logf("scanner queued %v", healed)
+	return scanner.newCache.sizeRecursive(bucket)
 }
