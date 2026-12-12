@@ -1015,6 +1015,7 @@ type listPathRawOptions struct {
 	bucket, path   string
 	recursive      bool
 	includeDeleted bool
+	skipSetCaches  bool
 
 	// Only return results with this prefix.
 	filterPrefix string
@@ -1132,6 +1133,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 						BaseDir:        opts.path,
 						Recursive:      opts.recursive,
 						IncludeDeleted: opts.includeDeleted,
+						SkipSetCaches:  opts.skipSetCaches,
 						ReportNotFound: opts.reportNotFound,
 						FilterPrefix:   opts.filterPrefix,
 						ForwardTo:      opts.forwardTo,
