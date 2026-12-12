@@ -232,7 +232,7 @@ func TestExpireRestoredStorageBoundary(t *testing.T) {
 						t.Fatal(err)
 					}
 					del := FileInfo{VersionID: fi.VersionID, ExpireRestored: true, TransitionStatus: requestStatus}
-					dataDir, err := xl.DeleteVersion(del)
+					removed, err := xl.DeleteVersion(del)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -240,7 +240,7 @@ func TestExpireRestoredStorageBoundary(t *testing.T) {
 					if status == lifecycle.TransitionComplete {
 						wantDir = fi.DataDir
 					}
-					if dataDir != wantDir {
+					if dataDir := removed.getDataDir(); dataDir != wantDir {
 						t.Errorf("format authorized directory %q, want %q", dataDir, wantDir)
 					}
 					before, err := getFileInfo(raw.Buf, bucket, object, fi.VersionID, fileInfoOpts{Data: true})

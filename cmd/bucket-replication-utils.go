@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/amztime"
 	"github.com/minio/minio/internal/bucket/replication"
 	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
@@ -61,6 +62,8 @@ func (rt replicatedTargetInfo) Empty() bool {
 }
 
 type replicatedInfos struct {
+	// Keep actual target receipts separate from a failed source writeback.
+	deleteCommitErr      error
 	ReplicationTimeStamp time.Time
 	Targets              []replicatedTargetInfo
 }
@@ -217,6 +220,7 @@ func newReplicateTargetDecision(arn string, replicate bool, sync bool) replicate
 
 // ReplicateDecision represents replication decision for each target
 type ReplicateDecision struct {
+	roleArn    string // Only for mapping legacy, single-target progress on a delete retry.
 	targetsMap map[string]replicateTargetDecision
 }
 
@@ -398,35 +402,6 @@ func (rs *ReplicationState) targetState(arn string) (r replicatedTargetInfo) {
 	}
 }
 
-// getReplicationState returns replication state using target replicated info for the targets
-func getReplicationState(rinfos replicatedInfos, prevState ReplicationState, vID string) ReplicationState {
-	rs := ReplicationState{
-		ReplicateDecisionStr: prevState.ReplicateDecisionStr,
-		ResetStatusesMap:     prevState.ResetStatusesMap,
-		ReplicaTimeStamp:     prevState.ReplicaTimeStamp,
-		ReplicaStatus:        prevState.ReplicaStatus,
-	}
-	var replStatuses, vpurgeStatuses string
-	replStatuses = rinfos.ReplicationStatusInternal()
-	rs.Targets = replicationStatusesMap(replStatuses)
-	rs.ReplicationStatusInternal = replStatuses
-	rs.ReplicationTimeStamp = rinfos.ReplicationTimeStamp
-
-	vpurgeStatuses = rinfos.VersionPurgeStatusInternal()
-	rs.VersionPurgeStatusInternal = vpurgeStatuses
-	rs.PurgeTargets = versionPurgeStatusesMap(vpurgeStatuses)
-
-	for _, rinfo := range rinfos.Targets {
-		if rinfo.ResyncTimestamp != "" {
-			if rs.ResetStatusesMap == nil {
-				rs.ResetStatusesMap = make(map[string]string)
-			}
-			rs.ResetStatusesMap[targetResetHeader(rinfo.Arn)] = rinfo.ResyncTimestamp
-		}
-	}
-	return rs
-}
-
 // constructs a replication status map from string representation
 func replicationStatusesMap(s string) map[string]replication.StatusType {
 	targets := make(map[string]replication.StatusType)
@@ -494,6 +469,16 @@ func getCompositeVersionPurgeStatus(m map[string]VersionPurgeStatusType) Version
 	return replication.VersionPurgePending
 }
 
+// A tracked marker has an ID on disk even when healing its creation.
+// Leave existing-object selection for untracked markers (including ILM)
+// unchanged. Those have no recorded deletion to resume.
+func deleteRuleVersion(oi ObjectInfo) string {
+	if oi.DeleteMarker && oi.ReplicationStatusInternal != "" && oi.VersionPurgeStatus.Empty() && oi.VersionPurgeStatusInternal == "" {
+		return ""
+	}
+	return oi.VersionID
+}
+
 // getHealReplicateObjectInfo returns info needed by heal replication in ReplicateObjectInfo
 func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) ReplicateObjectInfo {
 	userDefined := cloneMSS(oi.UserDefined)
@@ -501,10 +486,10 @@ func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) Replicate
 		// For backward compatibility of objects pending/failed replication.
 		// Save replication related statuses in the new internal representation for
 		// compatible behavior.
-		if !oi.ReplicationStatus.Empty() {
+		if !oi.ReplicationStatus.Empty() && !strings.Contains(oi.ReplicationStatusInternal, "=") && oi.ReplicationStatus != replication.Replica {
 			oi.ReplicationStatusInternal = fmt.Sprintf("%s=%s;", rcfg.Config.RoleArn, oi.ReplicationStatus)
 		}
-		if !oi.VersionPurgeStatus.Empty() {
+		if !oi.VersionPurgeStatus.Empty() && !strings.Contains(oi.VersionPurgeStatusInternal, "=") {
 			oi.VersionPurgeStatusInternal = fmt.Sprintf("%s=%s;", rcfg.Config.RoleArn, oi.VersionPurgeStatus)
 		}
 		for k, v := range userDefined {
@@ -520,7 +505,7 @@ func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) Replicate
 		dsc = checkReplicateDelete(GlobalContext, oi.Bucket, ObjectToDelete{
 			ObjectV: ObjectV{
 				ObjectName: oi.Name,
-				VersionID:  oi.VersionID,
+				VersionID:  deleteRuleVersion(oi),
 			},
 		}, oi, ObjectOptions{
 			Versioned:        globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name),
@@ -532,8 +517,8 @@ func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) Replicate
 
 	tgtStatuses := replicationStatusesMap(oi.ReplicationStatusInternal)
 	purgeStatuses := versionPurgeStatusesMap(oi.VersionPurgeStatusInternal)
-	existingObjResync := rcfg.Resync(GlobalContext, oi, dsc, tgtStatuses)
-	tm, _ := time.Parse(time.RFC3339Nano, userDefined[ReservedMetadataPrefixLower+ReplicationTimestamp])
+	existingObjResync := rcfg.Resync(GlobalContext, oi, tgtStatuses)
+	tm, _ := amztime.ParseReplicationTS(userDefined[ReservedMetadataPrefixLower+ReplicationTimestamp])
 	rstate := oi.ReplicationState()
 	rstate.ReplicateDecisionStr = dsc.String()
 	asz, _ := oi.GetActualSize()

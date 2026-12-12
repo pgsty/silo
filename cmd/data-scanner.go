@@ -763,11 +763,14 @@ func (f *folderScanner) scanFolder(ctx context.Context, folder cachedFolder, int
 			ctx, cancel := context.WithCancel(ctx)
 
 			err := listPathRaw(ctx, listPathRawOptions{
+				// A missing prefix is expected on individual drives. Treat
+				// those walks as empty so even a single surviving copy reaches
+				// partial for the normal healing or dangling-object checks.
 				disks:          f.disks,
 				bucket:         bucket,
 				path:           prefix,
 				recursive:      true,
-				reportNotFound: true,
+				reportNotFound: false,
 				minDisks:       f.disksQuorum,
 				agreed: func(entry metaCacheEntry) {
 					f.updateCurrentPath(entry.name)

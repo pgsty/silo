@@ -435,10 +435,19 @@ func (client *storageRESTClient) UpdateMetadata(ctx context.Context, volume, pat
 	return toStorageErr(err)
 }
 
+func remainingDeleteTimeout(deadline, now time.Time) time.Duration {
+	if remaining := deadline.Sub(now); remaining > 0 {
+		return remaining
+	}
+	return -1
+}
+
 func (client *storageRESTClient) DeleteVersion(ctx context.Context, volume, path string, fi FileInfo, forceDelMarker bool, opts DeleteOptions) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
 	defer cancel()
 
+	deadline, _ := ctx.Deadline()
+	opts.Timeout = remainingDeleteTimeout(deadline, time.Now())
 	_, err = storageDeleteVersionRPC.Call(ctx, client.gridConn, &DeleteVersionHandlerParams{
 		DiskID:         *client.diskID.Load(),
 		Volume:         volume,
@@ -700,6 +709,9 @@ func (client *storageRESTClient) Delete(ctx context.Context, volume string, path
 		defer cancel()
 	}
 
+	if deadline, ok := ctx.Deadline(); ok && deleteOpts.OldDataDir != "" {
+		deleteOpts.Timeout = remainingDeleteTimeout(deadline, time.Now())
+	}
 	_, err := storageDeleteFileRPC.Call(ctx, client.gridConn, &DeleteFileHandlerParams{
 		DiskID:   *client.diskID.Load(),
 		Volume:   volume,

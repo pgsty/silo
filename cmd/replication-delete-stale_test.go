@@ -31,13 +31,16 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/bucket/replication"
+	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/once"
+	"github.com/minio/minio/internal/pubsub"
 )
 
 type staleCreationCase struct {
 	name                             string
 	purged, pendingPurge, unreadable bool
+	repeat                           bool
 }
 
 // A queued delete-marker creation must be checked against the source marker
@@ -48,12 +51,13 @@ type staleCreationCase struct {
 func TestReplicationDeleteMarkerCreationRevalidated(t *testing.T) {
 	for _, tc := range []staleCreationCase{
 		{name: "current"},
+		{name: "repeated-delete", repeat: true},
 		{name: "purged", purged: true},
 		{name: "purge-pending", pendingPurge: true},
 		{name: "unreadable", unreadable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"DeleteObject"}, objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"DeleteObject", "GetObject", "HeadObject"}, objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
 				testReplicationDeleteMarkerCreationRevalidated(t, obj, backend, bucket, router, creds, tc)
 			}})
 		})
@@ -70,7 +74,7 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	defer replicationTestCapacity(obj)()
-	stats := NewReplicationStats(ctx, nil)
+	stats := newDeleteTestStats()
 	oldStats := globalReplicationStats.Swap(stats)
 	defer globalReplicationStats.Store(oldStats)
 	oldPool := globalReplicationPool
@@ -150,15 +154,20 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 
 	// The real DELETE handler creates the pending marker and queues the
 	// creation task that a worker would later run.
-	req, err := newTestSignedRequestV4(http.MethodDelete, "/"+bucket+"/"+name, 0, nil, creds.AccessKey, creds.SecretKey, nil)
-	if err != nil {
-		t.Fatal(err)
+	deleteKey := func() string {
+		t.Helper()
+		req, err := newTestSignedRequestV4(http.MethodDelete, "/"+bucket+"/"+name, 0, nil, creds.AccessKey, creds.SecretKey, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent || strings.Join(w.Header()[xhttp.AmzDeleteMarker], "") != "true" {
+			t.Fatalf("source DELETE status %d, headers %v: %s", w.Code, w.Header(), w.Body)
+		}
+		return strings.Join(w.Header()[xhttp.AmzVersionID], "")
 	}
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("source DELETE status %d: %s", w.Code, w.Body)
-	}
+	version := deleteKey()
 	var creation DeletedObjectReplicationInfo
 	select {
 	case op := <-p.workers[0]:
@@ -166,13 +175,25 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 	case <-time.After(3 * time.Second):
 		t.Fatal("handler queued no creation task")
 	}
-	version := creation.DeleteMarkerVersionID
-	if version == "" || creation.VersionID != "" || !creation.DeleteMarker {
+	if version == "" || creation.DeleteMarkerVersionID != version || creation.VersionID != "" || !creation.DeleteMarker {
 		t.Fatalf("handler queued a non-creation task: %+v", creation)
 	}
 	before, err := obj.GetObjectInfo(ctx, bucket, name, ObjectOptions{VersionID: version, Versioned: true})
 	if !isErrMethodNotAllowed(err) || !before.DeleteMarker || before.ReplicationStatus != replication.Pending {
 		t.Fatalf("source marker not pending: %+v %v", before, err)
+	}
+
+	// The fixture owns the only worker queue, so the first task stays
+	// pending until we run it below. Reusing its marker needs no new task.
+	if tc.repeat {
+		if got := deleteKey(); got != version {
+			t.Fatalf("repeated DELETE returned version %q, want %q", got, version)
+		}
+		if n := len(p.workers[0]); n != 0 {
+			t.Fatalf("repeated DELETE queued %d extra tasks", n)
+		}
+		// An older queued task can also run before the real creation.
+		checkDeleteReplicationWithoutTargets(t, obj, creation, target.arn)
 	}
 
 	// Meanwhile the user purges the marker through another path. The purge is
@@ -251,8 +272,101 @@ func testReplicationDeleteMarkerCreationRevalidated(t *testing.T, obj ObjectLaye
 		if len(p.mrfSaveCh) != 0 {
 			t.Fatal("completed creation queued MRF work")
 		}
+		if tc.repeat {
+			// Work queued before the first task completed must not remove
+			// the now completed marker or expose the older data version.
+			checkDeleteReplicationWithoutTargets(t, obj, creation, target.arn)
+			for _, b := range []string{bucket, target.bucket} {
+				oi, err := obj.GetObjectInfo(ctx, b, name, ObjectOptions{Versioned: true})
+				if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.VersionID != version {
+					t.Fatalf("%s: expected latest marker %s, got %+v, err=%v", b, version, oi, err)
+				}
+				list, err := obj.ListObjectVersions(ctx, b, name, "", "", "", 10)
+				if err != nil || len(list.Objects) != 2 || list.Objects[0].VersionID != version ||
+					!list.Objects[0].DeleteMarker || !list.Objects[0].IsLatest || list.Objects[1].DeleteMarker || list.Objects[1].IsLatest {
+					t.Fatalf("%s: unexpected version history: %+v, err=%v", b, list.Objects, err)
+				}
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					if r := consistencyRequest(t, router, method, b, name, ""); r.Code != http.StatusNotFound {
+						t.Fatalf("%s: %s returned %d, want 404", b, method, r.Code)
+					}
+				}
+				oldID := list.Objects[1].VersionID
+				if r := consistencyRequest(t, router, http.MethodGet, b, name, oldID); r.Code != http.StatusOK || r.Body.String() != "data" {
+					t.Fatalf("%s: GET of historical version %s returned %d: %s", b, oldID, r.Code, r.Body)
+				}
+			}
+		}
 	}
 	t.Logf("%s: %s checked; creations=%d purges=%d", backend, tc.name, target.creations.Load(), target.purges.Load())
+}
+
+// No target results means no writeback or completion event, even when
+// the task was queued with a valid decision.
+func checkDeleteReplicationWithoutTargets(t *testing.T, obj ObjectLayer, task DeletedObjectReplicationInfo, arn string) {
+	t.Helper()
+	if task.ReplicationState.ReplicateDecisionStr == "" {
+		t.Fatal("expected a replication decision from the handler")
+	}
+	events := make(chan event.Event, 1)
+	done := make(chan struct{})
+	defer close(done)
+	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectReplicationComplete), events, done, nil); err != nil {
+		t.Fatal(err)
+	}
+	check := func(op DeletedObjectReplicationInfo) {
+		t.Helper()
+		got := replicateDelete(t.Context(), op, noDeleteWriteback{ObjectLayer: obj, t: t})
+		if len(got.Targets) != 0 || len(events) != 0 {
+			t.Fatalf("unexpected replication results or completion without targets: %+v, events=%d", got, len(events))
+		}
+	}
+	empty := task
+	empty.ReplicationState.ReplicateDecisionStr = ""
+	check(empty)
+	filtered := task
+	filtered.TargetArn = "other-target"
+	check(filtered)
+	retries := globalReplicationPool.Get().mrfSaveCh
+	if len(retries) != 0 {
+		t.Fatal("empty or out-of-scope decision queued a retry")
+	}
+
+	// Keep the original decision but make its only client unavailable
+	// without triggering a lazy reload of the bucket's target configuration.
+	sys := globalBucketTargetSys
+	sys.Lock()
+	saved := sys.arnRemotesMap[arn]
+	sys.arnRemotesMap[arn] = arnTarget{lastRefresh: UTCNow()}
+	sys.Unlock()
+	defer func() {
+		sys.Lock()
+		sys.arnRemotesMap[arn] = saved
+		sys.Unlock()
+	}()
+	check(task)
+	// An unavailable client still owes a receipt. Consume its retry here
+	// so subsequent checks cover only the successful creation task.
+	if len(retries) != 1 {
+		t.Fatalf("missing client queued %d retries", len(retries))
+	}
+	wantVersion := task.DeleteMarkerVersionID
+	if wantVersion == "" {
+		wantVersion = task.VersionID
+	}
+	if e := <-retries; e.versionID != wantVersion || e.RetryCount != task.RetryCount+1 {
+		t.Fatalf("wrong delete retry: %+v", e)
+	}
+}
+
+type noDeleteWriteback struct {
+	ObjectLayer
+	t *testing.T
+}
+
+func (l noDeleteWriteback) DeleteObject(_ context.Context, _, _ string, opts ObjectOptions) (ObjectInfo, error) {
+	l.t.Fatalf("delete replication without targets wrote back version %q", opts.VersionID)
+	return ObjectInfo{}, nil
 }
 
 // staleLookupLayer cannot confirm the source marker: the read fails without
