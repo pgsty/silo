@@ -146,6 +146,17 @@ helm upgrade --install silo ./helm/silo \
 
 Additional trusted CAs can be supplied through `trustedCertsSecret`.
 
+Set `useFQDN: true` to use the existing `clusterDomain` in peer and provisioning
+hostnames. Certificates must cover `<fullname>.<namespace>.svc.<clusterDomain>`
+and the distributed peers `<fullname>-<ordinal>.<fullname>-svc.<namespace>.svc.<clusterDomain>`.
+Changing peer addresses requires coordinated restarts. Short names remain the
+default for compatibility. Provisioning scripts retain their existing TLS behavior.
+
+Set `terminationGracePeriodSeconds` to configure the server Pod shutdown grace
+period, `consoleService.enabled: false` to omit the Console Service (also disable
+`consoleIngress`), and `postJob.ttlSecondsAfterFinished` for Job cleanup. Both
+timeout settings accept zero; null preserves the Kubernetes default.
+
 ## Kubernetes health probes
 
 Enable each probe independently for the server container in either mode.
