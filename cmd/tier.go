@@ -333,9 +333,11 @@ func (config *TierConfigMgr) Edit(ctx context.Context, tierName string, creds ma
 		return errTierNotFound
 	}
 
+	// Copy the active backend so failed validation or probing cannot change the live credentials.
 	cfg := config.Tiers[tierName]
 	switch tierType {
 	case madmin.S3:
+		cfg.S3 = new(*cfg.S3)
 		if creds.AWSRole {
 			cfg.S3.AWSRole = true
 		}
@@ -348,6 +350,7 @@ func (config *TierConfigMgr) Edit(ctx context.Context, tierName string, creds ma
 			cfg.S3.SecretKey = creds.SecretKey
 		}
 	case madmin.Azure:
+		cfg.Azure = new(*cfg.Azure)
 		if creds.SecretKey != "" {
 			cfg.Azure.AccountKey = creds.SecretKey
 		}
@@ -364,11 +367,13 @@ func (config *TierConfigMgr) Edit(ctx context.Context, tierName string, creds ma
 		if creds.CredsJSON == nil {
 			return errTierMissingCredentials
 		}
+		cfg.GCS = new(*cfg.GCS)
 		cfg.GCS.Creds = base64.URLEncoding.EncodeToString(creds.CredsJSON)
 	case madmin.MinIO:
 		if creds.AccessKey == "" || creds.SecretKey == "" {
 			return errTierMissingCredentials
 		}
+		cfg.MinIO = new(*cfg.MinIO)
 		cfg.MinIO.AccessKey = creds.AccessKey
 		cfg.MinIO.SecretKey = creds.SecretKey
 	}
