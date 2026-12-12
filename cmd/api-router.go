@@ -503,19 +503,19 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("uploads", "")
 		// ListObjectsV2M
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV2MHandler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectsV2MHandler)).Name("ListObjectsV2").
 			Queries("list-type", "2", "metadata", "true")
 		// ListObjectsV2
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV2Handler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectsV2Handler)).Name("ListObjectsV2").
 			Queries("list-type", "2")
 		// ListObjectVersions
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsMHandler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsMHandler)).Name("ListObjectVersions").
 			Queries("versions", "", "metadata", "true")
 		// ListObjectVersions
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsHandler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsHandler)).Name("ListObjectVersions").
 			Queries("versions", "")
 		// GetBucketPolicyStatus
 		router.Methods(http.MethodGet).
@@ -620,7 +620,7 @@ func registerAPIRouter(router *mux.Router) {
 
 		// S3 ListObjectsV1 (Legacy)
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV1Handler))
+			HandlerFunc(s3APIMiddleware(api.ListObjectsV1Handler)).Name("ListObjectsV1")
 	}
 
 	// Root operation

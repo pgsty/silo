@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/minio/mux"
+
 	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/grid"
 	xhttp "github.com/minio/minio/internal/http"
@@ -206,5 +208,40 @@ func Benchmark_hasBadPathComponent(t *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestListComparisonParameters(t *testing.T) {
+	router := mux.NewRouter()
+	registerAPIRouter(router)
+	for _, tc := range []struct {
+		path, param string
+		want        bool
+	}{
+		{"/bucket?prefix=d/.", "prefix", true},
+		{"/bucket?marker=d/.", "marker", true},
+		{"/bucket?list-type=2", "start-after", true},
+		{"/bucket?versions", "key-marker", true},
+		{"/bucket?list-type=2&metadata=true", "prefix", true},
+		{"/bucket?versions&metadata=true", "key-marker", true},
+		{"/bucket?list-type=2", "marker", false},
+		{"/bucket?versions", "start-after", false},
+		{"/bucket?list-type=2", "continuation-token", false},
+		{"/bucket?versions", "version-id-marker", false},
+		{"/bucket?uploads", "key-marker", false},
+		{"/bucket?uploads", "prefix", false},
+		{"/bucket?policy", "prefix", false},
+		{"/bucket/object", "prefix", false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		var match mux.RouteMatch
+		if !router.Match(r, &match) || listComparisonParam(match.Route, tc.param) != tc.want {
+			t.Errorf("route %q parameter %q: want comparison=%v", tc.path, tc.param, tc.want)
+		}
+	}
+	for _, key := range []string{"d/\x00", "\xff", strings.Repeat("a", 32<<10+1)} {
+		if !invalidListBound(key) {
+			t.Errorf("accepted invalid list bound of length %d", len(key))
+		}
 	}
 }

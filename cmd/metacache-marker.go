@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // markerTagVersion is the marker version.
@@ -30,50 +32,36 @@ const markerTagVersion = "v2"
 
 // parseMarker will parse a marker possibly encoded with encodeMarker
 func (o *listPathOptions) parseMarker() {
-	s := o.Marker
-	if !strings.Contains(s, "[minio_cache:"+markerTagVersion) {
+	const prefix = "[minio_cache:" + markerTagVersion + ","
+	start := strings.LastIndex(o.Marker, prefix)
+	if start <= 0 || !strings.HasSuffix(o.Marker, "]") {
 		return
 	}
-	start := strings.LastIndex(s, "[")
-	o.Marker = s[:start]
-	end := strings.LastIndex(s, "]")
-	tag := strings.Trim(s[start:end], "[]")
-	tags := strings.SplitSeq(tag, ",")
-	for tag := range tags {
-		kv := strings.Split(tag, ":")
-		if len(kv) < 2 {
-			continue
-		}
-		switch kv[0] {
-		case "minio_cache":
-			if kv[1] != markerTagVersion {
-				continue
-			}
-		case "id":
-			o.ID = kv[1]
-		case "return":
-			o.ID = mustGetUUID()
-			o.Create = true
-		case "p": // pool
-			v, err := strconv.ParseInt(kv[1], 10, 64)
-			if err != nil {
-				o.ID = mustGetUUID()
-				o.Create = true
-				continue
-			}
-			o.pool = int(v)
-		case "s": // set
-			v, err := strconv.ParseInt(kv[1], 10, 64)
-			if err != nil {
-				o.ID = mustGetUUID()
-				o.Create = true
-				continue
-			}
-			o.set = int(v)
-		default:
-			// Ignore unknown
-		}
+	tag := o.Marker[start+len(prefix) : len(o.Marker)-1]
+	if tag == "return:" {
+		o.Marker = o.Marker[:start]
+		o.ID, o.Create = mustGetUUID(), true
+		return
 	}
+	// Recognize only the complete form emitted by encodeMarker. Text in a
+	// key may resemble a cache tag without referring to a stored listing.
+	payload, ok := strings.CutPrefix(tag, "id:")
+	if !ok {
+		return
+	}
+	id, indices, ok := strings.Cut(payload, ",p:")
+	parsed, err := uuid.Parse(id)
+	if !ok || err != nil || parsed.String() != id {
+		return
+	}
+	pool, set, ok := strings.Cut(indices, ",s:")
+	p, perr := strconv.Atoi(pool)
+	s, serr := strconv.Atoi(set)
+	// A sign or a leading zero also distinguishes a literal key from a cursor.
+	if !ok || perr != nil || serr != nil || p < 0 || s < 0 || strconv.Itoa(p) != pool || strconv.Itoa(s) != set {
+		return
+	}
+	o.Marker, o.ID, o.pool, o.set = o.Marker[:start], id, p, s
 }
 
 // encodeMarker will encode a uuid and return it as a marker.
