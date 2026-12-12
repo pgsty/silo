@@ -217,6 +217,7 @@ func newReplicateTargetDecision(arn string, replicate bool, sync bool) replicate
 
 // ReplicateDecision represents replication decision for each target
 type ReplicateDecision struct {
+	roleArn    string // Only for mapping legacy, single-target progress on a delete retry.
 	targetsMap map[string]replicateTargetDecision
 }
 
@@ -396,35 +397,6 @@ func (rs *ReplicationState) targetState(arn string) (r replicatedTargetInfo) {
 		VersionPurgeStatus:    rs.PurgeTargets[arn],
 		ResyncTimestamp:       rs.ResetStatusesMap[arn],
 	}
-}
-
-// getReplicationState returns replication state using target replicated info for the targets
-func getReplicationState(rinfos replicatedInfos, prevState ReplicationState, vID string) ReplicationState {
-	rs := ReplicationState{
-		ReplicateDecisionStr: prevState.ReplicateDecisionStr,
-		ResetStatusesMap:     prevState.ResetStatusesMap,
-		ReplicaTimeStamp:     prevState.ReplicaTimeStamp,
-		ReplicaStatus:        prevState.ReplicaStatus,
-	}
-	var replStatuses, vpurgeStatuses string
-	replStatuses = rinfos.ReplicationStatusInternal()
-	rs.Targets = replicationStatusesMap(replStatuses)
-	rs.ReplicationStatusInternal = replStatuses
-	rs.ReplicationTimeStamp = rinfos.ReplicationTimeStamp
-
-	vpurgeStatuses = rinfos.VersionPurgeStatusInternal()
-	rs.VersionPurgeStatusInternal = vpurgeStatuses
-	rs.PurgeTargets = versionPurgeStatusesMap(vpurgeStatuses)
-
-	for _, rinfo := range rinfos.Targets {
-		if rinfo.ResyncTimestamp != "" {
-			if rs.ResetStatusesMap == nil {
-				rs.ResetStatusesMap = make(map[string]string)
-			}
-			rs.ResetStatusesMap[targetResetHeader(rinfo.Arn)] = rinfo.ResyncTimestamp
-		}
-	}
-	return rs
 }
 
 // constructs a replication status map from string representation

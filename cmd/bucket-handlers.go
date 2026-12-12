@@ -731,7 +731,8 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			continue
 		}
 
-		if replicateDeletes && (dobj.DeleteMarkerReplicationStatus() == replication.Pending || dobj.VersionPurgeStatus() == replication.VersionPurgePending) {
+		if replicateDeletes && dobj.ReplicationState.ReplicateDecisionStr != "" &&
+			(dobj.DeleteMarkerReplicationStatus() == replication.Pending || dobj.VersionPurgeStatus().Pending()) {
 			// copy so we can re-add null ID.
 			dobj := dobj
 			if isDirObject(dobj.ObjectName) && dobj.VersionID == "" {

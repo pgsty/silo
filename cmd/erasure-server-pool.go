@@ -1529,7 +1529,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		}
 		// Lookup can return before the set's purge confirmation. Check here,
 		// before any callback can change the request into a metadata update.
-		if opts.isVersionPurge() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
+		if opts.needsPurgeProof() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
 			if quorumErr := z.checkPurgeAbsent(ctx, bucket, object, opts.VersionID); quorumErr != nil {
 				return objInfo, quorumErr
 			}
