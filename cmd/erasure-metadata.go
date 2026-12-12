@@ -465,9 +465,7 @@ func writeAllMetadataWithRevert(ctx context.Context, disks []StorageAPI, origbuc
 				if disks[index] == nil {
 					return errDiskNotFound
 				}
-				return disks[index].Delete(ctx, bucket, pathJoin(prefix, xlStorageFormatFile), DeleteOptions{
-					Recursive: true,
-				})
+				return disks[index].Delete(ctx, bucket, pathJoin(prefix, xlStorageFormatFile), DeleteOptions{})
 			}, index)
 		}
 		ng.Wait()
@@ -689,7 +687,7 @@ func getInternalReplicationState(m map[string]string) ReplicationState {
 	for k, v := range m {
 		switch {
 		case equals(k, ReservedMetadataPrefixLower+ReplicationTimestamp):
-			d.ReplicaTimeStamp, _ = amztime.ParseReplicationTS(v)
+			d.ReplicationTimeStamp, _ = amztime.ParseReplicationTS(v)
 		case equals(k, ReservedMetadataPrefixLower+ReplicaTimestamp):
 			d.ReplicaTimeStamp, _ = amztime.ParseReplicationTS(v)
 		case equals(k, ReservedMetadataPrefixLower+ReplicaStatus):

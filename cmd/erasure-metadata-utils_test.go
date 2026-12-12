@@ -185,7 +185,7 @@ func TestRenameDataCommitMetaMissing(t *testing.T) {
 				}
 				disks[i] = disk
 			}
-			_, _, _, err := renameData(t.Context(), disks, minioMetaTmpBucket, "tmp", metadata, "bucket", "object", 9)
+			_, _, err := (erasureObjects{}).renameData(t.Context(), disks, minioMetaTmpBucket, "tmp", metadata, "bucket", "object", 9)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("expected %v, got %v", tc.wantErr, err)
 			}

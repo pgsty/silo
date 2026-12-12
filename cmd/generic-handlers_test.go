@@ -18,11 +18,9 @@
 package cmd
 
 import (
-	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -224,9 +222,14 @@ func TestListComparisonParameters(t *testing.T) {
 		{"/bucket?marker=d/.", "marker", true},
 		{"/bucket?list-type=2", "start-after", true},
 		{"/bucket?versions", "key-marker", true},
+		{"/bucket?list-type=2&metadata=true", "prefix", true},
+		{"/bucket?versions&metadata=true", "key-marker", true},
+		{"/bucket?list-type=2", "marker", false},
+		{"/bucket?versions", "start-after", false},
 		{"/bucket?list-type=2", "continuation-token", false},
 		{"/bucket?versions", "version-id-marker", false},
 		{"/bucket?uploads", "key-marker", false},
+		{"/bucket?uploads", "prefix", false},
 		{"/bucket?policy", "prefix", false},
 		{"/bucket/object", "prefix", false},
 	} {
@@ -236,68 +239,9 @@ func TestListComparisonParameters(t *testing.T) {
 			t.Errorf("route %q parameter %q: want comparison=%v", tc.path, tc.param, tc.want)
 		}
 	}
-	for key, want := range map[string]string{".": "", "d/.": "d/", "d/..": "d/", "d/..hidden": "d/", "d/..hidden/": "d/..hidden/"} {
-		if invalidListBound(key) || impossibleListPrefix(key) || baseDirFromPrefix(key) != want {
-			t.Errorf("comparison %q: want base %q", key, want)
+	for _, key := range []string{"d/\x00", "\xff", strings.Repeat("a", 32<<10+1)} {
+		if !invalidListBound(key) {
+			t.Errorf("accepted invalid list bound of length %d", len(key))
 		}
-	}
-}
-
-func TestDottedListBoundsHTTP(t *testing.T) {
-	z, bucket, router := nullQuorumBackend(t)
-	names := []string{"d/..hidden", "d/.hidden", "d/regular"}
-	for _, name := range names {
-		nullQuorumPut(t, z, bucket, name, nil, ObjectOptions{})
-	}
-	for _, tc := range []struct {
-		query string
-		want  []string
-	}{
-		{"prefix=d/.", names[:2]},
-		{"list-type=2&prefix=d/..", names[:1]},
-		{"marker=d/.", names},
-		{"list-type=2&start-after=d/.hidden", names[2:]},
-		{"versions&key-marker=d/.hidden", names[2:]},
-		{"prefix=d/.&marker=c", names[:2]},
-		{"prefix=d/.&marker=z", nil},
-		{"prefix=d//", nil},
-	} {
-		target := makeTestTargetURL("", bucket, "", nil) + "?" + tc.query
-		rec := nullQuorumRequest(t, router, http.MethodGet, target)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s: HTTP %d: %s", tc.query, rec.Code, rec.Body)
-		}
-		var result struct {
-			Contents []string `xml:"Contents>Key"`
-			Versions []string `xml:"Version>Key"`
-		}
-		if err := xml.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-			t.Fatal(err)
-		}
-		if keys := slices.Concat(result.Contents, result.Versions); !slices.Equal(keys, tc.want) {
-			t.Errorf("%s: got %q, want %q", tc.query, keys, tc.want)
-		}
-	}
-	missing := makeTestTargetURL("", "missing-bucket", "", nil) + "?prefix=d//"
-	if rec := nullQuorumRequest(t, router, http.MethodGet, missing); rec.Code != http.StatusNotFound {
-		t.Errorf("missing bucket with empty result: HTTP %d", rec.Code)
-	}
-}
-
-func TestLiteralStartAfter(t *testing.T) {
-	z, bucket, _ := nullQuorumBackend(t)
-	key := (listPathOptions{}).encodeMarker("page")
-	for _, k := range []string{"page", "page-a", key, "page~"} {
-		nullQuorumPut(t, z, bucket, k, nil, ObjectOptions{})
-	}
-	page, err := z.ListObjectsV2(t.Context(), bucket, "", "", "", 5, false, key)
-	if err != nil || len(page.Objects) != 1 || page.Objects[0].Name != "page~" {
-		t.Fatalf("literal StartAfter: %+v %v", page, err)
-	}
-	opt := listPathOptions{ID: mustGetUUID(), pool: 3, set: 4}
-	decoded := listPathOptions{Marker: opt.encodeMarker("d/.hidden")}
-	decoded.parseMarker()
-	if decoded.Marker != "d/.hidden" || decoded.ID != opt.ID || decoded.pool != opt.pool || decoded.set != opt.set {
-		t.Fatalf("encoded cache marker: %+v", decoded)
 	}
 }

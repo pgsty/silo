@@ -745,17 +745,20 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		// Attempt a rename now from healed data to final location.
 		partsMetadata[i].SetHealing()
 
-		if _, err = disk.RenameData(ctx, minioMetaTmpBucket, tmpID, partsMetadata[i], bucket, object, RenameOptions{}); err != nil {
+		resp, err := disk.RenameData(ctx, minioMetaTmpBucket, tmpID, partsMetadata[i], bucket, object, RenameOptions{RetireID: tmpID})
+		if err != nil {
+			if !errors.Is(err, errCommitMetaMissing) {
+				// Resolve an ambiguous reply against the drive after reconnection.
+				r := dataRetirement{Bucket: bucket, Object: object, ID: tmpID, VersionID: partsMetadata[i].VersionID}
+				r.addTarget(disk, retireTarget{})
+				if perr := r.persist(ctx, er.getDisks()); perr != nil {
+					storageLogIf(ctx, fmt.Errorf("saving cleanup for healed %s/%s (%s): %w", bucket, object, tmpID, perr))
+				}
+			}
 			return result, err
 		}
-
-		// - Remove any remaining parts from outdated disks from before transition.
-		if partsMetadata[i].IsRemote() {
-			rmDataDir := partsMetadata[i].DataDir
-			disk.Delete(ctx, bucket, pathJoin(encodeDirObject(object), rmDataDir), DeleteOptions{
-				Immediate: true,
-				Recursive: true,
-			})
+		if resp.OldDataDir != "" {
+			er.retireCommittedData(ctx, dataRetirement{Bucket: bucket, Object: object, ID: tmpID}, []StorageAPI{disk}, []RenameDataResp{resp}, false)
 		}
 
 		for i, v := range result.Before.Drives {

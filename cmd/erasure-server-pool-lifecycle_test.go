@@ -190,6 +190,33 @@ func (s *splitILM) runQueue() {
 	<-done
 }
 
+// A drive scan must apply a prefix expiry to children of a stored object.
+func TestScannerExpiresChildOfStoredParent(t *testing.T) {
+	s := newSplitILM(t, "", `<Rule><ID>children</ID><Status>Enabled</Status><Filter><Prefix>a/</Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule>`)
+	old := ObjectOptions{MTime: UTCNow().Add(-72 * time.Hour)}
+	s.put("a", "parent", old)
+	s.put("a/expired", "expired", old)
+	s.put("a/fresh", "fresh", ObjectOptions{})
+
+	prevErasure, prevLifecycle := globalIsErasure, globalLifecycleSys
+	globalIsErasure, globalLifecycleSys = true, NewLifecycleSys()
+	t.Cleanup(func() { globalIsErasure, globalLifecycleSys = prevErasure, prevLifecycle })
+	disk := s.z.serverPools[0].getHashedSet("a").getDisks()[0]
+	cache := dataUsageCache{Info: dataUsageCacheInfo{Name: s.bucket, SkipHealing: true}}
+	if _, err := disk.NSScanner(t.Context(), cache, make(chan dataUsageEntry, 1), 0, func() bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	s.runQueue()
+	if _, err := s.z.GetObjectInfo(t.Context(), s.bucket, "a/expired", ObjectOptions{}); !isErrObjectNotFound(err) {
+		t.Fatalf("expired child after scan: %v", err)
+	}
+	for _, key := range []string{"a", "a/fresh"} {
+		if _, err := s.z.GetObjectInfo(t.Context(), s.bucket, key, ObjectOptions{}); err != nil {
+			t.Fatalf("read %s after scan: %v", key, err)
+		}
+	}
+}
+
 // get returns the label of the version a GET of object reads, or "-" when it
 // reads as deleted.
 func (s *splitILM) get(object string) string {

@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"context"
 	"os"
-	"path"
 	"sort"
 	"strings"
 
@@ -530,7 +529,7 @@ func (m metaCacheEntriesSorted) shallowClone() metaCacheEntriesSorted {
 
 // fileInfoVersions converts the metadata to FileInfoVersions where possible.
 // Metadata that cannot be decoded is skipped.
-func (m *metaCacheEntriesSorted) fileInfoVersions(bucket, prefix, delimiter, afterV string) (versions []ObjectInfo) {
+func (m *metaCacheEntriesSorted) fileInfoVersions(bucket, prefix, delimiter, keyMarker, afterV string) (versions []ObjectInfo) {
 	versions = make([]ObjectInfo, 0, m.len())
 	prevPrefix := ""
 	vcfg, _ := globalBucketVersioningSys.Get(bucket)
@@ -561,12 +560,13 @@ func (m *metaCacheEntriesSorted) fileInfoVersions(bucket, prefix, delimiter, aft
 			}
 
 			fiVersions := fiv.Versions
-			if afterV != "" {
+			// A missing marker key must not consume a version of the next
+			// key. In particular, many keys can have a "null" version.
+			if afterV != "" && entry.name == keyMarker {
 				vidMarkerIdx := fiv.findVersionIndex(afterV)
 				if vidMarkerIdx >= 0 {
 					fiVersions = fiVersions[vidMarkerIdx+1:]
 				}
-				afterV = ""
 			}
 
 			for _, version := range fiVersions {
@@ -827,40 +827,24 @@ func mergeEntryChannelsWithResolver(ctx context.Context, in []chan metaCacheEntr
 				bestIdx = otherIdx
 				continue
 			}
-			if path.Clean(best.name) == path.Clean(other.name) {
-				// We may be in a situation where we have a directory and an object with the same name.
-				// In that case we will drop the directory entry.
-				// This should however not be confused with an object with a trailing slash.
-				dirMatches := best.isDir() == other.isDir()
-				suffixMatches := strings.HasSuffix(best.name, slashSeparator) == strings.HasSuffix(other.name, slashSeparator)
-
-				// Simple case. Both are same type with same suffix.
-				if dirMatches && suffixMatches {
+			// A stored parent and a prefix from another set ("a" and
+			// "a/") are distinct entries. Only an explicit directory
+			// object can have the exact name of a common prefix.
+			if best.name == other.name {
+				if best.isDir() == other.isDir() {
 					toMerge = append(toMerge, otherIdx)
 					continue
 				}
-
-				if !dirMatches {
-					// We have an object `name` or 'name/' and a directory `name/`.
-					if other.isDir() {
-						if serverDebugLog {
-							console.Debugln("mergeEntryChannels: discarding directory", other.name, "for object", best.name)
-						}
-						// A pending object can resolve to absence. Keep the
-						// directory until the whole object group is confirmed.
-						directoryCollisions = append(directoryCollisions, otherIdx)
-						continue
-					}
-					// Replace directory with object.
-					if serverDebugLog {
-						console.Debugln("mergeEntryChannels: discarding directory", best.name, "for object", other.name)
-					}
-					toMerge = toMerge[:0]
-					best = other
-					bestIdx = otherIdx
+				if other.isDir() {
+					// A pending object can resolve to absence. Keep the
+					// directory until the whole object group is confirmed.
+					directoryCollisions = append(directoryCollisions, otherIdx)
 					continue
 				}
-				// Leave it to be resolved. Names are different.
+				toMerge = toMerge[:0]
+				best = other
+				bestIdx = otherIdx
+				continue
 			}
 			if best.name > other.name {
 				toMerge = toMerge[:0]

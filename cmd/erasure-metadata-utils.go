@@ -79,30 +79,6 @@ func reduceCommonVersions(diskVersions [][]byte, writeQuorum int) (versions []by
 	return []byte{}
 }
 
-// figure out the most commonVersions across disk that satisfies
-// the 'writeQuorum' this function returns '0' if quorum cannot
-// be achieved and disks have too many inconsistent versions.
-func reduceCommonDataDir(dataDirs []string, writeQuorum int) (dataDir string) {
-	dataDirsCount := make(map[string]int)
-	for _, ddir := range dataDirs {
-		dataDirsCount[ddir]++
-	}
-
-	maxCnt := 0
-	for ddir, count := range dataDirsCount {
-		if maxCnt < count {
-			maxCnt = count
-			dataDir = ddir
-		}
-	}
-
-	if maxCnt >= writeQuorum {
-		return dataDir
-	}
-
-	return ""
-}
-
 // Returns number of errors that occurred the most (incl. nil) and the
 // corresponding error value. NB When there is more than one error value that
 // occurs maximum number of times, the error value returned depends on how

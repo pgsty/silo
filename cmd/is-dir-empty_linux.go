@@ -35,9 +35,14 @@ func isDirEmpty(dirname string, legacy bool) bool {
 		}
 		return len(entries) == 0
 	}
+	return dirLinkCount(dirname) == 2
+}
+
+// dirLinkCount is usable as a subdirectory count only on XFS and ext4.
+func dirLinkCount(dirname string) int {
 	var stat syscall.Stat_t
-	if err := syscall.Stat(dirname, &stat); err != nil {
-		return false
+	if err := syscall.Lstat(dirname, &stat); err != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return 0
 	}
-	return stat.Mode&syscall.S_IFMT == syscall.S_IFDIR && stat.Nlink == 2
+	return int(stat.Nlink)
 }

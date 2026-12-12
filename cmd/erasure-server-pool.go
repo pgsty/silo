@@ -633,23 +633,23 @@ func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, objec
 	return idx, nil
 }
 
-// getPoolIdx returns the found previous object and its corresponding pool idx,
-// if none are found falls back to most available space pool, this function is
-// designed to be only used by PutObject, CopyObject (newObject creation) and NewMultipartUpload.
-func (z *erasureServerPools) getPoolIdx(ctx context.Context, bucket, object string, size int64) (idx int, err error) {
-	return z.getWritePoolIdx(ctx, bucket, object, size, false)
-}
-
 // getWritePoolIdx keeps the write-allocation policy when the caller already
 // holds the pools-layer object lock and must not reacquire a set read lock.
 func (z *erasureServerPools) getWritePoolIdx(ctx context.Context, bucket, object string, size int64, noLock bool) (idx int, err error) {
-	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, ObjectOptions{
-		NoLock:             noLock,
-		SkipDecommissioned: true,
-		SkipRebalancing:    true,
-	})
+	return z.getWritePoolIdxWithOpts(ctx, bucket, object, size, ObjectOptions{NoLock: noLock})
+}
+
+func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket, object string, size int64, opts ObjectOptions) (idx int, err error) {
+	opts.SkipDecommissioned = true
+	opts.SkipRebalancing = true
+	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, opts)
 
 	if err != nil && !isErrObjectNotFound(err) {
+		return -1, err
+	}
+	// The request can expire while releasing the lookup lock. A canceled
+	// capacity check can otherwise make a healthy pool look full.
+	if err := ctx.Err(); err != nil {
 		return -1, err
 	}
 
@@ -657,6 +657,9 @@ func (z *erasureServerPools) getWritePoolIdx(ctx context.Context, bucket, object
 	if isErrObjectNotFound(err) || pinfo.Err == nil {
 		// will generate a temp object
 		idx = z.getAvailablePoolIdx(ctx, bucket, object, size)
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
 		if idx < 0 {
 			return -1, toObjectErr(errDiskFull)
 		}
@@ -1272,7 +1275,7 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 
 	object = encodeDirObject(object)
 	if z.SinglePool() {
-		_, err := z.getPoolIdx(ctx, bucket, object, data.Size())
+		_, err := z.getWritePoolIdxWithOpts(ctx, bucket, object, data.Size(), ObjectOptions{putLookup: true})
 		if err != nil {
 			return ObjectInfo{}, err
 		}
@@ -1529,7 +1532,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		}
 		// Lookup can return before the set's purge confirmation. Check here,
 		// before any callback can change the request into a metadata update.
-		if opts.isVersionPurge() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
+		if opts.needsPurgeProof() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
 			if quorumErr := z.checkPurgeAbsent(ctx, bucket, object, opts.VersionID); quorumErr != nil {
 				return objInfo, quorumErr
 			}
@@ -1588,10 +1591,31 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		opts.CheckPrecondFn = nil
 	}
 
-	// Delete marker already present we are not going to create new delete markers.
 	if pinfo.ObjInfo.DeleteMarker && opts.VersionID == "" {
-		pinfo.ObjInfo.Name = decodeDirObject(object)
-		return pinfo.ObjInfo, nil
+		// A queued current-version expiry no longer applies to a marker.
+		// Returning success here would announce an expiry that never ran.
+		if opts.Versioned && opts.Expiration.Expire {
+			return ObjectInfo{}, errLifecycleNotApplicable
+		}
+
+		// A pending purge reads as a marker but disappears on completion.
+		// A local DELETE needs its own marker. Reuse a real one even when
+		// its creation is still pending replication.
+		objInfo = pinfo.ObjInfo
+		purging := !objInfo.VersionPurgeStatus.Empty() || objInfo.VersionPurgeStatusInternal != ""
+		if opts.Versioned && !opts.ReplicationRequest && purging {
+			// A marker older than the purging version would be missed on
+			// retries. Advancing it past the local clock could hide later PUTs.
+			opts.MTime = UTCNow()
+			if !opts.MTime.After(objInfo.ModTime) {
+				return ObjectInfo{}, SlowDown{}
+			}
+			// Evaluate replication against the latest version's tags, even
+			// when another pool holds an older version of the same key.
+			objInfo, err = z.serverPools[pinfo.Index].DeleteObject(ctx, bucket, object, opts)
+		}
+		objInfo.Name = decodeDirObject(object)
+		return objInfo, err
 	}
 
 	// Retire older copies before the newest copy for unversioned objects.
@@ -2045,16 +2069,11 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 }
 
 func (z *erasureServerPools) ListObjects(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int) (ListObjectsInfo, error) {
-	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true, false)
+	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true, "")
 }
 
 func (z *erasureServerPools) ListObjectsV2(ctx context.Context, bucket, prefix, continuationToken, delimiter string, maxKeys int, fetchOwner bool, startAfter string) (ListObjectsV2Info, error) {
-	marker := continuationToken
-	if marker == "" {
-		marker = startAfter
-	}
-
-	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, false, continuationToken == "")
+	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, continuationToken, delimiter, maxKeys, false, startAfter)
 	if err != nil {
 		return ListObjectsV2Info{}, err
 	}
@@ -2085,6 +2104,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		AskDisks:    globalAPIConfig.getListQuorum(),
 		Versioned:   true,
 	}
+	opts.parseMarker()
 	if opts.Limit > 0 && versionMarker != "" {
 		// The marker key can still have versions to return.
 		opts.markerInclusive = true
@@ -2116,7 +2136,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		return ListObjectVersionsInfo{}, ctx.Err()
 	}
 
-	objects := merged.fileInfoVersions(bucket, prefix, delimiter, versionMarker)
+	objects := merged.fileInfoVersions(bucket, prefix, delimiter, opts.Marker, versionMarker)
 	loi.IsTruncated = err == nil && len(objects) > 0
 	if maxKeys > 0 && len(objects) > maxKeys {
 		objects = objects[:maxKeys]
@@ -2157,200 +2177,84 @@ func clampListLimit(maxKeys int) int {
 	return maxKeys
 }
 
-func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1, literalMarker bool) (loi ListObjectsInfo, err error) {
+func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1 bool, startAfter string) (loi ListObjectsInfo, err error) {
 	opts := listPathOptions{
-		V1:            v1,
-		literalMarker: literalMarker,
-		Bucket:        bucket,
-		Prefix:        prefix,
-		Separator:     delimiter,
-		Limit:         clampListLimit(maxKeys),
-		Marker:        marker,
-		InclDeleted:   false,
-		AskDisks:      globalAPIConfig.getListQuorum(),
+		V1:          v1,
+		Bucket:      bucket,
+		Prefix:      prefix,
+		Separator:   delimiter,
+		Limit:       clampListLimit(maxKeys),
+		Marker:      marker,
+		InclDeleted: false,
+		AskDisks:    globalAPIConfig.getListQuorum(),
+	}
+	// Only V1 markers and V2 continuation tokens carry cache information.
+	// StartAfter is always a literal key, even when it ends in a cache tag.
+	if marker != "" {
+		opts.parseMarker()
+	} else {
+		opts.Marker = startAfter
 	}
 	opts.setBucketMeta(ctx)
-	listFn := func(ctx context.Context, opts listPathOptions, limitTo int) (ListObjectsInfo, error) {
-		var loi ListObjectsInfo
-		merged, err := z.listPath(ctx, &opts)
-		if err != nil && err != io.EOF {
-			if !isErrBucketNotFound(err) {
-				storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
-			}
-			return loi, toObjectErr(err, bucket)
-		}
-		defer merged.truncate(0) // Release when returning
 
-		if contextCanceled(ctx) {
-			return ListObjectsInfo{}, ctx.Err()
+	// A stored parent, including a deleted S3A _SUCCESS marker, cannot
+	// establish whether a prefix has visible children. Use the same walk
+	// for directory probes and ordinary listings.
+	merged, err := z.listPath(ctx, &opts)
+	if err != nil && err != io.EOF {
+		if !isErrBucketNotFound(err) {
+			storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
 		}
-
-		// Default is recursive, if delimiter is set then list non recursive.
-		objects := merged.fileInfos(bucket, prefix, delimiter)
-		loi.IsTruncated = err == nil && len(objects) > 0
-		if limitTo > 0 && len(objects) > limitTo {
-			objects = objects[:limitTo]
-			loi.IsTruncated = true
-		}
-		for _, obj := range objects {
-			if obj.IsDir && obj.ModTime.IsZero() && delimiter != "" {
-				// Only add each once.
-				// With slash delimiter we only get the directory once.
-				found := false
-				if delimiter != slashSeparator {
-					for _, p := range loi.Prefixes {
-						if found {
-							break
-						}
-						found = p == obj.Name
-					}
-				}
-				if !found {
-					loi.Prefixes = append(loi.Prefixes, obj.Name)
-				}
-			} else {
-				loi.Objects = append(loi.Objects, obj)
-			}
-		}
-		if loi.IsTruncated {
-			last := objects[len(objects)-1]
-			loi.NextMarker = last.Name
-		}
-
-		if loi.IsTruncated && merged.lastSkippedEntry > loi.NextMarker {
-			// An object hidden by ILM was found during a truncated listing. Set the next marker
-			// as the last skipped entry if it is lexically higher loi.NextMarker as an optimization
-			loi.NextMarker = merged.lastSkippedEntry
-		}
-
-		if loi.NextMarker != "" {
-			loi.NextMarker = opts.encodeMarker(loi.NextMarker)
-		}
-		return loi, nil
+		return loi, toObjectErr(err, bucket)
 	}
-	// Client-specific probes can derive object names from the prefix.
-	if !validListBaseDir(prefix) {
-		return listFn(ctx, opts, maxKeys)
-	}
-	ri := logger.GetReqInfo(ctx)
-	hadoop := ri != nil && strings.Contains(ri.UserAgent, "Hadoop ") && strings.Contains(ri.UserAgent, "scala/")
-	matches := func() bool {
-		if prefix == "" {
-			return false
-		}
-		// List of standard files supported by s3a
-		// that involves a List() on a directory
-		// where directory is actually an object on
-		// namespace.
-		for _, k := range []string{
-			"_SUCCESS/",
-			".parquet/",
-			".csv/",
-			".json/",
-			".avro/",
-			".orc/",
-			".txt/",
-			// Add any other files in future
-		} {
-			if strings.HasSuffix(prefix, k) {
-				return true
-			}
-		}
-		return false
+	defer merged.truncate(0) // Release when returning
+
+	if contextCanceled(ctx) {
+		return ListObjectsInfo{}, ctx.Err()
 	}
 
-	if hadoop && delimiter == SlashSeparator && maxKeys == 2 && marker == "" {
-		// Optimization for Spark/Hadoop workload where spark sends a garbage
-		// request of this kind
-		//
-		// GET /testbucket/?list-type=2&delimiter=%2F&max-keys=2&prefix=parquet%2F_SUCCESS%2F&fetch-owner=false
-		//
-		// Here spark is expecting that the List() return empty instead, so from MinIO's point
-		// of view if we simply do a GetObjectInfo() on this prefix by treating it as an object
-		// We save a lot of calls over the network.
-		//
-		// This happens repeatedly for all objects that are created concurrently() avoiding this
-		// as a List() call is an important performance improvement.
-		//
-		// Spark based s3a committers are a  big enough use-case to have this optimization.
-		//
-		// A sample code to see the improvements is as follows, this sample code is
-		// simply a read on JSON from MinIO and write it back as "parquet".
-		//
-		// import org.apache.spark.sql.SparkSession
-		// import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
-		// object SparkJSONRead {
-		//   def main(args: Array[String]): Unit = {
-		//     val spark:SparkSession = SparkSession.builder()
-		//       .appName("SparkByExample")
-		//       .master("local[1]").getOrCreate()
-		//
-		//     spark.sparkContext.setLogLevel("ERROR")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.endpoint", "http://minio-lb:9000")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.path.style.access", "true")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.access.key", "minioadmin")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.secret.key", "minioadmin")
-		//
-		//     val df = spark.read.json("s3a://testbucket/s3.json")
-		//
-		//     df.write.parquet("s3a://testbucket/parquet/")
-		//   }
-		// }
-		if matches() {
-			objInfo, err := z.GetObjectInfo(ctx, bucket, path.Dir(prefix), ObjectOptions{NoLock: true})
-			if err == nil || objInfo.IsLatest && objInfo.DeleteMarker {
-				if opts.Lifecycle != nil {
-					evt := evalActionFromLifecycle(ctx, *opts.Lifecycle, opts.Retention, opts.Replication.Config, objInfo)
-					if evt.Action.Delete() {
-						globalExpiryState.enqueueByDays(objInfo, evt, lcEventSrc_s3ListObjects)
-						if !evt.Action.DeleteRestored() {
-							// Skip entry if ILM action was DeleteVersionAction or DeleteAction
-							return loi, nil
-						}
+	// Default is recursive, if delimiter is set then list non recursive.
+	objects := merged.fileInfos(bucket, prefix, delimiter)
+	loi.IsTruncated = err == nil && len(objects) > 0
+	if maxKeys > 0 && len(objects) > maxKeys {
+		objects = objects[:maxKeys]
+		loi.IsTruncated = true
+	}
+	for _, obj := range objects {
+		if obj.IsDir && obj.ModTime.IsZero() && delimiter != "" {
+			// Only add each once.
+			// With slash delimiter we only get the directory once.
+			found := false
+			if delimiter != slashSeparator {
+				for _, p := range loi.Prefixes {
+					if found {
+						break
 					}
+					found = p == obj.Name
 				}
-				return loi, nil
 			}
-			if isErrBucketNotFound(err) {
-				return loi, err
+			if !found {
+				loi.Prefixes = append(loi.Prefixes, obj.Name)
 			}
-			if contextCanceled(ctx) {
-				return ListObjectsInfo{}, ctx.Err()
-			}
-		}
-		// Hadoop makes the max-keys=2 listing call just to find if the directory is empty or not, or in the case
-		// of an object to check for object existence. For versioned buckets, MinIO's non-recursive
-		// call will report top level prefixes in deleted state, whereas spark/hadoop interpret this as non-empty
-		// and throw a 404 exception. This is especially a problem for spark jobs overwriting the same partition
-		// repeatedly. This workaround recursively lists the top 3 entries including delete markers to reflect the
-		// correct state of the directory in the list results.
-		if strings.HasSuffix(opts.Prefix, SlashSeparator) {
-			li, err := listFn(ctx, opts, maxKeys)
-			if err != nil {
-				return loi, err
-			}
-			if len(li.Objects) == 0 {
-				prefixes := li.Prefixes[:0]
-				for _, prefix := range li.Prefixes {
-					objInfo, _ := z.GetObjectInfo(ctx, bucket, pathJoin(prefix, "_SUCCESS"), ObjectOptions{NoLock: true})
-					if objInfo.IsLatest && objInfo.DeleteMarker {
-						continue
-					}
-					prefixes = append(prefixes, prefix)
-				}
-				if len(prefixes) > 0 {
-					objInfo, _ := z.GetObjectInfo(ctx, bucket, pathJoin(opts.Prefix, "_SUCCESS"), ObjectOptions{NoLock: true})
-					if objInfo.IsLatest && objInfo.DeleteMarker {
-						return loi, nil
-					}
-				}
-				li.Prefixes = prefixes
-			}
-			return li, nil
+		} else {
+			loi.Objects = append(loi.Objects, obj)
 		}
 	}
+	if loi.IsTruncated {
+		last := objects[len(objects)-1]
+		loi.NextMarker = last.Name
+	}
 
-	return listFn(ctx, opts, maxKeys)
+	if loi.IsTruncated && merged.lastSkippedEntry > loi.NextMarker {
+		// An object hidden by ILM was found during a truncated listing. Set the next marker
+		// as the last skipped entry if it is lexically higher loi.NextMarker as an optimization
+		loi.NextMarker = merged.lastSkippedEntry
+	}
+
+	if loi.NextMarker != "" {
+		loi.NextMarker = opts.encodeMarker(loi.NextMarker)
+	}
+	return loi, nil
 }
 
 func (z *erasureServerPools) ListMultipartUploads(ctx context.Context, bucket, prefix, keyMarker, uploadIDMarker, delimiter string, maxUploads int) (ListMultipartsInfo, error) {
@@ -2503,7 +2407,7 @@ func (z *erasureServerPools) PutObjectPart(ctx context.Context, bucket, object, 
 	}
 
 	if z.SinglePool() {
-		_, err := z.getPoolIdx(ctx, bucket, object, data.Size())
+		_, err := z.getWritePoolIdx(ctx, bucket, object, data.Size(), false)
 		if err != nil {
 			return PartInfo{}, err
 		}

@@ -125,8 +125,6 @@ type listPathOptions struct {
 	// markerInclusive keeps the marker key in the listing. A versioned listing
 	// that resumes after a version marker needs the remaining versions of it.
 	markerInclusive bool `msg:"-"`
-	// StartAfter is a literal comparison key even when it ends in cache-tag text.
-	literalMarker bool `msg:"-"`
 }
 
 func init() {
@@ -210,10 +208,25 @@ func (o *listPathOptions) shouldSkip(ctx context.Context, entry metaCacheEntry) 
 	return false
 }
 
-// A directory object and its directory both represent the same common prefix
-// in a slash-delimited listing. Only one of them can consume a page slot.
-func (o *listPathOptions) duplicateCommonPrefix(entries metaCacheEntries, name string) bool {
-	return o.IncludeDirectories && !o.Recursive && len(entries) > 0 && entries[len(entries)-1].name == name
+// skipCommonPrefix applies the marker and page limit to logical results.
+// Keys sharing a common prefix are contiguous in both the walk and cache.
+func (o *listPathOptions) skipCommonPrefix(entries metaCacheEntries, name string) bool {
+	if o.Separator == slashSeparator {
+		// A directory object and its directory share one page slot.
+		if !o.IncludeDirectories || o.Recursive || name == o.Prefix || !strings.HasSuffix(name, slashSeparator) {
+			return false
+		}
+		return name <= o.Marker || len(entries) > 0 && entries[len(entries)-1].name == name
+	}
+	if o.Separator == "" {
+		return false
+	}
+	i := strings.Index(strings.TrimPrefix(name, o.Prefix), o.Separator)
+	if i < 0 {
+		return false
+	}
+	group := name[:len(o.Prefix)+i+len(o.Separator)]
+	return group <= o.Marker || len(entries) > 0 && strings.HasPrefix(entries[len(entries)-1].name, group)
 }
 
 // gatherResults will collect all results on the input channel and filter results according
@@ -248,7 +261,7 @@ func (o *listPathOptions) gatherResults(ctx context.Context, in <-chan metaCache
 				}
 				continue
 			}
-			if o.duplicateCommonPrefix(results.o, entry.name) {
+			if o.skipCommonPrefix(results.o, entry.name) {
 				continue
 			}
 			if o.Limit > 0 && results.len() >= o.Limit {
@@ -399,7 +412,7 @@ func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSort
 	o.debugln("forwarded to ", o.Prefix, "marker:", o.Marker, "sep:", o.Separator)
 
 	// Filter
-	if !o.Recursive {
+	if !o.Recursive || o.Separator != slashSeparator && o.Separator != "" {
 		pastPrefix := false
 		err := r.readFn(func(entry metaCacheEntry) bool {
 			if o.Prefix != "" && !strings.HasPrefix(entry.name, o.Prefix) {
@@ -410,7 +423,7 @@ func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSort
 			if !o.IncludeDirectories && (entry.isDir() || (!o.Versioned && entry.isObjectDir() && entry.isLatestDeletemarker())) {
 				return true
 			}
-			if !entry.isInDir(o.Prefix, o.Separator) {
+			if !o.Recursive && !entry.isInDir(o.Prefix, o.Separator) {
 				return true
 			}
 			if !o.InclDeleted && entry.isObject() && entry.isLatestDeletemarker() && !entry.isObjectDir() {
@@ -419,7 +432,7 @@ func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSort
 			if !o.InclDeleted && entry.isAllFreeVersions() {
 				return true
 			}
-			if o.duplicateCommonPrefix(entries.o, entry.name) {
+			if o.skipCommonPrefix(entries.o, entry.name) {
 				return true
 			}
 			entries.o = append(entries.o, entry)
@@ -819,15 +832,16 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions, resul
 	}
 	ctxDone := ctx.Done()
 	return listPathRaw(ctx, listPathRawOptions{
-		disks:         disks,
-		fallbackDisks: fallbackDisks,
-		bucket:        o.Bucket,
-		path:          o.BaseDir,
-		recursive:     o.Recursive,
-		filterPrefix:  o.FilterPrefix,
-		minDisks:      listingQuorum,
-		forwardTo:     o.Marker,
-		perDiskLimit:  limit,
+		disks:          disks,
+		fallbackDisks:  fallbackDisks,
+		bucket:         o.Bucket,
+		path:           o.BaseDir,
+		recursive:      o.Recursive,
+		filterPrefix:   o.FilterPrefix,
+		minDisks:       listingQuorum,
+		forwardTo:      o.Marker,
+		includeDeleted: o.InclDeleted,
+		perDiskLimit:   limit,
 		agreed: func(entry metaCacheEntry) {
 			select {
 			case <-ctxDone:
@@ -1011,10 +1025,11 @@ func (er *erasureObjects) saveMetaCacheStream(ctx context.Context, mc *metaCache
 
 //msgp:ignore listPathRawOptions
 type listPathRawOptions struct {
-	disks         []StorageAPI
-	fallbackDisks []StorageAPI
-	bucket, path  string
-	recursive     bool
+	disks          []StorageAPI
+	fallbackDisks  []StorageAPI
+	bucket, path   string
+	recursive      bool
+	includeDeleted bool
 
 	// Only return results with this prefix.
 	filterPrefix string
@@ -1047,6 +1062,20 @@ type listPathRawOptions struct {
 	// more than one disk returned an error.
 	// Will not be called if everything operates as expected.
 	finished func(errs []error)
+}
+
+// A fallback walk starts at the original marker. Appending it to an
+// already started stream could hide a drive error behind the first EOF.
+//
+//msgp:ignore walkDirWriter
+type walkDirWriter struct {
+	io.Writer
+	started bool
+}
+
+func (w *walkDirWriter) Write(p []byte) (int, error) {
+	w.started = w.started || len(p) > 0
+	return w.Writer.Write(p)
 }
 
 // listPathRaw will list a path on the provided drives.
@@ -1089,10 +1118,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		return nil
 	}
 	readers := make([]*metacacheReader, len(disks))
-	var terminal []*io.PipeReader
-	if opts.verifyWalk {
-		terminal = make([]*io.PipeReader, len(disks))
-	}
+	terminal := make([]*io.PipeReader, len(disks))
 	defer func() {
 		for _, r := range readers {
 			r.Close()
@@ -1104,47 +1130,33 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		defer r.CloseWithError(context.Canceled)
 
 		readers[i] = newMetacacheReader(r)
-		if opts.verifyWalk {
-			terminal[i] = r
-		}
+		terminal[i] = r
 		d := disks[i]
 
 		// Send request to each disk.
 		go func() {
+			out := walkDirWriter{Writer: w}
 			var werr error
-			if d == nil {
-				werr = errDiskNotFound
-			} else {
-				werr = d.WalkDir(ctx, WalkDirOptions{
-					Limit:          opts.perDiskLimit,
-					Bucket:         opts.bucket,
-					BaseDir:        opts.path,
-					Recursive:      opts.recursive,
-					ReportNotFound: opts.reportNotFound,
-					FilterPrefix:   opts.filterPrefix,
-					ForwardTo:      opts.forwardTo,
-				}, w)
-			}
-
-			// fallback only when set.
 			for {
-				fd := fallback(werr)
-				if fd == nil {
+				if d == nil {
+					werr = errDiskNotFound
+				} else {
+					werr = d.WalkDir(ctx, WalkDirOptions{
+						Limit:          opts.perDiskLimit,
+						Bucket:         opts.bucket,
+						BaseDir:        opts.path,
+						Recursive:      opts.recursive,
+						IncludeDeleted: opts.includeDeleted,
+						ReportNotFound: opts.reportNotFound,
+						FilterPrefix:   opts.filterPrefix,
+						ForwardTo:      opts.forwardTo,
+					}, &out)
+				}
+				if werr == nil || out.started || ctx.Err() != nil {
 					break
 				}
-				// This fallback is only set when
-				// askDisks is less than total
-				// number of disks per set.
-				werr = fd.WalkDir(ctx, WalkDirOptions{
-					Limit:          opts.perDiskLimit,
-					Bucket:         opts.bucket,
-					BaseDir:        opts.path,
-					Recursive:      opts.recursive,
-					ReportNotFound: opts.reportNotFound,
-					FilterPrefix:   opts.filterPrefix,
-					ForwardTo:      opts.forwardTo,
-				}, w)
-				if werr == nil {
+				d = fallback(werr)
+				if d == nil {
 					break
 				}
 			}
@@ -1179,7 +1191,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 				}
 			}
 			entry, err := r.peek()
-			if opts.verifyWalk && err == io.EOF && terminal[i] != nil {
+			if err == io.EOF && terminal[i] != nil {
 				// The encoded end marker can precede a local I/O error or
 				// the terminal RPC status. Wait for WalkDir to close the pipe.
 				_, walkErr := io.Copy(io.Discard, terminal[i])

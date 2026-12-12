@@ -134,13 +134,18 @@ func (m metacache) keepAlive(ctx context.Context, rpc *peerRESTClient) {
 // baseDirFromPrefix will return the base directory given an object path.
 // For example an object with name prefix/folder/object.ext will return `prefix/folder/`.
 func baseDirFromPrefix(prefix string) string {
-	// The unfinished component is only a byte filter. Never clean it into
-	// a different directory or pass it to a filesystem call.
+	dir, _ := listWalkRoot(prefix)
+	return dir
+}
+
+// Only complete components can become the walk root. The unfinished
+// component, even "." or "..", is a byte filter on directory entries.
+func listWalkRoot(prefix string) (string, bool) {
 	dir := prefix[:strings.LastIndexByte(prefix, '/')+1]
 	if !validListBaseDir(dir) {
-		return ""
+		return "", false
 	}
-	return dir
+	return dir, true
 }
 
 func validListBaseDir(dir string) bool {
@@ -148,12 +153,6 @@ func validListBaseDir(dir string) bool {
 		return false
 	}
 	return dir == "" || (IsValidObjectPrefix(dir) && !strings.HasPrefix(dir, slashSeparator) && filepath.IsLocal(dir))
-}
-
-// These completed components cannot occur in the stored key namespace.
-func impossibleListPrefix(prefix string) bool {
-	dir := prefix[:strings.LastIndexByte(prefix, '/')+1]
-	return !validListBaseDir(dir)
 }
 
 // update cache with new status.

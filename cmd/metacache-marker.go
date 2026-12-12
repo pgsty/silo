@@ -34,7 +34,7 @@ const markerTagVersion = "v2"
 func (o *listPathOptions) parseMarker() {
 	const prefix = "[minio_cache:" + markerTagVersion + ","
 	start := strings.LastIndex(o.Marker, prefix)
-	if start < 0 || !strings.HasSuffix(o.Marker, "]") {
+	if start <= 0 || !strings.HasSuffix(o.Marker, "]") {
 		return
 	}
 	tag := o.Marker[start+len(prefix) : len(o.Marker)-1]
@@ -57,7 +57,8 @@ func (o *listPathOptions) parseMarker() {
 	pool, set, ok := strings.Cut(indices, ",s:")
 	p, perr := strconv.Atoi(pool)
 	s, serr := strconv.Atoi(set)
-	if !ok || perr != nil || serr != nil || p < 0 || s < 0 {
+	// A sign or a leading zero also distinguishes a literal key from a cursor.
+	if !ok || perr != nil || serr != nil || p < 0 || s < 0 || strconv.Itoa(p) != pool || strconv.Itoa(s) != set {
 		return
 	}
 	o.Marker, o.ID, o.pool, o.set = o.Marker[:start], id, p, s
