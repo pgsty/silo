@@ -392,7 +392,7 @@ func TestBatchPushReads(t *testing.T) {
 			}
 			job := BatchJobReplicateV1{
 				Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: bucket},
-				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: "remote-bucket", Prefix: "export//daily"},
+				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceS3, Bucket: "remote-bucket", Prefix: "export//daily"},
 			}
 			src := batchPutVersion(t, obj, bucket, "push/locked", batchLockMeta("COMPLIANCE"))
 			if err := job.ReplicateToTarget(t.Context(), obj, target, src, false, batchRootSubmitter(t)); err != nil {

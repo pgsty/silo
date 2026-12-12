@@ -284,6 +284,18 @@ func batchTargetKey(prefix, key string) string {
 	return prefix + slashSeparator + key
 }
 
+// batchSnowballPreservesKey reports whether Snowball archive packing and
+// server-side extraction keep key byte-for-byte unchanged without dropping or
+// altering it. PutObjectsSnowball trims a leading slash and writes every entry
+// as a regular tar file (which rejects trailing slashes), and untar skips "."
+// and cleans regular-file paths.
+func batchSnowballPreservesKey(key string) bool {
+	if checkObjectNameForLengthAndSlash("", key) != nil || !IsValidObjectName(key) {
+		return false
+	}
+	return key == trimLeadingSlash(path.Clean(key))
+}
+
 // ReplicateFromSource copies one version from the remote source to the local
 // target. A write that would replace a version protected by Object Lock
 // returns ObjectLocked and leaves it.
@@ -292,6 +304,9 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	tgtBucket := r.Target.Bucket
 	srcObject := srcObjInfo.Name
 	tgtObject := batchTargetKey(r.Target.Prefix, srcObject)
+	if srcObject == "" {
+		return ObjectNameInvalid{Bucket: tgtBucket, Object: tgtObject}
+	}
 	if err := checkPutObjectArgs(ctx, tgtBucket, tgtObject); err != nil {
 		return err
 	}
@@ -845,11 +860,13 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 }
 
 func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLayer, remoteClnt *minio.Client, entries []ObjectInfo, prefix string, sub *batchJobSubmitter) error {
-	// Snowball extraction cleans regular-file paths. Send the entire batch
-	// through the existing per-object fallback if an entry would change.
+	// Snowball packs entries as regular tar files after trimming a leading
+	// slash, and extraction skips "." and cleans regular-file paths. Send the
+	// batch through the per-object fallback if any entry could be dropped,
+	// rejected or renamed.
 	for _, entry := range entries {
 		key := batchTargetKey(prefix, entry.Name)
-		if key != trimLeadingSlash(path.Clean(key)) {
+		if entry.Name == "" || !batchSnowballPreservesKey(key) {
 			return ObjectNameInvalid{Bucket: r.Target.Bucket, Object: key}
 		}
 	}
@@ -994,6 +1011,14 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 	tgtBucket := r.Target.Bucket
 	srcObject := srcObjInfo.Name
 	tgtObject := batchTargetKey(r.Target.Prefix, srcObject)
+	if srcObject == "" {
+		return ObjectNameInvalid{Bucket: tgtBucket, Object: tgtObject}
+	}
+	if r.Target.Type.isMinio() {
+		if err := checkPutObjectArgs(ctx, tgtBucket, tgtObject); err != nil {
+			return err
+		}
+	}
 	s3Type := r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3
 
 	p, err := sub.principal(ctx)
@@ -1601,7 +1626,9 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 					if context.Cause(ctx) != nil {
 						continue
 					}
-					if obj.Err != nil || obj.Item.DeleteMarker || !obj.Item.VersionPurgeStatus.Empty() || obj.Item.Size >= int64(smallerThan) {
+					if obj.Err != nil || obj.Item.DeleteMarker || !obj.Item.VersionPurgeStatus.Empty() ||
+						obj.Item.Size >= int64(smallerThan) || obj.Item.Name == "" ||
+						!batchSnowballPreservesKey(batchTargetKey(r.Target.Prefix, obj.Item.Name)) {
 						slowCh <- obj
 						continue
 					}
