@@ -180,21 +180,37 @@ func TestCheckPreconditions(t *testing.T) {
 	}
 }
 
-// Tests - checkCopyObjectPreconditions() follows the AWS CopyObject truth table:
-// if-match true with if-unmodified-since false proceeds (200), and
-// if-none-match false with if-modified-since true fails (412).
+// CopyObject and UploadPartCopy share the same source conditions.
 func TestCheckCopyObjectPreconditions(t *testing.T) {
-	objInfo := ObjectInfo{ETag: "aa", ModTime: time.Date(2024, time.August, 26, 2, 1, 1, 0, time.UTC)}
-	const before, after = "Sun, 26 Aug 2024 02:01:00 GMT", "Sun, 26 Aug 2024 02:01:02 GMT"
+	objInfo := ObjectInfo{ETag: "aa", ModTime: time.Date(2024, time.August, 26, 2, 1, 1, 999999999, time.UTC)}
+	before := objInfo.ModTime.Add(-time.Second).Format(http.TimeFormat)
+	same := objInfo.ModTime.Format(http.TimeFormat)
+	after := objInfo.ModTime.Add(time.Second).Format(http.TimeFormat)
 	testCases := []struct {
 		name    string
 		headers map[string]string
 		skip    bool
 	}{
-		{"match-true-unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfUnmodifiedSince: before}, false},
-		{"match-false-unmodified-since-true", map[string]string{xhttp.AmzCopySourceIfMatch: "bb", xhttp.AmzCopySourceIfUnmodifiedSince: after}, true},
+		{"no-conditions", nil, false},
+		{"match-true", map[string]string{xhttp.AmzCopySourceIfMatch: `"aa"`}, false},
+		{"match-false", map[string]string{xhttp.AmzCopySourceIfMatch: "bb"}, true},
+		{"none-match-true", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "bb"}, false},
+		{"none-match-false", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "aa"}, true},
+		{"modified-since-before", map[string]string{xhttp.AmzCopySourceIfModifiedSince: before}, false},
+		{"modified-since-same-second", map[string]string{xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"unmodified-since-same-second", map[string]string{xhttp.AmzCopySourceIfUnmodifiedSince: same}, false},
 		{"unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfUnmodifiedSince: before}, true},
+		{"match-true-unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfMatch: `"aa"`, xhttp.AmzCopySourceIfUnmodifiedSince: before}, false},
+		{"match-true-unmodified-since-true", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfUnmodifiedSince: same}, false},
+		{"match-false-unmodified-since-true", map[string]string{xhttp.AmzCopySourceIfMatch: "bb", xhttp.AmzCopySourceIfUnmodifiedSince: after}, true},
+		{"match-false-unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfMatch: "bb", xhttp.AmzCopySourceIfUnmodifiedSince: before}, true},
 		{"none-match-false-modified-since-true", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "aa", xhttp.AmzCopySourceIfModifiedSince: before}, true},
+		{"none-match-true-modified-since-false", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "bb", xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"none-match-true-modified-since-true", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "bb", xhttp.AmzCopySourceIfModifiedSince: before}, false},
+		{"none-match-false-modified-since-false", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "aa", xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"match-does-not-skip-modified-since", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"match-does-not-skip-none-match", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfNoneMatch: "aa"}, true},
+		{"destination-match-does-not-skip-source-date", map[string]string{xhttp.IfMatch: "aa", xhttp.AmzCopySourceIfUnmodifiedSince: before}, true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -204,7 +220,14 @@ func TestCheckCopyObjectPreconditions(t *testing.T) {
 				request.Header.Set(k, v)
 			}
 			if got := checkCopyObjectPreconditions(t.Context(), recorder, request, objInfo); got != tc.skip {
-				t.Errorf("got skip=%v (code %d), want %v", got, recorder.Code, tc.skip)
+				t.Fatalf("got skip=%v (code %d), want %v", got, recorder.Code, tc.skip)
+			}
+			if tc.skip {
+				if recorder.Code != http.StatusPreconditionFailed || bytes.Count(recorder.Body.Bytes(), []byte("<Code>PreconditionFailed</Code>")) != 1 {
+					t.Errorf("expected one 412 PreconditionFailed, got %d: %s", recorder.Code, recorder.Body)
+				}
+			} else if recorder.Code != http.StatusOK || recorder.Body.Len() != 0 {
+				t.Errorf("unexpected response before copy: %d: %s", recorder.Code, recorder.Body)
 			}
 		})
 	}
