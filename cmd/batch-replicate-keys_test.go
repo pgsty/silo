@@ -189,7 +189,7 @@ func TestBatchTargetKeyAndSnowballPredicate(t *testing.T) {
 	}
 
 	for _, key := range []string{
-		"a", "p/a", "p/é/.hidden", "p/..hidden", "p/.../file.", "p/file..",
+		"a", "p/a", "p/é/.hidden", "p/..hidden", "p/.../file.", "p/file..", "a" + globalDirSuffix + "-suffix/b",
 		"p/sp a/b+c", "p/pct/a%20b%2Fc%25d", "p/res/a#b?c&d=1", "p/utf8/中文",
 	} {
 		if !batchSnowballPreservesKey(key) {
@@ -200,7 +200,7 @@ func TestBatchTargetKeyAndSnowballPredicate(t *testing.T) {
 	for _, key := range []string{
 		"", ".", "..", "./a", "../a", "a/./b", "a/../b", "a/ . /b", "a/ .. /b",
 		`a\..\b`, "d//x", "p//q/a", "/a", "/p/a", "/", "dir/", "p/dir/",
-		"a\x00b", "bad/\xff/utf8", strings.Repeat("a", 1025),
+		"a\x00b", "bad/\xff/utf8", strings.Repeat("a", 1025), "d" + globalDirSuffix, "a" + globalDirSuffix + "/b",
 	} {
 		if batchSnowballPreservesKey(key) {
 			t.Errorf("batchSnowballPreservesKey(%q) = true, want false", key)
@@ -252,6 +252,9 @@ func TestBatchReplicatePushRealSILO(t *testing.T) {
 		failOnce   = map[string]bool{}
 	)
 	rt := batchLockTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodHead && r.Header.Get(xhttp.MinIOSourceProxyRequest) != "false" {
+			t.Errorf("retry HEAD for %q may be proxied", r.URL.Path)
+		}
 		rec := recordedHTTPReq{
 			Method:     r.Method,
 			RequestURI: r.URL.RequestURI(),
@@ -459,6 +462,20 @@ func TestBatchReplicatePushRealSILO(t *testing.T) {
 		t.Errorf("second retry on %q: head=%d put=%d, want head=1 put=0", retryTargetPath, headHits, putHits)
 	}
 
+	// Matching content at the same key under another version is not a hit.
+	const sameKey = "retry/é +%2F"
+	first := putVersionedObjectBytes(t, f.obj, f.bucket, sameKey, []byte("same"))
+	second := putVersionedObjectBytes(t, f.obj, f.bucket, sameKey, []byte("same"))
+	mustIAM(t, pushJob.ReplicateToTarget(f.ctx, f.obj, core, second, false, sub))
+	mustIAM(t, pushJob.ReplicateToTarget(f.ctx, f.obj, core, first, true, sub))
+	mustIAM(t, pushJob.ReplicateToTarget(f.ctx, f.obj, core, first, true, sub))
+	for _, version := range []string{first.VersionID, second.VersionID} {
+		got, info := readVersionedObjectBytes(t, f.obj, dstBucket, prefix+"/"+sameKey, version)
+		if info.VersionID != version || string(got) != "same" {
+			t.Errorf("retry of %q: got version %q content %q, want %q", sameKey, info.VersionID, got, version)
+		}
+	}
+
 	// 5. Delete marker push + retry on special key and dir object.
 	for _, dmKey := range []string{"pct/a%20b%2Fc%25d", "adj/dir/"} {
 		dmInfo, err := f.obj.DeleteObject(f.ctx, f.bucket, dmKey, ObjectOptions{Versioned: true})
@@ -528,7 +545,7 @@ func TestBatchReplicatePushRealSILO(t *testing.T) {
 
 	badPrefixes := []string{
 		"/p", "/p//q", "/", "//p", "p//q", "p//", "p/./q", "p/../q", "../p", "p/ . /q",
-		strings.Repeat("a", 1022),
+		strings.Repeat("a", 1022), "p" + globalDirSuffix,
 	}
 	for _, badPrefix := range badPrefixes {
 		badJob := BatchJobReplicateV1{
@@ -968,6 +985,7 @@ func TestBatchReplicatePullLiteralKeys(t *testing.T) {
 			"in/.pull/foo":     "CTRL-PULL-FOO",
 			"in/.pull/":        "CTRL-PULL-DIR",
 			"in/.pull/adj/dir": "CTRL-PULL-ADJ-DIR",
+			"in/.pull/alias/":  "CTRL-PULL-DIRECTORY",
 			"p/foo":            "CTRL-ROOT-P-FOO",
 		}
 		for k, v := range controls {
@@ -978,6 +996,8 @@ func TestBatchReplicatePullLiteralKeys(t *testing.T) {
 		mpP2 := []byte("tail")
 		goodItem := mockRemoteObj{key: "plain/good", versionID: mustGetUUID(), etag: md5Hex([]byte("good")), parts: [][]byte{[]byte("good")}}
 		badKeys := []mockRemoteObj{
+			{key: "alias" + globalDirSuffix, versionID: mustGetUUID(), etag: md5Hex([]byte("alias")), parts: [][]byte{[]byte("alias")}},
+			{key: "alias" + globalDirSuffix + "/child", versionID: mustGetUUID(), deleteMarker: true},
 			{key: "d//x", versionID: mustGetUUID(), etag: md5Hex([]byte("bad1")), parts: [][]byte{[]byte("bad1")}},
 			{key: "a/./b", versionID: mustGetUUID(), etag: md5Hex([]byte("bad2")), parts: [][]byte{[]byte("bad2")}},
 			{key: "a/../b", versionID: mustGetUUID(), etag: md5Hex([]byte("bad3")), parts: [][]byte{[]byte("bad3")}},
@@ -1100,8 +1120,12 @@ func TestBatchReplicatePullLiteralKeys(t *testing.T) {
 				Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: "remote-src"},
 				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: f.bucket, Prefix: badPref},
 			}
-			if err := badPull.ReplicateFromSource(f.ctx, f.obj, nil, ObjectInfo{Name: "foo", VersionID: mustGetUUID()}, false, batchRootSubmitter(t)); err == nil {
-				t.Errorf("local pull bad prefix %q unexpectedly succeeded", badPref)
+			for _, marker := range []bool{false, true} {
+				src := ObjectInfo{Name: "foo", VersionID: mustGetUUID(), DeleteMarker: marker}
+				err := badPull.ReplicateFromSource(f.ctx, f.obj, nil, src, false, batchRootSubmitter(t))
+				if err == nil || !strings.Contains(err.Error(), badPref+"/foo") {
+					t.Errorf("pull prefix %q, marker=%v: %v", badPref, marker, err)
+				}
 			}
 		}
 		gotRootCtrl, _ := readVersionedObjectBytes(t, f.obj, f.bucket, "p/foo", "")
@@ -1147,14 +1171,14 @@ func TestBatchReplicateSnowballKeyPreservation(t *testing.T) {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	// Seed source objects: all server-supported keys (small) + 2 trailing-slash dir objects.
+	// Include explicit directories, even one whose name ends in the internal suffix.
 	srcInfos := map[string]ObjectInfo{}
 	srcBodies := map[string]string{}
 	for _, tc := range batchServerSupportedKeys {
 		srcInfos[tc.key] = putVersionedObjectBytes(t, f.obj, f.bucket, tc.key, []byte(tc.body))
 		srcBodies[tc.key] = tc.body
 	}
-	dirKeys := []string{"adj/dir/", "sub/empty/"}
+	dirKeys := []string{"adj/dir/", "sub/empty/", "sub/dir" + globalDirSuffix + "/"}
 	for _, dk := range dirKeys {
 		srcInfos[dk] = putVersionedObjectBytes(t, f.obj, f.bucket, dk, nil)
 		srcBodies[dk] = ""
@@ -1394,6 +1418,55 @@ func TestBatchReplicateSnowballKeyPreservation(t *testing.T) {
 		t.Errorf("pure normal snowball batch: snowballPuts=%d indivPuts=%d, want 1 and 0", pureSnowPuts.Load(), pureIndivPuts.Load())
 	}
 
+	t.Run("archive_applied_before_fallback", func(t *testing.T) {
+		const dst = "dst-snow-applied"
+		const key = "applied/a%2Fb +é"
+		makeVersionedBucket(t, f.obj, dst)
+		first := putVersionedObjectBytes(t, f.obj, f.bucket, key, []byte("first"))
+		second := putVersionedObjectBytes(t, f.obj, f.bucket, key, []byte("second"))
+
+		// Lose the success response after SILO has unpacked both versions.
+		var archives, duplicates, heads atomic.Int32
+		prev := remoteInstanceTransport
+		remoteInstanceTransport = atomic.Value{}
+		defer func() { remoteInstanceTransport = prev }()
+		setRemoteInstanceTransport(batchLockTransport(func(r *http.Request) (*http.Response, error) {
+			resp, err := http.DefaultTransport.RoundTrip(r)
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case r.Header.Get(xhttp.AmzSnowballExtract) == "true" && resp.StatusCode == http.StatusOK:
+				archives.Add(1)
+				resp.Body.Close()
+				return nil, errors.New("lost archive acknowledgement")
+			case r.Method == http.MethodHead:
+				heads.Add(1)
+			case r.Method == http.MethodPut && resp.StatusCode == http.StatusPreconditionFailed:
+				duplicates.Add(1)
+			}
+			return resp, nil
+		}))
+
+		job, repl := pureJob, *pureJob.Replicate
+		job.ID, job.Replicate = "replicate-snow-applied"+getKeySeparator()+"0", &repl
+		repl.Source.Prefix, repl.Target.Bucket = BatchJobPrefix{"applied/"}, dst
+		mustIAM(t, repl.Start(f.ctx, f.obj, job))
+		rep := f.jobInfo(t, &job)
+		if !rep.Complete || rep.Failed || rep.Objects != 2 || rep.ObjectsFailed != 0 || rep.BytesTransferred != first.Size+second.Size {
+			t.Errorf("fallback after applied archive: %+v", rep)
+		}
+		if archives.Load() != 1 || duplicates.Load() != 2 || heads.Load() != 0 {
+			t.Errorf("got %d archives, %d duplicate PUTs, %d HEADs", archives.Load(), duplicates.Load(), heads.Load())
+		}
+		for id, body := range map[string]string{first.VersionID: "first", second.VersionID: "second"} {
+			got, oi := readVersionedObjectBytes(t, f.obj, dst, prefix+"/"+key, id)
+			if string(got) != body || oi.VersionID != id || oi.Name != prefix+"/"+key {
+				t.Errorf("version %q: got %q, %q, %q", id, got, oi.Name, oi.VersionID)
+			}
+		}
+	})
+
 	// 4. Unrepresentable prefix with Snowball enabled must NOT send any Snowball
 	// archive or individual PUT, must NOT overwrite control objects, and must
 	// report all items as failed.
@@ -1561,11 +1634,13 @@ func TestBatchReplicateSnowballKeyPreservation(t *testing.T) {
 			t.Fatalf("fallback Start: %v", err)
 		}
 		rep := f.jobInfo(t, &fbJob)
-		// pct/ has 2 versions of "pct/a%20b%2Fc%25d" (non-latest v1 already
-		// written on attempt 1 returns PreconditionFailed on attempt 2 and is
-		// not re-counted in ri.Objects) plus 6 adj/ keys => 7 counted on attempt 2.
-		if !rep.Complete || rep.Failed || rep.RetryAttempts != 2 || rep.Objects != 7 || rep.ObjectsFailed != 0 {
-			t.Fatalf("fallback report = %+v, want complete after 2 attempts with 7 counted objects", rep)
+		// Both pct/ versions and all six adj/ keys count on the final pass.
+		// Only the failed directory PUT needs to be sent again.
+		if !rep.Complete || rep.Failed || rep.RetryAttempts != 2 || rep.Objects != 8 || rep.ObjectsFailed != 0 {
+			t.Fatalf("fallback report = %+v, want complete after 2 attempts with 8 counted objects", rep)
+		}
+		if len(headPaths) != 8 || len(putPaths) != 9 || putPaths[8] != retryPath {
+			t.Errorf("unexpected fallback requests: HEAD %q PUT %q", headPaths, putPaths)
 		}
 		if snowballFails != 2 {
 			t.Errorf("snowball archive attempts = %d, want 2 (1 per job attempt)", snowballFails)

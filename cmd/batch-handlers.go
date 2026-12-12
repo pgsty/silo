@@ -284,13 +284,28 @@ func batchTargetKey(prefix, key string) string {
 	return prefix + slashSeparator + key
 }
 
+// SILO decodes a terminal __XLDIR__ as a slash. Walk skips children
+// beneath such a component, but an explicit directory like a__XLDIR__/
+// gets its own suffix on disk and round-trips unchanged.
+func batchKeyUsesDirSuffix(key string) bool {
+	_, child, _ := strings.Cut(key, globalDirSuffixWithSlash)
+	return child != "" || HasSuffix(key, globalDirSuffix)
+}
+
+func checkBatchSiloTarget(ctx context.Context, bucket, key string) error {
+	if batchKeyUsesDirSuffix(key) {
+		return ObjectNameInvalid{Bucket: bucket, Object: key}
+	}
+	return checkPutObjectArgs(ctx, bucket, key)
+}
+
 // batchSnowballPreservesKey reports whether Snowball archive packing and
 // server-side extraction keep key byte-for-byte unchanged without dropping or
 // altering it. PutObjectsSnowball trims a leading slash and writes every entry
 // as a regular tar file (which rejects trailing slashes), and untar skips "."
 // and cleans regular-file paths.
 func batchSnowballPreservesKey(key string) bool {
-	if checkObjectNameForLengthAndSlash("", key) != nil || !IsValidObjectName(key) {
+	if checkObjectNameForLengthAndSlash("", key) != nil || !IsValidObjectName(key) || batchKeyUsesDirSuffix(key) {
 		return false
 	}
 	return key == trimLeadingSlash(path.Clean(key))
@@ -307,7 +322,7 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	if srcObject == "" {
 		return ObjectNameInvalid{Bucket: tgtBucket, Object: tgtObject}
 	}
-	if err := checkPutObjectArgs(ctx, tgtBucket, tgtObject); err != nil {
+	if err := checkBatchSiloTarget(ctx, tgtBucket, tgtObject); err != nil {
 		return err
 	}
 
@@ -918,7 +933,7 @@ func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLa
 			}
 			var authReqs []batchAuthzRequest
 			for _, v := range batchUniqueVersions(gr.ObjInfo, logical) {
-				authReqs = append(authReqs, r.pushAuthzRequests(v)...)
+				authReqs = append(authReqs, r.pushAuthzRequests(entry.Name, v)...)
 			}
 			refused = sub.authorize(uploadCtx, authReqs...)
 			if refused != nil {
@@ -926,11 +941,8 @@ func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLa
 				return
 			}
 
-			entry.Name = batchTargetKey(prefix, entry.Name)
-
 			snowballObj := minio.SnowballObject{
-				// Create path to store objects within the bucket.
-				Key:       entry.Name,
+				Key:       batchTargetKey(prefix, entry.Name),
 				Size:      entry.Size,
 				ModTime:   entry.ModTime,
 				VersionID: entry.VersionID,
@@ -978,8 +990,8 @@ func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLa
 
 // pushAuthzRequests are the reads of one source version that a push copies to
 // the target: the version itself, and its tags, retention and legal hold.
-func (r *BatchJobReplicateV1) pushAuthzRequests(oi ObjectInfo) []batchAuthzRequest {
-	bucket, object, versionID := r.Source.Bucket, oi.Name, oi.VersionID
+func (r *BatchJobReplicateV1) pushAuthzRequests(object string, oi ObjectInfo) []batchAuthzRequest {
+	bucket, versionID := r.Source.Bucket, oi.VersionID
 	if versionID == "" {
 		versionID = nullVersionID
 	}
@@ -1015,7 +1027,7 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 		return ObjectNameInvalid{Bucket: tgtBucket, Object: tgtObject}
 	}
 	if r.Target.Type.isMinio() {
-		if err := checkPutObjectArgs(ctx, tgtBucket, tgtObject); err != nil {
+		if err := checkBatchSiloTarget(ctx, tgtBucket, tgtObject); err != nil {
 			return err
 		}
 	}
@@ -1025,19 +1037,20 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 	if err != nil {
 		return err
 	}
+	// Check this version at the destination itself. A matching ETag on a
+	// different version or a proxied replica does not confirm delivery.
+	retryOpts := minio.StatObjectOptions{
+		VersionID: srcObjInfo.VersionID,
+		Internal:  minio.AdvancedGetOptions{ReplicationProxyRequest: "false"},
+	}
 	if srcObjInfo.DeleteMarker || !srcObjInfo.VersionPurgeStatus.Empty() {
-		for _, req := range r.pushAuthzRequests(srcObjInfo) {
+		for _, req := range r.pushAuthzRequests(srcObject, srcObjInfo) {
 			if err := p.authorize(req); err != nil {
 				return err
 			}
 		}
 		if retry && !s3Type {
-			if _, err := c.StatObject(ctx, tgtBucket, tgtObject, minio.StatObjectOptions{
-				VersionID: srcObjInfo.VersionID,
-				Internal: minio.AdvancedGetOptions{
-					ReplicationProxyRequest: "false",
-				},
-			}); isErrMethodNotAllowed(ErrorRespToObjectError(err, tgtBucket, tgtObject)) {
+			if _, err := c.StatObject(ctx, tgtBucket, tgtObject, retryOpts); isErrMethodNotAllowed(ErrorRespToObjectError(err, tgtBucket, tgtObject)) {
 				return nil
 			}
 		}
@@ -1062,12 +1075,11 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 		})
 	}
 
-	if retry && !s3Type { // when we are retrying avoid copying if necessary.
-		gopts := minio.GetObjectOptions{}
-		if err := gopts.SetMatchETag(srcObjInfo.ETag); err != nil {
+	if retry && !s3Type {
+		if err := retryOpts.SetMatchETag(srcObjInfo.ETag); err != nil {
 			return err
 		}
-		if _, err := c.StatObject(ctx, tgtBucket, tgtObject, gopts); err == nil {
+		if _, err := c.StatObject(ctx, tgtBucket, tgtObject, retryOpts); err == nil {
 			return nil
 		}
 	}
@@ -1095,7 +1107,7 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 	// What is sent comes from the opened copy; both it and the version as
 	// all copies describe it must be authorized.
 	for _, v := range batchUniqueVersions(objInfo, logical) {
-		for _, req := range r.pushAuthzRequests(v) {
+		for _, req := range r.pushAuthzRequests(srcObject, v) {
 			if err := p.authorize(req); err != nil {
 				return err
 			}
@@ -1115,15 +1127,18 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 		putOpts.Internal = minio.AdvancedPutOptions{}
 	}
 	if isMP {
-		if err := replicateObjectWithMultipart(ctx, c, tgtBucket, tgtObject, rd, objInfo, putOpts); err != nil {
-			return err
-		}
-	} else {
-		if _, err = c.PutObject(ctx, tgtBucket, tgtObject, rd, size, "", "", putOpts); err != nil {
-			return err
-		}
+		return replicateObjectWithMultipart(ctx, c, tgtBucket, tgtObject, rd, objInfo, putOpts)
 	}
-	return nil
+
+	_, err = c.PutObject(ctx, tgtBucket, tgtObject, rd, size, "", "", putOpts)
+	// An archive may have been applied before the upload failed.
+	// For an unconditional replica PUT, checkPreconditionsPUT signals
+	// a matching version and ETag with 412. Count it like a retry hit.
+	if err != nil && putOpts.Internal.SourceVersionID != "" && putOpts.Internal.SourceETag != "" &&
+		minio.ToErrorResponse(err).Code == "PreconditionFailed" {
+		return nil
+	}
+	return err
 }
 
 //go:generate msgp -file $GOFILE -unexported
@@ -1584,25 +1599,13 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 		if r.Source.Snowball.Disable != nil && !*r.Source.Snowball.Disable && r.Source.Type.isMinio() && r.Target.Type.isMinio() {
 			go func() {
-				// Snowball currently needs the high level minio-go Client, not the Core one
-				cl, err := minio.New(u.Host, &minio.Options{
-					Creds:        credentials.NewStaticV4(cred.AccessKey, cred.SecretKey, cred.SessionToken),
-					Secure:       u.Scheme == "https",
-					Transport:    getRemoteInstanceTransport(),
-					BucketLookup: lookupStyle(r.Target.Path),
-				})
-				if err != nil {
-					batchLogOnceIf(ctx, err, job.ID+"minio.New")
-					return
-				}
-
 				// Already validated before arriving here
 				smallerThan, _ := humanize.ParseBytes(*r.Source.Snowball.SmallerThan)
 
 				batch := make([]ObjectInfo, 0, *r.Source.Snowball.Batch)
 				writeFn := func(batch []ObjectInfo) {
 					if len(batch) > 0 {
-						if err := r.writeAsArchive(ctx, api, cl, batch, r.Target.Prefix, job.Submitter); err != nil {
+						if err := r.writeAsArchive(ctx, api, c.Client, batch, r.Target.Prefix, job.Submitter); err != nil {
 							if isBatchJobStopped(err) {
 								stop(err)
 								return
@@ -1723,10 +1726,6 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 						return
 					}
 					if ctx.Err() != nil {
-						return
-					}
-					if minio.ToErrorResponse(err).Code == "PreconditionFailed" {
-						// pre-condition failed means we already have the object copied over.
 						return
 					}
 					// object must be deleted concurrently, allow these failures but do not count them

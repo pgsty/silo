@@ -997,7 +997,6 @@
     "cmd/admin-server-info.go=\"MINIO\"",
     "cmd/api-errors.go=\"X-Minio-Source-Replication-Check cannot be specified in request. Request cannot be completed\"",
     "cmd/api-response.go=\"minio\"",
-    "cmd/batch-handlers.go=\"minio.New\"",
     "cmd/batch-replicate.go=\"minio\"",
     "cmd/batch-rotate.go=\"MinIO batch API\"",
     "cmd/bucket-encryption-handlers.go=\"MinIO admin API\"",
