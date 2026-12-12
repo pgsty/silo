@@ -125,7 +125,7 @@ func TestReplicateDeleteOperationExits(t *testing.T) {
 					wantCreation = ""
 					wantPurge = replication.VersionPurgeComplete
 					switch {
-					case tc.priorPurge == replication.VersionPurgeComplete:
+					case tc.priorPurge == replication.VersionPurgeComplete && !tc.resync:
 						success = true
 					case tc.offline:
 						wantPurge = replication.VersionPurgeFailed

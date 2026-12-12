@@ -466,6 +466,15 @@ func getCompositeVersionPurgeStatus(m map[string]VersionPurgeStatusType) Version
 	return replication.VersionPurgePending
 }
 
+// A stored marker has a real version ID even when healing its creation.
+// Only a permanent delete uses that ID when evaluating replication rules.
+func deleteRuleVersion(oi ObjectInfo) string {
+	if oi.DeleteMarker && oi.VersionPurgeStatus.Empty() && oi.VersionPurgeStatusInternal == "" {
+		return ""
+	}
+	return oi.VersionID
+}
+
 // getHealReplicateObjectInfo returns info needed by heal replication in ReplicateObjectInfo
 func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) ReplicateObjectInfo {
 	userDefined := cloneMSS(oi.UserDefined)
@@ -473,10 +482,10 @@ func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) Replicate
 		// For backward compatibility of objects pending/failed replication.
 		// Save replication related statuses in the new internal representation for
 		// compatible behavior.
-		if !oi.ReplicationStatus.Empty() {
+		if !oi.ReplicationStatus.Empty() && !strings.Contains(oi.ReplicationStatusInternal, "=") && oi.ReplicationStatus != replication.Replica {
 			oi.ReplicationStatusInternal = fmt.Sprintf("%s=%s;", rcfg.Config.RoleArn, oi.ReplicationStatus)
 		}
-		if !oi.VersionPurgeStatus.Empty() {
+		if !oi.VersionPurgeStatus.Empty() && !strings.Contains(oi.VersionPurgeStatusInternal, "=") {
 			oi.VersionPurgeStatusInternal = fmt.Sprintf("%s=%s;", rcfg.Config.RoleArn, oi.VersionPurgeStatus)
 		}
 		for k, v := range userDefined {
@@ -492,7 +501,7 @@ func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) Replicate
 		dsc = checkReplicateDelete(GlobalContext, oi.Bucket, ObjectToDelete{
 			ObjectV: ObjectV{
 				ObjectName: oi.Name,
-				VersionID:  oi.VersionID,
+				VersionID:  deleteRuleVersion(oi),
 			},
 		}, oi, ObjectOptions{
 			Versioned:        globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name),

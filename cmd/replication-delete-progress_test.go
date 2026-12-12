@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/bucket/replication"
@@ -32,9 +33,14 @@ import (
 )
 
 func TestDeleteProgressMerge(t *testing.T) {
-	queued := ReplicationState{VersionPurgeStatusInternal: "a=PENDING;b=COMPLETE;", PurgeTargets: map[string]VersionPurgeStatusType{"a": replication.VersionPurgePending, "b": replication.VersionPurgeComplete}}
-	u := deleteReplicationUpdate{purge: true, role: "a", queued: queued, selected: map[string]bool{"a": true, "c": true},
-		results: replicatedInfos{Targets: []replicatedTargetInfo{{Arn: "a", VersionPurgeStatus: replication.VersionPurgeComplete}}}}
+	queued := ReplicationState{
+		VersionPurgeStatusInternal: "a=PENDING;b=COMPLETE;",
+		PurgeTargets:               map[string]VersionPurgeStatusType{"a": replication.VersionPurgePending, "b": replication.VersionPurgeComplete},
+	}
+	u := deleteReplicationUpdate{
+		purge: true, role: "a", queued: queued, selected: map[string]bool{"a": true, "c": true},
+		results: replicatedInfos{Targets: []replicatedTargetInfo{{Arn: "a", VersionPurgeStatus: replication.VersionPurgeComplete}}},
+	}
 	for _, raw := range []string{"PENDING", "a=PENDING;", "a=PENDING;b=FAILED;d=COMPLETE;"} {
 		state, err := u.merge(ObjectInfo{VersionPurgeStatusInternal: raw, ReplicationStatusInternal: "other=COMPLETED;"})
 		if err != nil {
@@ -124,6 +130,16 @@ func TestPoolsDeleteReplicationProgress(t *testing.T) {
 			t.Fatalf("complete purge left a copy: %v", err)
 		}
 	}
+}
+
+type changeDeleteRules struct {
+	ObjectLayer
+	change func()
+}
+
+func (l changeDeleteRules) NewNSLock(bucket string, objects ...string) RWLocker {
+	l.change()
+	return l.ObjectLayer.NewNSLock(bucket, objects...)
 }
 
 type rejectDeleteProgress struct{ ObjectLayer }
@@ -279,9 +295,9 @@ func testReplicationDeleteProgress(obj ObjectLayer, backend, bucket string, rout
 	}
 	task := remove("")
 	version := task.DeleteMarkerVersionID
-	setRules(a)
 	for _, absent := range []bool{false, true} {
 		var saved arnTarget
+		source := obj
 		sys := globalBucketTargetSys
 		if absent {
 			setRules(a, b)
@@ -289,8 +305,10 @@ func testReplicationDeleteProgress(obj ObjectLayer, backend, bucket string, rout
 			saved = sys.arnRemotesMap[b.arn]
 			sys.arnRemotesMap[b.arn] = arnTarget{lastRefresh: UTCNow()}
 			sys.Unlock()
+		} else {
+			source = changeDeleteRules{obj, func() { setRules(a) }}
 		}
-		got := replicateDelete(ctx, task, obj)
+		got := replicateDelete(ctx, task, source)
 		if absent {
 			sys.Lock()
 			sys.arnRemotesMap[b.arn] = saved
@@ -309,11 +327,70 @@ func testReplicationDeleteProgress(obj ObjectLayer, backend, bucket string, rout
 	if entry.versionID != version || entry.RetryCount != 1 {
 		t.Fatalf("retry lost version: %+v", entry)
 	}
+	// B allows marker creation only, A permits only permanent deletion.
+	// Match the operation, but address the actual version on the wire.
+	meta, err := globalBucketMetadataSys.Get(bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := *meta.replicationConfig
+	cfg.Rules = append([]replication.Rule(nil), cfg.Rules...)
+	cfg.Rules[0].DeleteMarkerReplication.Status = replication.Disabled
+	cfg.Rules[1].DeleteReplication.Status = replication.Disabled
+	meta.replicationConfig = &cfg
+	globalBucketMetadataSys.Set(bucket, meta)
 	oi, _ := read(bucket, version)
-	queueReplicationHeal(ctx, bucket, oi, ilmTestReplicationConfig(t, bucket), entry.RetryCount)
+	roi := queueReplicationHeal(ctx, bucket, oi, ilmTestReplicationConfig(t, bucket), entry.RetryCount)
+	if roi.Dsc.targetsMap[a.arn].Replicate || !roi.Dsc.targetsMap[b.arn].Replicate || roi.VersionID != version {
+		t.Fatalf("wrong marker recovery decision: %+v", roi.Dsc)
+	}
 	got := replicateDelete(ctx, receive(), obj)
 	oi, _ = read(bucket, version)
 	if len(got.Targets) != 1 || got.Targets[0].Arn != b.arn || oi.ReplicationStatus != replication.Completed || len(events) != 1 || len(retries) != 0 {
 		t.Fatalf("reinstated destination failed to converge: %+v, status=%s", got, oi.ReplicationStatus)
+	}
+	<-events
+
+	// The original marker is complete. A failed reset is a failed attempt,
+	// but it must not invalidate either of those original receipts.
+	task.OpType = replication.ExistingObjectReplicationType
+	task.TargetArn = b.arn
+	task.ReplicationState.Targets = oi.ReplicationState().Targets
+	sys := globalBucketTargetSys
+	host := sys.GetRemoteTargetClient(bucket, b.arn).EndpointURL().Host
+	audit, stop := replicationTestAudit(ctx, t, bucket)
+	sys.hMutex.Lock()
+	sys.hc[host] = epHealth{Online: false}
+	sys.hMutex.Unlock()
+	got = replicateDelete(ctx, task, obj)
+	sys.hMutex.Lock()
+	sys.hc[host] = epHealth{Online: true}
+	sys.hMutex.Unlock()
+	select {
+	case status := <-audit:
+		if status != "FAILED" {
+			t.Errorf("reset failure audited as %q", status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("reset failure was not audited")
+	}
+	stop()
+	oi, _ = read(bucket, version)
+	if got.ReplicationStatus() != replication.Failed || oi.ReplicationStatus != replication.Completed || len(events) != 0 {
+		t.Fatalf("reset affected original confirmation: %v %s events=%d", got, oi.ReplicationStatus, len(events))
+	}
+
+	remove(version)
+	oi, _ = read(bucket, version)
+	roi = queueReplicationHeal(ctx, bucket, oi, ilmTestReplicationConfig(t, bucket), 0)
+	if !roi.Dsc.targetsMap[a.arn].Replicate || roi.Dsc.targetsMap[b.arn].Replicate || roi.VersionID != version {
+		t.Fatalf("wrong purge recovery decision: %+v", roi.Dsc)
+	}
+	got = replicateDelete(ctx, receive(), obj)
+	_, onSource := read(bucket, version)
+	_, onA := read(a.bucket, version)
+	_, onB := read(b.bucket, version)
+	if len(got.Targets) != 1 || got.Targets[0].Arn != a.arn || onSource || onA || !onB || len(events) != 1 {
+		t.Fatalf("purge crossed rule boundary: source=%t A=%t B=%t result=%+v", onSource, onA, onB, got)
 	}
 }
