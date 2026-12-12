@@ -453,3 +453,49 @@ func runBucketMetadataRMWConflict(t *testing.T, obj ObjectLayer, bucket string,
 		t.Fatalf("%s: concurrent updates lost a field: disk=%+v resident=%+v", name, disk, resident)
 	}
 }
+
+func TestMakeBucketRollsBackWhenMetadataLockFails(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:          t,
+		objAPITest: testMakeBucketRollsBackWhenMetadataLockFails,
+	})
+}
+
+// A failure after the bucket volumes were created (here: the metadata lock
+// cannot be taken) must not leave metadata-less volumes behind. Otherwise a
+// client retry gets BucketAlreadyOwnedByYou and the requested Object Lock and
+// versioning options are lost.
+func testMakeBucketRollsBackWhenMetadataLockFails(obj ObjectLayer, instanceType, _ string,
+	_ http.Handler, _ auth.Credentials, t *testing.T,
+) {
+	bucket := getRandomBucketName()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	hook := func(b string) {
+		if b == bucket {
+			cancel()
+		}
+	}
+	lockBucketMetadataAcquireHook.Store(&hook)
+	defer lockBucketMetadataAcquireHook.Store(nil)
+
+	if err := obj.MakeBucket(ctx, bucket, MakeBucketOptions{LockEnabled: true}); err == nil {
+		t.Fatalf("%s: MakeBucket succeeded although its metadata lock failed", instanceType)
+	}
+	lockBucketMetadataAcquireHook.Store(nil)
+
+	if _, err := obj.GetBucketInfo(t.Context(), bucket, BucketOptions{}); !isErrBucketNotFound(err) {
+		t.Fatalf("%s: failed MakeBucket left bucket volumes behind: %v", instanceType, err)
+	}
+	if err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{LockEnabled: true}); err != nil {
+		t.Fatalf("%s: retry after failed MakeBucket: %v", instanceType, err)
+	}
+	meta, err := readBucketMetadata(t.Context(), obj, bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.ObjectLockConfigXML) == 0 {
+		t.Fatalf("%s: retried bucket lost its Object Lock configuration", instanceType)
+	}
+}
