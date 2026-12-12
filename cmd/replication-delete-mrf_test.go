@@ -38,7 +38,19 @@ import (
 	loghttp "github.com/minio/minio/internal/logger/target/http"
 	"github.com/minio/minio/internal/once"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
+	"github.com/rcrowley/go-metrics"
 )
+
+// These tests install and replace the global replication pool. Keep the
+// real counters, without the background worker sampler that reads that pool.
+func newDeleteTestStats() *ReplicationStats {
+	return &ReplicationStats{
+		Cache:   make(map[string]*BucketReplicationStats),
+		qCache:  newQueueCache(metrics.NewRegistry()),
+		pCache:  newProxyStatsCache(),
+		srStats: newSRStats(),
+	}
+}
 
 type markerRecoveryCase struct {
 	name                                                                                                          string
@@ -142,7 +154,7 @@ func testReplicationMRFMarkerRecovery(t *testing.T, obj ObjectLayer, backend, bu
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	defer replicationTestCapacity(obj)()
-	stats := NewReplicationStats(ctx, nil)
+	stats := newDeleteTestStats()
 	oldStats := globalReplicationStats.Swap(stats)
 	defer globalReplicationStats.Store(oldStats)
 	oldPool := globalReplicationPool
