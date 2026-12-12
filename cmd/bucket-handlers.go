@@ -649,14 +649,14 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		// callbacks and holds the same lock as retention and legal-hold writes.
 		oi, err := objectAPI.DeleteObject(ctx, bucket, object.ObjectName, opts)
 		delObj := DeletedObject{
-			ObjectName:       object.ObjectName,
-			VersionID:        object.VersionID,
-			ReplicationState: oi.ReplicationState(),
+			ObjectName:        object.ObjectName,
+			VersionID:         object.VersionID,
+			ReplicationState:  oi.ReplicationState(),
+			DeleteMarkerMTime: DeleteMarkerMTime{oi.ModTime},
 		}
 		if object.VersionID == "" && oi.DeleteMarker {
 			delObj.DeleteMarker = true
 			delObj.DeleteMarkerVersionID = oi.VersionID
-			delObj.DeleteMarkerMTime = DeleteMarkerMTime{oi.ModTime}
 		}
 		dObjects[i] = delObj
 		errs[i] = err
@@ -731,7 +731,8 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			continue
 		}
 
-		if replicateDeletes && (dobj.DeleteMarkerReplicationStatus() == replication.Pending || dobj.VersionPurgeStatus() == replication.VersionPurgePending) {
+		if replicateDeletes && dobj.ReplicationState.ReplicateDecisionStr != "" &&
+			(dobj.DeleteMarkerReplicationStatus() == replication.Pending || dobj.VersionPurgeStatus().Pending()) {
 			// copy so we can re-add null ID.
 			dobj := dobj
 			if isDirObject(dobj.ObjectName) && dobj.VersionID == "" {

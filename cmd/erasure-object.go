@@ -2271,7 +2271,7 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		if opts.DeleteMarker {
 			versionFound = false
 		} else if !tryDel {
-			if opts.isVersionPurge() && (isErrObjectNotFound(gerr) || isErrVersionNotFound(gerr)) {
+			if opts.needsPurgeProof() && (isErrObjectNotFound(gerr) || isErrVersionNotFound(gerr)) {
 				if err := er.checkPurgeAbsent(ctx, bucket, object, opts.VersionID); err != nil {
 					return objInfo, err
 				}
@@ -2300,15 +2300,23 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		}
 	}
 
+	if opts.deleteUpdate != nil {
+		if gerr != nil && !isErrMethodNotAllowed(gerr) {
+			return objInfo, gerr
+		}
+		if err := opts.resolveDeleteReplication(goi); err != nil {
+			return objInfo, err
+		}
+	}
 	if opts.EvalMetadataFn != nil {
 		dsc, err := opts.EvalMetadataFn(&goi, gerr)
 		if err != nil {
 			return ObjectInfo{}, err
 		}
-		if dsc.ReplicateAny() {
-			opts.SetDeleteReplicationState(dsc, opts.VersionID)
-			goi.replicationDecision = opts.DeleteReplication.ReplicateDecisionStr
+		if err := opts.registerDeleteReplication(dsc, goi); err != nil {
+			return ObjectInfo{}, err
 		}
+		goi.replicationDecision = opts.DeleteReplication.ReplicateDecisionStr
 	}
 
 	// When versioning is disabled or suspended for this key, an unaddressed
