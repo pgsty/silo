@@ -522,6 +522,12 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 	}
 	wg.Wait()
 
+	// Even a nonempty decision can yield no target results. Writing back
+	// a version ID with empty replication state can purge the source version.
+	if len(rinfos.Targets) == 0 {
+		return rinfos
+	}
+
 	replicationStatus = rinfos.ReplicationStatus()
 	prevStatus := dobj.DeleteMarkerReplicationStatus()
 

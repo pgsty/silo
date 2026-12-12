@@ -3407,7 +3407,10 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		Host:         handlers.GetSourceIP(r),
 	})
 
-	if objInfo.ReplicationStatus == replication.Pending || objInfo.VersionPurgeStatus == replication.VersionPurgePending {
+	// A reused marker can still be pending from an earlier DELETE.
+	// Only schedule work selected by this request.
+	if objInfo.replicationDecision != "" && (objInfo.ReplicationStatus == replication.Pending ||
+		objInfo.VersionPurgeStatus == replication.VersionPurgePending) {
 		dmVersionID := ""
 		versionID := ""
 		if objInfo.DeleteMarker && objInfo.VersionPurgeStatus.Empty() {

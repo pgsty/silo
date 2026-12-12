@@ -214,6 +214,7 @@ func testReplicateDeleteMarkerPurge(obj ObjectLayer, instanceType, bucket string
 		deletion.VersionID, deletion.DeleteMarkerVersionID = "", version
 	}
 
+	checkDeleteReplicationWithoutTargets(t, obj, deletion, arn)
 	result := replicateDelete(context.Background(), deletion, markerPurgeUpdateLayer{ObjectLayer: obj, t: t})
 	if result.VersionPurgeStatus() != replication.VersionPurgeComplete {
 		t.Errorf("remote purge result = %s, want COMPLETE", result.VersionPurgeStatus())
