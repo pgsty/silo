@@ -859,94 +859,199 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 	return firstErr
 }
 
-// MakeBucket - creates a new bucket across all serverPools simultaneously
-// even if one of the sets fail to create buckets, we proceed all the successful
-// operations.
-func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
-	// Verify if bucket is valid.
-	if !isMinioMetaBucketName(bucket) {
-		if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
-			return BucketNameInvalid{Bucket: bucket}
-		}
-
-		if !opts.NoLock {
-			// Lock the bucket name before creating.
-			lk := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
-			lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
-			if err != nil {
-				return err
-			}
-
-			ctx = lkctx.Context()
-			defer lk.Unlock(lkctx)
+// checkBucketVolumes distinguishes a new name from an existing bucket with
+// missing volumes. HeadBucket's quorum reduction can hide a minority of
+// existing volumes. Even one prevents us from resetting the configuration.
+func (z *erasureServerPools) checkBucketVolumes(ctx context.Context, bucket string) (partial bool, err error) {
+	var disks []StorageAPI
+	for _, pool := range z.serverPools {
+		for _, set := range pool.sets {
+			disks = append(disks, set.getDisks()...)
 		}
 	}
-
-	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); !ok {
-			// Delete created buckets, ignoring errors.
-			z.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
-				NoLock:     true,
-				NoRecreate: true,
-			})
+	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	defer cancel()
+	g := errgroup.WithNErrs(len(disks)).WithConcurrency(32)
+	for i, disk := range disks {
+		g.Go(func() error {
+			if disk == OfflineDisk {
+				return errDiskNotFound
+			}
+			_, err := disk.StatVol(ctx, bucket)
+			return err
+		}, i)
+	}
+	errs := g.Wait()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	present, missing := 0, 0
+	for _, err := range errs {
+		if err == nil {
+			present++
+		} else if errors.Is(err, errVolumeNotFound) {
+			missing++
 		}
+	}
+	switch {
+	case len(disks) == 0:
+		return false, InsufficientWriteQuorum{Bucket: bucket}
+	case present == len(disks):
+		return false, BucketExists{Bucket: bucket}
+	case present > 0:
+		return true, nil
+	case missing == len(disks):
+		// Only unanimous absence permits replacing stale metadata from a
+		// deleted bucket. A genuine recreate must not inherit its policy.
+		return false, nil
+	}
+
+	// Storage clients can be offline while the volume peers are ready.
+	// In degraded mode require both a negative peer lookup and no stored
+	// metadata. A silent drive could hold the last volume of a partial create.
+	if _, err := z.s3Peer.GetBucketInfo(ctx, bucket, BucketOptions{}); !isErrBucketNotFound(err) {
+		return false, InsufficientWriteQuorum{Bucket: bucket}
+	}
+	key := pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile)
+	if err = checkConfig(ctx, z, key); errors.Is(err, errConfigNotFound) {
+		// A new consolidated record would also hide standalone legacy
+		// policies or lock settings, even though their files survive.
+		meta := newBucketMetadata(bucket)
+		configs, err := meta.getAllLegacyConfigs(ctx, z)
+		if err != nil || len(configs) == 0 {
+			return false, err
+		}
+	} else if err != nil {
+		return false, err
+	}
+	return false, InsufficientWriteQuorum{Bucket: bucket}
+}
+
+// MakeBucket persists and publishes the configuration before making volumes
+// visible to object writers. A failed save or peer call can have committed.
+// Never undo it with DeleteBucket: the name lock does not exclude object PUTs.
+func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
+	if isMinioMetaBucketName(bucket) {
+		if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+			return err
+		}
+		meta := newBucketMetadata(bucket)
+		meta.SetCreatedAt(opts.CreatedAt)
+		return toObjectErr(meta.Save(context.Background(), z), bucket)
+	}
+	if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
+		return BucketNameInvalid{Bucket: bucket}
+	}
+	if !opts.NoLock {
+		lk := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
+		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+		if err != nil {
+			return err
+		}
+		ctx = lkctx.Context()
+		defer lk.Unlock(lkctx)
+	}
+
+	var partial bool
+	if !opts.ForceCreate {
+		var err error
+		partial, err = z.checkBucketVolumes(ctx, bucket)
+		if err != nil {
+			return toObjectErr(err, bucket)
+		}
+	}
+	if err := z.prepareBucketMetadata(ctx, bucket, opts, partial); err != nil {
+		return toObjectErr(err, bucket)
+	}
+	if partial {
+		// This force flag applies only to mkdir. Existing metadata is unchanged.
+		opts.ForceCreate = true
+	}
+	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+		return err
+	}
+	if partial {
+		// Preserve the existing-bucket response and the S3 protection check.
+		return BucketExists{Bucket: bucket}
+	}
+	return nil
+}
+
+// prepareBucketMetadata runs under the bucket name lock. Refresh peers after
+// releasing metadata.lock: they may have cached defaults for a missing bucket,
+// and a partial MakeBucket can expose volumes even when the caller sees 503.
+func (z *erasureServerPools) prepareBucketMetadata(ctx context.Context, bucket string, opts MakeBucketOptions, partial bool) error {
+	ctx, unlock, err := lockBucketMetadata(ctx, z, bucket)
+	if err != nil {
+		return err
+	}
+	var published bool
+	defer func() {
+		unlock()
+		if published && globalIsDistErasure {
+			globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
+		}
+	}()
+
+	if partial {
+		err = z.publishStoredBucketMetadata(ctx, bucket, opts.LockEnabled)
+		published = err == nil
 		return err
 	}
 
-	if isMinioMetaBucketName(bucket) {
-		meta := newBucketMetadata(bucket)
-		meta.SetCreatedAt(opts.CreatedAt)
-		if err := meta.Save(context.Background(), z); err != nil {
-			return toObjectErr(err, bucket)
-		}
-		globalBucketMetadataSys.Set(bucket, meta)
-		return nil
-	}
-
-	ctx, unlock, err := lockBucketMetadata(ctx, z, bucket)
-	if err != nil {
-		return toObjectErr(err, bucket)
-	}
-	err = func() error {
-		defer unlock()
-		meta := newBucketMetadata(bucket)
-		if opts.ForceCreate {
-			existing, err := loadBucketMetadataParse(ctx, z, bucket, true)
-			if err == nil {
-				meta = existing
-			} else if !errors.Is(err, errConfigNotFound) {
-				return err
-			}
-		}
-		if meta.Created.IsZero() {
-			meta.SetCreatedAt(opts.CreatedAt)
-		}
-		if opts.LockEnabled {
-			if err := enablePeerBucketVersioning(&meta, true); err != nil {
-				return err
-			}
-			if len(meta.ObjectLockConfigXML) == 0 {
-				meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
-				meta.ObjectLockConfigUpdatedAt = meta.Created
-			}
-		}
-		if opts.VersioningEnabled {
-			if err := enablePeerBucketVersioning(&meta, opts.LockEnabled); err != nil {
-				return err
-			}
-		}
-		if err = meta.Save(bgContext(ctx), z); err != nil {
+	meta := newBucketMetadata(bucket)
+	if opts.ForceCreate {
+		// Site replication and imports explicitly adopt an existing bucket.
+		meta, err = loadBucketMetadataParse(ctx, z, bucket, true)
+		if err != nil {
 			return err
 		}
-		globalBucketMetadataSys.Set(bucket, meta)
-		return nil
-	}()
-	if err != nil {
-		return toObjectErr(err, bucket)
 	}
-
-	// Success.
+	if meta.Created.IsZero() {
+		meta.SetCreatedAt(opts.CreatedAt)
+	}
+	if opts.LockEnabled || opts.VersioningEnabled {
+		if err := enablePeerBucketVersioning(&meta, opts.LockEnabled); err != nil {
+			return err
+		}
+	}
+	if opts.LockEnabled && len(meta.ObjectLockConfigXML) == 0 {
+		meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
+		meta.ObjectLockConfigUpdatedAt = meta.Created
+	}
+	if err := meta.Save(bgContext(ctx), z); err != nil {
+		// An adoption may have committed despite lost replies. Publish only
+		// what can be read back, never the attempted in-memory edit.
+		if opts.ForceCreate {
+			published = z.publishStoredBucketMetadata(bgContext(ctx), bucket, false) == nil
+		}
+		return err
+	}
+	globalBucketMetadataSys.Set(bucket, meta)
+	published = true
 	return nil
+}
+
+// publishStoredBucketMetadata requires a complete, readable record. Do not
+// migrate, rewrite, or infer ownership from bare or legacy directories.
+func (z *erasureServerPools) publishStoredBucketMetadata(ctx context.Context, bucket string, requireLock bool) error {
+	meta, err := readBucketMetadata(ctx, z, bucket)
+	if err != nil && !errors.Is(err, errConfigNotFound) {
+		return err
+	}
+	if meta.Created.IsZero() {
+		return InsufficientWriteQuorum{Bucket: bucket}
+	}
+	if requireLock {
+		locked, err := meta.hasFullObjectLock()
+		if err != nil {
+			return err
+		}
+		if !locked {
+			return BucketExists{Bucket: bucket}
+		}
+	}
+	return meta.publishStored(ctx, z, bucket)
 }
 
 func (z *erasureServerPools) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (gr *GetObjectReader, err error) {
