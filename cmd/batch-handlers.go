@@ -29,6 +29,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -274,6 +275,15 @@ func pullAuthzRequests(bucket, object, versionID string, keepsVersion bool, opts
 	return reqs
 }
 
+// batchTargetKey joins a configured directory prefix to an S3 key. Both
+// strings are logical names. Preserve every byte supplied by the source.
+func batchTargetKey(prefix, key string) string {
+	if prefix == "" || strings.HasSuffix(prefix, slashSeparator) {
+		return prefix + key
+	}
+	return prefix + slashSeparator + key
+}
+
 // ReplicateFromSource copies one version from the remote source to the local
 // target. A write that would replace a version protected by Object Lock
 // returns ObjectLocked and leaves it.
@@ -281,9 +291,9 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	srcBucket := r.Source.Bucket
 	tgtBucket := r.Target.Bucket
 	srcObject := srcObjInfo.Name
-	tgtObject := srcObjInfo.Name
-	if r.Target.Prefix != "" {
-		tgtObject = pathJoin(r.Target.Prefix, srcObjInfo.Name)
+	tgtObject := batchTargetKey(r.Target.Prefix, srcObject)
+	if err := checkPutObjectArgs(ctx, tgtBucket, tgtObject); err != nil {
+		return err
 	}
 
 	p, err := sub.principal(ctx)
@@ -360,7 +370,7 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 		if err != nil {
 			return err
 		}
-		return r.copyWithMultipartfromSource(ctx, api, core, srcObjInfo, opts, partsCount)
+		return r.copyWithMultipartfromSource(ctx, api, core, srcObjInfo, tgtObject, opts, partsCount)
 	}
 	gopts := minio.GetObjectOptions{
 		VersionID: srcObjInfo.VersionID,
@@ -383,14 +393,10 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	return err
 }
 
-func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, api ObjectLayer, c *minio.Core, srcObjInfo ObjectInfo, opts ObjectOptions, partsCount int) (err error) {
+func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, api ObjectLayer, c *minio.Core, srcObjInfo ObjectInfo, tgtObject string, opts ObjectOptions, partsCount int) (err error) {
 	srcBucket := r.Source.Bucket
 	tgtBucket := r.Target.Bucket
 	srcObject := srcObjInfo.Name
-	tgtObject := srcObjInfo.Name
-	if r.Target.Prefix != "" {
-		tgtObject = pathJoin(r.Target.Prefix, srcObjInfo.Name)
-	}
 	if r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3 {
 		opts.VersionID = ""
 	}
@@ -839,6 +845,14 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 }
 
 func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLayer, remoteClnt *minio.Client, entries []ObjectInfo, prefix string, sub *batchJobSubmitter) error {
+	// Snowball extraction cleans regular-file paths. Send the entire batch
+	// through the existing per-object fallback if an entry would change.
+	for _, entry := range entries {
+		key := batchTargetKey(prefix, entry.Name)
+		if key != trimLeadingSlash(path.Clean(key)) {
+			return ObjectNameInvalid{Bucket: r.Target.Bucket, Object: key}
+		}
+	}
 	// An entry the submitter may not read ends the archive and the job; an
 	// entry whose metadata cannot be read ends the archive.
 	var refused, readErr error
@@ -895,9 +909,7 @@ func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLa
 				return
 			}
 
-			if prefix != "" {
-				entry.Name = pathJoin(prefix, entry.Name)
-			}
+			entry.Name = batchTargetKey(prefix, entry.Name)
 
 			snowballObj := minio.SnowballObject{
 				// Create path to store objects within the bucket.
@@ -980,8 +992,8 @@ func (r *BatchJobReplicateV1) pushAuthzRequests(oi ObjectInfo) []batchAuthzReque
 func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectLayer, c *minio.Core, srcObjInfo ObjectInfo, retry bool, sub *batchJobSubmitter) error {
 	srcBucket := r.Source.Bucket
 	tgtBucket := r.Target.Bucket
-	tgtPrefix := r.Target.Prefix
 	srcObject := srcObjInfo.Name
+	tgtObject := batchTargetKey(r.Target.Prefix, srcObject)
 	s3Type := r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3
 
 	p, err := sub.principal(ctx)
@@ -995,12 +1007,12 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 			}
 		}
 		if retry && !s3Type {
-			if _, err := c.StatObject(ctx, tgtBucket, pathJoin(tgtPrefix, srcObject), minio.StatObjectOptions{
+			if _, err := c.StatObject(ctx, tgtBucket, tgtObject, minio.StatObjectOptions{
 				VersionID: srcObjInfo.VersionID,
 				Internal: minio.AdvancedGetOptions{
 					ReplicationProxyRequest: "false",
 				},
-			}); isErrMethodNotAllowed(ErrorRespToObjectError(err, tgtBucket, pathJoin(tgtPrefix, srcObject))) {
+			}); isErrMethodNotAllowed(ErrorRespToObjectError(err, tgtBucket, tgtObject)) {
 				return nil
 			}
 		}
@@ -1014,7 +1026,7 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 			dmVersionID = ""
 			versionID = ""
 		}
-		return c.RemoveObject(ctx, tgtBucket, pathJoin(tgtPrefix, srcObject), minio.RemoveObjectOptions{
+		return c.RemoveObject(ctx, tgtBucket, tgtObject, minio.RemoveObjectOptions{
 			VersionID: versionID,
 			Internal: minio.AdvancedRemoveOptions{
 				ReplicationDeleteMarker: dmVersionID != "",
@@ -1030,7 +1042,7 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 		if err := gopts.SetMatchETag(srcObjInfo.ETag); err != nil {
 			return err
 		}
-		if _, err := c.StatObject(ctx, tgtBucket, pathJoin(tgtPrefix, srcObject), gopts); err == nil {
+		if _, err := c.StatObject(ctx, tgtBucket, tgtObject, gopts); err == nil {
 			return nil
 		}
 	}
@@ -1078,11 +1090,11 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 		putOpts.Internal = minio.AdvancedPutOptions{}
 	}
 	if isMP {
-		if err := replicateObjectWithMultipart(ctx, c, tgtBucket, pathJoin(tgtPrefix, objInfo.Name), rd, objInfo, putOpts); err != nil {
+		if err := replicateObjectWithMultipart(ctx, c, tgtBucket, tgtObject, rd, objInfo, putOpts); err != nil {
 			return err
 		}
 	} else {
-		if _, err = c.PutObject(ctx, tgtBucket, pathJoin(tgtPrefix, objInfo.Name), rd, size, "", "", putOpts); err != nil {
+		if _, err = c.PutObject(ctx, tgtBucket, tgtObject, rd, size, "", "", putOpts); err != nil {
 			return err
 		}
 	}
