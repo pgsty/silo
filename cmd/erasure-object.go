@@ -490,8 +490,12 @@ func (er erasureObjects) GetObjectInfo(ctx context.Context, bucket, object strin
 		if err != nil {
 			return ObjectInfo{}, err
 		}
+		if dl, ok := lk.(*distLockInstance); ok && opts.putLookup {
+			defer dl.rUnlockBeforeWrite(ctx, lkctx)
+		} else {
+			defer lk.RUnlock(lkctx)
+		}
 		ctx = lkctx.Context()
-		defer lk.RUnlock(lkctx)
 	}
 
 	return er.getObjectInfo(ctx, bucket, object, opts)

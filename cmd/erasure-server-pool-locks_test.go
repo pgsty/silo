@@ -690,3 +690,82 @@ func TestLockDomainCopyLookupEndsWithLease(t *testing.T) {
 		t.Error("COPY succeeded after losing its lock")
 	}
 }
+
+// Delay only read release. Count lock attempts rather than timing
+// the randomized backoff after a write collides with its own lookup.
+type putLookupLocker struct {
+	*localLocker
+	delay         time.Duration
+	reads, writes atomic.Int32
+}
+
+func (l *putLookupLocker) RUnlock(ctx context.Context, args dsync.LockArgs) (bool, error) {
+	l.reads.Add(1)
+	time.Sleep(l.delay)
+	return l.localLocker.RUnlock(ctx, args)
+}
+
+func (l *putLookupLocker) Lock(ctx context.Context, args dsync.LockArgs) (bool, error) {
+	l.writes.Add(1)
+	return l.localLocker.Lock(ctx, args)
+}
+
+func TestSinglePoolPutLookupUnlock(t *testing.T) {
+	z, bucket := ldPool(t, ldDsync)
+	key := ldKey(t, z, "lookup", 1)
+	set := z.serverPools[0].getHashedSet(key)
+	synctest.Test(t, func(t *testing.T) {
+		l := &putLookupLocker{localLocker: newLocker(), delay: time.Millisecond}
+		set.getLockers = func() ([]dsync.NetLocker, string) { return []dsync.NetLocker{l}, "lookup" }
+		ldMustPut(t, z, bucket, key, "inline")
+		synctest.Wait()
+		if r, w := l.reads.Load(), l.writes.Load(); r != 1 || w != 1 {
+			t.Fatalf("PUT made %d read releases and %d write attempts, want one of each", r, w)
+		}
+	})
+}
+
+func TestPutLookupReleaseBound(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		put, cancel bool
+		wait        time.Duration
+	}{
+		{"read", false, false, 0},
+		{"put", true, false, 5 * time.Millisecond},
+		{"canceled put", true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				voter := &putLookupLocker{localLocker: newLocker(), delay: time.Second}
+				lk := newNSLock(true).NewNSLock(func() ([]dsync.NetLocker, string) {
+					return []dsync.NetLocker{voter}, "lookup"
+				}, "bucket", "key")
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				held, err := lk.GetRLock(ctx, globalOperationTimeout)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.cancel {
+					cancel()
+				}
+				start := time.Now()
+				if tc.put {
+					lk.(*distLockInstance).rUnlockBeforeWrite(ctx, held)
+				} else {
+					lk.RUnlock(held)
+				}
+				if elapsed := time.Since(start); elapsed != tc.wait {
+					t.Fatalf("release waited %v, want %v", elapsed, tc.wait)
+				}
+				// Returning to the caller must not cancel the release RPC.
+				time.Sleep(voter.delay)
+				synctest.Wait()
+				if len(voter.DupLockMap()) != 0 {
+					t.Fatal("read lock survived the delayed release")
+				}
+			})
+		})
+	}
+}

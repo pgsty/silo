@@ -232,12 +232,27 @@ func (di *distLockInstance) GetRLock(ctx context.Context, timeout *dynamicTimeou
 	return di.acquire(ctx, timeout, getSource(2), true)
 }
 
-// RUnlock - block until read lock is released.
+// RUnlock starts releasing a distributed read lock asynchronously.
 func (di *distLockInstance) RUnlock(lc LockContext) {
 	if lc.cancel != nil {
 		lc.cancel()
 	}
 	di.rwMutex.RUnlock(lc.ctx)
+}
+
+// A fast PUT can finish encoding before its own lookup releases the read
+// lock, sending the writer into normal contention backoff. Wait only for the
+// first release round, with a short cap so one unresponsive peer cannot hold
+// up a healthy write quorum. Cancellation never stops the actual release.
+func (di *distLockInstance) rUnlockBeforeWrite(ctx context.Context, lc LockContext) {
+	lc.Cancel()
+	first := make(chan struct{})
+	di.rwMutex.RUnlockNotify(lc.ctx, first)
+	select {
+	case <-first:
+	case <-ctx.Done():
+	case <-time.After(5 * time.Millisecond):
+	}
 }
 
 // localLockInstance - frontend/top-level interface for namespace locks.

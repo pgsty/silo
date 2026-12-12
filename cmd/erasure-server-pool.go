@@ -633,21 +633,16 @@ func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, objec
 	return idx, nil
 }
 
-// getPoolIdx returns the found previous object and its corresponding pool idx,
-// if none are found falls back to most available space pool, this function is
-// designed to be only used by PutObject, CopyObject (newObject creation) and NewMultipartUpload.
-func (z *erasureServerPools) getPoolIdx(ctx context.Context, bucket, object string, size int64) (idx int, err error) {
-	return z.getWritePoolIdx(ctx, bucket, object, size, false)
-}
-
 // getWritePoolIdx keeps the write-allocation policy when the caller already
 // holds the pools-layer object lock and must not reacquire a set read lock.
 func (z *erasureServerPools) getWritePoolIdx(ctx context.Context, bucket, object string, size int64, noLock bool) (idx int, err error) {
-	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, ObjectOptions{
-		NoLock:             noLock,
-		SkipDecommissioned: true,
-		SkipRebalancing:    true,
-	})
+	return z.getWritePoolIdxWithOpts(ctx, bucket, object, size, ObjectOptions{NoLock: noLock})
+}
+
+func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket, object string, size int64, opts ObjectOptions) (idx int, err error) {
+	opts.SkipDecommissioned = true
+	opts.SkipRebalancing = true
+	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, opts)
 
 	if err != nil && !isErrObjectNotFound(err) {
 		return -1, err
@@ -1272,7 +1267,7 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 
 	object = encodeDirObject(object)
 	if z.SinglePool() {
-		_, err := z.getPoolIdx(ctx, bucket, object, data.Size())
+		_, err := z.getWritePoolIdxWithOpts(ctx, bucket, object, data.Size(), ObjectOptions{putLookup: true})
 		if err != nil {
 			return ObjectInfo{}, err
 		}
@@ -2498,7 +2493,7 @@ func (z *erasureServerPools) PutObjectPart(ctx context.Context, bucket, object, 
 	}
 
 	if z.SinglePool() {
-		_, err := z.getPoolIdx(ctx, bucket, object, data.Size())
+		_, err := z.getWritePoolIdx(ctx, bucket, object, data.Size(), false)
 		if err != nil {
 			return PartInfo{}, err
 		}
