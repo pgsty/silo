@@ -24,6 +24,21 @@ import (
 	"syscall"
 )
 
+// Use a distinct error per failure, as with os.PathError. Unrelated storage
+// paths must not gain a common vote or be decoded as an invalid key.
+const storagePathTooLong = "storage path too long"
+
+// On Linux the raw errno has the same text as errFileNameTooLong. Only
+// the storage layer can identify an object name error. Do not give a raw
+// path failure that meaning when converting to an object or peer error.
+func unwrapStorageError(err error) error {
+	err = unwrapAll(err)
+	if runtime.GOOS == "linux" && err == syscall.ENAMETOOLONG {
+		return errors.New(storagePathTooLong)
+	}
+	return err
+}
+
 // No space left on device error
 func isSysErrNoSpace(err error) bool {
 	return errors.Is(err, syscall.ENOSPC)

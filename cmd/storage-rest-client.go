@@ -112,6 +112,10 @@ func toStorageErr(err error) error {
 		return errFileVersionNotFound
 	case errFileNameTooLong.Error():
 		return errFileNameTooLong
+	case storagePathTooLong:
+		// Grid returns comparable strings. Keep unrelated path failures
+		// distinct for quorum voting, just like local path errors.
+		return errors.New(storagePathTooLong)
 	case errFileAccessDenied.Error():
 		return errFileAccessDenied
 	case errPathNotFound.Error():
@@ -156,6 +160,12 @@ func toStorageErr(err error) error {
 		return errInconsistentDisk
 	case grid.ErrDisconnected.Error():
 		return errDiskNotFound
+	}
+	// Grid preserves the full PathError as a comparable string. Different
+	// nodes can use identical paths. Keep these failures independent like
+	// local PathErrors, without treating the suffix as a key error.
+	if remote, ok := err.(grid.RemoteErr); ok && strings.HasSuffix(string(remote), ": "+errFileNameTooLong.Error()) {
+		return errors.New(string(remote))
 	}
 	return err
 }

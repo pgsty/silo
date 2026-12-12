@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -562,6 +563,14 @@ func objectQuorumFromMeta(ctx context.Context, partsMetaData []FileInfo, errs []
 	}
 
 	reducedErr := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, expectedRQuorum)
+	// Component limits can differ by drive. The other half of a set may
+	// still hold a readable object, even when those drives are offline.
+	// In that case a name error cannot settle the lookup. Let the other
+	// answers decide, including a tied not-found quorum during PUT.
+	if reducedErr == errFileNameTooLong && countErrs(errs, errFileNameTooLong) <= len(errs)/2 {
+		ignored := slices.Concat(objectOpIgnoredErrs, []error{errFileNameTooLong})
+		reducedErr = reduceReadQuorumErrs(ctx, errs, ignored, expectedRQuorum)
+	}
 	if reducedErr != nil {
 		return -1, -1, reducedErr
 	}

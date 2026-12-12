@@ -119,7 +119,7 @@ func (s *storageRESTServer) getStorage() StorageAPI {
 }
 
 func (s *storageRESTServer) writeErrorResponse(w http.ResponseWriter, err error) {
-	err = unwrapAll(err)
+	err = unwrapStorageError(err)
 	switch err {
 	case errDiskStale:
 		w.WriteHeader(http.StatusPreconditionFailed)

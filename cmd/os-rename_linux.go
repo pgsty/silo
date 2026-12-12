@@ -21,10 +21,17 @@
 package cmd
 
 import (
+	"os"
 	"syscall"
 )
 
 // RenameSys is low level call in case of Linux this uses syscall.Rename() directly.
 func RenameSys(src, dst string) (err error) {
-	return syscall.Rename(src, dst)
+	err = syscall.Rename(src, dst)
+	if err == syscall.ENAMETOOLONG {
+		// Either operand may have failed. Sending just the errno over
+		// Grid would give it the same text as errFileNameTooLong.
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+	}
+	return err
 }

@@ -33,8 +33,7 @@ func toObjectErr(oerr error, params ...string) error {
 		return nil
 	}
 
-	// Unwarp the error first
-	err := unwrapAll(oerr)
+	err := unwrapStorageError(oerr)
 
 	if err == context.Canceled {
 		return context.Canceled
