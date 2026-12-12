@@ -226,6 +226,26 @@ func TestDeepTieredObjectRetirement(t *testing.T) {
 	if _, err := d.ReadAll(ctx, vol, backup); !errors.Is(err, errFileNotFound) {
 		t.Fatalf("private manifest: %v", err)
 	}
+	// Deleting a deep transitioned object must also succeed via single and bulk
+	// DeleteVersion, since no local shards can exist at its UUID path.
+	for _, op := range []string{"delete", "bulk-delete"} {
+		t.Run(op, func(t *testing.T) {
+			if err := d.WriteMetadata(ctx, "", bucket, key, old); err != nil {
+				t.Fatal(err)
+			}
+			del := FileInfo{}
+			del.SetTierFreeVersionID(mustGetUUID())
+			var derr error
+			if op == "delete" {
+				derr = d.DeleteVersion(ctx, bucket, key, del, false, DeleteOptions{})
+			} else {
+				derr = d.DeleteVersions(ctx, bucket, []FileInfoVersions{{Name: key, Versions: []FileInfo{del}}}, DeleteOptions{})[0]
+			}
+			if derr != nil {
+				t.Fatalf("deep transitioned %s: %v", op, derr)
+			}
+		})
+	}
 }
 
 // Failure before applying a bind and loss of the reply after applying it have
@@ -327,6 +347,40 @@ func TestRetirementWithMissingReplies(t *testing.T) {
 				for i := range count {
 					if _, err := disks[i].ReadAll(ctx, bucket, pathJoin(key, old.DataDir, xlStorageFormatFileBackup)); err != nil {
 						t.Fatalf("unproven backup on drive %d: %v", i, err)
+					}
+				}
+				// Age the journal beyond the in-flight bind RPC window: an offline
+				// drive stays queued, while online drives reporting not-found drain
+				// without touching their unproven fixed backups.
+				stale := time.Now().Add(-(2*globalDriveConfig.GetMaxTimeout() + time.Minute))
+				for _, d := range disks {
+					items, _ := d.ListDir(ctx, "", minioMetaBucket, dataRetirementDir, -1)
+					for _, name := range items {
+						p := filepath.Join(d.Endpoint().Path, minioMetaBucket, dataRetirementDir, name)
+						if err := os.Chtimes(p, stale, stale); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				offline := slices.Clone(disks)
+				offline[0] = nil
+				swap(offline)
+				for _, d := range disks {
+					er.retryRetirements(ctx, z, d)
+				}
+				if got := retirementRecords(t, disks); len(got) != 1 || len(got[0].Targets) != 1 || got[0].Targets[disks[0].Endpoint().String()].Dir != old.DataDir {
+					t.Fatalf("aged unbound replay dropped offline drive or kept online ones: %+v", got)
+				}
+				swap(disks)
+				for _, d := range disks {
+					er.retryRetirements(ctx, z, d)
+				}
+				if got := retirementRecords(t, disks); len(got) != 0 {
+					t.Fatalf("aged unbound journal did not drain after all drives answered not-found: %+v", got)
+				}
+				for i := range count {
+					if _, err := disks[i].ReadAll(ctx, bucket, pathJoin(key, old.DataDir, xlStorageFormatFileBackup)); err != nil {
+						t.Fatalf("unproven backup removed after draining aged journal on drive %d: %v", i, err)
 					}
 				}
 				return
@@ -456,62 +510,68 @@ func TestInterruptedMultipartDeletionPreservesNewVersion(t *testing.T) {
 }
 
 func TestHealSharedDirectoryInlineAlias(t *testing.T) {
-	d, _, err := newXLStorageTestSetup(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	ctx := t.Context()
-	const bucket, key = "test-bucket", "parent"
-	if err := d.MakeVol(ctx, bucket); err != nil {
-		t.Fatal(err)
-	}
-	old := newFileInfo(key, 2, 2)
-	old.DataDir, old.Erasure.Index, old.ModTime = mustGetUUID(), 1, UTCNow()
-	old.VersionID = mustGetUUID()
-	old.Data, old.Size = []byte("shared inline"), 13
-	old.AddObjectPart(1, "", 13, 13, old.ModTime, nil, nil)
-	var xl xlMetaV2
-	if err := xl.AddVersion(old); err != nil {
-		t.Fatal(err)
-	}
-	history := old
-	history.VersionID = ""
-	if err := xl.AddVersion(history); err != nil {
-		t.Fatal(err)
-	}
-	// Older metadata stored a single value for both versions under DataDir.
-	xl.data.remove(old.VersionID, nullVersionID)
-	xl.data.replace(old.DataDir, old.Data)
-	buf, err := xl.AppendTo(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.WriteAll(ctx, bucket, pathJoin(key, xlStorageFormatFile), buf); err != nil {
-		t.Fatal(err)
-	}
-	next := old
-	next.Data = nil
-	next.Size = 1 << 20
-	next.Parts = nil
-	next.AddObjectPart(1, "", next.Size, next.Size, next.ModTime, nil, nil)
-	next.SetHealing()
-	stage := mustGetUUID()
-	if err := d.WriteAll(ctx, minioMetaTmpBucket, pathJoin(stage, next.DataDir, "part.1"), []byte("external shard")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.RenameData(ctx, minioMetaTmpBucket, stage, next, bucket, key, RenameOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := d.ReadXL(ctx, bucket, key, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = xl.Load(raw.Buf); err != nil {
-		t.Fatal(err)
-	}
-	if xl.data.find(old.DataDir) != nil || xl.data.find(old.VersionID) != nil || !bytes.Equal(xl.data.find(nullVersionID), old.Data) {
-		t.Fatal("replacement or sibling resolves the wrong inline value")
+	for _, absent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent-target=%t", absent), func(t *testing.T) {
+			d, _, err := newXLStorageTestSetup(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			ctx := t.Context()
+			const bucket, key = "test-bucket", "parent"
+			if err := d.MakeVol(ctx, bucket); err != nil {
+				t.Fatal(err)
+			}
+			old := newFileInfo(key, 2, 2)
+			old.DataDir, old.Erasure.Index, old.ModTime = mustGetUUID(), 1, UTCNow()
+			old.VersionID = mustGetUUID()
+			old.Data, old.Size = []byte("shared inline"), 13
+			old.AddObjectPart(1, "", 13, 13, old.ModTime, nil, nil)
+			var xl xlMetaV2
+			if !absent {
+				if err := xl.AddVersion(old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			history := old
+			history.VersionID = ""
+			if err := xl.AddVersion(history); err != nil {
+				t.Fatal(err)
+			}
+			// Older metadata stored a single value for shared versions under DataDir.
+			xl.data.remove(old.VersionID, nullVersionID)
+			xl.data.replace(old.DataDir, old.Data)
+			buf, err := xl.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.WriteAll(ctx, bucket, pathJoin(key, xlStorageFormatFile), buf); err != nil {
+				t.Fatal(err)
+			}
+			next := old
+			next.Data = nil
+			next.Size = 1 << 20
+			next.Parts = nil
+			next.AddObjectPart(1, "", next.Size, next.Size, next.ModTime, nil, nil)
+			next.SetHealing()
+			stage := mustGetUUID()
+			if err := d.WriteAll(ctx, minioMetaTmpBucket, pathJoin(stage, next.DataDir, "part.1"), []byte("external shard")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.RenameData(ctx, minioMetaTmpBucket, stage, next, bucket, key, RenameOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := d.ReadXL(ctx, bucket, key, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = xl.Load(raw.Buf); err != nil {
+				t.Fatal(err)
+			}
+			if xl.data.find(old.DataDir) != nil || xl.data.find(old.VersionID) != nil || !bytes.Equal(xl.data.find(nullVersionID), old.Data) {
+				t.Fatal("replacement or sibling resolves the wrong inline value")
+			}
+		})
 	}
 }
 
@@ -527,13 +587,49 @@ func TestDeleteVersionRPCUsesCallerDeadline(t *testing.T) {
 	if err := d.WriteMetadata(ctx, "", bucket, key, fi); err != nil {
 		t.Fatal(err)
 	}
-	_, err := storageDeleteVersionRPC.Call(ctx, d.gridConn, &DeleteVersionHandlerParams{DiskID: *d.diskID.Load(), Volume: bucket, FilePath: key, FI: fi, Opts: DeleteOptions{Deadline: time.Now().Add(-time.Second).UnixNano()}})
+	_, err := storageDeleteVersionRPC.Call(ctx, d.gridConn, &DeleteVersionHandlerParams{DiskID: *d.diskID.Load(), Volume: bucket, FilePath: key, FI: fi, Opts: DeleteOptions{Timeout: -time.Second}})
 	if err == nil {
 		t.Fatal("drive accepted a delete after its caller's deadline")
 	}
 	got, err := d.ReadVersion(ctx, "", bucket, key, fi.VersionID, ReadOptions{ReadData: true})
 	if err != nil || !bytes.Equal(got.Data, fi.Data) {
 		t.Fatalf("version after expired RPC: %q, %v", got.Data, err)
+	}
+	// Expired relative timeout must also reject remote post-commit retirement,
+	// while a positive relative timeout succeeds without relying on wall clocks.
+	tx := mustGetUUID()
+	name, _ := rollbackFileName(tx)
+	vol, bkp := rollbackPath(bucket, pathJoin(key, fi.DataDir), name)
+	raw, err := d.ReadXL(ctx, bucket, key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteAll(ctx, vol, bkp, raw.Buf); err != nil {
+		t.Fatal(err)
+	}
+	_, err = storageDeleteFileRPC.Call(ctx, d.gridConn, &DeleteFileHandlerParams{
+		DiskID:   *d.diskID.Load(),
+		Volume:   bucket,
+		FilePath: retainSlash(pathJoin(key, fi.DataDir)),
+		Opts:     DeleteOptions{OldDataDir: fi.DataDir, RetireID: tx, Timeout: -time.Second},
+	})
+	if err == nil {
+		t.Fatal("drive accepted a retirement after its caller's deadline")
+	}
+	if _, err := d.ReadAll(ctx, vol, bkp); err != nil {
+		t.Fatalf("backup removed by expired retirement RPC: %v", err)
+	}
+	_, err = storageDeleteFileRPC.Call(ctx, d.gridConn, &DeleteFileHandlerParams{
+		DiskID:   *d.diskID.Load(),
+		Volume:   bucket,
+		FilePath: retainSlash(pathJoin(key, fi.DataDir)),
+		Opts:     DeleteOptions{OldDataDir: fi.DataDir, RetireID: tx, Timeout: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("positive relative timeout retirement RPC failed: %v", err)
+	}
+	if _, err := d.ReadAll(ctx, vol, bkp); !errors.Is(err, errFileNotFound) {
+		t.Fatalf("backup left after valid retirement RPC: %v", err)
 	}
 }
 
@@ -687,5 +783,131 @@ func TestInlineRetirementPreservesLegacyChildShard(t *testing.T) {
 				t.Fatalf("XLv1 child shard: %q, %v", got, err)
 			}
 		})
+	}
+}
+
+// Transitioning an inline parent clears its inline flag and inline map entry.
+// Deleting or overwriting the transitioned parent must still preserve an
+// independent XLv1/migrated child whose part.1 lives at the parent's UUID.
+func TestTransitionedInlineParentPreservesLegacyChildShard(t *testing.T) {
+	for _, mode := range []string{"delete", "bulk-delete", "overwrite", "lost-reply", "previous-coordinator"} {
+		t.Run(mode, func(t *testing.T) {
+			d, _, err := newXLStorageTestSetup(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			ctx := t.Context()
+			const bucket, key = "test-bucket", "parent"
+			if err := d.MakeVol(ctx, bucket); err != nil {
+				t.Fatal(err)
+			}
+			fi := newFileInfo(key, 2, 2)
+			fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
+			fi.Data, fi.Size = []byte("old"), 3
+			fi.SetInlineData()
+			fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+			if err := d.WriteMetadata(ctx, "", bucket, key, fi); err != nil {
+				t.Fatal(err)
+			}
+			child := pathJoin(key, fi.DataDir)
+			if err := d.WriteAll(ctx, bucket, pathJoin(child, xlStorageFormatFileV1), getXLMetaBytes(1)); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.WriteAll(ctx, bucket, pathJoin(child, "part.1"), []byte("child shard")); err != nil {
+				t.Fatal(err)
+			}
+			tr := FileInfo{
+				TransitionStatus:    "complete",
+				TransitionTier:      "WARM",
+				TransitionedObjName: "remote-parent",
+			}
+			if err := d.DeleteVersion(ctx, bucket, key, tr, false, DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			del := FileInfo{}
+			del.SetTierFreeVersionID(mustGetUUID())
+			switch mode {
+			case "delete":
+				err = d.DeleteVersion(ctx, bucket, key, del, false, DeleteOptions{})
+			case "bulk-delete":
+				err = d.DeleteVersions(ctx, bucket, []FileInfoVersions{{Name: key, Versions: []FileInfo{del}}}, DeleteOptions{})[0]
+			default:
+				next := newFileInfo(key, 2, 2)
+				next.DataDir, next.Erasure.Index, next.ModTime = mustGetUUID(), 1, UTCNow()
+				next.Data, next.Size = []byte("new"), 3
+				next.SetInlineData()
+				next.AddObjectPart(1, "", next.Size, next.Size, next.ModTime, nil, nil)
+				tx := mustGetUUID()
+				next.SetTierFreeVersionID(tx)
+				renameTx := tx
+				if mode == "previous-coordinator" {
+					renameTx = ""
+				}
+				resp, rerr := d.RenameData(ctx, minioMetaTmpBucket, mustGetUUID(), next, bucket, key, RenameOptions{RetireID: renameTx})
+				if rerr != nil {
+					t.Fatal(rerr)
+				}
+				switch mode {
+				case "overwrite":
+					err = d.Delete(ctx, bucket, retainSlash(child), DeleteOptions{OldDataDir: resp.OldDataDir, RetireID: tx})
+				case "lost-reply":
+					r := dataRetirement{Bucket: bucket, Object: key, ID: tx}
+					name, _ := rollbackFileName(tx)
+					err = r.retireIfUnused(ctx, d, fi.DataDir, name)
+				case "previous-coordinator":
+					err = d.Delete(ctx, bucket, child, DeleteOptions{Recursive: true})
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := d.ReadAll(ctx, bucket, pathJoin(child, "part.1")); err != nil || string(got) != "child shard" {
+				t.Fatalf("XLv1 child shard after %s: %q, %v", mode, got, err)
+			}
+		})
+	}
+}
+
+// A lost RenameData reply during Heal can leave a committed drive holding its
+// old shards and private rollback manifest. Journaling the ambiguous drive lets
+// retirement replay reclaim them without a second overwrite.
+func TestHealJournalsLostRenameReply(t *testing.T) {
+	ctx := t.Context()
+	r := newRestoreSafetyTest(t, 1, "")
+	set := r.z.serverPools[0].getHashedSet(r.object)
+	disks, swap := installListingDiskSwitch(set)
+	defer swap(disks)
+	oldBody := bytes.Repeat([]byte("old external"), 1<<17)
+	nullQuorumPut(t, r.z, r.bucket, r.object, oldBody, ObjectOptions{})
+	oldFI, err := disks[0].ReadVersion(ctx, "", r.bucket, r.object, "", ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offline := slices.Clone(disks)
+	offline[0] = nil
+	swap(offline)
+	newBody := bytes.Repeat([]byte("new external"), 1<<17)
+	nullQuorumPut(t, r.z, r.bucket, r.object, newBody, ObjectOptions{})
+	f := &restoreTwoPhaseFaults{}
+	f.rename.Store("apply-fail")
+	faulty := slices.Clone(disks)
+	faulty[0] = restoreTwoPhaseDisk{StorageAPI: disks[0], bucket: r.bucket, object: r.object, f: f}
+	swap(faulty)
+	if _, err := r.z.HealObject(ctx, r.bucket, r.object, "", madmin.HealOpts{ScanMode: madmin.HealDeepScan}); err == nil {
+		t.Fatal("expected heal error on lost RenameData reply")
+	}
+	swap(disks)
+	if recs := retirementRecords(t, disks); len(recs) != 1 || len(recs[0].Targets) != 1 {
+		t.Fatalf("expected one lost-reply heal journal, got %+v", recs)
+	}
+	for _, d := range disks {
+		set.retryRetirements(ctx, r.z, d)
+	}
+	if recs := retirementRecords(t, disks); len(recs) != 0 {
+		t.Fatalf("heal journal did not drain: %+v", recs)
+	}
+	if _, err := disks[0].ReadAll(ctx, r.bucket, pathJoin(r.object, oldFI.DataDir, "part.1")); !errors.Is(err, errFileNotFound) {
+		t.Fatalf("old healed shard remained: %v", err)
 	}
 }

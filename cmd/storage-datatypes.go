@@ -40,8 +40,10 @@ type DeleteOptions struct {
 	OldDataDir string `msg:"o,omitempty"`
 	// RetireID binds cleanup and rollback to the backup of one transaction.
 	RetireID string `msg:"ri,omitempty"`
-	// Unix nanoseconds. Single-request grid handlers do not receive the caller context.
-	Deadline int64 `msg:"dl,omitempty"`
+	// Remaining caller timeout in nanoseconds (< 0 means already expired).
+	// A relative duration avoids cross-node wall-clock skew; single-request
+	// grid handlers do not receive the caller context.
+	Timeout time.Duration `msg:"to,omitempty"`
 }
 
 // BaseOptions represents common options for all Storage API calls

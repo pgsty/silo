@@ -811,10 +811,10 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			zb0001Mask |= 0x2
-		case "dl":
-			z.Deadline, err = dc.ReadInt64()
+		case "to":
+			z.Timeout, err = dc.ReadDuration()
 			if err != nil {
-				err = msgp.WrapError(err, "Deadline")
+				err = msgp.WrapError(err, "Timeout")
 				return
 			}
 			zb0001Mask |= 0x4
@@ -835,7 +835,7 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 			z.RetireID = ""
 		}
 		if (zb0001Mask & 0x4) == 0 {
-			z.Deadline = 0
+			z.Timeout = 0
 		}
 	}
 	return
@@ -855,7 +855,7 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.Deadline == 0 {
+	if z.Timeout == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
@@ -933,14 +933,14 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 			}
 		}
 		if (zb0001Mask & 0x40) == 0 { // if not omitted
-			// write "dl"
-			err = en.Append(0xa2, 0x64, 0x6c)
+			// write "to"
+			err = en.Append(0xa2, 0x74, 0x6f)
 			if err != nil {
 				return
 			}
-			err = en.WriteInt64(z.Deadline)
+			err = en.WriteDuration(z.Timeout)
 			if err != nil {
-				err = msgp.WrapError(err, "Deadline")
+				err = msgp.WrapError(err, "Timeout")
 				return
 			}
 		}
@@ -963,7 +963,7 @@ func (z *DeleteOptions) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.Deadline == 0 {
+	if z.Timeout == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
@@ -997,9 +997,9 @@ func (z *DeleteOptions) MarshalMsg(b []byte) (o []byte, err error) {
 			o = msgp.AppendString(o, z.RetireID)
 		}
 		if (zb0001Mask & 0x40) == 0 { // if not omitted
-			// string "dl"
-			o = append(o, 0xa2, 0x64, 0x6c)
-			o = msgp.AppendInt64(o, z.Deadline)
+			// string "to"
+			o = append(o, 0xa2, 0x74, 0x6f)
+			o = msgp.AppendDuration(o, z.Timeout)
 		}
 	}
 	return
@@ -1080,10 +1080,10 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			zb0001Mask |= 0x2
-		case "dl":
-			z.Deadline, bts, err = msgp.ReadInt64Bytes(bts)
+		case "to":
+			z.Timeout, bts, err = msgp.ReadDurationBytes(bts)
 			if err != nil {
-				err = msgp.WrapError(err, "Deadline")
+				err = msgp.WrapError(err, "Timeout")
 				return
 			}
 			zb0001Mask |= 0x4
@@ -1104,7 +1104,7 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			z.RetireID = ""
 		}
 		if (zb0001Mask & 0x4) == 0 {
-			z.Deadline = 0
+			z.Timeout = 0
 		}
 	}
 	o = bts
@@ -1113,7 +1113,7 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *DeleteOptions) Msgsize() (s int) {
-	s = 1 + 12 + 1 + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.StringPrefixSize + len(z.OldDataDir) + 3 + msgp.StringPrefixSize + len(z.RetireID) + 3 + msgp.Int64Size
+	s = 1 + 12 + 1 + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.StringPrefixSize + len(z.OldDataDir) + 3 + msgp.StringPrefixSize + len(z.RetireID) + 3 + msgp.DurationSize
 	return
 }
 

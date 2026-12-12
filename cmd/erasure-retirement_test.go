@@ -588,6 +588,9 @@ func TestRetirementRetryRequiresManifestConsumption(t *testing.T) {
 	if len(pathJoin(volume, backup)) > len(pathJoin(minioMetaTmpBucket, r.ID, xlStorageFormatFile)) {
 		t.Fatal("private backup exceeds the temporary manifest's path budget")
 	}
+	if len(pathJoin(minioMetaBucket, dataRetirementDir, name)) > len(pathJoin(minioMetaTmpBucket, r.ID, xlStorageFormatFile)) {
+		t.Fatal("retirement journal path exceeds the temporary manifest's path budget")
+	}
 	// With no public directory the old peer's generic Delete returns success.
 	buf := getXLMetaBytes(1)
 	if err := d.WriteAll(ctx, volume, backup, buf); err != nil {

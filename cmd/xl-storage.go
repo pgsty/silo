@@ -1192,6 +1192,23 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), false, false)
 }
 
+// A version with no active local data directory (inline restore expiry or a
+// transitioned version) can share its UUID path with an independent child
+// object's root parts. Check both metadata filenames in XLv1->XLv2 migration
+// order before unlinking ambiguous residual shards.
+func hasChildMetadata(dir string) (bool, error) {
+	for _, meta := range [...]string{xlStorageFormatFileV1, xlStorageFormatFile} {
+		_, err := Lstat(pathJoin(dir, meta))
+		if err == nil || isSysErrNotDir(err) {
+			return true, nil
+		}
+		if !osIsNotExist(err) && !isSysErrTooLong(err) {
+			return false, osErrToFileErr(err)
+		}
+	}
+	return false, nil
+}
+
 // deleteVersionParts retires only files named by the removed version. A
 // data directory may also contain metadata or subdirectories of other keys.
 func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object string, xl *xlMetaV2, fi FileInfo) (multipart bool, err error) {
@@ -1206,25 +1223,24 @@ func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object st
 	versionID := normalizeVersionID(fi.VersionID)
 	inline := removed.hasInlineData(xl.data, versionID, dir)
 	xl.data.remove(versionID, dir)
+	if inline && !fi.ExpireRestored {
+		return false, nil
+	}
 	partDir := pathJoin(volumeDir, object, dir)
-	if inline {
-		if !fi.ExpireRestored || errors.Is(checkPathLength(pathJoin(partDir, "part.1")), errFileNameTooLong) {
+	residual := inline || (removed.Type == ObjectType && !removed.ObjectV2.UsesDataDir())
+	if residual {
+		if errors.Is(checkPathLength(pathJoin(partDir, "part.1")), errFileNameTooLong) {
 			return false, nil
 		}
-		// An expired inline restore can also have a disk cache. A child
-		// at the UUID may own those same root parts. Check both names in
-		// the order in which an XLv1 child's metadata is migrated.
-		for _, meta := range [...]string{xlStorageFormatFileV1, xlStorageFormatFile} {
-			_, err := Lstat(pathJoin(partDir, meta))
-			if err == nil || isSysErrNotDir(err) {
-				return false, nil
-			}
-			if !osIsNotExist(err) && !isSysErrTooLong(err) {
-				return false, osErrToFileErr(err)
-			}
+		child, err := hasChildMetadata(partDir)
+		if err != nil || child {
+			return false, err
 		}
 	}
 	if err := removeVersionParts(ctx, partDir, removed); err != nil {
+		if residual && (errors.Is(err, errFileNameTooLong) || isSysErrTooLong(err)) {
+			return false, nil
+		}
 		return false, err
 	}
 	// Only remove an empty directory. It may still contain another object.
@@ -1392,16 +1408,26 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volume, dataPath string, 
 		}
 	}
 	dirErr := checkPathLength(dir)
+	partErr := checkPathLength(pathJoin(dir, "part.1"))
 	if err := walkRetiredParts(buf, dataDir, func(v *xlMetaV2Version) error {
 		if v.Type == ObjectType && v.ObjectV2.InlineData() {
 			return nil
 		}
-		if dirErr != nil {
+		if dirErr != nil && !errors.Is(dirErr, errFileNameTooLong) {
+			return dirErr
+		}
+		residual := v.Type == ObjectType && !v.ObjectV2.UsesDataDir()
+		if residual {
 			// A transitioned version can have been entirely inline before
-			// transition. Its metadata fits even when no local shard can.
-			if errors.Is(dirErr, errFileNameTooLong) && v.Type == ObjectType && !v.ObjectV2.UsesDataDir() {
+			// transition, or share its UUID with an independent child object.
+			if errors.Is(dirErr, errFileNameTooLong) || errors.Is(partErr, errFileNameTooLong) {
 				return nil
 			}
+			child, err := hasChildMetadata(dir)
+			if err != nil || child {
+				return err
+			}
+		} else if dirErr != nil {
 			return dirErr
 		}
 		if v.Type == LegacyType && v.ObjectV1.DataDir == "" {
@@ -1411,7 +1437,13 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volume, dataPath string, 
 			}
 			return s.pruneRetiredDir(volumeDir, root)
 		}
-		return removeVersionParts(ctx, dir, v)
+		if err := removeVersionParts(ctx, dir, v); err != nil {
+			if residual && (errors.Is(err, errFileNameTooLong) || isSysErrTooLong(err)) {
+				return nil
+			}
+			return err
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -3095,17 +3127,26 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 				}
 			}
 			if shared {
-				// Old manifests can index inline bytes by directory. A heal
-				// may reuse that directory for an external replacement.
-				if dataDir == fi.DataDir && len(fi.Data) == 0 && fi.Size > 0 {
-					if err := xlMeta.splitInlineDataDir(dataDir, ver.getVersionID()); err != nil {
-						return res, err
-					}
-				}
 				xlMeta.data.remove(reqVID)
 			} else {
 				xlMeta.data.remove(reqVID, dataDir)
 			}
+		}
+	}
+
+	// Old manifests can index inline bytes by directory. A heal may reuse
+	// that directory for an external version even if this drive lacked it.
+	if len(fi.Data) == 0 && fi.Size > 0 && fi.DataDir != "" && xlMeta.data.find(fi.DataDir) != nil {
+		var replacing [16]byte
+		if reqVID != nullVersionID {
+			u, uerr := uuid.Parse(reqVID)
+			if uerr != nil {
+				return res, errFileCorrupt
+			}
+			replacing = u
+		}
+		if err := xlMeta.splitInlineDataDir(fi.DataDir, replacing); err != nil {
+			return res, err
 		}
 	}
 

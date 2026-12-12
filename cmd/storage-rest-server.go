@@ -407,10 +407,18 @@ func (s *storageRESTServer) CreateFileHandler(w http.ResponseWriter, r *http.Req
 }
 
 func deleteRequestContext(opts DeleteOptions) (context.Context, context.CancelFunc) {
-	if opts.Deadline != 0 {
-		return context.WithDeadline(context.Background(), time.Unix(0, opts.Deadline))
+	switch {
+	case opts.Timeout > 0:
+		timeout := opts.Timeout
+		if maxTimeout := globalDriveConfig.GetMaxTimeout(); maxTimeout > 0 && timeout > maxTimeout {
+			timeout = maxTimeout
+		}
+		return context.WithTimeout(context.Background(), timeout)
+	case opts.Timeout < 0:
+		return context.WithTimeout(context.Background(), 0)
+	default:
+		return context.Background(), func() {}
 	}
-	return context.Background(), func() {}
 }
 
 // DeleteVersionHandler delete updated metadata.

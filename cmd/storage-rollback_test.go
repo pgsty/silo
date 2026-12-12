@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -67,6 +68,7 @@ type rollbackOptionsDisk struct {
 	mu       sync.Mutex
 	opts     DeleteOptions
 	deadline time.Time
+	ctxErr   error
 }
 
 func (d *rollbackOptionsDisk) DeleteVersion(ctx context.Context, _, _ string, _ FileInfo, _ bool, opts DeleteOptions) error {
@@ -74,6 +76,7 @@ func (d *rollbackOptionsDisk) DeleteVersion(ctx context.Context, _, _ string, _ 
 	defer d.mu.Unlock()
 	d.opts = opts
 	d.deadline, _ = ctx.Deadline()
+	d.ctxErr = ctx.Err()
 	return nil
 }
 
@@ -105,21 +108,61 @@ func TestStorageRollbackRPCOptions(t *testing.T) {
 	}
 	client := &storageRESTClient{gridConn: tg.Managers[0].Connection(tg.Hosts[1]).Subroute(route)}
 	client.diskID.Store(new(string))
-	ctx, cancel := context.WithTimeout(t.Context(), globalDriveConfig.GetMaxTimeout()/2)
+	budget := globalDriveConfig.GetMaxTimeout() / 2
+	before := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
-	deadline, _ := ctx.Deadline()
 	want := DeleteOptions{UndoWrite: true, OldDataDir: mustGetUUID(), RetireID: mustGetUUID()}
 	if err := client.DeleteVersion(ctx, "bucket", "object", FileInfo{}, false, want); err != nil {
 		t.Fatal(err)
 	}
+	after := time.Now()
 	disk.mu.Lock()
-	defer disk.mu.Unlock()
-	want.Deadline = deadline.UnixNano()
-	if !disk.deadline.Equal(deadline) {
-		t.Fatalf("remote disk deadline: got %v, want %v", disk.deadline, deadline)
+	gotOpts, gotDeadline, gotErr := disk.opts, disk.deadline, disk.ctxErr
+	disk.mu.Unlock()
+	if gotErr != nil {
+		t.Fatalf("live rollback RPC arrived with context error: %v", gotErr)
 	}
-	if disk.opts != want {
-		t.Fatalf("remote handler lost rollback options: got %+v, want %+v", disk.opts, want)
+	if gotOpts.Timeout <= 0 || gotOpts.Timeout > budget {
+		t.Fatalf("remote handler relative timeout: got %v, want (0, %v]", gotOpts.Timeout, budget)
+	}
+	if gotDeadline.Before(before.Add(gotOpts.Timeout)) || gotDeadline.After(after.Add(gotOpts.Timeout)) {
+		t.Fatalf("remote disk deadline %v outside relative window [%v, %v]", gotDeadline, before.Add(gotOpts.Timeout), after.Add(gotOpts.Timeout))
+	}
+	want.Timeout = gotOpts.Timeout
+	if gotOpts != want {
+		t.Fatalf("remote handler lost rollback options: got %+v, want %+v", gotOpts, want)
+	}
+	// An oversized relative timeout from a peer is clamped to the drive limit,
+	// and a negative relative timeout arrives already expired.
+	before = time.Now()
+	_, err = storageDeleteVersionRPC.Call(t.Context(), client.gridConn, &DeleteVersionHandlerParams{
+		DiskID: *client.diskID.Load(), Volume: "bucket", FilePath: "object",
+		Opts: DeleteOptions{Timeout: 10 * globalDriveConfig.GetMaxTimeout()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after = time.Now()
+	disk.mu.Lock()
+	clampedDeadline := disk.deadline
+	disk.mu.Unlock()
+	maxTimeout := globalDriveConfig.GetMaxTimeout()
+	if clampedDeadline.Before(before.Add(maxTimeout)) || clampedDeadline.After(after.Add(maxTimeout)) {
+		t.Fatalf("oversized timeout not clamped to drive limit %v: got deadline %v", maxTimeout, clampedDeadline)
+	}
+	_, err = storageDeleteVersionRPC.Call(t.Context(), client.gridConn, &DeleteVersionHandlerParams{
+		DiskID: *client.diskID.Load(), Volume: "bucket", FilePath: "object",
+		Opts: DeleteOptions{Timeout: -time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk.mu.Lock()
+	expiredErr := disk.ctxErr
+	disk.mu.Unlock()
+	if !errors.Is(expiredErr, context.DeadlineExceeded) {
+		t.Fatalf("negative relative timeout context err: got %v, want %v", expiredErr, context.DeadlineExceeded)
 	}
 }
 
