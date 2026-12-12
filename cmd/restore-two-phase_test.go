@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -206,9 +207,8 @@ type restoreTwoPhaseFaults struct {
 	// rename: "" passes the publication through, "fail" fails it without
 	// applying it, "apply-fail" applies it and then reports a failure.
 	rename atomic.Value
-	// oldDataDir, when set, replaces the old data directory a publication
-	// reports.
-	oldDataDir atomic.Pointer[string]
+	// cleanupFails rejects retirement after the publication decision.
+	cleanupFails atomic.Bool
 	// writeFails fails this many metadata writes of the object.
 	writeFails atomic.Int32
 	// writes counts the metadata writes of the object.
@@ -242,11 +242,14 @@ func (d restoreTwoPhaseDisk) RenameData(ctx context.Context, sv, sp string, fi F
 		}
 		return RenameDataResp{}, errFaultyDisk
 	}
-	resp, err := d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
-	if old := d.f.oldDataDir.Load(); old != nil {
-		resp.OldDataDir = *old
+	return d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
+}
+
+func (d restoreTwoPhaseDisk) Delete(ctx context.Context, vol, path string, opts DeleteOptions) error {
+	if vol == d.bucket && opts.OldDataDir != "" && d.f.cleanupFails.Load() {
+		return errFaultyDisk
 	}
-	return resp, err
+	return d.StorageAPI.Delete(ctx, vol, path, opts)
 }
 
 func (d restoreTwoPhaseDisk) WriteMetadata(ctx context.Context, orig, vol, path string, fi FileInfo) error {
@@ -319,7 +322,7 @@ func restoreTwoPhaseDelays(t *testing.T, delays ...time.Duration) {
 
 // A publication that reaches fewer drives than the write quorum is brought
 // back to the unrestored version on every drive, under the same lock hold.
-// No directory is deleted: the staged one is left to abandoned-data cleanup.
+// A converged rollback retires each staged shard and its rollback manifest.
 // The version restores again once the drives work.
 func TestRestorePublicationBelowQuorumReverts(t *testing.T) {
 	for _, multipart := range []bool{false, true} {
@@ -340,20 +343,15 @@ func TestRestorePublicationBelowQuorumReverts(t *testing.T) {
 						i, fi.Metadata[xhttp.AmzRestore], fi.IsRemote(), fi.DataDir, before[i].DataDir)
 				}
 			}
-			// The drives that published keep the staged directory.
-			for i := 2; i < len(disks); i++ {
-				entries, err := os.ReadDir(filepath.Join(disks[i].Endpoint().Path, r.bucket, r.object))
+			for i, disk := range disks {
+				entries, err := os.ReadDir(filepath.Join(disk.Endpoint().Path, r.bucket, r.object))
 				if err != nil {
 					t.Fatal(err)
 				}
-				dirs := 0
 				for _, e := range entries {
-					if e.IsDir() && e.Name() != before[i].DataDir {
-						dirs++
+					if e.Name() != xlStorageFormatFile {
+						t.Errorf("drive %d retained %s after convergence", i, e.Name())
 					}
-				}
-				if dirs == 0 {
-					t.Errorf("drive %d: the published data directory was deleted", i)
 				}
 			}
 			faults.rename.Store("")
@@ -385,6 +383,63 @@ func TestRestorePublicationUncertainCommits(t *testing.T) {
 	}
 	if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("restored contents: %v", err)
+	}
+}
+
+func TestRestoreConvergenceRetriesRetirement(t *testing.T) {
+	for _, mode := range []string{"fail", "apply-fail"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+			oi, body := nativeRestoreSeed(t, r, 0, false, true)
+			fault := &restoreTwoPhaseFaults{}
+			fault.rename.Store(mode)
+			flaky := &restoreTwoPhaseFaults{}
+			flaky.cleanupFails.Store(true)
+			disks := restoreTwoPhaseFaulty(t, r, fault, fault, flaky)
+			er := r.z.serverPools[0].getHashedSet(r.object)
+			committed := mode == "apply-fail"
+			ctx := t.Context()
+			err := r.z.RestoreTransitionedObject(ctx, r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID))
+			if (err == nil) != committed {
+				t.Fatalf("restore result: %v", err)
+			}
+			var records int
+			for _, disk := range disks {
+				items, err := disk.ListDir(ctx, "", minioMetaBucket, dataRetirementDir, -1)
+				if err != nil && !errors.Is(err, errFileNotFound) {
+					t.Fatal(err)
+				}
+				records += len(items)
+			}
+			if records == 0 {
+				t.Fatal("failed cleanup did not leave a retry record")
+			}
+			flaky.cleanupFails.Store(false)
+			for _, disk := range disks {
+				er.retryRetirements(ctx, r.z, disk)
+				if items, _ := disk.ListDir(ctx, "", minioMetaBucket, dataRetirementDir, -1); len(items) != 0 {
+					t.Fatalf("pending retirement: %v", items)
+				}
+			}
+			for i, fi := range restoreTwoPhaseEntries(t, r, disks, oi.VersionID) {
+				root := filepath.Join(disks[i].Endpoint().Path, r.bucket, r.object)
+				items, err := os.ReadDir(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range items {
+					if entry.Name() != xlStorageFormatFile && (!committed || entry.Name() != fi.DataDir) {
+						t.Errorf("drive %d retained %s", i, entry.Name())
+					}
+				}
+				if restoreTwoPhaseRestored(fi) != committed {
+					t.Errorf("drive %d restore status %q", i, fi.Metadata[xhttp.AmzRestore])
+				}
+			}
+			if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(body, got) {
+				t.Fatalf("contents after retirement: %v", err)
+			}
+		})
 	}
 }
 
@@ -495,34 +550,66 @@ func TestRestoreConvergenceStopsOnOtherWrites(t *testing.T) {
 // reports it agrees on it; a drive that does not report it, as when another
 // version shares the directory, keeps the directory everywhere.
 func TestRestoreRemovesOldDataDirOnlyWhenUnanimous(t *testing.T) {
-	for _, mixed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("mixed=%v", mixed), func(t *testing.T) {
-			r := newRestoreSafetyTest(t, 1, versioning.Enabled)
-			oi, body := nativeRestoreSeed(t, r, 0, false, true)
-			old := r.fileInfo(oi.VersionID).DataDir
-			if old == "" {
-				t.Fatal("fixture: the transitioned version has no data directory")
-			}
-			faults := &restoreTwoPhaseFaults{}
-			if mixed {
-				none := ""
-				faults.oldDataDir.Store(&none)
-			}
-			restoreTwoPhaseFaulty(t, r, faults)
-			if err := r.z.RestoreTransitionedObject(t.Context(), r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID)); err != nil {
-				t.Fatal(err)
-			}
-			if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
-				t.Fatalf("restored contents: %v", err)
-			}
-			n := r.dataDirs(old)
-			if mixed && n != 4 {
-				t.Errorf("drives disagreed on the old data directory, but %d of 4 kept it", n)
-			}
-			if !mixed && n != 0 {
-				t.Errorf("the unanimous old data directory remained on %d drives", n)
-			}
-		})
+	for _, lost := range []bool{false, true} {
+		for _, mixed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("mixed=%v/lost=%v", mixed, lost), func(t *testing.T) {
+				r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+				oi, body := nativeRestoreSeed(t, r, 0, false, true)
+				fi := r.fileInfo(oi.VersionID)
+				old := fi.DataDir
+				if old == "" {
+					t.Fatal("fixture: the transitioned version has no data directory")
+				}
+				// Leave a declared cached shard from before the transition.
+				// A mixed reply must preserve it even on the agreeing drives.
+				for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
+					shard := pathJoin(r.object, old, fmt.Sprintf("part.%d", fi.Parts[0].Number))
+					if err := d.WriteAll(t.Context(), r.bucket, shard, []byte("cached shard")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mixed {
+					// Only this drive has the second version which still owns the
+					// cache. Its genuine empty receipt protects the other drives.
+					owner := fi
+					owner.VersionID = mustGetUUID()
+					owner.Metadata = nil
+					owner.TransitionStatus, owner.TransitionTier, owner.TransitionedObjName = "", "", ""
+					drive := r.z.serverPools[0].getHashedSet(r.object).getDisks()[0]
+					if err := drive.WriteMetadata(t.Context(), "", r.bucket, r.object, owner); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if lost {
+					f := &restoreTwoPhaseFaults{}
+					f.rename.Store("apply-fail")
+					restoreTwoPhaseFaulty(t, r, f, f)
+				}
+				if err := r.z.RestoreTransitionedObject(t.Context(), r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID)); err != nil {
+					t.Fatal(err)
+				}
+				if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
+					t.Fatalf("restored contents: %v", err)
+				}
+				name, err := rollbackFileName(r.fileInfo(oi.VersionID).DataDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vol, backup := rollbackPath(r.bucket, pathJoin(r.object, old), name)
+				for _, d := range r.z.serverPools[0].getHashedSet(r.object).getDisks() {
+					if _, err := d.ReadAll(t.Context(), vol, backup); !errors.Is(err, errFileNotFound) {
+						t.Errorf("committed restore retained its rollback manifest: %v", err)
+					}
+				}
+				n := r.dataDirs(old)
+				if mixed && n != 4 {
+					t.Errorf("drives disagreed on the old data directory, but %d of 4 kept it", n)
+				}
+				if !mixed && n != 0 {
+					t.Errorf("the unanimous old data directory remained on %d drives", n)
+				}
+			})
+		}
 	}
 }
 
@@ -666,8 +753,7 @@ func TestRestoreTargetDeletedDuringDownload(t *testing.T) {
 
 // With several pools, abandoned-data cleanup takes the pools lock that every
 // write of the object takes, also where a pool's sets have lockers of their
-// own: while a writer holds it, cleanup removes nothing, such as a data
-// directory that a commit moved in place and has not yet referenced.
+// own. A pending writer's staged directory must survive either way.
 func TestCheckAbandonedPartsTakesPoolsLock(t *testing.T) {
 	r := newRestoreSafetyTest(t, 2, versioning.Enabled)
 	nativeRestoreSeed(t, r, 1, false, false)
@@ -678,23 +764,32 @@ func TestCheckAbandonedPartsTakesPoolsLock(t *testing.T) {
 	}
 	disks := r.z.serverPools[1].getHashedSet(r.object).getDisks()
 	moved := mustGetUUID()
-	for _, disk := range disks {
-		dir := filepath.Join(disk.Endpoint().Path, r.bucket, r.object, moved)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	metaPath := pathJoin(r.object, xlStorageFormatFile)
+	readMeta := func(disk StorageAPI) xlMetaV2 {
+		t.Helper()
+		raw, err := disk.ReadAll(t.Context(), r.bucket, metaPath)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "part.1"), []byte("staged"), 0o644); err != nil {
+		var meta xlMetaV2
+		if err := meta.Load(raw); err != nil {
 			t.Fatal(err)
 		}
+		return meta
 	}
-	present := func() int {
-		n := 0
-		for _, disk := range disks {
-			if _, err := os.Stat(filepath.Join(disk.Endpoint().Path, r.bucket, r.object, moved)); err == nil {
-				n++
-			}
+	for _, disk := range disks {
+		meta := readMeta(disk)
+		meta.data.replace(moved, []byte("orphan inline entry"))
+		buf, err := meta.AppendTo(nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return n
+		if err := disk.WriteAll(t.Context(), r.bucket, metaPath, buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.WriteAll(t.Context(), r.bucket, pathJoin(r.object, moved, "part.1"), []byte("staged")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	lk := r.z.NewObjectNSLock(r.bucket, r.object)
 	lkctx, err := lk.GetLock(t.Context(), globalOperationTimeout)
@@ -702,18 +797,30 @@ func TestCheckAbandonedPartsTakesPoolsLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	r.z.CheckAbandonedParts(ctx, r.bucket, r.object, madmin.HealOpts{Remove: true})
+	err = r.z.CheckAbandonedParts(ctx, r.bucket, r.object, madmin.HealOpts{Remove: true})
 	cancel()
-	held := present()
 	lk.Unlock(lkctx)
-	if held != len(disks) {
-		t.Fatalf("abandoned-data cleanup removed a moved directory from %d drives while a writer held the object lock", len(disks)-held)
+	if err == nil {
+		t.Fatal("cleanup acquired a lock held by the writer")
+	}
+	for _, disk := range disks {
+		meta := readMeta(disk)
+		if meta.data.find(moved) == nil {
+			t.Fatalf("cleanup removed an inline entry on %s while the writer held the lock", disk)
+		}
 	}
 	if err := r.z.CheckAbandonedParts(t.Context(), r.bucket, r.object, madmin.HealOpts{Remove: true}); err != nil {
 		t.Fatalf("abandoned-data cleanup without a writer: %v", err)
 	}
-	if n := present(); n != 0 {
-		t.Fatalf("abandoned-data cleanup left the unreferenced directory on %d drives", n)
+	for _, disk := range disks {
+		meta := readMeta(disk)
+		if meta.data.find(moved) != nil {
+			t.Fatalf("cleanup left an orphan inline entry on %s", disk)
+		}
+		body, err := disk.ReadAll(t.Context(), r.bucket, pathJoin(r.object, moved, "part.1"))
+		if err != nil || string(body) != "staged" {
+			t.Fatalf("staged data after cleanup on %s: %q, %v", disk, body, err)
+		}
 	}
 }
 
@@ -727,7 +834,7 @@ func TestRestorePublishedRevisionAcrossExpiry(t *testing.T) {
 	expiry := time.Now().Add(2 * time.Second).Truncate(time.Second).Add(time.Second)
 	st := &restoreStage{dataDir: mustGetUUID(), expiry: expiry}
 	published := restorePublished(fi, fi, st, 0)
-	key, err := fileInfoRevision(published)
+	key, _, err := fileInfoRevision(published)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -922,5 +1029,88 @@ func TestRestorePartialCommitQueuesNullVersionHeal(t *testing.T) {
 	}
 	if latest, err := r.z.GetObjectInfo(t.Context(), r.bucket, r.object, ObjectOptions{}); err != nil || latest.VersionID == "" || latest.VersionID == nullVersionID {
 		t.Fatalf("latest = %q, %v; want the newer version", latest.VersionID, err)
+	}
+}
+
+// Hide a drive after publication, so the convergence reads miss a write that
+// is already on disk. Clearing hidden simulates reconnection before replay.
+type restoreDisconnectAfterPublish struct {
+	StorageAPI
+	object string
+	hidden atomic.Bool
+}
+
+func (d *restoreDisconnectAfterPublish) RenameData(ctx context.Context, sv, sp string, fi FileInfo, dv, dp string, opts RenameOptions) (RenameDataResp, error) {
+	res, err := d.StorageAPI.RenameData(ctx, sv, sp, fi, dv, dp, opts)
+	if dp == d.object && sv == minioMetaTmpBucket && err == nil {
+		d.hidden.Store(true)
+		return RenameDataResp{}, errDiskNotFound
+	}
+	return res, err
+}
+
+func (d *restoreDisconnectAfterPublish) ReadXL(ctx context.Context, volume, path string, data bool) (RawFileInfo, error) {
+	if d.hidden.Load() && path == d.object {
+		return RawFileInfo{}, errDiskNotFound
+	}
+	return d.StorageAPI.ReadXL(ctx, volume, path, data)
+}
+
+func TestRestoreJournalsDisconnectedPublisher(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			ctx := t.Context()
+			r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+			oi, body := nativeRestoreSeed(t, r, 0, false, true)
+			er := r.z.serverPools[0].getHashedSet(r.object)
+			disks, swap := installListingDiskSwitch(er)
+			defer swap(disks)
+			old := r.fileInfo(oi.VersionID).DataDir
+			lost := &restoreDisconnectAfterPublish{StorageAPI: disks[0], object: r.object}
+			faulty := slices.Clone(disks)
+			faulty[0] = lost
+			f := &restoreTwoPhaseFaults{}
+			if committed {
+				f.rename.Store("apply-fail")
+			} else {
+				f.rename.Store("fail")
+			}
+			for _, i := range []int{1, 2} {
+				faulty[i] = restoreTwoPhaseDisk{StorageAPI: disks[i], bucket: r.bucket, object: r.object, f: f}
+			}
+			swap(faulty)
+			err := r.z.RestoreTransitionedObject(ctx, r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID))
+			if (err == nil) != committed {
+				t.Fatalf("restore result: %v", err)
+			}
+			published, err := disks[0].ReadVersion(ctx, "", r.bucket, r.object, oi.VersionID, ReadOptions{})
+			if err != nil || !restoreTwoPhaseRestored(published) {
+				t.Fatalf("lost drive did not publish: %v", err)
+			}
+			pending := map[string]bool{}
+			for _, record := range retirementRecords(t, disks) {
+				if target, ok := record.Targets[disks[0].Endpoint().String()]; ok {
+					pending[target.Dir] = true
+				}
+			}
+			if !pending[old] || (!committed && !pending[published.DataDir]) {
+				t.Fatalf("missing offline cleanup, dirs: %v", pending)
+			}
+			swap(disks)
+			for _, d := range disks {
+				er.retryRetirements(ctx, r.z, d)
+			}
+			name, _ := rollbackFileName(published.DataDir)
+			vol, backup := rollbackPath(r.bucket, pathJoin(r.object, old), name)
+			if _, err := disks[0].ReadAll(ctx, vol, backup); !errors.Is(err, errFileNotFound) {
+				t.Fatalf("offline drive's old backup: %v", err)
+			}
+			if len(retirementRecords(t, disks)) != 0 {
+				t.Fatal("journal did not drain")
+			}
+			if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("GET after reconnect: %d bytes, %v", len(got), err)
+			}
+		})
 	}
 }

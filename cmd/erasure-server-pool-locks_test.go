@@ -92,6 +92,39 @@ func TestNamespaceLockQuorum(t *testing.T) {
 	}
 }
 
+func TestWriteLockLeaseAfterClientDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		voter := newLocker()
+		lock := newNSLock(true).NewNSLock(func() ([]dsync.NetLocker, string) {
+			return []dsync.NetLocker{voter}, "test"
+		}, "bucket", "parent")
+		request, disconnect := context.WithCancel(t.Context())
+		defer disconnect()
+		held, err := lock.GetLock(request, globalOperationTimeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Unlock(held)
+		lease, ok := held.Context().Value(writeLockLeaseKey{}).(context.Context)
+		if !ok {
+			t.Fatal("write lock did not supply a lease")
+		}
+		disconnect()
+		if lease.Err() != nil || held.Context().Err() == nil {
+			t.Fatal("disconnect must cancel request I/O while the same write lock is held")
+		}
+		ok, err = voter.ForceUnlock(t.Context(), dsync.LockArgs{Resources: []string{"bucket/parent"}})
+		if !ok || err != nil {
+			t.Fatalf("remove the lock at its voter: %v, %v", ok, err)
+		}
+		select {
+		case <-lease.Done():
+		case <-time.After(time.Minute):
+			t.Fatal("post-commit binding permission survived distributed lock loss")
+		}
+	})
+}
+
 func TestGetNSLocksQuorumLossWhileHoldingAnotherLock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ns := newNSLock(true)

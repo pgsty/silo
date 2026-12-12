@@ -1159,7 +1159,7 @@ func (er erasureObjects) getObjectInfoAndQuorum(ctx context.Context, bucket, obj
 }
 
 // Similar to rename but renames data from srcEntry to dstEntry at dataDir
-func renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry string, metadata []FileInfo, dstBucket, dstEntry string, writeQuorum int) ([]StorageAPI, []byte, string, error) {
+func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry string, metadata []FileInfo, dstBucket, dstEntry string, writeQuorum int) ([]StorageAPI, []byte, error) {
 	g := errgroup.WithNErrs(len(disks))
 
 	fvID := mustGetUUID()
@@ -1168,7 +1168,7 @@ func renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry str
 	}
 
 	diskVersions := make([][]byte, len(disks))
-	dataDirs := make([]string, len(disks))
+	renamed := make([]RenameDataResp, len(disks))
 	// Rename file on all underlying storage disks.
 	for index := range disks {
 		g.Go(func() error {
@@ -1186,12 +1186,12 @@ func renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry str
 			if !fi.IsValid() {
 				return errFileCorrupt
 			}
-			resp, err := disks[index].RenameData(ctx, srcBucket, srcEntry, fi, dstBucket, dstEntry, RenameOptions{})
+			resp, err := disks[index].RenameData(ctx, srcBucket, srcEntry, fi, dstBucket, dstEntry, RenameOptions{RetireID: fvID})
 			if err != nil {
 				return err
 			}
 			diskVersions[index] = resp.Sign
-			dataDirs[index] = resp.OldDataDir
+			renamed[index] = resp
 			return nil
 		}, index)
 	}
@@ -1218,15 +1218,19 @@ func renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry str
 			// caller this dangling object will be now scheduled to be removed
 			// via active healing.
 			dg.Go(func() error {
+				id := fvID
+				if renamed[index].RetireMode == 0 {
+					id = "" // The drive wrote the previous release's fixed backup.
+				}
 				return disks[index].DeleteVersion(context.Background(), dstBucket, dstEntry, metadata[index], false, DeleteOptions{
 					UndoWrite:  true,
-					OldDataDir: dataDirs[index],
+					OldDataDir: renamed[index].OldDataDir,
+					RetireID:   id,
 				})
 			}, index)
 		}
 		dg.Wait()
 	}
-	var dataDir string
 	var versions []byte
 	if err == nil {
 		versions = reduceCommonVersions(diskVersions, writeQuorum)
@@ -1241,12 +1245,24 @@ func renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry str
 				break
 			}
 		}
-		dataDir = reduceCommonDataDir(dataDirs, writeQuorum)
 	}
 
 	// We can safely allow RenameData errors up to len(er.getDisks()) - writeQuorum
 	// otherwise return failure.
-	return evalDisks(disks, errs), versions, dataDir, err
+	online := evalDisks(disks, errs)
+	if err == nil {
+		r := dataRetirement{Bucket: dstBucket, Object: dstEntry, ID: fvID}
+		for i, err := range errs {
+			if err != nil && disks[i] != nil && !errors.Is(err, errCommitMetaMissing) {
+				// A missing staged xl.meta proves the drive never published.
+				// Resolve ambiguous replies against the drive after reconnection.
+				r.VersionID = metadata[i].VersionID
+				r.addTarget(disks[i], retireTarget{})
+			}
+		}
+		er.retireCommittedData(ctx, r, online, renamed, false)
+	}
+	return online, versions, err
 }
 
 func (er erasureObjects) putMetacacheObject(ctx context.Context, key string, r *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
@@ -1736,7 +1752,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	if err := er.checkReplicaContent(ctx, bucket, object, minioMetaTmpBucket, tempObj, partsMetadata, onlineDisks, opts); err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
-	onlineDisks, versions, oldDataDir, err := renameData(ctx, onlineDisks, minioMetaTmpBucket, tempObj, partsMetadata, bucket, object, writeQuorum)
+	onlineDisks, versions, err := er.renameData(ctx, onlineDisks, minioMetaTmpBucket, tempObj, partsMetadata, bucket, object, writeQuorum)
 	if err != nil {
 		if errors.Is(err, errFileNotFound) {
 			// An in-quorum errFileNotFound means that client stream
@@ -1746,10 +1762,6 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 			// did not do anything.
 			return ObjectInfo{}, IncompleteBody{Bucket: bucket, Object: object}
 		}
-		return ObjectInfo{}, toObjectErr(err, bucket, object)
-	}
-
-	if err = er.commitRenameDataDir(ctx, bucket, object, oldDataDir, onlineDisks, writeQuorum); err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
 
@@ -2062,25 +2074,6 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 	}
 
 	return dobjects, errs
-}
-
-func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {
-	if dataDir == "" {
-		return nil
-	}
-	g := errgroup.WithNErrs(len(onlineDisks))
-	for index := range onlineDisks {
-		g.Go(func() error {
-			if onlineDisks[index] == nil {
-				return nil
-			}
-			return onlineDisks[index].Delete(ctx, bucket, pathJoin(object, dataDir), DeleteOptions{
-				Recursive: true,
-			})
-		}, index)
-	}
-
-	return reduceWriteQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, writeQuorum)
 }
 
 // deleteConfigShard removes only files belonging to this key on this drive.
