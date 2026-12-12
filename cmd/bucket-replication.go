@@ -388,9 +388,9 @@ func checkReplicateDelete(ctx context.Context, bucket string, dobj ObjectToDelet
 				dsc.Set(newReplicateTargetDecision(tgtArn, replicate, sync))
 				continue
 			}
-			// can be the case that other cluster is down and duplicate `mc rm --vid`
-			// is issued - this still needs to be replicated back to the other target
-			if !oi.VersionPurgeStatus.Empty() {
+			// Only a version-specific retry can resume this purge. A new
+			// marker must follow its own delete-marker replication rule.
+			if dobj.VersionID != "" && !oi.VersionPurgeStatus.Empty() {
 				replicate = oi.VersionPurgeStatus == replication.VersionPurgePending || oi.VersionPurgeStatus == replication.VersionPurgeFailed
 				dsc.Set(newReplicateTargetDecision(tgtArn, replicate, sync))
 			}
