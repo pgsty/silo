@@ -22,8 +22,8 @@ import (
 	"fmt"
 	"maps"
 	"strings"
-	"time"
 
+	"github.com/minio/minio/internal/amztime"
 	"github.com/minio/minio/internal/bucket/replication"
 )
 
@@ -102,7 +102,7 @@ type deleteReplicationUpdate struct {
 	retry         bool
 }
 
-func (u *deleteReplicationUpdate) merge(oi ObjectInfo) (ReplicationState, error) {
+func (u *deleteReplicationUpdate) merge(oi ObjectInfo, others ...PoolObjInfo) (ReplicationState, error) {
 	disk, queued := oi.ReplicationStatusInternal, u.queued.ReplicationStatusInternal
 	if u.purge {
 		disk, queued = oi.VersionPurgeStatusInternal, u.queued.VersionPurgeStatusInternal
@@ -110,6 +110,28 @@ func (u *deleteReplicationUpdate) merge(oi ObjectInfo) (ReplicationState, error)
 	before, err := readDeleteProgress(disk, u.role, u.purge)
 	if err != nil {
 		return ReplicationState{}, err
+	}
+	for _, other := range others {
+		secondary := other.ObjInfo
+		if secondary.VersionID != oi.VersionID || (secondary.DataBlocks == 0) != (oi.DataBlocks == 0) {
+			return ReplicationState{}, errInvalidDeleteProgress
+		}
+		raw := secondary.VersionPurgeStatusInternal
+		if !u.purge {
+			if !secondary.DeleteMarker || raw != "" {
+				return ReplicationState{}, errInvalidDeleteProgress
+			}
+			raw = secondary.ReplicationStatusInternal
+		} else if len(u.results.Targets) != 0 && (raw == "") != (disk == "") {
+			// A foreground DELETE can retry a split registration after
+			// checking retention. A worker cannot enroll a live secondary.
+			return ReplicationState{}, errInvalidDeleteProgress
+		}
+		progress, err := readDeleteProgress(raw, u.role, u.purge)
+		if err != nil {
+			return ReplicationState{}, err
+		}
+		before.reconcile(progress)
 	}
 	pending, err := readDeleteProgress(queued, u.role, u.purge)
 	if err != nil {
@@ -152,7 +174,8 @@ func (u *deleteReplicationUpdate) merge(oi ObjectInfo) (ReplicationState, error)
 		} else if !result.VersionPurgeStatus.Empty() {
 			return ReplicationState{}, errInvalidDeleteProgress
 		}
-		if !u.selected[arn] || seen[arn] || (status != replication.Completed && status != replication.Failed) {
+		if !u.selected[arn] || seen[arn] || (status != replication.Completed && status != replication.Failed) ||
+			status == replication.Completed && result.Err != nil {
 			return ReplicationState{}, errInvalidDeleteProgress
 		}
 		seen[arn] = true
@@ -172,7 +195,7 @@ func (u *deleteReplicationUpdate) merge(oi ObjectInfo) (ReplicationState, error)
 	rs := after.state(u.purge)
 	rs.ResetStatusesMap = resets
 	if !u.purge {
-		rs.ReplicationTimeStamp, _ = time.Parse(time.RFC3339Nano, oi.UserDefined[ReservedMetadataPrefixLower+ReplicationTimestamp])
+		rs.ReplicationTimeStamp, _ = amztime.ParseReplicationTS(oi.UserDefined[ReservedMetadataPrefixLower+ReplicationTimestamp])
 		if !maps.Equal(before, after) {
 			rs.ReplicationTimeStamp = UTCNow()
 		}
@@ -180,49 +203,48 @@ func (u *deleteReplicationUpdate) merge(oi ObjectInfo) (ReplicationState, error)
 	return rs, nil
 }
 
-// A write to several pools must not promote a partial view to the
-// authoritative state. The primary's record is validated during merge.
-func checkDeleteProgress(copies []PoolObjInfo, update *deleteReplicationUpdate) error {
-	if !replicationStatesAgree(copies) {
-		return errInvalidDeleteProgress
-	}
-	first := copies[0].ObjInfo
-	for _, copy := range copies[1:] {
-		oi := copy.ObjInfo
-		if first.DeleteMarker != oi.DeleteMarker || (first.DataBlocks == 0) != (oi.DataBlocks == 0) {
-			return errInvalidDeleteProgress
-		}
-		raw, ref, purge := oi.VersionPurgeStatusInternal, first.VersionPurgeStatusInternal, true
-		if update != nil && !update.purge {
-			raw, ref, purge = oi.ReplicationStatusInternal, first.ReplicationStatusInternal, false
-			if oi.VersionPurgeStatusInternal != "" {
-				return errInvalidDeleteProgress
-			}
-		}
-		if raw != ref {
-			if _, err := readDeleteProgress(raw, "", purge); err != nil {
-				return err
-			}
+// A failed multi-pool write may have updated only the non-primary
+// copies. Keep every obligation, but count an old success only if every
+// copy recorded it. A new receipt can then advance all copies together.
+func (p deleteProgress) reconcile(other deleteProgress) {
+	for arn, status := range p {
+		switch {
+		case status == replication.Failed || other[arn] == replication.Failed:
+			p[arn] = replication.Failed
+		case status != replication.Completed || other[arn] != replication.Completed:
+			p[arn] = replication.Pending
 		}
 	}
-	return nil
+	for arn, status := range other {
+		if p[arn].Empty() {
+			if status == replication.Completed {
+				status = replication.Pending
+			}
+			p[arn] = status
+		}
+	}
 }
 
 // A repeated version-specific DELETE can select new targets, but must
 // neither discard old obligations nor reset already committed receipts.
-func (o *ObjectOptions) registerDeleteReplication(dsc ReplicateDecision, oi ObjectInfo) error {
+func (o *ObjectOptions) registerDeleteReplication(dsc ReplicateDecision, oi ObjectInfo, others ...PoolObjInfo) error {
 	if !dsc.ReplicateAny() {
 		return nil // An independent local DELETE has no replication decision.
 	}
 	o.SetDeleteReplicationState(dsc, o.VersionID)
-	if o.VersionID == "" || oi.VersionPurgeStatusInternal == "" {
+	if o.VersionID == "" {
+		return nil
+	}
+	// Return the identity of the version being retired to the worker.
+	o.MTime = oi.ModTime
+	if oi.VersionPurgeStatusInternal == "" && len(others) == 0 {
 		return nil
 	}
 	if !o.Versioned && !o.VersionSuspended {
 		return errInvalidDeleteProgress
 	}
 	u := deleteReplicationUpdate{purge: true, role: dsc.roleArn, queued: o.DeleteReplication}
-	rs, err := u.merge(oi)
+	rs, err := u.merge(oi, others...)
 	if err != nil {
 		return err
 	}
@@ -233,15 +255,27 @@ func (o *ObjectOptions) registerDeleteReplication(dsc ReplicateDecision, oi Obje
 
 // resolveDeleteReplication runs once, with the addressed version locked.
 // A multi-pool delete passes the same resolved state to every set.
-func (o *ObjectOptions) resolveDeleteReplication(oi ObjectInfo) error {
+func (o *ObjectOptions) resolveDeleteReplication(oi ObjectInfo, others ...PoolObjInfo) error {
 	u := o.deleteUpdate
 	if o.VersionID == "" || oi.VersionID != o.VersionID || !o.Versioned && !o.VersionSuspended {
 		return errInvalidDeleteProgress
 	}
-	if !u.purge && (!oi.DeleteMarker || !oi.VersionPurgeStatus.Empty() || oi.VersionPurgeStatusInternal != "") {
+	// An old task must not authorize deletion of a replacement that
+	// reused the UUID. Legacy marker purges can lack a purge record, but
+	// must identify the original marker by its creation time.
+	stale := !o.MTime.IsZero() && !oi.ModTime.Equal(o.MTime)
+	if u.purge && oi.VersionPurgeStatusInternal == "" {
+		for _, other := range others {
+			if other.ObjInfo.VersionPurgeStatusInternal != "" {
+				return errInvalidDeleteProgress
+			}
+		}
+		stale = stale || !oi.DeleteMarker || o.MTime.IsZero() || u.queued.VersionPurgeStatusInternal == ""
+	}
+	if stale || !u.purge && (!oi.DeleteMarker || !oi.VersionPurgeStatus.Empty() || oi.VersionPurgeStatusInternal != "") {
 		return VersionNotFound{Bucket: oi.Bucket, Object: oi.Name, VersionID: o.VersionID}
 	}
-	rs, err := u.merge(oi)
+	rs, err := u.merge(oi, others...)
 	if err != nil {
 		return err
 	}

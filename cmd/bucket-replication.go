@@ -343,7 +343,42 @@ func isStandardHeader(matchHeaderKey string) bool {
 	return equals(matchHeaderKey, standardHeaders...)
 }
 
-// returns whether object version is a deletemarker and if object qualifies for replication
+// deleteReplicationRules selects the highest priority matching rule for
+// each destination, both at registration and after a worker's lock wait.
+// A marker has no tags. Only a target recorded when the data tags were
+// available can resume a tag-filtered creation. An unconditional rule with
+// higher priority can still disable it.
+func deleteReplicationRules(cfg *replication.Config, opts replication.ObjectOpts, recorded map[string]replication.StatusType) (dsc ReplicateDecision) {
+	dsc.roleArn = cfg.RoleArn
+	priority := make(map[string]int)
+	for _, rule := range cfg.Rules {
+		arn := rule.Destination.ARN
+		if cfg.RoleArn != "" {
+			arn = cfg.RoleArn
+		}
+		if rule.Status != replication.Enabled || opts.TargetArn != "" && opts.TargetArn != arn ||
+			opts.ExistingObject && rule.ExistingObjectReplication.Status == replication.Disabled ||
+			!strings.HasPrefix(opts.Name, rule.Prefix()) {
+			continue
+		}
+		if prev, ok := priority[arn]; ok && prev >= rule.Priority {
+			continue
+		}
+		marker := opts.VersionID == ""
+		enabled := rule.DeleteReplication.Status == replication.Enabled
+		if marker {
+			enabled = rule.DeleteMarkerReplication.Status == replication.Enabled
+		}
+		resume := marker && enabled && opts.UserTags == "" && !recorded[arn].Empty()
+		if !resume && !rule.Filter.TestTags(opts.UserTags) {
+			continue
+		}
+		priority[arn] = rule.Priority
+		dsc.Set(newReplicateTargetDecision(arn, enabled, false))
+	}
+	return dsc
+}
+
 func checkReplicateDelete(ctx context.Context, bucket string, dobj ObjectToDelete, oi ObjectInfo, delOpts ObjectOptions, gerr error) (dsc ReplicateDecision) {
 	rcfg, err := getReplicationConfig(ctx, bucket)
 	if err != nil || rcfg == nil {
@@ -359,52 +394,28 @@ func checkReplicateDelete(ctx context.Context, bucket string, dobj ObjectToDelet
 	if !delOpts.Versioned {
 		return dsc
 	}
-	opts := replication.ObjectOpts{
-		Name:         dobj.ObjectName,
-		SSEC:         crypto.SSEC.IsEncrypted(oi.UserDefined),
-		UserTags:     oi.UserTags,
-		DeleteMarker: oi.DeleteMarker,
-		VersionID:    dobj.VersionID,
-		OpType:       replication.DeleteReplicationType,
-	}
-	tgtArns := rcfg.FilterTargetArns(opts)
-	dsc.roleArn = rcfg.RoleArn
-	dsc.targetsMap = make(map[string]replicateTargetDecision, len(tgtArns))
-	if len(tgtArns) == 0 {
+	// A lookup of an addressed marker or pending purge also returns
+	// usable metadata with the error.
+	pendingPurge := dobj.VersionID != "" && oi.VersionPurgeStatus.Pending()
+	if gerr != nil && !oi.DeleteMarker && !pendingPurge {
 		return dsc
 	}
-	var sync, replicate bool
-	for _, tgtArn := range tgtArns {
-		opts.TargetArn = tgtArn
-		replicate = rcfg.Replicate(opts)
-		// when incoming delete is removal of a delete marker(a.k.a versioned delete),
-		// GetObjectInfo returns extra information even though it returns errFileNotFound
-		if gerr != nil {
-			validReplStatus := false
-			switch oi.TargetReplicationStatus(tgtArn) {
-			case replication.Pending, replication.Completed, replication.Failed:
-				validReplStatus = true
+	var recorded map[string]replication.StatusType
+	if oi.DeleteMarker && oi.VersionPurgeStatusInternal == "" && dobj.VersionID == "" {
+		recorded = replicationStatusesMap(oi.ReplicationStatusInternal)
+	}
+	dsc = deleteReplicationRules(rcfg, replication.ObjectOpts{
+		Name: dobj.ObjectName, UserTags: oi.UserTags, VersionID: dobj.VersionID,
+	}, recorded)
+	// A matching rule creates an obligation even when its client is
+	// temporarily missing. The client only determines sync mode.
+	if gerr == nil {
+		for arn, entry := range dsc.targetsMap {
+			if tgt := globalBucketTargetSys.GetRemoteTargetClient(bucket, arn); tgt != nil {
+				entry.Synchronous = tgt.replicateSync
+				dsc.Set(entry)
 			}
-			if oi.DeleteMarker && (validReplStatus || replicate) {
-				dsc.Set(newReplicateTargetDecision(tgtArn, replicate, sync))
-				continue
-			}
-			// can be the case that other cluster is down and duplicate `mc rm --vid`
-			// is issued - this still needs to be replicated back to the other target
-			if !oi.VersionPurgeStatus.Empty() {
-				replicate = oi.VersionPurgeStatus == replication.VersionPurgePending || oi.VersionPurgeStatus == replication.VersionPurgeFailed
-				dsc.Set(newReplicateTargetDecision(tgtArn, replicate, sync))
-			}
-			continue
 		}
-		tgt := globalBucketTargetSys.GetRemoteTargetClient(bucket, tgtArn)
-		// the target online status should not be used here while deciding
-		// whether to replicate deletes as the target could be temporarily down
-		tgtDsc := newReplicateTargetDecision(tgtArn, false, false)
-		if tgt != nil {
-			tgtDsc = newReplicateTargetDecision(tgtArn, replicate, tgt.replicateSync)
-		}
-		dsc.Set(tgtDsc)
 	}
 	return dsc
 }
@@ -506,24 +517,39 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		return replicatedInfos{}
 	}
 
-	// A queued target may have been retired while the task was waiting.
-	// Keep its obligation, but never dispatch to a removed destination.
-	active := make(map[string]bool)
-	for _, rule := range rcfg.Rules {
-		if rule.Status != replication.Enabled || !strings.HasPrefix(dobj.ObjectName, rule.Prefix()) ||
-			dobj.OpType == replication.ExistingObjectReplicationType && rule.ExistingObjectReplication.Status == replication.Disabled {
-			continue
-		}
-		if isPurge && rule.DeleteReplication.Status != replication.Enabled ||
-			!isPurge && rule.DeleteMarkerReplication.Status != replication.Enabled {
-			continue
-		}
-		arn := rule.Destination.ARN
-		if rcfg.RoleArn != "" {
-			arn = rcfg.RoleArn
-		}
-		active[arn] = true
+	// Re-evaluate the current rules after waiting for the replication
+	// lock. Only tag-filtered purges need another source metadata read.
+	filter := replication.ObjectOpts{
+		Name: dobj.ObjectName, TargetArn: dobj.TargetArn, OpType: replication.DeleteReplicationType,
+		ExistingObject: dobj.OpType == replication.ExistingObjectReplicationType,
 	}
+	// As in deleteRuleVersion, preserve the pre-existing rule for
+	// untracked markers without changing the operation on the wire.
+	if isPurge || filter.ExistingObject && dobj.ReplicationState.ReplicationStatusInternal == "" {
+		filter.VersionID = versionID
+	}
+	if isPurge {
+		for _, rule := range rcfg.Rules {
+			if rule.Status != replication.Enabled || !strings.HasPrefix(dobj.ObjectName, rule.Prefix()) ||
+				rule.Filter.Tag.IsEmpty() && len(rule.Filter.And.Tags) == 0 {
+				continue
+			}
+			oi, err := objectAPI.GetObjectInfo(ctx, bucket, dobj.ObjectName, ObjectOptions{VersionID: versionID, Versioned: true})
+			if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+				return replicatedInfos{}
+			}
+			if err != nil && !isErrMethodNotAllowed(err) || oi.VersionID != versionID {
+				dobj.RetryCount++
+				globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
+				sendReplicationNotTrackedEvent(bucket, delObjInfo)
+				return replicatedInfos{}
+			}
+			filter.UserTags = oi.UserTags
+			break
+		}
+	}
+	active := deleteReplicationRules(rcfg, filter, dobj.ReplicationState.Targets)
+	missingClient := false
 	update := deleteReplicationUpdate{
 		purge: isPurge, role: rcfg.RoleArn, queued: dobj.ReplicationState,
 		selected: make(map[string]bool, len(dsc.targetsMap)),
@@ -540,14 +566,24 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 			continue
 		}
 		arn := tgtEntry.Arn
-		update.selected[arn] = active[arn]
+		// Ordinary recovery can only resume the recorded targets. A
+		// marker no longer has the data version's tags to reconstruct
+		// exclusions. Existing-object resync has its own target decision.
+		if dobj.OpType == replication.HealReplicationType {
+			rs := dobj.ReplicationState
+			if isPurge && len(rs.PurgeTargets) > 0 && rs.PurgeTargets[arn].Empty() ||
+				!isPurge && len(rs.Targets) > 0 && rs.Targets[arn].Empty() {
+				continue
+			}
+		}
+		update.selected[arn] = active.targetsMap[arn].Replicate
 		// A shortcut based on the queued snapshot is not a new receipt.
-		if !active[arn] || dobj.hasDeleteReceipt(arn) {
+		if !update.selected[arn] || dobj.hasDeleteReceipt(arn) {
 			continue
 		}
 		tgtClnt := globalBucketTargetSys.GetRemoteTargetClient(bucket, arn)
 		if tgtClnt == nil {
-			// Skip stale targets if any and log them to be missing at least once.
+			missingClient = true
 			replLogOnceIf(ctx, fmt.Errorf("failed to get target for bucket:%s arn:%s", bucket, tgtEntry.Arn), tgtEntry.Arn)
 			sendReplicationNotTrackedEvent(bucket, delObjInfo)
 			continue
@@ -560,7 +596,7 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		go func(tgt *TargetClient) {
 			defer wg.Done()
 			tgtInfo := replicateDeleteToTarget(ctx, dobj, tgt)
-			if dobj.OpType != replication.ExistingObjectReplicationType || tgt.ResetID == "" {
+			if dobj.OpType != replication.ExistingObjectReplicationType || dobj.ResetID == "" || dobj.ResetID != tgt.ResetID {
 				tgtInfo.ResyncTimestamp = ""
 			}
 
@@ -574,6 +610,10 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 	// Even a nonempty decision can yield no target results. Writing back
 	// a version ID with empty replication state can purge the source version.
 	if len(rinfos.Targets) == 0 {
+		if missingClient {
+			dobj.RetryCount++
+			globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
+		}
 		return rinfos
 	}
 
@@ -583,6 +623,7 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 	opts := ObjectOptions{
 		VersionID:        versionID,
 		deleteUpdate:     &update,
+		MTime:            dobj.DeleteMarkerMTime.Time,
 		Versioned:        globalBucketVersioningSys.PrefixEnabled(bucket, dobj.ObjectName),
 		VersionSuspended: globalBucketVersioningSys.Suspended(bucket),
 	}
@@ -591,10 +632,14 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		opts.DeleteReplication.PurgeTargets = dobj.ReplicationState.PurgeTargets
 	}
 	dobjInfo, err := objectAPI.DeleteObject(ctx, bucket, dobj.ObjectName, opts)
+	if err == nil && len(update.after) == 0 {
+		err = errInvalidDeleteProgress
+	}
+	rinfos.deleteCommitErr = err
 	if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
 		return rinfos
 	}
-	if err != nil || len(update.after) == 0 {
+	if err != nil {
 		replicationStatus = replication.Failed
 		dobj.RetryCount++
 		globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
@@ -1854,7 +1899,8 @@ func deleteMarkerCreationState(ctx context.Context, objectAPI ObjectLayer, dobj 
 	case err != nil && !isErrMethodNotAllowed(err):
 		return creationUnverified
 	}
-	if !oi.DeleteMarker || oi.VersionID != dobj.DeleteMarkerVersionID {
+	if !oi.DeleteMarker || oi.VersionID != dobj.DeleteMarkerVersionID ||
+		!dobj.DeleteMarkerMTime.IsZero() && !oi.ModTime.Equal(dobj.DeleteMarkerMTime.Time) {
 		return creationStale
 	}
 	if !oi.VersionPurgeStatus.Empty() || oi.VersionPurgeStatusInternal != "" {
@@ -2346,14 +2392,20 @@ func (p *ReplicationPool) queueReplicaTask(ri ReplicateObjectInfo) {
 	}
 }
 
+// Use the selected existing-object rule for this target. Its decision
+// can differ from the rule used by an ordinary heal.
+func (di DeletedObjectReplicationInfo) forResync(arn, resetID string) DeletedObjectReplicationInfo {
+	di.OpType, di.TargetArn, di.ResetID = replication.ExistingObjectReplicationType, arn, resetID
+	var selected ReplicateDecision
+	selected.Set(newReplicateTargetDecision(arn, true, false))
+	di.ReplicationState.ReplicateDecisionStr = selected.String()
+	return di
+}
+
 func queueReplicateDeletesWrapper(doi DeletedObjectReplicationInfo, existingObjectResync ResyncDecision) {
-	doi.OpType = replication.ExistingObjectReplicationType
 	for k, v := range existingObjectResync.targets {
 		if v.Replicate {
-			doi.ResetID = v.ResetID
-			doi.TargetArn = k
-
-			globalReplicationPool.Get().queueReplicaDeleteTask(doi)
+			globalReplicationPool.Get().queueReplicaDeleteTask(doi.forResync(k, v.ResetID))
 		}
 	}
 }
@@ -2769,39 +2821,18 @@ func (c replicationConfig) Empty() bool {
 	return c.Config == nil
 }
 
-func (c replicationConfig) Replicate(opts replication.ObjectOpts) bool {
-	return c.Config.Replicate(opts)
-}
-
 // Resync returns true if replication reset is requested
-func (c replicationConfig) Resync(ctx context.Context, oi ObjectInfo, dsc ReplicateDecision, tgtStatuses map[string]replication.StatusType) (r ResyncDecision) {
-	if c.Empty() {
+func (c replicationConfig) Resync(ctx context.Context, oi ObjectInfo, tgtStatuses map[string]replication.StatusType) (r ResyncDecision) {
+	if c.Empty() || c.remotes == nil {
 		return r
 	}
 
 	// Now overlay existing object replication choices for target
 	if oi.DeleteMarker {
-		opts := replication.ObjectOpts{
-			Name:           oi.Name,
-			DeleteMarker:   oi.DeleteMarker,
-			VersionID:      deleteRuleVersion(oi),
-			UserTags:       oi.UserTags,
-			OpType:         replication.DeleteReplicationType,
-			ExistingObject: true,
-		}
-
-		tgtArns := c.Config.FilterTargetArns(opts)
-		// indicates no matching target with Existing object replication enabled.
-		if len(tgtArns) == 0 {
-			return r
-		}
-		// Existing-object rules must not overwrite normal recovery choices
-		// in the caller's shared decision map.
-		dsc.targetsMap = make(map[string]replicateTargetDecision, len(tgtArns))
-		for _, t := range tgtArns {
-			opts.TargetArn = t
-			dsc.Set(newReplicateTargetDecision(t, c.Replicate(opts), false))
-		}
+		// Keep the ordinary heal decision separate from existing-object rules.
+		dsc := deleteReplicationRules(c.Config, replication.ObjectOpts{
+			Name: oi.Name, VersionID: deleteRuleVersion(oi), UserTags: oi.UserTags, ExistingObject: true,
+		}, tgtStatuses)
 		return c.resync(oi, dsc, tgtStatuses)
 	}
 
@@ -3139,7 +3170,7 @@ func resyncResultFor(rinfos replicatedInfos, arn string, roi ReplicateObjectInfo
 		if t.Arn != arn {
 			continue
 		}
-		if resyncTargetSucceeded(t, roi) {
+		if rinfos.deleteCommitErr == nil && resyncTargetSucceeded(t, roi) {
 			sz := t.Size
 			if sz == 0 {
 				sz = roi.Size
@@ -3302,12 +3333,9 @@ func (s *replicationResyncer) resyncBucket(ctx context.Context, objectAPI Object
 							DeleteMarker:          roi.DeleteMarker,
 						},
 						Bucket:    roi.Bucket,
-						OpType:    replication.ExistingObjectReplicationType,
 						EventType: ReplicateExistingDelete,
-						TargetArn: opts.arn,
-						ResetID:   tgt.ResetID,
 					}
-					rinfos = replicateDelete(ctx, doi, objectAPI)
+					rinfos = replicateDelete(ctx, doi.forResync(opts.arn, tgt.ResetID), objectAPI)
 				} else {
 					roi.OpType = replication.ExistingObjectReplicationType
 					roi.EventType = ReplicateExisting
@@ -3325,6 +3353,9 @@ func (s *replicationResyncer) resyncBucket(ctx context.Context, objectAPI Object
 						traceSize, traceErr = rinfos.Targets[i].Size, rinfos.Targets[i].Err
 						break
 					}
+				}
+				if traceErr == nil {
+					traceErr = rinfos.deleteCommitErr
 				}
 				traceFn(traceSize, traceErr)
 				if !s.sendResyncResult(ctx, results.ch, st) {
@@ -3728,7 +3759,8 @@ func queueReplicationHeal(ctx context.Context, bucket string, oi ObjectInfo, rcf
 	}
 	roi = getHealReplicateObjectInfo(oi, rcfg)
 	roi.RetryCount = uint32(retryCount)
-	if !roi.Dsc.ReplicateAny() {
+	resyncMarker := oi.DeleteMarker && len(roi.Dsc.targetsMap) > 0 && roi.ExistingObjResync.mustResync()
+	if !roi.Dsc.ReplicateAny() && !resyncMarker {
 		return roi
 	}
 	// early return if replication already done, otherwise we need to determine if this

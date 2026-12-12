@@ -476,19 +476,14 @@ func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket,
 			if err != nil {
 				return ObjectInfo{}, err
 			}
-			if err := opts.registerDeleteReplication(decision, logical); err != nil {
+			if err := opts.registerDeleteReplication(decision, logical, copies[1:]...); err != nil {
 				return ObjectInfo{}, err
 			}
 			opts.EvalMetadataFn = nil
 		}
 	}
-	if opts.deleteUpdate != nil || (opts.VersionID != "" && opts.DeleteReplication.ReplicateDecisionStr != "") {
-		if err := checkDeleteProgress(copies, opts.deleteUpdate); err != nil {
-			return ObjectInfo{}, err
-		}
-	}
 	if opts.deleteUpdate != nil {
-		if err := opts.resolveDeleteReplication(primary.ObjInfo); err != nil {
+		if err := opts.resolveDeleteReplication(primary.ObjInfo, copies[1:]...); err != nil {
 			return ObjectInfo{}, err
 		}
 	}

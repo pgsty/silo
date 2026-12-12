@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/amztime"
 	"github.com/minio/minio/internal/bucket/replication"
 	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
@@ -61,6 +62,8 @@ func (rt replicatedTargetInfo) Empty() bool {
 }
 
 type replicatedInfos struct {
+	// Keep actual target receipts separate from a failed source writeback.
+	deleteCommitErr      error
 	ReplicationTimeStamp time.Time
 	Targets              []replicatedTargetInfo
 }
@@ -466,10 +469,11 @@ func getCompositeVersionPurgeStatus(m map[string]VersionPurgeStatusType) Version
 	return replication.VersionPurgePending
 }
 
-// A stored marker has a real version ID even when healing its creation.
-// Only a permanent delete uses that ID when evaluating replication rules.
+// A tracked marker has an ID on disk even when healing its creation.
+// Leave existing-object selection for untracked markers (including ILM)
+// unchanged. Those have no recorded deletion to resume.
 func deleteRuleVersion(oi ObjectInfo) string {
-	if oi.DeleteMarker && oi.VersionPurgeStatus.Empty() && oi.VersionPurgeStatusInternal == "" {
+	if oi.DeleteMarker && oi.ReplicationStatusInternal != "" && oi.VersionPurgeStatus.Empty() && oi.VersionPurgeStatusInternal == "" {
 		return ""
 	}
 	return oi.VersionID
@@ -513,8 +517,8 @@ func getHealReplicateObjectInfo(oi ObjectInfo, rcfg replicationConfig) Replicate
 
 	tgtStatuses := replicationStatusesMap(oi.ReplicationStatusInternal)
 	purgeStatuses := versionPurgeStatusesMap(oi.VersionPurgeStatusInternal)
-	existingObjResync := rcfg.Resync(GlobalContext, oi, dsc, tgtStatuses)
-	tm, _ := time.Parse(time.RFC3339Nano, userDefined[ReservedMetadataPrefixLower+ReplicationTimestamp])
+	existingObjResync := rcfg.Resync(GlobalContext, oi, tgtStatuses)
+	tm, _ := amztime.ParseReplicationTS(userDefined[ReservedMetadataPrefixLower+ReplicationTimestamp])
 	rstate := oi.ReplicationState()
 	rstate.ReplicateDecisionStr = dsc.String()
 	asz, _ := oi.GetActualSize()
