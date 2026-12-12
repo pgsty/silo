@@ -733,35 +733,61 @@ func (putLookupCachedDisk) DiskInfo(context.Context, DiskInfoOptions) (DiskInfo,
 	return DiskInfo{Total: 1 << 40, Free: 1 << 40}, nil
 }
 
+// Hold a live capacity probe until the request expires.
+type putLookupPendingDisk struct {
+	StorageAPI
+	started *atomic.Bool
+}
+
+func (d putLookupPendingDisk) DiskInfo(ctx context.Context, _ DiskInfoOptions) (DiskInfo, error) {
+	if ctx.Err() == nil {
+		d.started.Store(true)
+	}
+	<-ctx.Done()
+	return DiskInfo{}, ctx.Err()
+}
+
 func TestSinglePoolPutLookupCancellation(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		cached bool
-		want   error
-		code   APIErrorCode
+		name               string
+		cached, inCapacity bool
+		want               error
+		code               APIErrorCode
 	}{
-		{"deadline", false, context.DeadlineExceeded, ErrRequestTimedout},
-		{"deadline cached", true, context.DeadlineExceeded, ErrRequestTimedout},
-		{"cancel", false, context.Canceled, ErrClientDisconnected},
-		{"cancel cached", true, context.Canceled, ErrClientDisconnected},
+		{"deadline", false, false, context.DeadlineExceeded, ErrRequestTimedout},
+		{"deadline cached", true, false, context.DeadlineExceeded, ErrRequestTimedout},
+		{"cancel", false, false, context.Canceled, ErrClientDisconnected},
+		{"cancel cached", true, false, context.Canceled, ErrClientDisconnected},
+		{"deadline during capacity", false, true, context.DeadlineExceeded, ErrRequestTimedout},
+		{"deadline during capacity with partial cache", true, true, context.DeadlineExceeded, ErrRequestTimedout},
+		{"cancel during capacity", false, true, context.Canceled, ErrClientDisconnected},
+		{"cancel during capacity with partial cache", true, true, context.Canceled, ErrClientDisconnected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			z, bucket := ldPool(t, ldDsync)
 			key := ldKey(t, z, "lookup-cancel", 1)
 			set := z.serverPools[0].getHashedSet(key)
-			if tc.cached {
+			var started atomic.Bool
+			if tc.cached || tc.inCapacity {
 				disks := set.getDisks
 				set.getDisks = func() []StorageAPI {
 					ds := disks()
 					for i, d := range ds {
-						ds[i] = putLookupCachedDisk{d}
+						if tc.inCapacity && i < len(ds)/2 {
+							ds[i] = putLookupPendingDisk{d, &started}
+						} else if tc.cached {
+							ds[i] = putLookupCachedDisk{d}
+						}
 					}
 					return ds
 				}
 			}
 			synctest.Test(t, func(t *testing.T) {
-				// One slow release delays the lookup but leaves a write quorum.
+				// Vary whether the request expires during release or the subsequent capacity probe.
 				slow := &putLookupLocker{localLocker: newLocker(), delay: time.Second}
+				if tc.inCapacity {
+					slow.delay = time.Millisecond
+				}
 				voters := []dsync.NetLocker{slow, newLocker(), newLocker(), newLocker()}
 				set.getLockers = func() ([]dsync.NetLocker, string) { return voters, "lookup" }
 				const budget = 2 * time.Millisecond
@@ -783,10 +809,16 @@ func TestSinglePoolPutLookupCancellation(t *testing.T) {
 					t.Errorf("PUT returned %v (%s), want %v", err, toAPIError(ctx, err).Code, tc.want)
 				}
 				if elapsed := time.Since(start); elapsed != budget || slow.reads.Load() != 1 {
-					t.Errorf("PUT took %v with %d read releases, want cancellation during release", elapsed, slow.reads.Load())
+					t.Errorf("PUT took %v with %d read releases, want cancellation at the request deadline", elapsed, slow.reads.Load())
+				}
+				if started.Load() != tc.inCapacity {
+					t.Errorf("capacity probe started with a live request = %v, want %v", started.Load(), tc.inCapacity)
 				}
 				if body.Len() != int(body.Size()) || slow.writes.Load() != 0 {
 					t.Error("PUT consumed the body or attempted a write lock after cancellation")
+				}
+				if _, err := z.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{NoLock: true}); !isErrObjectNotFound(err) {
+					t.Errorf("lookup after canceled PUT returned %v, want object not found", err)
 				}
 				time.Sleep(slow.delay)
 				synctest.Wait()

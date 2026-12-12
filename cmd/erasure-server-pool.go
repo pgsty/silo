@@ -657,6 +657,9 @@ func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket
 	if isErrObjectNotFound(err) || pinfo.Err == nil {
 		// will generate a temp object
 		idx = z.getAvailablePoolIdx(ctx, bucket, object, size)
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
 		if idx < 0 {
 			return -1, toObjectErr(errDiskFull)
 		}
