@@ -28,3 +28,5 @@ func isDirEmpty(dirname string, _ bool) bool {
 	}
 	return len(entries) == 0
 }
+
+func dirLinkCount(string) int { return 0 }

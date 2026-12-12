@@ -21,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/minio/minio/internal/grid"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/valyala/bytebufferpool"
@@ -41,6 +43,9 @@ type WalkDirOptions struct {
 
 	// Do a full recursive scan.
 	Recursive bool
+
+	// Include descendants with a latest delete marker in delimiter listings.
+	IncludeDeleted bool `msg:"id,omitempty"`
 
 	// ReportNotFound will return errFileNotFound if all disks reports the BaseDir cannot be found.
 	ReportNotFound bool
@@ -65,6 +70,131 @@ const (
 	xfs  = "XFS"
 	ext4 = "EXT4"
 )
+
+// partOnlyDirectory proves a leaf has neither descendants nor object metadata.
+func partOnlyDirectory(dir string, legacy bool) bool {
+	if dirLinkCount(dir) != 2 {
+		return false
+	}
+	if _, err := Lstat(pathJoin(dir, xlStorageFormatFile)); !osIsNotExist(err) {
+		return false
+	}
+	if legacy {
+		_, err := Lstat(pathJoin(dir, xlStorageFormatFileV1))
+		return osIsNotExist(err)
+	}
+	return true
+}
+
+// On XFS and ext4, each immediate directory contributes one hard link. When
+// each version accounts for one distinct part-only directory, the object has
+// no child keys. Ambiguous, shared, and older layouts use directory traversal.
+func objectLeaf(dir string, links int, metadata []byte, legacy bool) bool {
+	if links == 2 {
+		return true
+	}
+	if links < 3 {
+		return false
+	}
+	index, _, err := isIndexedMetaV2(metadata)
+	if index == nil || err != nil {
+		return false
+	}
+	n, _, _, versions, err := decodeXLHeaders(index)
+	if err != nil || n != links-2 {
+		return false
+	}
+	var seen map[[16]byte]bool
+	if n > 1 {
+		seen = make(map[[16]byte]bool, n)
+	}
+	verified := 0
+	var decoded xlMetaDataDirDecoder
+	err = decodeVersions(versions, n, func(_ int, _, raw []byte) error {
+		if _, err := decoded.UnmarshalMsg(raw); err != nil || decoded.ObjectV2 == nil {
+			return errDoneForNow
+		}
+		id := decoded.ObjectV2.DataDir
+		if seen[id] || !partOnlyDirectory(pathJoin(dir, uuid.UUID(id).String()), legacy) {
+			return errDoneForNow
+		}
+		if seen != nil {
+			seen[id] = true
+		}
+		verified++
+		return nil
+	})
+	return err == nil && verified == n
+}
+
+type visibleMetadata func(string) (bool, error)
+
+// namespaceDirectory checks physical entries without assuming a UUID directory
+// is exclusively shard storage. For a recursive caller a subdirectory is
+// enough to continue walking. A delimiter caller needs one visible object.
+func namespaceDirectory(ctx context.Context, root string, includeSelf, legacy bool, visible visibleMetadata) (bool, error) {
+	// Stream the first levels depth-first so a single live child can
+	// establish a wide prefix without allocating every sibling path.
+	// Bound simultaneous open directories even on very deep keys.
+	const maxOpenDirs = 4
+	var visit func(string, int) (bool, error)
+	visit = func(dir string, depth int) (bool, error) {
+		// Finish this subtree before resuming a streaming ancestor.
+		var pending []string
+		for {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			var found bool
+			var probeErr error
+			err := readDirFn(dir, func(name string, typ os.FileMode) error {
+				if probeErr = ctx.Err(); probeErr != nil {
+					return errDoneForNow
+				}
+				switch {
+				case typ.IsDir():
+					if visible == nil {
+						found = true
+						return errDoneForNow
+					}
+					child := pathJoin(dir, name)
+					if depth == maxOpenDirs {
+						pending = append(pending, child)
+						return nil
+					}
+					found, probeErr = visit(child, depth+1)
+				case typ.IsRegular() && (includeSelf || dir != root) &&
+					(name == xlStorageFormatFile || legacy && name == xlStorageFormatFileV1):
+					if visible == nil {
+						found = true
+						return errDoneForNow
+					}
+					found, probeErr = visible(pathJoin(dir, name))
+					if osIsNotExist(probeErr) || isSysErrIsDir(probeErr) || isSysErrNotDir(probeErr) {
+						probeErr = nil
+					}
+				}
+				// readDirFn only stops on errDoneForNow.
+				if found || probeErr != nil {
+					return errDoneForNow
+				}
+				return nil
+			})
+			if err != nil {
+				return false, err
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if found || probeErr != nil || len(pending) == 0 {
+				return found, probeErr
+			}
+			dir = pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+		}
+	}
+	return visit(root, 1)
+}
 
 // WalkDir will traverse a directory and return all entries found.
 // On success a sorted meta cache stream will be returned.
@@ -115,9 +245,6 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 		}
 	}
 	send := func(entry metaCacheEntry) error {
-		if metaWalk && len(entry.metadata) == 0 {
-			return errFileCorrupt
-		}
 		// A candidate directory can resolve to a leaf before the marker.
 		// Only objects at or after it may consume the disk's listing budget.
 		if entry.name < opts.ForwardTo {
@@ -133,33 +260,75 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 		return nil
 	}
 
-	// Fast exit track to check if we are listing an object with
-	// a trailing slash, this will avoid to list the object content.
-	if HasSuffix(opts.BaseDir, SlashSeparator) {
-		metadata, err := s.readMetadata(ctx, pathJoin(volumeDir,
-			opts.BaseDir[:len(opts.BaseDir)-1]+globalDirSuffix,
-			xlStorageFormatFile))
+	// A missing or malformed manifest says nothing about its children.
+	// Skip only format errors in user buckets. In particular,
+	// an unexpected EOF from the drive itself is not a decoding error.
+	read := func(path string, tryLegacy bool) ([]byte, error) {
+		if s.walkReadMu != nil {
+			s.walkReadMu.Lock()
+			defer s.walkReadMu.Unlock()
+		}
+		buf, err := s.readMetadata(ctx, path)
 		diskHealthCheckOK(ctx, err)
-		switch {
-		case err == nil:
-			// if baseDir is already a directory object, consider it
-			// as part of the list call, this is AWS S3 specific
-			// behavior.
-			if err := send(metaCacheEntry{
-				name:     opts.BaseDir,
-				metadata: metadata,
-			}); err != nil {
-				return err
+		if tryLegacy && legacy && (osIsNotExist(err) || isSysErrIsDir(err)) {
+			buf, err = s.readMetadata(ctx, strings.TrimSuffix(path, xlStorageFormatFile)+xlStorageFormatFileV1)
+			diskHealthCheckOK(ctx, err)
+		}
+		if ctx.Err() != nil {
+			metaDataPoolPut(buf)
+			return nil, ctx.Err()
+		}
+		if err == nil && len(buf) == 0 {
+			metaDataPoolPut(buf)
+			err = errFileCorrupt
+		}
+		if err == nil {
+			return buf, nil
+		}
+		if osIsNotExist(err) || isSysErrIsDir(err) || isSysErrNotDir(err) {
+			return nil, nil
+		}
+		if !metaWalk && (errors.Is(err, errFileCorrupt) || errors.Is(err, errUnsupportedXLVersion)) {
+			internalLogOnceIf(ctx, err, "metacache-walk-read-metadata")
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	// Only the first non-free version matters to a delimiter probe.
+	visibleObject := func(path string) (bool, error) {
+		buf, err := read(path, false)
+		if err != nil || buf == nil {
+			return false, err
+		}
+		defer metaDataPoolPut(buf)
+		index, _, err := isIndexedMetaV2(buf)
+		if index != nil {
+			return !index.AllHidden(!opts.IncludeDeleted), nil
+		}
+		if err == nil {
+			e := metaCacheEntry{metadata: buf}
+			if _, err = e.xlmeta(); err == nil {
+				return !e.isAllFreeVersions() && (opts.IncludeDeleted || !e.isLatestDeletemarker()), nil
 			}
-		case metaWalk:
-			// A configuration object and independent keys below it can coexist.
-			if !osIsNotExist(err) && !isSysErrNotDir(err) && !isSysErrIsDir(err) {
+		}
+		// Only in-memory index or legacy decoding can fail here.
+		if !metaWalk {
+			internalLogOnceIf(ctx, err, "metacache-walk-read-metadata")
+			return false, nil
+		}
+		return false, err
+	}
+
+	// Include an explicit directory object before its descendants.
+	if HasSuffix(opts.BaseDir, SlashSeparator) {
+		metadata, err := read(pathJoin(volumeDir, encodeDirObject(opts.BaseDir), xlStorageFormatFile), true)
+		if err != nil {
+			return err
+		}
+		if metadata != nil {
+			if err := send(metaCacheEntry{name: opts.BaseDir, metadata: metadata}); err != nil {
 				return err
-			}
-		default:
-			st, sterr := Lstat(pathJoin(volumeDir, opts.BaseDir, xlStorageFormatFile))
-			if sterr == nil && st.Mode().IsRegular() {
-				return errFileNotFound
 			}
 		}
 	}
@@ -189,31 +358,24 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			s.walkMu.Unlock()
 		}
 		if err != nil {
+			if err != errFileNotFound {
+				return err
+			}
+			// A disappeared metadata volume is a failed walk. An
+			// absent prefix on an accessible volume is an empty one.
 			if metaWalk {
-				if err != errFileNotFound {
-					return err
-				}
-				// A disappeared metadata volume is a failed walk. An
-				// absent prefix on an accessible volume is an empty one.
 				if accessErr := Access(volumeDir); accessErr != nil {
 					return convertAccessError(accessErr, errVolumeAccessDenied)
 				}
 			}
-			// Folder could have gone away in-between
-			if err != errVolumeNotFound && err != errFileNotFound {
-				internalLogOnceIf(ctx, err, "metacache-walk-scan-dir")
+			if opts.ReportNotFound && current == opts.BaseDir {
+				return errFileNotFound
 			}
-			if opts.ReportNotFound && err == errFileNotFound && current == opts.BaseDir {
-				err = errFileNotFound
-			} else {
-				err = nil
-			}
-			diskHealthCheckOK(ctx, err)
-			return err
+			return ctx.Err()
 		}
 		diskHealthCheckOK(ctx, err)
 		if len(entries) == 0 {
-			return nil
+			return ctx.Err()
 		}
 		current = strings.Trim(current, SlashSeparator)
 		var forward string
@@ -256,70 +418,23 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				continue
 			}
 
-			// The parent scan already emitted this configuration object.
+			// The parent scan already emitted this object.
 			// A slash-terminated base also requests only its descendants.
-			if metaWalk && current != opts.BaseDir {
+			if current != opts.BaseDir {
 				continue
 			}
-			if contextCanceled(ctx) {
-				return ctx.Err()
-			}
-			// If root was an object return it as such.
-			if HasSuffix(entry, xlStorageFormatFile) {
-				var meta metaCacheEntry
-				if s.walkReadMu != nil {
-					s.walkReadMu.Lock()
-				}
-				meta.metadata, err = s.readMetadata(ctx, pathJoinBuf(sb, volumeDir, current, entry))
-				if s.walkReadMu != nil {
-					s.walkReadMu.Unlock()
-				}
-				diskHealthCheckOK(ctx, err)
-				if err != nil {
-					if metaWalk && !osIsNotExist(err) {
-						return err
-					}
-					// It is totally possible that xl.meta was overwritten
-					// while being concurrently listed at the same time in
-					// such scenarios the 'xl.meta' might get truncated
-					if !IsErrIgnored(err, io.EOF, io.ErrUnexpectedEOF) {
-						internalLogOnceIf(ctx, err, "metacache-walk-read-metadata")
-					}
-					continue
-				}
-				meta.name = strings.TrimSuffix(entry, xlStorageFormatFile)
-				meta.name = strings.TrimSuffix(meta.name, SlashSeparator)
-				meta.name = pathJoinBuf(sb, current, meta.name)
-				meta.name = decodeDirObject(meta.name)
-
-				if err := send(meta); err != nil || !metaWalk {
-					return err
-				}
+			if entry != xlStorageFormatFile && (!legacy || entry != xlStorageFormatFileV1) {
 				continue
 			}
-			// Check legacy.
-			if HasSuffix(entry, xlStorageFormatFileV1) && legacy {
-				var meta metaCacheEntry
-				meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, current, entry))
-				diskHealthCheckOK(ctx, err)
-				if err != nil {
-					if metaWalk && !osIsNotExist(err) {
-						return err
-					}
-					if !IsErrIgnored(err, io.EOF, io.ErrUnexpectedEOF) {
-						internalLogIf(ctx, err)
-					}
-					continue
-				}
-				meta.name = strings.TrimSuffix(entry, xlStorageFormatFileV1)
-				meta.name = strings.TrimSuffix(meta.name, SlashSeparator)
-				meta.name = decodeDirObject(pathJoinBuf(sb, current, meta.name))
-
-				if err := send(meta); err != nil || !metaWalk {
+			buf, err := read(pathJoinBuf(sb, volumeDir, current, entry), false)
+			if err != nil {
+				return err
+			}
+			if buf != nil {
+				if err := send(metaCacheEntry{name: decodeDirObject(current), metadata: buf}); err != nil {
 					return err
 				}
 			}
-			// Skip all other files.
 		}
 
 		// Process in sort order.
@@ -349,12 +464,8 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				}
 				if opts.Recursive {
 					// Scan folder we found. Should be in correct sort order where we are.
-					err := scanDir(pop)
-					if err != nil {
-						if metaWalk || errors.Is(err, context.Canceled) {
-							return err
-						}
-						internalLogIf(ctx, err)
+					if err := scanDir(pop); err != nil {
+						return err
 					}
 				}
 				dirStack = dirStack[:len(dirStack)-1]
@@ -369,50 +480,52 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			// Check it by attempting to read metadata.
 			diskName := encodeDirObject(meta.name)
 
-			if s.walkReadMu != nil {
-				s.walkReadMu.Lock()
+			meta.metadata, err = read(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFile), true)
+			if err != nil {
+				return err
 			}
-			meta.metadata, err = s.readMetadata(ctx, pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFile))
-			if s.walkReadMu != nil {
-				s.walkReadMu.Unlock()
+			objectHere := meta.metadata != nil
+			explicitDir := hasSuffixByte(entry, SlashSeparatorChar)
+			dir := pathJoinBuf(sb, volumeDir, diskName)
+			links := 0
+			if !legacyFS && !explicitDir {
+				links = dirLinkCount(dir)
 			}
-			diskHealthCheckOK(ctx, err)
-			switch {
-			case err == nil:
-				// It was an object
+			if objectHere {
+				// Inspect the metadata before send transfers its buffer to the writer.
+				leaf := links >= 2 && objectLeaf(dir, links, meta.metadata, legacy)
 				if err := send(meta); err != nil {
 					return err
 				}
-				if !metaWalk {
+				if leaf || explicitDir || (opts.Limit > 0 && objsReturned >= opts.Limit) {
 					continue
 				}
-			case osIsNotExist(err), isSysErrIsDir(err):
-				if legacy {
-					meta.metadata, err = xioutil.ReadFile(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFileV1))
-					diskHealthCheckOK(ctx, err)
-					if err == nil {
-						// It was an object
-						if err := send(meta); err != nil {
-							return err
-						}
-						if !metaWalk {
-							continue
-						}
-					} else if metaWalk && !osIsNotExist(err) && !isSysErrNotDir(err) && !isSysErrIsDir(err) {
-						return err
-					}
+			} else {
+				if explicitDir || links == 2 {
+					continue
 				}
-			case isSysErrNotDir(err):
-				continue
-			default:
-				if metaWalk {
-					return err
+				if opts.Recursive && links > 2 {
+					dirStack = append(dirStack, meta.name+slashSeparator)
+					continue
 				}
-				continue
 			}
-			// Defer the directory until its slash sorts next. An ordinary
-			// configuration key can also be the prefix of other keys.
-			if !hasSuffixByte(entry, SlashSeparatorChar) && !isDirEmpty(pathJoinBuf(sb, volumeDir, meta.name), legacyFS) {
+			// In a flat scan the children will be resolved by scanDir. A
+			// delimiter scan must prove a visible descendant before it emits
+			// a prefix, since it will not visit the children again.
+			var visible visibleMetadata
+			if !opts.Recursive {
+				// A plain directory can also contain only hidden versions, even
+				// when its stored ancestor is on another erasure set.
+				visible = visibleObject
+			} else if objectHere {
+				// An object's own part directories do not establish a branch.
+				visible = func(string) (bool, error) { return true, nil }
+			}
+			branch, err := namespaceDirectory(ctx, dir, false, legacy, visible)
+			if err != nil {
+				return err
+			}
+			if branch {
 				dirStack = append(dirStack, meta.name+slashSeparator)
 			}
 		}
@@ -434,15 +547,12 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			if opts.Recursive {
 				// Scan folder we found. Should be in correct sort order where we are.
 				if err := scanDir(pop); err != nil {
-					if metaWalk {
-						return err
-					}
-					internalLogIf(ctx, err)
+					return err
 				}
 			}
 			dirStack = dirStack[:len(dirStack)-1]
 		}
-		return nil
+		return ctx.Err()
 	}
 
 	// Stream output.

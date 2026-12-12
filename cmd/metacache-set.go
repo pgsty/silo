@@ -817,15 +817,16 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions, resul
 	}
 	ctxDone := ctx.Done()
 	return listPathRaw(ctx, listPathRawOptions{
-		disks:         disks,
-		fallbackDisks: fallbackDisks,
-		bucket:        o.Bucket,
-		path:          o.BaseDir,
-		recursive:     o.Recursive,
-		filterPrefix:  o.FilterPrefix,
-		minDisks:      listingQuorum,
-		forwardTo:     o.Marker,
-		perDiskLimit:  limit,
+		disks:          disks,
+		fallbackDisks:  fallbackDisks,
+		bucket:         o.Bucket,
+		path:           o.BaseDir,
+		recursive:      o.Recursive,
+		filterPrefix:   o.FilterPrefix,
+		minDisks:       listingQuorum,
+		forwardTo:      o.Marker,
+		includeDeleted: o.InclDeleted,
+		perDiskLimit:   limit,
 		agreed: func(entry metaCacheEntry) {
 			select {
 			case <-ctxDone:
@@ -1009,10 +1010,11 @@ func (er *erasureObjects) saveMetaCacheStream(ctx context.Context, mc *metaCache
 
 //msgp:ignore listPathRawOptions
 type listPathRawOptions struct {
-	disks         []StorageAPI
-	fallbackDisks []StorageAPI
-	bucket, path  string
-	recursive     bool
+	disks          []StorageAPI
+	fallbackDisks  []StorageAPI
+	bucket, path   string
+	recursive      bool
+	includeDeleted bool
 
 	// Only return results with this prefix.
 	filterPrefix string
@@ -1045,6 +1047,20 @@ type listPathRawOptions struct {
 	// more than one disk returned an error.
 	// Will not be called if everything operates as expected.
 	finished func(errs []error)
+}
+
+// A fallback walk starts at the original marker. Appending it to an
+// already started stream could hide a drive error behind the first EOF.
+//
+//msgp:ignore walkDirWriter
+type walkDirWriter struct {
+	io.Writer
+	started bool
+}
+
+func (w *walkDirWriter) Write(p []byte) (int, error) {
+	w.started = w.started || len(p) > 0
+	return w.Writer.Write(p)
 }
 
 // listPathRaw will list a path on the provided drives.
@@ -1087,10 +1103,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		return nil
 	}
 	readers := make([]*metacacheReader, len(disks))
-	var terminal []*io.PipeReader
-	if opts.verifyWalk {
-		terminal = make([]*io.PipeReader, len(disks))
-	}
+	terminal := make([]*io.PipeReader, len(disks))
 	defer func() {
 		for _, r := range readers {
 			r.Close()
@@ -1102,47 +1115,33 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		defer r.CloseWithError(context.Canceled)
 
 		readers[i] = newMetacacheReader(r)
-		if opts.verifyWalk {
-			terminal[i] = r
-		}
+		terminal[i] = r
 		d := disks[i]
 
 		// Send request to each disk.
 		go func() {
+			out := walkDirWriter{Writer: w}
 			var werr error
-			if d == nil {
-				werr = errDiskNotFound
-			} else {
-				werr = d.WalkDir(ctx, WalkDirOptions{
-					Limit:          opts.perDiskLimit,
-					Bucket:         opts.bucket,
-					BaseDir:        opts.path,
-					Recursive:      opts.recursive,
-					ReportNotFound: opts.reportNotFound,
-					FilterPrefix:   opts.filterPrefix,
-					ForwardTo:      opts.forwardTo,
-				}, w)
-			}
-
-			// fallback only when set.
 			for {
-				fd := fallback(werr)
-				if fd == nil {
+				if d == nil {
+					werr = errDiskNotFound
+				} else {
+					werr = d.WalkDir(ctx, WalkDirOptions{
+						Limit:          opts.perDiskLimit,
+						Bucket:         opts.bucket,
+						BaseDir:        opts.path,
+						Recursive:      opts.recursive,
+						IncludeDeleted: opts.includeDeleted,
+						ReportNotFound: opts.reportNotFound,
+						FilterPrefix:   opts.filterPrefix,
+						ForwardTo:      opts.forwardTo,
+					}, &out)
+				}
+				if werr == nil || out.started || ctx.Err() != nil {
 					break
 				}
-				// This fallback is only set when
-				// askDisks is less than total
-				// number of disks per set.
-				werr = fd.WalkDir(ctx, WalkDirOptions{
-					Limit:          opts.perDiskLimit,
-					Bucket:         opts.bucket,
-					BaseDir:        opts.path,
-					Recursive:      opts.recursive,
-					ReportNotFound: opts.reportNotFound,
-					FilterPrefix:   opts.filterPrefix,
-					ForwardTo:      opts.forwardTo,
-				}, w)
-				if werr == nil {
+				d = fallback(werr)
+				if d == nil {
 					break
 				}
 			}
@@ -1177,7 +1176,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 				}
 			}
 			entry, err := r.peek()
-			if opts.verifyWalk && err == io.EOF && terminal[i] != nil {
+			if err == io.EOF && terminal[i] != nil {
 				// The encoded end marker can precede a local I/O error or
 				// the terminal RPC status. Wait for WalkDir to close the pipe.
 				_, walkErr := io.Copy(io.Discard, terminal[i])
