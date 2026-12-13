@@ -297,7 +297,7 @@ func testAPIVersionDeleteStillReplicated(obj ObjectLayer, instanceType, bucket s
 	if err != nil {
 		t.Fatal(err)
 	}
-	ilmTestTarget(t, obj, bucket, name, false)
+	target, _ := ilmTestTarget(t, obj, bucket, name, false)
 	restorePool, receive := newILMTestReplicationPool(ctx, obj, stats)
 	defer restorePool()
 
@@ -314,6 +314,7 @@ func testAPIVersionDeleteStillReplicated(obj ObjectLayer, instanceType, bucket s
 	if deletion.VersionID != v1.VersionID || deletion.VersionPurgeStatus() != replication.VersionPurgePending {
 		t.Fatalf("%s: API version delete not queued for replication: %+v", instanceType, deletion)
 	}
+	checkDeleteReplicationWithoutTargets(t, obj, deletion, target.arn)
 }
 
 // The scanner's noncurrent expiry deletes the version at once: no pending

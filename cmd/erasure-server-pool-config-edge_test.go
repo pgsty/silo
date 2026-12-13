@@ -428,9 +428,7 @@ func TestConfigRewriteSortsAfterReplacedCopy(t *testing.T) {
 	wantConfig(t, z, key, "rev2+edit")
 }
 
-// A decommission move of a scanner cache does not delete the caches other
-// pools keep under the same name: each set has its own. (Moving it onto the
-// destination's cache is a separate, older problem of decommission.)
+// Decommission moves the control object but leaves each set's own cache alone.
 func TestConfigMoveKeepsOtherPoolsCaches(t *testing.T) {
 	z := configPools(t, 12, 12, 12)
 	ctx := t.Context()
@@ -463,8 +461,204 @@ func TestConfigMoveKeepsOtherPoolsCaches(t *testing.T) {
 		t.Fatalf("control still in the source pool: %v", err)
 	}
 	wantConfig(t, z.serverPools[1], key, "control")
-	// The cache moves onto pool 1's copy; pool 0's must survive.
-	wantConfig(t, z.serverPools[0], cacheKey, saved[0])
+	for i, pool := range z.serverPools {
+		wantConfig(t, pool, cacheKey, saved[i])
+	}
+}
+
+// Older peers ignore the new WalkDir option and return their cache entries.
+type legacyDecomWalkDisk struct{ StorageAPI }
+
+func (d legacyDecomWalkDisk) WalkDir(ctx context.Context, opts WalkDirOptions, out io.Writer) error {
+	opts.SkipSetCaches = false
+	return d.StorageAPI.WalkDir(ctx, opts, out)
+}
+
+func TestDecommissionPerSetUsageCaches(t *testing.T) {
+	z := configPools(t, 32, 16) // Two sets in the draining pool.
+	defer r5Capacity(z)()
+	ctx := t.Context()
+	source := z.serverPools[0]
+	const bucket = "decom-cache"
+	mustIAM(t, z.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}))
+	key := pathJoin(bucketMetaPrefix, bucket, dataUsageCacheName)
+	older := putConsistencyObject(t, z, bucket, key, 0, "older", ObjectOptions{Versioned: true, MTime: UTCNow().Add(-time.Hour)})
+	newer := putConsistencyObject(t, z, bucket, key, 0, "newer", ObjectOptions{Versioned: true})
+	if older.VersionID == "" || newer.VersionID == "" || older.VersionID == newer.VersionID {
+		t.Fatal("expected two distinct user versions")
+	}
+	mustIAM(t, z.StartDecommission(ctx, 0))
+	bi := decomBucketInfo{Name: minioMetaBucket, Prefix: bucketMetaPrefix}
+	// Move any bucket metadata first so only scanner caches remain in this prefix.
+	mustIAM(t, z.decommissionPool(ctx, 0, source, bi))
+
+	// A static cache outside its hash set used to report progress forever.
+	// Check each pass before running the full decommission to bound a regression.
+	checkNoProgress := func() {
+		t.Helper()
+		removed, err := z.decommissionPoolWalk(ctx, 0, source, bi)
+		if err != nil || removed != 0 {
+			t.Fatalf("cache-only pass: removed=%d err=%v", removed, err)
+		}
+	}
+	cache := dataUsageCache{Info: dataUsageCacheInfo{Name: bucket}}
+	other := source.sets[1-source.getHashedSetIndex(key)]
+	mustIAM(t, cache.save(ctx, other, pathJoin(bucket, dataUsageCacheName)))
+	checkNoProgress()
+
+	// A later scanner cycle can write both the root and bucket caches again.
+	root := dataUsageCache{Info: dataUsageCacheInfo{Name: dataUsageRoot, NextCycle: 1}}
+	cache.Info.NextCycle = 1
+	for _, set := range source.sets {
+		mustIAM(t, root.save(ctx, set, dataUsageCacheName))
+		mustIAM(t, cache.save(ctx, set, pathJoin(bucket, dataUsageCacheName)))
+	}
+	// Simulate a rolling upgrade with one set still returning caches.
+	defer conditionalPutSwapDisks(source, key, func(d StorageAPI) StorageAPI { return legacyDecomWalkDisk{d} })()
+	checkNoProgress()
+	z.doDecommissionInRoutine(ctx, 0)
+	status, err := z.Status(ctx, 0)
+	mustIAM(t, err)
+	info := status.Decommission
+	if !info.Complete || info.Failed || len(info.QueuedBuckets) != 0 {
+		t.Fatalf("decommission did not drain: %+v", info)
+	}
+	for id, want := range map[string]string{older.VersionID: "older", newer.VersionID: "newer"} {
+		if body := migrationTestBody(t, z.serverPools[1].GetObjectNInfo, bucket, key, id); body != want {
+			t.Fatalf("user version %s reads %q, want %q", id, body, want)
+		}
+	}
+}
+
+// listAndSave chooses a set by listing ID, not by the block's full path.
+func TestDecommissionListingCache(t *testing.T) {
+	z := configPools(t, 32, 16)
+	defer r5Capacity(z)()
+	ctx := t.Context()
+	source := z.serverPools[0]
+	o := listPathOptions{Bucket: "decom-list"}
+	for range 64 {
+		o.ID = mustGetUUID()
+		if source.getHashedSet(o.ID) != source.getHashedSet(o.objectPath(0)) {
+			break
+		}
+	}
+	key := o.objectPath(0)
+	saver := source.getHashedSet(o.ID)
+	if saver == source.getHashedSet(key) {
+		t.Fatal("expected a listing ID and block path on different sets")
+	}
+	putListingCachePart(t, saver, o, 0, "a/", true)
+	target := z.serverPools[1]
+	putListingCachePart(t, target.getHashedSet(o.ID), o, 0, "existing/", true)
+	saved, err := readConfig(ctx, target, key)
+	mustIAM(t, err)
+	mustIAM(t, z.StartDecommission(ctx, 0))
+	bi := decomBucketInfo{Name: minioMetaBucket, Prefix: bucketMetaPrefix}
+	// Half the peers still return the block while the others skip it.
+	legacy := len(saver.getDisks()) / 2
+	defer conditionalPutSwapDisks(source, o.ID, func(d StorageAPI) StorageAPI {
+		legacy--
+		if legacy >= 0 {
+			return legacyDecomWalkDisk{d}
+		}
+		return d
+	})()
+	if n, err := z.decommissionPoolWalk(ctx, 0, source, bi); err != nil || n != 0 {
+		t.Fatalf("listing block: removed=%d err=%v", n, err)
+	}
+	mustIAM(t, z.checkAfterDecomBucket(ctx, 0, bi))
+	if _, err := saver.GetObjectInfo(ctx, minioMetaBucket, key, ObjectOptions{}); err != nil {
+		t.Fatalf("listing block no longer readable on its original set: %v", err)
+	}
+
+	// A child arriving after the walk must block completion until it moves.
+	late := key + "/late"
+	seedConfigCopy(t, z, 0, late, "persistent", UTCNow())
+	if err := z.checkAfterDecomBucket(ctx, 0, bi); err == nil || !strings.Contains(err.Error(), late) {
+		t.Fatalf("late child missed by physical verification: %v", err)
+	}
+	mustIAM(t, z.decommissionInBackground(ctx, 0))
+	mustIAM(t, z.checkAfterDecom(ctx, 0))
+	wantConfig(t, target, late, "persistent")
+	wantConfig(t, target, key, string(saved))
+}
+
+// A truncated cache can end a drive's metadata walk before it reaches
+// an independent key, even before the decommission callback sees the cache.
+func TestDecommissionWalkPastTruncatedUsageCache(t *testing.T) {
+	z := configPools(t, 4, 4)
+	defer r5Capacity(z)()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const cache = "buckets/.usage-cache.bin"
+	o := listPathOptions{Bucket: "alpha", ID: mustGetUUID()}
+	block := o.objectPath(12)
+	keys := []string{cache + "/child", block + "/child", "buckets/logs.usage-cache.bin/.metadata.bin"}
+	for _, key := range keys {
+		seedConfigCopy(t, z, 0, key, key, UTCNow())
+	}
+	truncated := append(xlHeader[:], xlVersionCurrent[:]...)
+	truncated = append(truncated, 0xc6) // MessagePack bin32 without its length.
+	for _, disk := range z.serverPools[0].sets[0].getDisks()[:3] {
+		mustIAM(t, disk.WriteAll(ctx, minioMetaBucket, pathJoin(cache, xlStorageFormatFile), nil))
+		mustIAM(t, disk.WriteAll(ctx, minioMetaBucket, pathJoin(block, xlStorageFormatFile), truncated))
+		mustIAM(t, disk.WriteAll(ctx, minioMetaBucket, "buckets/alpha/.usage-cache.bin.bkp/xl.meta", truncated))
+	}
+	for _, prefix := range []string{"buckets/", "buckets/alpha/"} {
+		if names, err := configWalkNames(ctx, z, prefix); !isErrReadQuorum(err) {
+			t.Fatalf("ordinary metadata inventory accepted a truncated walk of %s: %v, %v", prefix, names, err)
+		}
+	}
+	mustIAM(t, z.StartDecommission(ctx, 0))
+	// Peers without the skip option cannot read through these records.
+	// Fail this walk without looping or losing the pending prefix.
+	restore := conditionalPutSwapDisks(z.serverPools[0], cache, func(d StorageAPI) StorageAPI { return legacyDecomWalkDisk{d} })
+	err := z.decommissionInBackground(ctx, 0)
+	restore()
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("expected a bounded legacy walk failure, got %v", err)
+	}
+	status, err := z.Status(ctx, 0)
+	mustIAM(t, err)
+	if !slices.Contains(status.Decommission.QueuedBuckets, pathJoin(minioMetaBucket, bucketMetaPrefix)) {
+		t.Fatalf("incomplete metadata walk retired the prefix: %+v", status.Decommission)
+	}
+	mustIAM(t, z.decommissionInBackground(ctx, 0))
+	mustIAM(t, z.checkAfterDecom(ctx, 0))
+	for _, key := range keys {
+		wantConfig(t, z.serverPools[1], key, key)
+	}
+}
+
+func TestDecommissionVerifiesMetadataNearUsageCaches(t *testing.T) {
+	z := configPools(t, 4, 4)
+	ctx := t.Context()
+	disk := z.serverPools[0].sets[0].getDisks()[0]
+	o := listPathOptions{Bucket: "logs", ID: mustGetUUID()}
+	block := o.objectPath(0)
+	for _, file := range []string{
+		"buckets/logs.usage-cache.bin/.metadata.bin/xl.meta",
+		"buckets/logs/.usage-cache.bin.bkp.extra/xl.json",
+		"buckets/logs/nested/.usage-cache.bin/xl.meta",
+		"buckets/logs/.usage-cache.bin/child/xl.meta",
+		"buckets/.deleted/.usage-cache.bin/xl.meta",
+		"config/iam/.usage-cache.bin/xl.meta",
+		"buckets/.usage.json/xl.meta",
+		"buckets/logs/.metacache/not-an-id/block-0.s2/xl.meta",
+		"buckets/logs/.metacache/00000000-0000-0000-0000-000000000000/block-0.s2/xl.meta",
+		strings.Replace(block, "block-0", "block-00", 1) + "/xl.meta",
+		block + ".bkp/xl.meta",
+		block + "/child/xl.json",
+	} {
+		prefix, _, _ := strings.Cut(file, SlashSeparator)
+		bi := decomBucketInfo{Name: minioMetaBucket, Prefix: prefix}
+		mustIAM(t, disk.WriteAll(ctx, minioMetaBucket, file, []byte("broken")))
+		if err := z.checkAfterDecomBucket(ctx, 0, bi); err == nil || !strings.Contains(err.Error(), file) {
+			t.Errorf("final verification of %s on one drive: %v", file, err)
+		}
+		mustIAM(t, disk.Delete(ctx, minioMetaBucket, file, DeleteOptions{}))
+	}
 }
 
 type noCapacityDisk struct{ StorageAPI }
@@ -937,28 +1131,32 @@ func TestConfigBodyReadSeesDelete(t *testing.T) {
 	}
 }
 
-// The scanner-cache exception matches the cache files themselves, not a
-// bucket whose name contains the cache name.
+// A cache-like name must not exempt persistent keys from stale-copy cleanup.
 func TestConfigMoveCacheNameIsExact(t *testing.T) {
 	z := configPools(t, 4, 4, 4)
 	ctx := t.Context()
-	key := pathJoin(bucketMetaPrefix, "logs.usage-cache.bin", bucketMetadataFile)
 	at := UTCNow().Add(-time.Minute)
-	seedConfigCopy(t, z, 1, key, "old", at)
-	seedConfigCopy(t, z, 0, key, "middle", at.Add(time.Second))
-	src := seedConfigCopy(t, z, 2, key, "current", at.Add(2*time.Second))
-
 	move := migrationTestMover(t, z, 2, "decommission")
-	if err := move(ctx, 2, minioMetaBucket, migrationTestReader(t, z, 2, src)); err != nil {
-		t.Fatal(err)
-	}
-	snapshot := []FileInfo{{VersionID: src.VersionID, ModTime: src.ModTime}}
-	if err := z.retireMovedVersions(ctx, minioMetaBucket, key, 2, snapshot, nil); err != nil {
-		t.Fatal(err)
-	}
-	wantConfig(t, z.serverPools[0], key, "current")
-	if got, err := readConfig(ctx, z.serverPools[1], key); !errors.Is(err, errConfigNotFound) {
-		t.Fatalf("pool 1 still holds %q, err=%v", got, err)
+	for _, key := range []string{
+		pathJoin(bucketMetaPrefix, "logs.usage-cache.bin", bucketMetadataFile),
+		"config/iam/.usage-cache.bin",
+		"buckets/logs/nested/.usage-cache.bin.bkp",
+	} {
+		seedConfigCopy(t, z, 1, key, "old", at)
+		seedConfigCopy(t, z, 0, key, "middle", at.Add(time.Second))
+		src := seedConfigCopy(t, z, 2, key, "current", at.Add(2*time.Second))
+
+		if err := move(ctx, 2, minioMetaBucket, migrationTestReader(t, z, 2, src)); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := []FileInfo{{VersionID: src.VersionID, ModTime: src.ModTime}}
+		if err := z.retireMovedVersions(ctx, minioMetaBucket, key, 2, snapshot, nil); err != nil {
+			t.Fatal(err)
+		}
+		wantConfig(t, z.serverPools[0], key, "current")
+		if got, err := readConfig(ctx, z.serverPools[1], key); !errors.Is(err, errConfigNotFound) {
+			t.Errorf("pool 1 still holds %s: %q, err=%v", key, got, err)
+		}
 	}
 }
 

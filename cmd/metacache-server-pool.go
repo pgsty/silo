@@ -58,34 +58,27 @@ func renameAllBucketMetacache(epPath string) error {
 // Other important fields are Limit, Marker.
 // List ID always derived from the Marker.
 func (z *erasureServerPools) listPath(ctx context.Context, o *listPathOptions) (entries metaCacheEntriesSorted, err error) {
-	if err := checkListObjsArgs(ctx, o.Bucket, o.Prefix, o.Marker); err != nil {
+	if invalidListBound(o.Prefix) {
+		return entries, ObjectNameInvalid{Bucket: o.Bucket, Object: o.Prefix}
+	}
+	if err := checkListObjsArgs(ctx, o.Bucket, o.BaseDir, ""); err != nil {
 		return entries, err
 	}
 
-	// Marker points to before the prefix, just ignore it.
+	// Compare only the decoded key. A lower bound before the prefix
+	// cannot constrain this listing, and a later non-match is past it.
 	if o.Marker < o.Prefix {
-		o.Marker = ""
-	}
-
-	// Marker is set validate pre-condition.
-	if o.Marker != "" && o.Prefix != "" {
-		// Marker not common with prefix is not implemented. Send an empty response
-		if !HasPrefix(o.Marker, o.Prefix) {
-			return entries, z.listPathShortcutEOF(ctx, o.Bucket)
-		}
-	}
-
-	// With max keys of zero we have reached eof, return right here.
-	if o.Limit == 0 {
+		o.Marker, o.ID, o.Create = "", "", false
+	} else if !strings.HasPrefix(o.Marker, o.Prefix) {
 		return entries, z.listPathShortcutEOF(ctx, o.Bucket)
 	}
 
-	// For delimiter and prefix as '/' we do not list anything at all
-	// along // with the prefix. On a flat namespace with 'prefix'
-	// as '/' we don't have any entries, since all the keys are
-	// of form 'keyName/...'
-	if strings.HasPrefix(o.Prefix, SlashSeparator) {
+	dir, ok := listWalkRoot(o.Prefix)
+	if !ok || o.Limit == 0 {
 		return entries, z.listPathShortcutEOF(ctx, o.Bucket)
+	}
+	if o.BaseDir == "" {
+		o.BaseDir = dir
 	}
 
 	// If delimiter is slashSeparator we must return directories of
@@ -99,16 +92,11 @@ func (z *erasureServerPools) listPath(ctx context.Context, o *listPathOptions) (
 		o.Recursive = true
 	}
 
-	// Decode and get the optional list id from the marker.
-	o.parseMarker()
 	if o.Marker != "" && !o.markerInclusive {
 		// Listings start after the marker. Convert it to the smallest
 		// greater byte string so even multiple equal entries (a directory
 		// object and its prefix) are skipped before applying the page limit.
 		o.Marker += "\x00"
-	}
-	if o.BaseDir == "" {
-		o.BaseDir = baseDirFromPrefix(o.Prefix)
 	}
 	o.Transient = o.Transient || isReservedOrInvalidBucket(o.Bucket, false)
 	o.SetFilter()
@@ -229,9 +217,9 @@ func (z *erasureServerPools) listPath(ctx context.Context, o *listPathOptions) (
 
 	go func(o listPathOptions) {
 		defer wg.Done()
-		if o.Lifecycle == nil {
-			// No filtering ahead, ask drives to stop
-			// listing exactly at a specific limit.
+		if o.Lifecycle == nil && o.Separator == slashSeparator {
+			// A custom delimiter can group arbitrarily many objects into
+			// one result. Only limit disk reads for ordinary walks.
 			o.StopDiskAtLimit = true
 		}
 		listErr = z.listMerged(listCtx, o, filterCh)

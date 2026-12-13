@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -465,9 +466,7 @@ func writeAllMetadataWithRevert(ctx context.Context, disks []StorageAPI, origbuc
 				if disks[index] == nil {
 					return errDiskNotFound
 				}
-				return disks[index].Delete(ctx, bucket, pathJoin(prefix, xlStorageFormatFile), DeleteOptions{
-					Recursive: true,
-				})
+				return disks[index].Delete(ctx, bucket, pathJoin(prefix, xlStorageFormatFile), DeleteOptions{})
 			}, index)
 		}
 		ng.Wait()
@@ -564,6 +563,14 @@ func objectQuorumFromMeta(ctx context.Context, partsMetaData []FileInfo, errs []
 	}
 
 	reducedErr := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, expectedRQuorum)
+	// Component limits can differ by drive. The other half of a set may
+	// still hold a readable object, even when those drives are offline.
+	// In that case a name error cannot settle the lookup. Let the other
+	// answers decide, including a tied not-found quorum during PUT.
+	if reducedErr == errFileNameTooLong && countErrs(errs, errFileNameTooLong) <= len(errs)/2 {
+		ignored := slices.Concat(objectOpIgnoredErrs, []error{errFileNameTooLong})
+		reducedErr = reduceReadQuorumErrs(ctx, errs, ignored, expectedRQuorum)
+	}
 	if reducedErr != nil {
 		return -1, -1, reducedErr
 	}
@@ -689,7 +696,7 @@ func getInternalReplicationState(m map[string]string) ReplicationState {
 	for k, v := range m {
 		switch {
 		case equals(k, ReservedMetadataPrefixLower+ReplicationTimestamp):
-			d.ReplicaTimeStamp, _ = amztime.ParseReplicationTS(v)
+			d.ReplicationTimeStamp, _ = amztime.ParseReplicationTS(v)
 		case equals(k, ReservedMetadataPrefixLower+ReplicaTimestamp):
 			d.ReplicaTimeStamp, _ = amztime.ParseReplicationTS(v)
 		case equals(k, ReservedMetadataPrefixLower+ReplicaStatus):

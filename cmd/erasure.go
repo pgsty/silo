@@ -360,6 +360,9 @@ func (er erasureObjects) cleanupDeletedObjects(ctx context.Context) {
 		wg.Add(1)
 		go func(disk StorageAPI) {
 			defer wg.Done()
+			if z, ok := newObjectLayerFn().(*erasureServerPools); ok {
+				er.retryRetirements(ctx, z, disk)
+			}
 			drivePath := disk.Endpoint().Path
 			readDirFn(pathJoin(drivePath, minioMetaTmpDeletedBucket), func(ddir string, typ os.FileMode) error {
 				w := xioutil.NewDeadlineWorker(globalDriveConfig.GetMaxTimeout())

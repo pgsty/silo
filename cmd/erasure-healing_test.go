@@ -427,7 +427,7 @@ func TestHealing(t *testing.T) {
 		}
 	}
 
-	// This should remove all the unreferenced parts.
+	// A directory without an ownership manifest must survive the scanner.
 	err = er.checkAbandonedParts(ctx, bucket, object, madmin.HealOpts{ScanMode: madmin.HealNormalScan, Remove: true})
 	if err != nil {
 		t.Fatal(err)
@@ -436,8 +436,8 @@ func TestHealing(t *testing.T) {
 	for _, drive := range fsDirs {
 		dir := path.Join(drive, bucket, object, uuid.String())
 		_, err := os.ReadFile(pathJoin(dir, "part.1"))
-		if err == nil {
-			t.Fatal("expected data dit to be cleaned up")
+		if err != nil {
+			t.Fatalf("unowned file after cleanup: %v", err)
 		}
 	}
 
@@ -608,7 +608,7 @@ func TestHealingVersioned(t *testing.T) {
 		}
 	}
 
-	// This should remove all the unreferenced parts.
+	// A directory without an ownership manifest must survive the scanner.
 	err = er.checkAbandonedParts(ctx, bucket, object, madmin.HealOpts{ScanMode: madmin.HealNormalScan, Remove: true})
 	if err != nil {
 		t.Fatal(err)
@@ -617,8 +617,8 @@ func TestHealingVersioned(t *testing.T) {
 	for _, drive := range fsDirs {
 		dir := path.Join(drive, bucket, object, uuid.String())
 		_, err := os.ReadFile(pathJoin(dir, "part.1"))
-		if err == nil {
-			t.Fatal("expected data dit to be cleaned up")
+		if err != nil {
+			t.Fatalf("unowned file after cleanup: %v", err)
 		}
 	}
 

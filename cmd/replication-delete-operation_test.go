@@ -125,7 +125,7 @@ func TestReplicateDeleteOperationExits(t *testing.T) {
 					wantCreation = ""
 					wantPurge = replication.VersionPurgeComplete
 					switch {
-					case tc.priorPurge == replication.VersionPurgeComplete:
+					case tc.priorPurge == replication.VersionPurgeComplete && !tc.resync:
 						success = true
 					case tc.offline:
 						wantPurge = replication.VersionPurgeFailed
@@ -208,7 +208,11 @@ func TestReplicateDeletePurgeMissingTargetState(t *testing.T) {
 		t.Fatalf("operation misclassified: %+v, deletes=%d", got, deletes.Load())
 	}
 	got.ResyncTimestamp = "resync;reset"
-	state := getReplicationState(replicatedInfos{Targets: []replicatedTargetInfo{got}}, ReplicationState{}, "")
+	update := deleteReplicationUpdate{purge: true, queued: d.ReplicationState, selected: map[string]bool{"arn1": true}, results: replicatedInfos{Targets: []replicatedTargetInfo{got}}}
+	state, err := update.merge(ObjectInfo{})
+	if err != nil || state.PurgeTargets["arn2"] != replication.VersionPurgePending || state.CompositeVersionPurgeStatus() != replication.VersionPurgePending {
+		t.Fatalf("lost other purge obligation: %+v, %v", state, err)
+	}
 	if state.ResetStatusesMap[targetResetHeader("arn1")] != got.ResyncTimestamp {
 		t.Fatal("resync timestamp not preserved with nil reset map")
 	}

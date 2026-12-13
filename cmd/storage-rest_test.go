@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"io"
 	"math/rand"
 	"reflect"
 	"runtime"
@@ -389,6 +390,25 @@ func TestStorageRESTClientListDir(t *testing.T) {
 	restClient := newStorageRESTHTTPServerClient(t)
 
 	testStorageAPIListDir(t, restClient)
+}
+
+func TestStorageRESTClientWalkDirUsageCache(t *testing.T) {
+	client := newStorageRESTHTTPServerClient(t)
+	ctx := t.Context()
+	const cache = "buckets/logs/.usage-cache.bin.bkp"
+	opts := WalkDirOptions{Bucket: minioMetaBucket, BaseDir: bucketMetaPrefix, Recursive: true}
+	mustIAM(t, client.WriteAll(ctx, minioMetaBucket, pathJoin(cache, xlStorageFormatFile), nil))
+	if err := client.WalkDir(ctx, opts, io.Discard); err == nil {
+		t.Fatal("ordinary walk accepted truncated metadata")
+	}
+	opts.SkipSetCaches = true
+	mustIAM(t, client.WalkDir(ctx, opts, io.Discard))
+	opts.BaseDir = cache
+	mustIAM(t, client.WalkDir(ctx, opts, io.Discard))
+	mustIAM(t, client.WriteAll(ctx, minioMetaBucket, pathJoin(cache, "child", xlStorageFormatFile), nil))
+	if err := client.WalkDir(ctx, opts, io.Discard); err == nil {
+		t.Fatal("skipping a cache hid a corrupt child")
+	}
 }
 
 func TestStorageRESTClientReadAll(t *testing.T) {

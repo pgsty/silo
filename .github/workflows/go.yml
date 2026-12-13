@@ -103,10 +103,10 @@ jobs:
       # repository or its dependencies carries a dev build constraint, so it
       # selects nothing and is kept only so that the documented command
       # lines (make test, make install-race) stay valid.
-      - name: Run lifecycle expiry and native restore tests under race detector
+      - name: Run lifecycle expiry, tier snapshot and native restore tests under race detector
         env:
           MINIO_API_REQUESTS_MAX: "10000"
-        run: go test -race -tags kqueue,dev ./cmd -run '^Test(PoolsLifecycle|PoolsMigrationLifecycle|ExpireRestored|NativeRestore)' -count=1 -timeout=10m
+        run: go test -race -tags kqueue,dev ./cmd -run '^Test(PoolsLifecycle|PoolsMigrationLifecycle|ExpireRestored|ListTiersConcurrentSnapshot|NativeRestore)' -count=1 -timeout=10m
 
       - name: Run multipart listing, cancellation and cleanup tests under race detector
         env:

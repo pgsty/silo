@@ -21,7 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -133,17 +134,25 @@ func (m metacache) keepAlive(ctx context.Context, rpc *peerRESTClient) {
 // baseDirFromPrefix will return the base directory given an object path.
 // For example an object with name prefix/folder/object.ext will return `prefix/folder/`.
 func baseDirFromPrefix(prefix string) string {
-	b := path.Dir(prefix)
-	if b == "." || b == "./" || b == "/" {
-		b = ""
+	dir, _ := listWalkRoot(prefix)
+	return dir
+}
+
+// Only complete components can become the walk root. The unfinished
+// component, even "." or "..", is a byte filter on directory entries.
+func listWalkRoot(prefix string) (string, bool) {
+	dir := prefix[:strings.LastIndexByte(prefix, '/')+1]
+	if !validListBaseDir(dir) {
+		return "", false
 	}
-	if !strings.Contains(prefix, slashSeparator) {
-		b = ""
+	return dir, true
+}
+
+func validListBaseDir(dir string) bool {
+	if runtime.GOOS == globalWindowsOSName && strings.ContainsAny(dir, `\:*?"|<>`) {
+		return false
 	}
-	if len(b) > 0 && !strings.HasSuffix(b, slashSeparator) {
-		b += slashSeparator
-	}
-	return b
+	return dir == "" || (IsValidObjectPrefix(dir) && !strings.HasPrefix(dir, slashSeparator) && filepath.IsLocal(dir))
 }
 
 // update cache with new status.

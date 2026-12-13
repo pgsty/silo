@@ -50,6 +50,21 @@ type LockContext struct {
 	cancel context.CancelFunc
 }
 
+type writeLockLeaseKey struct{}
+
+// Ordinary I/O follows the request. Binding a previous-release drive's
+// fixed backup after publication needs the lifetime of this same write lock.
+func (l LockContext) withWriteLease() LockContext {
+	lease, end := context.WithCancel(context.WithoutCancel(l.ctx))
+	return LockContext{
+		ctx: context.WithValue(l.ctx, writeLockLeaseKey{}, lease),
+		cancel: func() {
+			end()
+			l.Cancel()
+		},
+	}
+}
+
 // Context returns lock context
 func (l LockContext) Context() context.Context {
 	return l.ctx
@@ -176,13 +191,17 @@ func (di *distLockInstance) GetLock(ctx context.Context, timeout *dynamicTimeout
 func (di *distLockInstance) acquire(ctx context.Context, timeout *dynamicTimeout, source string, read bool) (LockContext, error) {
 	start := UTCNow()
 	newCtx, cancel := context.WithCancel(ctx)
-	err := di.rwMutex.Acquire(newCtx, cancel, di.opsID, source, read, dsync.Options{
+	held := LockContext{ctx: newCtx, cancel: cancel}
+	if !read {
+		held = held.withWriteLease()
+	}
+	err := di.rwMutex.Acquire(held.ctx, held.cancel, di.opsID, source, read, dsync.Options{
 		Timeout:         timeout.Timeout(),
 		RetryInterval:   timeout.RetryInterval(),
 		QuorumLossGrace: lockReconnectGrace,
 	})
 	if err != nil {
-		defer cancel()
+		defer held.Cancel()
 		failed := LockContext{ctx: ctx, cancel: func() {}}
 		if err == dsync.ErrLockQuorum && ctx.Err() == nil {
 			if read {
@@ -197,7 +216,7 @@ func (di *distLockInstance) acquire(ctx context.Context, timeout *dynamicTimeout
 		return failed, OperationTimedOut{}
 	}
 	timeout.LogSuccess(UTCNow().Sub(start))
-	return LockContext{ctx: newCtx, cancel: cancel}, nil
+	return held, nil
 }
 
 // Unlock - block until write lock is released.
@@ -213,12 +232,27 @@ func (di *distLockInstance) GetRLock(ctx context.Context, timeout *dynamicTimeou
 	return di.acquire(ctx, timeout, getSource(2), true)
 }
 
-// RUnlock - block until read lock is released.
+// RUnlock starts releasing a distributed read lock asynchronously.
 func (di *distLockInstance) RUnlock(lc LockContext) {
 	if lc.cancel != nil {
 		lc.cancel()
 	}
 	di.rwMutex.RUnlock(lc.ctx)
+}
+
+// A fast PUT can finish encoding before its own lookup releases the read
+// lock, sending the writer into normal contention backoff. Wait only for the
+// first release round, with a short cap so one unresponsive peer cannot hold
+// up a healthy write quorum. Cancellation never stops the actual release.
+func (di *distLockInstance) rUnlockBeforeWrite(ctx context.Context, lc LockContext) {
+	lc.Cancel()
+	first := make(chan struct{})
+	di.rwMutex.RUnlockNotify(lc.ctx, first)
+	select {
+	case <-first:
+	case <-ctx.Done():
+	case <-time.After(5 * time.Millisecond):
+	}
 }
 
 // localLockInstance - frontend/top-level interface for namespace locks.
@@ -267,7 +301,7 @@ func (li *localLockInstance) GetLock(ctx context.Context, timeout *dynamicTimeou
 		success[i] = 1
 	}
 	timeout.LogSuccess(UTCNow().Sub(start))
-	return LockContext{ctx: ctx, cancel: func() {}}, nil
+	return (LockContext{ctx: ctx}).withWriteLease(), nil
 }
 
 // Unlock - block until write lock is released.

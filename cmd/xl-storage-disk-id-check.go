@@ -530,8 +530,10 @@ func (p *xlStorageDiskIDCheck) Delete(ctx context.Context, volume string, path s
 	}
 	defer done(0, &err)
 
-	w := xioutil.NewDeadlineWorker(globalDriveConfig.GetMaxTimeout())
-	return w.Run(func() error { return p.storage.Delete(ctx, volume, path, deleteOpts) })
+	_, err = xioutil.WithDeadline(ctx, globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, p.storage.Delete(ctx, volume, path, deleteOpts)
+	})
+	return err
 }
 
 // DeleteVersions deletes slice of versions, it can be same object
@@ -546,7 +548,7 @@ func (p *xlStorageDiskIDCheck) DeleteVersions(ctx context.Context, volume string
 	ctx, done, err := p.TrackDiskHealth(ctx, storageMetricDeleteVersions, volume, path)
 	if err != nil {
 		for i := range errs {
-			errs[i] = ctx.Err()
+			errs[i] = err
 		}
 		return errs
 	}
@@ -634,8 +636,10 @@ func (p *xlStorageDiskIDCheck) DeleteVersion(ctx context.Context, volume, path s
 		}
 	}()
 
-	w := xioutil.NewDeadlineWorker(globalDriveConfig.GetMaxTimeout())
-	return w.Run(func() error { return p.storage.DeleteVersion(ctx, volume, path, fi, forceDelMarker, opts) })
+	_, err = xioutil.WithDeadline(ctx, globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, p.storage.DeleteVersion(ctx, volume, path, fi, forceDelMarker, opts)
+	})
+	return err
 }
 
 func (p *xlStorageDiskIDCheck) UpdateMetadata(ctx context.Context, volume, path string, fi FileInfo, opts UpdateMetadataOpts) (err error) {
