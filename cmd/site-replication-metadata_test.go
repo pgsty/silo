@@ -507,7 +507,7 @@ func recordBucketConfigPeer(t *testing.T, cred auth.Credentials) func() []madmin
 	t.Helper()
 	var mu sync.Mutex
 	var events []madmin.SRBucketMeta
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	remote := httptest.NewServer(replicationTestPeerHandler(func(w http.ResponseWriter, r *http.Request) {
 		var event madmin.SRBucketMeta
 		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
 			t.Error(err)

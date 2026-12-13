@@ -48,12 +48,60 @@ func newILMTestTarget(t *testing.T) *ilmDeleteTarget {
 	return &ilmDeleteTarget{arn: "arn:minio:replication::" + mustGetUUID() + ":bucket", bucket: getRandomBucketName()}
 }
 
+// A background liveness probe may reach a peer while the test is counting
+// replication operations. Only answer that probe outside the data handler.
+func replicationTestPeerHandler(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.RequestURI() == healthCheckPathPrefix+healthCheckLivenessPath &&
+			r.ContentLength == 0 && getRequestAuthType(r) == authTypeAnonymous {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func TestReplicationPeerLiveness(t *testing.T) {
+	const live = healthCheckPathPrefix + healthCheckLivenessPath
+	for _, tc := range []struct {
+		method, path, body string
+		auth, probe        bool
+	}{
+		{http.MethodGet, live, "", false, true},
+		{http.MethodGet, live + "?versionId=one", "", false, false},
+		{http.MethodGet, live, "data", false, false},
+		{http.MethodGet, live, "", true, false},
+		{http.MethodGet, "/bucket/object", "", false, false},
+		{http.MethodHead, live, "", false, false},
+		{http.MethodDelete, live, "", false, false},
+		{http.MethodPut, live, "", false, false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		if tc.auth {
+			req.Header.Set("Authorization", "test")
+		}
+		rec := httptest.NewRecorder()
+		var calls int
+		replicationTestPeerHandler(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusBadRequest)
+		})(rec, req)
+		wantCode, wantCalls := http.StatusBadRequest, 1
+		if tc.probe {
+			wantCode, wantCalls = http.StatusOK, 0
+		}
+		if rec.Code != wantCode || calls != wantCalls {
+			t.Errorf("%+v: status %d, forwarded %d times, want %d and %d", tc, rec.Code, calls, wantCode, wantCalls)
+		}
+	}
+}
+
 func registerILMTestTarget(t *testing.T, obj ObjectLayer, bucket string, target *ilmDeleteTarget, handler http.HandlerFunc) {
 	t.Helper()
 	if err := obj.MakeBucket(t.Context(), target.bucket, MakeBucketOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	remote := httptest.NewServer(handler)
+	remote := httptest.NewServer(replicationTestPeerHandler(handler))
 	t.Cleanup(remote.Close)
 	client, err := minio.New(strings.TrimPrefix(remote.URL, "http://"), &minio.Options{Region: "us-east-1", MaxRetries: 1})
 	if err != nil {
