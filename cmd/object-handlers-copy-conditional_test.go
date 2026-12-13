@@ -39,7 +39,7 @@ import (
 // the source.
 func TestAPICopyObjectHandlerDestinationConditions(t *testing.T) {
 	defer DetectTestLeak(t)()
-	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPICopyObjectHandlerDestinationConditions, endpoints: []string{"CopyObject"}})
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPICopyObjectHandlerDestinationConditions, endpoints: []string{"HeadObject", "CopyObject"}})
 }
 
 func testAPICopyObjectHandlerDestinationConditions(obj ObjectLayer, instanceType, bucketName string, apiRouter http.Handler,
@@ -86,6 +86,28 @@ func testAPICopyObjectHandlerDestinationConditions(obj ObjectLayer, instanceType
 	}
 
 	srcETag := put("src", srcData)
+
+	// A missing current object is where a mirror decides whether conditional
+	// COPY is available. Keep ordinary HEAD metadata unchanged.
+	for _, tc := range []struct {
+		key    string
+		status int
+		hint   string
+	}{
+		{"src", http.StatusOK, ""},
+		{"absent", http.StatusNotFound, "*"},
+	} {
+		req, err := newTestSignedRequestV4(http.MethodHead, getHeadObjectURL("", bucketName, tc.key),
+			0, nil, credentials.AccessKey, credentials.SecretKey, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		apiRouter.ServeHTTP(rec, req)
+		if hint := rec.Header().Get("X-Silo-Copy-If-None-Match"); rec.Code != tc.status || hint != tc.hint {
+			t.Fatalf("HEAD %q returned %d, copy condition %q", tc.key, rec.Code, hint)
+		}
+	}
 
 	testCases := []struct {
 		name       string

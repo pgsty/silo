@@ -1014,7 +1014,14 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 			}
 		}
 
-		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
+		apiErr := toAPIError(ctx, err)
+		if apiErr.Code == "NoSuchKey" && opts.VersionID == "" {
+			// Older peers silently ignore destination conditions on CopyObject.
+			// Advertise the atomic create-only operation on the existing HEAD
+			// miss so clients can safely choose COPY instead of a streamed PUT.
+			w.Header().Set("X-Silo-Copy-If-None-Match", "*")
+		}
+		writeErrorResponseHeadersOnly(w, apiErr)
 		return
 	}
 
