@@ -27,8 +27,6 @@ import (
 	"github.com/minio/minio/internal/logger"
 )
 
-var shortRandom = func(limit int64) io.Reader { return io.LimitReader(rand.Reader, limit) }
-
 func recoverTest(i int, shouldPass bool, t *testing.T) {
 	if err := recover(); err == nil && !shouldPass {
 		t.Errorf("Test %d should fail but passed successfully", i)
@@ -37,26 +35,31 @@ func recoverTest(i int, shouldPass bool, t *testing.T) {
 	}
 }
 
-var generateKeyTests = []struct {
-	ExtKey     [32]byte
+type randomInput struct {
 	Random     io.Reader
 	ShouldPass bool
-}{
-	{ExtKey: [32]byte{}, Random: nil, ShouldPass: true},              // 0
-	{ExtKey: [32]byte{}, Random: rand.Reader, ShouldPass: true},      // 1
-	{ExtKey: [32]byte{}, Random: shortRandom(32), ShouldPass: true},  // 2
-	{ExtKey: [32]byte{}, Random: shortRandom(31), ShouldPass: false}, // 3
+}
+
+// LimitReader consumes its budget, so each test run needs fresh inputs.
+func randomInputs() []randomInput {
+	return []randomInput{
+		{Random: nil, ShouldPass: true},
+		{Random: rand.Reader, ShouldPass: true},
+		{Random: io.LimitReader(rand.Reader, 32), ShouldPass: true},
+		{Random: io.LimitReader(rand.Reader, 31), ShouldPass: false},
+	}
 }
 
 func TestGenerateKey(t *testing.T) {
 	disabled := logger.DisableLog.Swap(true)
 	defer logger.DisableLog.Store(disabled)
 
-	for i, test := range generateKeyTests {
+	var extKey [32]byte
+	for i, test := range randomInputs() {
 		i, test := i, test
 		func() {
 			defer recoverTest(i, test.ShouldPass, t)
-			key := GenerateKey(test.ExtKey[:], test.Random)
+			key := GenerateKey(extKey[:], test.Random)
 			if [32]byte(key) == [32]byte{} {
 				t.Errorf("Test %d: generated key is zero key", i) // check that we generate random and unique key
 			}
@@ -64,21 +67,11 @@ func TestGenerateKey(t *testing.T) {
 	}
 }
 
-var generateIVTests = []struct {
-	Random     io.Reader
-	ShouldPass bool
-}{
-	{Random: nil, ShouldPass: true},              // 0
-	{Random: rand.Reader, ShouldPass: true},      // 1
-	{Random: shortRandom(32), ShouldPass: true},  // 2
-	{Random: shortRandom(31), ShouldPass: false}, // 3
-}
-
 func TestGenerateIV(t *testing.T) {
 	disabled := logger.DisableLog.Swap(true)
 	defer logger.DisableLog.Store(disabled)
 
-	for i, test := range generateIVTests {
+	for i, test := range randomInputs() {
 		i, test := i, test
 		func() {
 			defer recoverTest(i, test.ShouldPass, t)
