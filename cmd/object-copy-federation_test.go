@@ -388,7 +388,7 @@ func TestAPIFederatedCopyObjectRejectsInvalidRemoteChecksum(t *testing.T) {
 		objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, credentials auth.Credentials, t *testing.T) {
 			data := []byte("remote checksum response fixture")
 			putCopyChecksumSource(t, router, credentials, bucket, "source", data, nil)
-			// "" missing, "invalid-base64" unparseable, "YQ==" wrong digest
+			// "" missing, "invalid-base64" malformed, "YQ==" wrong digest
 			// length, and "<valid>-0" a multipart-marked value that a single
 			// forwarded PutObject must never yield (it would mislabel the
 			// destination as composite).

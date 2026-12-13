@@ -5,6 +5,10 @@ ignore-hidden = false
 [default]
 extend-ignore-re = [
     "Patrick Collison",
+    'Commit [0-9a-f]{7,40}\b', # abbreviated commit links
+    'grep -Ein\b',
+    '\$1 == "fpr"', # GnuPG fingerprint record
+    '"typo-statement-key".*"Statment"', # deliberately invalid JSON key
     "Copyright 2014 Unknwon",
     "[0-9A-Za-z/+=]{64}",
     "ZXJuZXQxDjAMBgNVBA-some-junk-Q4wDAYDVQQLEwVNaW5pbzEOMAwGA1UEAxMF",
@@ -27,6 +31,8 @@ extend-ignore-re = [
 
 [type.go.extend-identifiers]
 "bui" = "bui"
+"clen" = "clen"
+"cpy" = "cpy"
 "dm2nd" = "dm2nd"
 "ot" = "ot"
 "ParseND" = "ParseND"

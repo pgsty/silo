@@ -243,7 +243,7 @@ func TestTrustedProxiesResolution(t *testing.T) {
 		header: http.Header{forwarded: []string{"for=9.9.9.9, for=1.2.3.4"}},
 		want:   "1.2.3.4",
 	}, {
-		name:   "unparseable chain entries are skipped",
+		name:   "malformed chain entries are skipped",
 		peer:   "10.0.0.1:9000",
 		header: http.Header{xForwardedFor: []string{"_gazonk, workstation.local, 1.2.3.4"}},
 		want:   "1.2.3.4",
