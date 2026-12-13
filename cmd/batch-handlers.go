@@ -501,6 +501,49 @@ func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, a
 	return err
 }
 
+// selectVersion applies the same inclusion filters in both directions.
+// Generic S3 jobs only copy the current object. A matching older version
+// must never replace a nonmatching current version or a delete marker.
+func (r *BatchJobReplicateV1) selectVersion(modTime time.Time, latest bool, tagStr string, metadata map[string]string) bool {
+	if !latest && (r.Source.Type == BatchJobReplicateResourceS3 || r.Target.Type == BatchJobReplicateResourceS3) {
+		return false
+	}
+	f := &r.Flags.Filter
+	if f.OlderThan > 0 && time.Since(modTime) < f.OlderThan.D() ||
+		f.NewerThan > 0 && time.Since(modTime) >= f.NewerThan.D() ||
+		!f.CreatedAfter.IsZero() && modTime.Before(f.CreatedAfter) ||
+		!f.CreatedBefore.IsZero() && modTime.After(f.CreatedBefore) {
+		return false
+	}
+	// Preserve the push path's precedence and any-match semantics.
+	if len(f.Tags) != 0 {
+		if tagStr == "" {
+			return false
+		}
+		t, err := tags.ParseObjectTags(tagStr)
+		if err != nil {
+			return false
+		}
+		tagMap := t.ToMap()
+		for _, kv := range f.Tags {
+			for k, v := range tagMap {
+				if kv.Match(BatchJobKV{Key: k, Value: v}) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, kv := range f.Metadata {
+		for k, v := range metadata {
+			if (stringsHasPrefixFold(k, "x-amz-meta-") || isStandardHeader(k)) && kv.Match(BatchJobKV{Key: k, Value: v}) {
+				return true
+			}
+		}
+	}
+	return len(f.Metadata) == 0
+}
+
 // StartFromSource starts the batch replication job from remote source, resumes if there was a pending job via "job.ID"
 func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLayer, job BatchJobRequest) error {
 	ri := &batchJobInfo{
@@ -533,66 +576,6 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 	hasTags := len(r.Flags.Filter.Tags) != 0
 	isMetadata := len(r.Flags.Filter.Metadata) != 0
 	isStorageClassOnly := len(r.Flags.Filter.Metadata) == 1 && strings.EqualFold(r.Flags.Filter.Metadata[0].Key, xhttp.AmzStorageClass)
-
-	skip := func(oi ObjectInfo) (ok bool) {
-		if r.Flags.Filter.OlderThan > 0 && time.Since(oi.ModTime) < r.Flags.Filter.OlderThan.D() {
-			// skip all objects that are newer than specified older duration
-			return true
-		}
-
-		if r.Flags.Filter.NewerThan > 0 && time.Since(oi.ModTime) >= r.Flags.Filter.NewerThan.D() {
-			// skip all objects that are older than specified newer duration
-			return true
-		}
-
-		if !r.Flags.Filter.CreatedAfter.IsZero() && r.Flags.Filter.CreatedAfter.After(oi.ModTime) {
-			// skip all objects that are created before the specified time.
-			return true
-		}
-
-		if !r.Flags.Filter.CreatedBefore.IsZero() && r.Flags.Filter.CreatedBefore.Before(oi.ModTime) {
-			// skip all objects that are created after the specified time.
-			return true
-		}
-
-		if hasTags {
-			// Only parse object tags if tags filter is specified.
-			tagMap := map[string]string{}
-			tagStr := oi.UserTags
-			if len(tagStr) != 0 {
-				t, err := tags.ParseObjectTags(tagStr)
-				if err != nil {
-					return false
-				}
-				tagMap = t.ToMap()
-			}
-			for _, kv := range r.Flags.Filter.Tags {
-				for t, v := range tagMap {
-					if kv.Match(BatchJobKV{Key: t, Value: v}) {
-						return true
-					}
-				}
-			}
-
-			// None of the provided tags filter match skip the object
-			return false
-		}
-
-		for _, kv := range r.Flags.Filter.Metadata {
-			for k, v := range oi.UserDefined {
-				if !stringsHasPrefixFold(k, "x-amz-meta-") && !isStandardHeader(k) {
-					continue
-				}
-				// We only need to match x-amz-meta or standardHeaders
-				if kv.Match(BatchJobKV{Key: k, Value: v}) {
-					return true
-				}
-			}
-		}
-
-		// None of the provided filters match
-		return false
-	}
 
 	u, err := url.Parse(r.Source.Endpoint)
 	if err != nil {
@@ -715,7 +698,9 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 					}
 				}
 			}
-			if skip(oi) {
+			// An S3 source uses ListObjects, which only returns current objects
+			// and does not populate IsLatest.
+			if !r.selectVersion(oi.ModTime, !minioSrc || oi.IsLatest, oi.UserTags, oi.UserDefined) {
 				continue
 			}
 			if obj.Key != prevObj {
@@ -1506,71 +1491,8 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
 
-	selectObj := func(info FileInfo) (ok bool) {
-		if r.Flags.Filter.OlderThan > 0 && time.Since(info.ModTime) < r.Flags.Filter.OlderThan.D() {
-			// skip all objects that are newer than specified older duration
-			return false
-		}
-
-		if r.Flags.Filter.NewerThan > 0 && time.Since(info.ModTime) >= r.Flags.Filter.NewerThan.D() {
-			// skip all objects that are older than specified newer duration
-			return false
-		}
-
-		if !r.Flags.Filter.CreatedAfter.IsZero() && r.Flags.Filter.CreatedAfter.After(info.ModTime) {
-			// skip all objects that are created before the specified time.
-			return false
-		}
-
-		if !r.Flags.Filter.CreatedBefore.IsZero() && r.Flags.Filter.CreatedBefore.Before(info.ModTime) {
-			// skip all objects that are created after the specified time.
-			return false
-		}
-
-		if len(r.Flags.Filter.Tags) > 0 {
-			// Only parse object tags if tags filter is specified.
-			tagMap := map[string]string{}
-			tagStr := info.Metadata[xhttp.AmzObjectTagging]
-			if len(tagStr) != 0 {
-				t, err := tags.ParseObjectTags(tagStr)
-				if err != nil {
-					return false
-				}
-				tagMap = t.ToMap()
-			}
-
-			for _, kv := range r.Flags.Filter.Tags {
-				for t, v := range tagMap {
-					if kv.Match(BatchJobKV{Key: t, Value: v}) {
-						return true
-					}
-				}
-			}
-
-			// None of the provided tags filter match skip the object
-			return false
-		}
-
-		if len(r.Flags.Filter.Metadata) > 0 {
-			for _, kv := range r.Flags.Filter.Metadata {
-				for k, v := range info.Metadata {
-					if !stringsHasPrefixFold(k, "x-amz-meta-") && !isStandardHeader(k) {
-						continue
-					}
-					// We only need to match x-amz-meta or standardHeaders
-					if kv.Match(BatchJobKV{Key: k, Value: v}) {
-						return true
-					}
-				}
-			}
-
-			// None of the provided metadata filters match skip the object.
-			return false
-		}
-
-		// if one of source or target is non MinIO, just replicate the top most version like `mc mirror`
-		isSourceOrTargetS3 := r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3
-		return !isSourceOrTargetS3 || info.IsLatest
+	selectObj := func(info FileInfo) bool {
+		return r.selectVersion(info.ModTime, info.IsLatest, info.Metadata[xhttp.AmzObjectTagging], info.Metadata)
 	}
 
 	u, err := url.Parse(r.Target.Endpoint)
