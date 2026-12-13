@@ -495,7 +495,7 @@ func initAllSubsystems(ctx context.Context) {
 	}
 
 	// Create new bucket replication subsystem
-	globalBucketTargetSys = NewBucketTargetSys(GlobalContext)
+	globalBucketTargetSys = NewBucketTargetSys(ctx)
 
 	// Create new ILM tier configuration subsystem
 	globalTierConfigMgr = NewTierConfigMgr()
