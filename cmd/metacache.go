@@ -93,9 +93,11 @@ func (m *metacache) worthKeeping() bool {
 		// Keep for 15 minutes after we last saw the client.
 		// Since the cache is finished keeping it a bit longer doesn't hurt us.
 		return false
-	case cache.status == scanStateError || cache.status == scanStateNone:
-		// Remove failed listings after 5 minutes.
-		return time.Since(cache.lastUpdate) > 5*time.Minute
+	case cache.status == scanStateNone:
+		return false
+	case cache.status == scanStateError:
+		// Keep a completed failure briefly so waiting clients can see it.
+		return cache.finished() && time.Since(cache.lastUpdate) < 5*time.Minute
 	}
 	return true
 }
@@ -162,7 +164,7 @@ func (m *metacache) update(update metacache) {
 	m.lastUpdate = now
 
 	if update.lastHandout.After(m.lastHandout) {
-		m.lastHandout = update.lastUpdate
+		m.lastHandout = update.lastHandout
 		if m.lastHandout.After(now) {
 			m.lastHandout = now
 		}

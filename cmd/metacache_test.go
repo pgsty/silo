@@ -247,3 +247,51 @@ func Test_metacache_worthKeeping(t *testing.T) {
 		})
 	}
 }
+
+func TestMetacacheClientHeartbeat(t *testing.T) {
+	now := time.Now().UTC()
+	m := metacache{status: scanStateStarted, lastHandout: now.Add(-time.Minute)}
+	// The heartbeat may have been built from an older producer snapshot.
+	m.update(metacache{status: scanStateStarted, lastHandout: now, lastUpdate: now.Add(-2 * metacacheMaxClientWait)})
+	if m.status != scanStateStarted || !m.lastHandout.Equal(now) {
+		t.Fatalf("client was active at %v, got %v (status %v)", now, m.lastHandout, m.status)
+	}
+	m.update(metacache{status: scanStateStarted, lastHandout: now.Add(-time.Minute), lastUpdate: now.Add(time.Minute)})
+	if !m.lastHandout.Equal(now) {
+		t.Fatalf("stale heartbeat changed last handout to %v", m.lastHandout)
+	}
+	m.update(metacache{status: scanStateStarted, lastHandout: now.Add(time.Hour)})
+	if m.lastHandout.Before(now) || m.lastHandout.After(time.Now().UTC()) {
+		t.Fatalf("future heartbeat was not clamped to local time: %v", m.lastHandout)
+	}
+}
+
+func TestMetacacheFailedListingLifetime(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name     string
+		status   scanStatus
+		finished bool
+		updated  time.Duration
+		handout  time.Duration
+		keep     bool
+	}{
+		{"recent failure", scanStateError, true, 4 * time.Minute, 0, true},
+		{"expired failure", scanStateError, true, 6 * time.Minute, 0, false},
+		{"stalled producer", scanStateError, false, 2 * metacacheMaxRunningAge, 0, false},
+		{"unfinished failure", scanStateError, false, 0, 0, false},
+		{"missing state", scanStateNone, false, 0, 0, false},
+		{"recent success", scanStateSuccess, true, 6 * time.Minute, 0, true},
+		{"inactive client", scanStateSuccess, true, 0, 6 * metacacheMaxClientWait, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := metacache{status: tc.status, lastHandout: now.Add(-tc.handout), lastUpdate: now.Add(-tc.updated)}
+			if tc.finished {
+				m.ended = m.lastUpdate
+			}
+			if got := m.worthKeeping(); got != tc.keep {
+				t.Errorf("worthKeeping() = %t, want %t", got, tc.keep)
+			}
+		})
+	}
+}
