@@ -44,6 +44,50 @@ func (failure batchReplicationWalkFailure) Walk(ctx context.Context, _, _ string
 	return nil
 }
 
+func TestBatchPullFilterLookupUnavailable(t *testing.T) {
+	for _, tags := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tags=%t", tags), func(t *testing.T) {
+			f := newBatchAuthzFixture(t)
+			var attempted atomic.Bool
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Query().Has("location"):
+					io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+				case r.URL.Query().Has("list-type"):
+					io.WriteString(w, "<ListBucketResult><Name>remote</Name><Contents><Key>one</Key><Size>1</Size></Contents></ListBucketResult>")
+				case r.URL.Path == "/remote/one" && (tags && r.URL.Query().Has("tagging") || !tags && r.Method == http.MethodHead):
+					attempted.Store(true)
+					w.WriteHeader(http.StatusBadRequest)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer remote.Close()
+			pull := batchPullJob(f.bucket)
+			pull.Source.Type, pull.Source.Endpoint, pull.Source.Path = BatchJobReplicateResourceS3, remote.URL, "on"
+			pull.Source.Creds = BatchJobReplicateCredentials{AccessKey: "ak", SecretKey: "sk"}
+			if tags {
+				pull.Flags.Filter.Tags = []BatchJobKV{{Key: "color", Value: "green"}}
+			} else {
+				pull.Flags.Filter.Metadata = []BatchJobKV{{Key: "x-amz-meta-color", Value: "green"}}
+			}
+			job := BatchJobRequest{
+				ID: "replicate-lookup" + getKeySeparator() + "0", Started: UTCNow(),
+				Submitter: batchRootSubmitter(t), Replicate: &pull,
+			}
+			err := pull.StartFromSource(f.ctx, f.obj, job)
+			if !attempted.Load() || !isBatchJobUnavailable(err) {
+				t.Fatalf("lookup attempted=%v, want pause, got %v", attempted.Load(), err)
+			}
+			report := f.jobInfo(t, &job)
+			if report.PausedReason == "" || report.Failed || report.Complete || report.Objects != 0 {
+				t.Fatalf("invalid lookup failure status: %+v", report)
+			}
+		})
+	}
+}
+
 func TestBatchReplicationListingUnavailable(t *testing.T) {
 	for _, snowball := range []bool{false, true} {
 		for _, streamed := range []bool{false, true} {

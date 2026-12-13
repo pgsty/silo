@@ -621,6 +621,19 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 			}
 			cancelCause(err)
 		}
+		// Only a disappeared source object may be skipped. If a lookup
+		// needed for selection fails, we cannot report a complete pass.
+		lookupFailed := func(err error, key string) {
+			if ctx.Err() != nil || isErrObjectNotFound(ErrorRespToObjectError(err, r.Source.Bucket, key)) {
+				return
+			}
+			switch minio.ToErrorResponse(err).StatusCode {
+			case http.StatusUnauthorized, http.StatusForbidden:
+				stop(batchJobAuthzError{reason: "source object lookup denied: " + err.Error()})
+			default:
+				stop(batchUnavailable("source object lookup unavailable", err))
+			}
+		}
 		// Each run lists the source from the start and counts every locked
 		// collision again.
 		ri.mu.Lock()
@@ -678,10 +691,7 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 						needTags = needTags || oi.UserTags != "" || oi2.UserTagCount > 0
 						oi = toObjectInfo(r.Source.Bucket, obj.Key, oi2)
 					} else {
-						if !isErrMethodNotAllowed(ErrorRespToObjectError(err, r.Source.Bucket, obj.Key)) &&
-							!isErrObjectNotFound(ErrorRespToObjectError(err, r.Source.Bucket, obj.Key)) {
-							batchLogIf(ctx, err)
-						}
+						lookupFailed(err, obj.Key)
 						continue
 					}
 				}
@@ -690,10 +700,7 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 					if err == nil {
 						oi.UserTags = tags.String()
 					} else {
-						if !isErrMethodNotAllowed(ErrorRespToObjectError(err, r.Source.Bucket, obj.Key)) &&
-							!isErrObjectNotFound(ErrorRespToObjectError(err, r.Source.Bucket, obj.Key)) {
-							batchLogIf(ctx, err)
-						}
+						lookupFailed(err, obj.Key)
 						continue
 					}
 				}
