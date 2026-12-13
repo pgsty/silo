@@ -86,6 +86,10 @@ type ObjectOptions struct {
 	LifecycleAuditEvent lcAuditEvent
 	deleteUpdate        *deleteReplicationUpdate // Resolved once under the object write lock
 
+	// S3 completion checks the selected parts as one logical object.
+	// Internal moves of existing data do not consume bucket quota again.
+	checkMultipartQuota func(context.Context, string, int64) error
+
 	WantChecksum     *hash.Checksum // x-amz-checksum-XXX checksum sent to PutObject/ CompleteMultipartUpload.
 	wantChecksumType string         // explicit x-amz-checksum-type value on CompleteMultipartUpload.
 

@@ -1541,6 +1541,14 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 	}
 
+	// Only the validated completion list determines the final size.
+	// Reject before pruning any parts so the same upload can be retried.
+	if opts.checkMultipartQuota != nil {
+		if err := opts.checkMultipartQuota(ctx, bucket, objectActualSize); err != nil {
+			return oi, err
+		}
+	}
+
 	// Accept encrypted checksum from incoming request.
 	if opts.UserDefined[ReplicationSsecChecksumHeader] != "" {
 		if v, err := base64.StdEncoding.DecodeString(opts.UserDefined[ReplicationSsecChecksumHeader]); err == nil {

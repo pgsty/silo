@@ -1223,6 +1223,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 	}
 	opts.Versioned = versioned
 	opts.VersionSuspended = suspended
+	opts.checkMultipartQuota = enforceBucketQuotaHard
 	// Reconcile Object Lock against the destination version under the write lock
 	// for trusted SSE-C multipart replication completions (see CompleteMultipartUpload).
 	opts.ReplicaLockReconcile = trustedReplication

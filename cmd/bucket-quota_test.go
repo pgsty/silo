@@ -19,9 +19,14 @@
 package cmd
 
 import (
+	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/hash"
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestGetBucketQuotaSize(t *testing.T) {
@@ -74,4 +79,58 @@ func TestIsBktQuotaCfgReplicated(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each part fits under the quota, but publishing both would exceed it.
+// A rejected completion must leave the client free to retry or select fewer parts.
+func TestCompleteMultipartBucketQuota(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"NewMultipart", "PutObjectPart", "CompleteMultipart"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			ctx := t.Context()
+			data, full := multipartChecksumTestData()
+			typ := hash.ChecksumCRC32
+			setQuota := func(size int) {
+				t.Helper()
+				config, err := json.Marshal(madmin.BucketQuota{Type: madmin.HardQuota, Size: uint64(size)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketQuotaConfigFile, config); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, key := range []string{"retry", "subset"} {
+				id := newMultipartUploadHTTP(t, router, creds, bucket, key, typ.String(), xhttp.AmzChecksumTypeFullObject)
+				etags := uploadPartsHTTP(t, router, creds, bucket, key, id, typ, data)
+				complete := func(selected []string, body []byte, want int) {
+					t.Helper()
+					rec := completeMultipartUploadHTTP(t, router, creds, bucket, key, id, selected, nil, map[string]string{
+						typ.Key():             mustChecksum(t, typ, body),
+						xhttp.AmzChecksumType: xhttp.AmzChecksumTypeFullObject,
+					})
+					if rec.Code != want || (want != http.StatusOK && apiError(t, rec).Code != errorCodes.ToAPIErr(ErrAdminBucketQuotaExceeded).Code) {
+						t.Fatalf("%s completion returned %d, want %d: %s", key, rec.Code, want, rec.Body.String())
+					}
+				}
+				setQuota(len(data[0]) + 512)
+				complete(etags, full, http.StatusBadRequest)
+				if _, err := obj.GetObjectInfo(ctx, bucket, key, ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Fatalf("rejected object is visible: %v", err)
+				}
+				parts, err := obj.ListObjectParts(ctx, bucket, key, id, 0, 10, ObjectOptions{})
+				if err != nil || len(parts.Parts) != len(data) {
+					t.Fatalf("lost parts after quota error: %d, %v", len(parts.Parts), err)
+				}
+				if key == "retry" {
+					setQuota(4 * len(full))
+					complete(etags, full, http.StatusOK)
+				} else {
+					complete(etags[:1], data[0], http.StatusOK)
+				}
+			}
+		},
+	})
 }
