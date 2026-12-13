@@ -2296,14 +2296,14 @@ func newBatchJobPool(ctx context.Context, o ObjectLayer, workers int) *BatchJobP
 	jpool.ResizeWorkers(workers)
 	go jpool.retryLoop()
 
-	randomWait := func() time.Duration {
-		// randomWait depends on the number of nodes to avoid triggering resume and cleanups at the same time.
-		return time.Duration(rand.Float64() * float64(time.Duration(globalEndpoints.NEndpoints())*time.Hour))
-	}
-
+	cleanupWindow := time.Duration(globalEndpoints.NEndpoints()) * time.Hour
 	go func() {
-		jpool.resume(randomWait)
-		jpool.cleanupReports(randomWait)
+		// Stagger startup scans like the first retry. The report cleanup
+		// interval can be hours per endpoint, too long for pending jobs.
+		jpool.resume(func() time.Duration { return batchJobRetryDelay(0) })
+		jpool.cleanupReports(func() time.Duration {
+			return time.Duration(rand.Float64() * float64(cleanupWindow))
+		})
 	}()
 
 	return jpool

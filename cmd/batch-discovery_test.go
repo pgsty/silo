@@ -30,6 +30,36 @@ func (a batchDiscoveryLayer) GetObjectNInfo(ctx context.Context, _, object strin
 	return NewGetObjectReaderFromReader(bytes.NewReader(data), ObjectInfo{Name: object}, opts)
 }
 
+func TestBatchDiscoveryInitialDelay(t *testing.T) {
+	previous := globalEndpoints
+	globalEndpoints = EndpointServerPools{{Endpoints: make(Endpoints, 4)}}
+	defer func() { globalEndpoints = previous }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		first := make(chan time.Duration, 1)
+		newBatchJobPool(ctx, batchDiscoveryLayer{
+			walk: func(_ context.Context, results chan<- itemOrErr[ObjectInfo]) error {
+				close(results)
+				select {
+				case first <- time.Since(start):
+				default:
+				}
+				return nil
+			},
+		}, 0)
+		select {
+		case delay := <-first:
+			if delay < 15*time.Second || delay >= 45*time.Second {
+				t.Errorf("initial discovery delay = %v, want first retry window", delay)
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("initial discovery still waiting after one minute")
+		}
+	})
+}
+
 // A partially successful startup scan must retry the missing work without
 // re-admitting work that finished while the scan was waiting to retry.
 func TestBatchDiscoveryRecoversInProcess(t *testing.T) {
