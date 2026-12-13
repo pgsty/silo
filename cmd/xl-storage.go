@@ -120,6 +120,7 @@ type xlStorage struct {
 	diskInfoCache *cachevalue.Cache[DiskInfo]
 	sync.RWMutex
 	formatData []byte
+	dataMoves  map[string]dataDirMove
 
 	nrRequests   uint64
 	major, minor uint32
@@ -3259,16 +3260,14 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	// Note: RestoreObject and HealObject requests don't end up replacing the
 	// null version and therefore don't require the free-version to track
 	// anything
-	if fi.VersionID == "" && !fi.IsRestoreObjReq() && !fi.Healing() {
+	healing, restoring := fi.Healing(), fi.IsRestoreObjReq()
+	if fi.VersionID == "" && !restoring && !healing {
 		// Note: Restore object request reuses PutObject/Multipart
 		// upload to copy back its data from the remote tier. This
 		// doesn't replace the existing version, so we don't need to add
 		// a free-version.
 		xlMeta.AddFreeVersion(fi)
 	}
-
-	// indicates if RenameData() is called by healing.
-	healing := fi.Healing()
 
 	// Replace the data of null version or any other existing version-id
 	_, ver, err := xlMeta.findVersionStr(reqVID)
@@ -3282,7 +3281,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 			shared := xlMeta.SharedDataDirCountStr(reqVID, dataDir) > 0
 			// An ordinary tagged overwrite needs an undo even if another
 			// version owns the parts. Older Heal callers discard the receipt.
-			needsUndo := opts.RetireID != "" && !healing && !fi.IsRestoreObjReq()
+			needsUndo := opts.RetireID != "" && !healing && !restoring
 			if replacingDir && (needsUndo || (!shared && (!healing || opts.RetireID != ""))) {
 				res.OldDataDir = dataDir
 				res.RetireMode = retireManifestParts
@@ -3339,6 +3338,14 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 	notInline := srcDataPath != "" && len(fi.Data) == 0 && fi.Size > 0
 	if notInline {
+		// Restore manages its own stage. First writes have no published
+		// manifest against which we can verify an aborted overwrite.
+		overwrite := len(dstBuf) > 0 && !healing && !restoring &&
+			(srcVolume == minioMetaTmpBucket || srcVolume == minioMetaMultipartBucket)
+		if healing || overwrite {
+			s.beginDataMove(ctx, dstDataPath)
+			defer s.endDataMove(dstDataPath)
+		}
 		if contextCanceled(ctx) {
 			return res, ctx.Err()
 		}
@@ -3357,13 +3364,26 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 		}
 		if err != nil {
 			// if its a partial rename() do not attempt to delete recursively.
-			s.deleteFile(dstVolumeDir, dstDataPath, false, false)
+			s.deleteFile(dstVolumeDir, retainSlash(dstDataPath), false, false)
 			// renameAll() creates the object directory before the rename; if the
 			// staged data was already gone, drop it and its parents while empty,
 			// otherwise they outlive the other objects there and are listed as an
 			// empty prefix. The trailing slash removes only an empty directory.
 			s.deleteFile(dstVolumeDir, pathutil.Dir(dstFilePath)+SlashSeparator, false, false)
 			return res, osErrToFileErr(err)
+		}
+		if overwrite {
+			// Arm only after moving our data. A caller timeout alone says
+			// nothing about whether this worker will commit.
+			defer func() {
+				if err != nil {
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), globalDriveConfig.GetMaxTimeout())
+					defer cancel()
+					if e := s.discardFailedOverwrite(cleanup, dstFilePath, dstDataPath, dstBuf, &xlMeta, reqVID); e != nil {
+						storageLogIf(cleanup, fmt.Errorf("discarding unpublished data in %s: %w", dstDataPath, e))
+					}
+				}
+			}()
 		}
 		diskHealthCheckOK(ctx, err)
 	}
@@ -3397,9 +3417,7 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 	// Commit meta-file
 	if err = renameAll(srcFilePath, dstFilePath, skipParent); err != nil {
-		// if its a partial rename() do not attempt to delete recursively.
-		// this can be healed since all parts are available.
-		s.deleteFile(dstVolumeDir, dstDataPath, false, false)
+		s.deleteFile(dstVolumeDir, retainSlash(dstDataPath), false, false)
 		// As with the data rename above, renameAll() may have created the
 		// object directory; drop it and its parents while empty. A moved
 		// data directory keeps it, since the trailing slash removes only an
