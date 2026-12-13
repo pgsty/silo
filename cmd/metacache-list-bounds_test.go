@@ -21,6 +21,8 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -131,15 +133,68 @@ func TestListBoundsPaginationHTTP(t *testing.T) {
 	for _, name := range keys {
 		nullQuorumPut(t, z, bucket, name, nil, ObjectOptions{})
 	}
+	checkListPages(t, router, bucket, "d/", ".", []string{"d/.", "d/0", "d/a.", "d/b.", "d/雪"})
+}
+
+func TestListLongDirectoryPrefixHTTP(t *testing.T) {
+	z := configPools(t, 4)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, nil, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Check the mount directly. APFS can store more than 255 UTF-8 bytes.
+	canStore := func(name string) bool {
+		t.Helper()
+		err := os.Mkdir(filepath.Join(t.TempDir(), name), 0o700)
+		if err != nil && !isSysErrTooLong(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	unicode := strings.Repeat("界", 85)
+	wide := strings.Repeat("𠮷", 124) // 248 UTF-16 code units on APFS.
+	if !canStore(wide) {
+		wide = strings.Repeat("𠮷", 63) // 252 UTF-8 bytes.
+	}
+	for _, tc := range []struct {
+		name, dir string
+		explicit  bool
+	}{
+		{"246", strings.Repeat("a", 246), true},
+		{"247", strings.Repeat("b", 247), false},
+		{"255", strings.Repeat("c", 255), false},
+		{"nested", "outer/" + strings.Repeat("d", 247), false},
+		{"long parent", strings.Repeat("e", 255) + "/short", true},
+		{"UTF-8", unicode, canStore(encodeDirObject(unicode + "/"))},
+		{"supplementary", "outer/" + wide, canStore(encodeDirObject(wide + "/"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := tc.dir + "/"
+			keys := []string{prefix + "file.txt", prefix + "sub/file"}
+			if tc.explicit {
+				keys = append([]string{prefix}, keys...)
+			}
+			// A stored parent without the slash is a separate object.
+			for _, key := range append([]string{tc.dir}, keys...) {
+				nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
+			}
+			checkListPages(t, router, bucket, prefix, "", keys)
+			keys[len(keys)-1] = prefix + "sub/"
+			checkListPages(t, router, bucket, prefix, "/", keys)
+		})
+	}
+}
+
+func checkListPages(t *testing.T, router http.Handler, bucket, prefix, delimiter string, want []string) {
+	t.Helper()
 	for _, api := range []string{"v1", "v2", "versions"} {
-		q := url.Values{"prefix": {"d/"}, "delimiter": {"."}, "max-keys": {"1"}}
+		q := url.Values{"prefix": {prefix}, "delimiter": {delimiter}, "max-keys": {"1"}}
 		switch api {
 		case "v2":
 			q.Set("list-type", "2")
 		case "versions":
 			q.Set("versions", "")
 		}
-		want := []string{"d/.", "d/0", "d/a.", "d/b.", "d/雪"}
 		for i, name := range want {
 			rec := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, "", q))
 			var p struct {
@@ -156,7 +211,8 @@ func TestListBoundsPaginationHTTP(t *testing.T) {
 				t.Fatalf("%v: HTTP %d: %s", q, rec.Code, rec.Body)
 			}
 			got := slices.Concat(p.Contents, p.Versions, p.Prefixes)
-			if !slices.Equal(got, want[i:i+1]) || (len(p.Prefixes) == 1) != strings.HasSuffix(name, ".") || p.IsTruncated != (i+1 < len(want)) {
+			wantPrefix := delimiter != "" && strings.Contains(strings.TrimPrefix(name, prefix), delimiter)
+			if !slices.Equal(got, want[i:i+1]) || (len(p.Prefixes) == 1) != wantPrefix || p.IsTruncated != (i+1 < len(want)) {
 				t.Fatalf("%v: page %d got %+v, want %q", q, i, p, name)
 			}
 			switch api {

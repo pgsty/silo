@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"sort"
 	"strings"
 
@@ -199,6 +200,34 @@ func namespaceDirectory(ctx context.Context, root string, includeSelf, legacy bo
 	return visit(root, 1)
 }
 
+// dirMarkerTooLong reports whether only the encoded directory name is
+// unrepresentable. The directory itself can still have children.
+func dirMarkerTooLong(err error, marker string) bool {
+	dir, name := path.Split(marker)
+	if err == errFileNameTooLong {
+		// The storage check also enforces whole-path limits. Require the
+		// last component to fail on its own and the original path to fit.
+		return checkPathLength(name) == errFileNameTooLong &&
+			checkPathLength(decodeDirObject(marker)+xlStorageFormatFile) == nil
+	}
+	pe, ok := err.(*os.PathError)
+	if !ok || pe.Op != "open" || !isSysErrTooLong(pe.Err) {
+		return false
+	}
+	// Filesystems count names differently. Compare the two names relative
+	// to their parent so a long path or symlink target still fails the walk.
+	parent, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer parent.Close()
+	if _, err := parent.Lstat(name); !isSysErrTooLong(err) {
+		return false
+	}
+	_, err = parent.Lstat(strings.TrimSuffix(name, globalDirSuffix))
+	return err == nil || osIsNotExist(err)
+}
+
 // WalkDir will traverse a directory and return all entries found.
 // On success a sorted meta cache stream will be returned.
 // Metadata has data stripped, if any.
@@ -328,8 +357,9 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 
 	// Include an explicit directory object before its descendants.
 	if HasSuffix(opts.BaseDir, SlashSeparator) {
-		metadata, err := read(pathJoin(volumeDir, encodeDirObject(opts.BaseDir), xlStorageFormatFile), true)
-		if err != nil {
+		markerMeta := pathJoin(volumeDir, encodeDirObject(opts.BaseDir), xlStorageFormatFile)
+		metadata, err := read(markerMeta, true)
+		if err != nil && !dirMarkerTooLong(err, path.Dir(markerMeta)) {
 			return err
 		}
 		if metadata != nil {

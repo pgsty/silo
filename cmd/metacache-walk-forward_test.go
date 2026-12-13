@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -780,4 +781,33 @@ func TestWalkDirErrorHandling(t *testing.T) {
 	if err := listPathRaw(ctx, opts); err == nil {
 		t.Fatal("terminal drive error reported as successful empty list")
 	}
+
+	t.Run("directory marker errors", func(t *testing.T) {
+		var limit int
+		switch runtime.GOOS {
+		case "linux":
+			limit = 4096
+		case "darwin":
+			limit = 1016 // checkPathLength
+		default:
+			t.Skip("Linux and macOS path limits")
+		}
+		walk := func(base string) error {
+			return s.WalkDir(ctx, WalkDirOptions{Bucket: bucket, BaseDir: base}, io.Discard)
+		}
+		// Only the full metadata path is too long. The unencoded base
+		// fits and would otherwise look like an empty prefix.
+		base := strings.Repeat("d/", (limit-1-len(filepath.Join(root, bucket, xlStorageFormatFile)))/2)
+		if err := walk(base); err != errFileNameTooLong && !isSysErrTooLong(err) {
+			t.Errorf("full marker path: %v", err)
+		}
+		// An actual marker lookup failure must still fail the walk.
+		marker := encodeDirObject("loop/")
+		if err := os.Symlink(marker, filepath.Join(root, bucket, marker)); err != nil {
+			t.Fatal(err)
+		}
+		if err := walk("loop/"); !isSysErrTooManySymlinks(err) {
+			t.Errorf("marker symlink loop: %v", err)
+		}
+	})
 }
