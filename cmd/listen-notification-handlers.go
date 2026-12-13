@@ -41,6 +41,8 @@ import (
 const (
 	mirrorListenHeader = "X-Silo-Mirror-Listen"
 	mirrorListenReady  = "ready-v1"
+	mirrorRescanHeader = "X-Silo-Mirror-Rescan"
+	mirrorRescanPeer   = "peer-v1"
 )
 
 func waitForListenPeers(ctx context.Context, ready <-chan struct{}, peers int) bool {
@@ -223,20 +225,28 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 
 	// The private grid request flag must not come from the public query.
 	values.Del(peerRESTListenReady)
+	peerCtx := ctx
+	var endStream context.CancelFunc
 	var ready chan struct{}
 	if r.Header.Get(mirrorListenHeader) == mirrorListenReady {
 		ready = make(chan struct{}, len(peers))
 		values.Set(peerRESTListenReady, mirrorListenReady)
+		// Only clients that can rescan on EOF should lose an established
+		// stream when one of its remote subscriptions ends.
+		if r.Header.Get(mirrorRescanHeader) == mirrorRescanPeer {
+			peerCtx, endStream = context.WithCancel(ctx)
+			defer endStream()
+		}
 	}
 	for _, peer := range peers {
 		if peer != nil {
-			peer.Listen(ctx, mergeCh, values, ready)
+			peer.Listen(peerCtx, mergeCh, values, ready, endStream)
 		}
 	}
 
 	enc := json.NewEncoder(w)
 	if ready != nil {
-		if !waitForListenPeers(ctx, ready, len(peers)) {
+		if !waitForListenPeers(peerCtx, ready, len(peers)) {
 			if ctx.Err() == nil {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrSlowDown), r.URL)
 			}
@@ -244,6 +254,9 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 		}
 		// Flush the existing empty heartbeat immediately. No object event
 		// is synthesized and the normal periodic ping cadence is unchanged.
+		if endStream != nil {
+			w.Header().Set(mirrorRescanHeader, mirrorRescanPeer)
+		}
 		w.Header().Set(mirrorListenHeader, mirrorListenReady)
 		if err := enc.Encode(struct{ Records []event.Event }{}); err != nil {
 			return
@@ -272,7 +285,7 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 				return
 			}
 			xhttp.Flush(w)
-		case <-ctx.Done():
+		case <-peerCtx.Done():
 			return
 		}
 	}

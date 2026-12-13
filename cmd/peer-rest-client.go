@@ -561,24 +561,34 @@ func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []by
 }
 
 // Listen - listen on peers.
-func (client *peerRESTClient) Listen(ctx context.Context, listenCh chan<- []byte, v url.Values, ready chan<- struct{}) {
-	go func() {
-		// Each peer owns one buffered slot, including across reconnects.
-		subscribed := func() {
-			if ready != nil {
-				ready <- struct{}{}
-				ready = nil
-			}
+func (client *peerRESTClient) Listen(ctx context.Context, listenCh chan<- []byte, v url.Values, ready chan<- struct{}, endStream context.CancelFunc) {
+	go listenOnPeer(ctx, ready, endStream, func(ack func()) {
+		client.doListen(ctx, listenCh, v, ack)
+	})
+}
+
+func listenOnPeer(ctx context.Context, ready chan<- struct{}, endStream context.CancelFunc, listen func(func())) {
+	// Each peer owns one buffered slot, including across reconnects.
+	subscribed := func() {
+		if ready != nil {
+			ready <- struct{}{}
+			ready = nil
 		}
-		for {
-			client.doListen(ctx, listenCh, v, subscribed)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-			}
+	}
+	for {
+		listen(subscribed)
+		if endStream != nil && ready == nil {
+			// A disconnected peer cannot replay missed events. Ask the
+			// mirror to establish a new baseline on all peers.
+			endStream()
+			return
 		}
-	}()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // Trace - send http trace request to peer nodes

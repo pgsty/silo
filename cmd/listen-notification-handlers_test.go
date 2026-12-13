@@ -107,6 +107,8 @@ func testAPIMirrorListenReady(_ ObjectLayer, instanceType, bucket string, router
 		status             int
 	}{
 		{"ready", mirrorListenReady, "ping=30", 200},
+		{"rescan", mirrorListenReady, "ping=30", 200},
+		{"rescan-only", "", "ping=1", 200},
 		{"ordinary", "", "listen-ready=ready-v1&ping=1", 200},
 		{"invalid", mirrorListenReady, "ping=0", 400},
 		{"denied", mirrorListenReady, "ping=30", 403},
@@ -124,6 +126,9 @@ func testAPIMirrorListenReady(_ ObjectLayer, instanceType, bucket string, router
 			if tc.hint != "" {
 				req.Header.Set(mirrorListenHeader, tc.hint)
 			}
+			if tc.name == "rescan" || tc.name == "rescan-only" {
+				req.Header.Set(mirrorRescanHeader, mirrorRescanPeer)
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			rec := listenRecorder{httptest.NewRecorder(), cancel}
@@ -132,7 +137,10 @@ func testAPIMirrorListenReady(_ ObjectLayer, instanceType, bucket string, router
 				t.Fatalf("status %d want %d", rec.Code, tc.status)
 			}
 			want := ""
-			if tc.name == "ready" {
+			if got := rec.Header().Get(mirrorRescanHeader); (got == mirrorRescanPeer) != (tc.name == "rescan") {
+				t.Fatalf("rescan response %q", got)
+			}
+			if tc.name == "ready" || tc.name == "rescan" {
 				want = mirrorListenReady
 			}
 			if got := rec.Header().Get(mirrorListenHeader); got != want {
@@ -140,6 +148,39 @@ func testAPIMirrorListenReady(_ ObjectLayer, instanceType, bucket string, router
 			}
 			if tc.status == http.StatusOK && (!rec.Flushed || rec.Body.String() != peerListenHeartbeat) {
 				t.Fatalf("unexpected heartbeat %q", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestMirrorListenPeerLoss(t *testing.T) {
+	for _, rescan := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var end context.CancelFunc
+			if rescan {
+				end = cancel
+			}
+			ready := make(chan struct{}, 2)
+			calls := 0
+			listenOnPeer(ctx, ready, end, func(ack func()) {
+				calls++
+				switch calls {
+				case 1:
+					// A failed initial dial has no established stream.
+				case 2:
+					ack()
+					ack()
+				case 3:
+					ack()
+					cancel()
+				default:
+					t.Fatal("listener continued after cancellation")
+				}
+			})
+			if ctx.Err() == nil || len(ready) != 1 || (rescan && calls != 2) || (!rescan && calls != 3) {
+				t.Fatalf("rescan=%t context=%v acknowledgments=%d attempts=%d", rescan, ctx.Err(), len(ready), calls)
 			}
 		})
 	}
