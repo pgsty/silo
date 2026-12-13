@@ -19,8 +19,10 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/minio/madmin-go/v3"
@@ -81,6 +83,17 @@ func TestIsBktQuotaCfgReplicated(t *testing.T) {
 	}
 }
 
+func setMultipartTestQuota(t *testing.T, bucket string, size int) {
+	t.Helper()
+	config, err := json.Marshal(madmin.BucketQuota{Type: madmin.HardQuota, Size: uint64(size)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = globalBucketMetadataSys.Update(t.Context(), bucket, bucketQuotaConfigFile, config); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Each part fits under the quota, but publishing both would exceed it.
 // A rejected completion must leave the client free to retry or select fewer parts.
 func TestCompleteMultipartBucketQuota(t *testing.T) {
@@ -92,16 +105,6 @@ func TestCompleteMultipartBucketQuota(t *testing.T) {
 			ctx := t.Context()
 			data, full := multipartChecksumTestData()
 			typ := hash.ChecksumCRC32
-			setQuota := func(size int) {
-				t.Helper()
-				config, err := json.Marshal(madmin.BucketQuota{Type: madmin.HardQuota, Size: uint64(size)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketQuotaConfigFile, config); err != nil {
-					t.Fatal(err)
-				}
-			}
 			for _, key := range []string{"retry", "subset"} {
 				id := newMultipartUploadHTTP(t, router, creds, bucket, key, typ.String(), xhttp.AmzChecksumTypeFullObject)
 				etags := uploadPartsHTTP(t, router, creds, bucket, key, id, typ, data)
@@ -115,7 +118,7 @@ func TestCompleteMultipartBucketQuota(t *testing.T) {
 						t.Fatalf("%s completion returned %d, want %d: %s", key, rec.Code, want, rec.Body.String())
 					}
 				}
-				setQuota(len(data[0]) + 512)
+				setMultipartTestQuota(t, bucket, len(data[0])+512)
 				complete(etags, full, http.StatusBadRequest)
 				if _, err := obj.GetObjectInfo(ctx, bucket, key, ObjectOptions{}); !isErrObjectNotFound(err) {
 					t.Fatalf("rejected object is visible: %v", err)
@@ -125,11 +128,63 @@ func TestCompleteMultipartBucketQuota(t *testing.T) {
 					t.Fatalf("lost parts after quota error: %d, %v", len(parts.Parts), err)
 				}
 				if key == "retry" {
-					setQuota(4 * len(full))
+					setMultipartTestQuota(t, bucket, 4*len(full))
 					complete(etags, full, http.StatusOK)
 				} else {
 					complete(etags[:1], data[0], http.StatusOK)
 				}
+			}
+		},
+	})
+}
+
+func TestCopyPartBucketQuotaUsesRangeLength(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObjectPart"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			ctx := t.Context()
+			const srcBucket, source, key = "part-copy-source", "original", "range"
+			if err := obj.MakeBucket(ctx, srcBucket, MakeBucketOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			src := bytes.Repeat([]byte("ab"), 4096)
+			_, err := obj.PutObject(ctx, srcBucket, source, mustGetPutObjReader(t, bytes.NewReader(src), int64(len(src)), "", ""), ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mp, err := obj.NewMultipartUpload(ctx, bucket, key, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			setMultipartTestQuota(t, bucket, 4096)
+			for _, tc := range []struct {
+				span string
+				want int
+			}{
+				{"", http.StatusBadRequest},
+				{"bytes=0-6000", http.StatusBadRequest},
+				{"bytes=5000-6023", http.StatusOK},
+			} {
+				headers := map[string]string{xhttp.AmzCopySource: "/" + srcBucket + "/" + source}
+				if tc.span != "" {
+					headers[xhttp.AmzCopySourceRange] = tc.span
+				}
+				url := getCopyObjectPartURL("", bucket, key, mp.UploadID, "1")
+				req, err := newTestSignedRequestV4(http.MethodPut, url, 0, nil, creds.AccessKey, creds.SecretKey, headers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != tc.want || (tc.want != http.StatusOK && apiError(t, rec).Code != errorCodes.ToAPIErr(ErrAdminBucketQuotaExceeded).Code) {
+					t.Fatalf("range %q: got %d, want %d: %s", tc.span, rec.Code, tc.want, rec.Body.String())
+				}
+			}
+			parts, err := obj.ListObjectParts(ctx, bucket, key, mp.UploadID, 0, 10, ObjectOptions{})
+			if err != nil || len(parts.Parts) != 1 || parts.Parts[0].Size != 1024 {
+				t.Fatalf("unexpected range parts: %+v, %v", parts.Parts, err)
 			}
 		},
 	})
