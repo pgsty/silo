@@ -116,6 +116,19 @@ func authorizeMirrorReplay(ctx context.Context, r *http.Request, bucket, object 
 		return ErrInvalidArgument
 	}
 	switch action {
+	case policy.CreateBucketAction, policy.DeleteBucketAction:
+		// Bucket operations have already passed their own authorization.
+		// Require a replication grant at the bucket root, not just a
+		// prefix. Never admit force flags or object preconditions here.
+		if object != "" || len(r.Header.Values(xhttp.MinIOForceCreate)) != 0 ||
+			len(r.Header.Values(xhttp.IfMatch)) != 0 || len(r.Header.Values(xhttp.AmzCopySource)) != 0 {
+			return ErrInvalidArgument
+		}
+		if action == policy.CreateBucketAction {
+			action = policy.ReplicateObjectAction
+		} else {
+			action = policy.ReplicateDeleteAction
+		}
 	case policy.ReplicateDeleteAction:
 		if values := r.Header.Values(xhttp.IfMatch); len(values) != 1 || values[0] != "*" {
 			return ErrInvalidArgument

@@ -258,7 +258,8 @@ func sendEvent(args eventArgs) {
 		// Explicit local provenance prevents a client-controlled User-Agent
 		// from masquerading as a replay. Older servers omit this field.
 		switch args.EventName {
-		case event.ObjectCreatedCopy, event.ObjectCreatedPut, event.ObjectCreatedPost, event.ObjectCreatedCompleteMultipartUpload,
+		case event.BucketCreated, event.BucketRemoved,
+			event.ObjectCreatedCopy, event.ObjectCreatedPut, event.ObjectCreatedPost, event.ObjectCreatedCompleteMultipartUpload,
 			event.ObjectRemovedDelete, event.ObjectRemovedDeleteMarkerCreated, event.ILMDelMarkerExpirationDelete:
 			live.ResponseElements[mirrorReplayHeader] = "local"
 			if args.mirrorReplay {

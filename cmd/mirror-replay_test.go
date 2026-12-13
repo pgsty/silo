@@ -334,3 +334,94 @@ func testAPIMirrorWriteReplay(obj ObjectLayer, instanceType, bucket string, rout
 		}
 	}
 }
+
+func TestAPIMirrorBucketReplay(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPIMirrorBucketReplay})
+}
+
+func testAPIMirrorBucketReplay(_ ObjectLayer, _, _ string, router http.Handler, root auth.Credentials, t *testing.T) {
+	// This API fixture does not start the replication workers. DeleteBucket
+	// still waits for their initialization before dropping resync state.
+	if !globalReplicationPool.IsSet() {
+		globalReplicationPool.Set(nil)
+	}
+	bucket := getRandomBucketName()
+	arn := "arn:aws:s3:::" + bucket
+	user := func(grant, path string) auth.Credentials {
+		t.Helper()
+		return createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Action":["s3:CreateBucket","s3:DeleteBucket"],"Resource":["`+arn+`"]},
+			{"Effect":"Allow","Action":["`+grant+`"],"Resource":["`+arn+path+`"]}]}`)
+	}
+	create := user("s3:ReplicateObject", "/*")
+	remove := user("s3:ReplicateDelete", "/*")
+	prefix := user("s3:ReplicateObject", "/path/*")
+	replayOnly := newObjectAttributesAuthzUser(t, "mirror", bucket, `"s3:ReplicateObject","s3:ReplicateDelete"`)
+	events := make(chan event.Event, 8)
+	done := make(chan struct{})
+	defer close(done)
+	mask := pubsub.MaskFromMaskable(event.BucketCreated) | pubsub.MaskFromMaskable(event.BucketRemoved)
+	if err := globalHTTPListen.Subscribe(mask, events, done, nil); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method string, u auth.Credentials, headers map[string]string, unsigned bool, status int, origin string) http.Header {
+		t.Helper()
+		url := getMakeBucketURL("", bucket)
+		if method == http.MethodGet {
+			url = getListBucketURL("")
+		}
+		req, err := newTestSignedRequestV4(method, url, 0, nil, u.AccessKey, u.SecretKey, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unsigned {
+			req.Header.Set(mirrorReplayHeader, mirrorReplayActive)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s got HTTP %d, want %d: %s", method, rec.Code, status, rec.Body.String())
+		}
+		if origin != "" {
+			want := event.BucketCreated
+			if method == http.MethodDelete {
+				want = event.BucketRemoved
+			}
+			select {
+			case ev := <-events:
+				if ev.EventName != want || ev.S3.Bucket.Name != bucket || ev.ResponseElements[mirrorReplayHeader] != origin {
+					t.Fatalf("%s: unexpected live event %v on %q with origin %q", method, ev.EventName, ev.S3.Bucket.Name, ev.ResponseElements[mirrorReplayHeader])
+				}
+			default:
+				t.Fatalf("missing bucket event for %s", method)
+			}
+		}
+		if len(events) != 0 {
+			t.Fatalf("unexpected event after %s (%d)", method, status)
+		}
+		return rec.Header()
+	}
+	const hint = "X-Silo-Mirror-Bucket"
+	if request("GET", root, nil, false, 200, "").Get(hint) != "" ||
+		request("GET", root, map[string]string{hint: "probe"}, false, 200, "").Get(hint) != mirrorReplayActive {
+		t.Fatal("missing or unsolicited bucket replay capability")
+	}
+	replay := map[string]string{mirrorReplayHeader: mirrorReplayActive}
+	request("PUT", root, nil, true, 403, "")
+	request("PUT", root, map[string]string{mirrorReplayHeader: "future"}, false, 400, "")
+	request("PUT", root, map[string]string{mirrorReplayHeader: mirrorReplayActive, xhttp.MinIOForceCreate: "true"}, false, 400, "")
+	request("PUT", create, map[string]string{mirrorReplayHeader: mirrorReplayActive, xhttp.AmzObjectLockEnabled: "true"}, false, 403, "")
+	for _, u := range []auth.Credentials{remove, prefix, replayOnly} {
+		request("PUT", u, replay, false, 403, "")
+	}
+	request("PUT", create, replay, false, 200, mirrorReplayActive)
+	request("DELETE", root, nil, true, 403, "")
+	request("DELETE", root, map[string]string{mirrorReplayHeader: mirrorReplayActive, xhttp.MinIOForceDelete: "true"}, false, 400, "")
+	request("DELETE", root, map[string]string{mirrorReplayHeader: mirrorReplayActive, xhttp.IfMatch: "*"}, false, 400, "")
+	request("DELETE", replayOnly, replay, false, 403, "")
+	request("DELETE", create, replay, false, 403, "")
+	request("DELETE", remove, replay, false, 204, mirrorReplayActive)
+	request("PUT", remove, nil, false, 200, "local")
+	request("DELETE", create, nil, false, 204, "local")
+}
