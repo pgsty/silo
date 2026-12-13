@@ -687,6 +687,17 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		// under the mutation lock, and a missing version has no stored identity.
 		dindex := objectsToDelete[deleteList[i]]
 		if errs[i] == nil || isErrObjectNotFound(errs[i]) || isErrVersionNotFound(errs[i]) {
+			// A missing key or version is an idempotent success. Discard any
+			// provisional marker ID and replication state, preserving just
+			// the requested identity and the same NoOP event as single DELETE.
+			if errs[i] != nil || dObjects[i].noOp {
+				deleteResults[dindex].delInfo = DeletedObject{
+					ObjectName: deleteList[i].ObjectName,
+					VersionID:  deleteList[i].VersionID,
+					noOp:       true,
+				}
+				continue
+			}
 			if replicateDeletes && deleteList[i].VersionID == "" && !lockedNullDelete(deleteList[i]) {
 				dObjects[i].ReplicationState = deleteList[i].ReplicationState()
 			}
@@ -758,7 +769,9 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			DeleteMarker: dobj.DeleteMarker,
 		}
 
-		if objInfo.DeleteMarker {
+		if dobj.noOp {
+			eventName = event.ObjectRemovedNoOP
+		} else if objInfo.DeleteMarker {
 			objInfo.VersionID = dobj.DeleteMarkerVersionID
 			eventName = event.ObjectRemovedDeleteMarkerCreated
 		}

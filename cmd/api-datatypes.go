@@ -34,6 +34,7 @@ type DeletedObject struct {
 	ReplicationState ReplicationState `xml:"-"`
 
 	found bool // the object was found during deletion
+	noOp  bool // a successful delete with no observed mutation
 }
 
 // DeleteMarkerMTime is an embedded type containing time.Time for XML marshal

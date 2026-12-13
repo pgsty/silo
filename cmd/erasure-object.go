@@ -1963,6 +1963,7 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 		versionsMap[objects[i].ObjectName] = v
 	}
 
+	allowAbsent := make([]bool, len(objects))
 	dedupVersions := make([]FileInfoVersions, 0, len(versionsMap))
 	for _, fivs := range versionsMap {
 		// Removal of existing versions and adding a delete marker in the same
@@ -1977,6 +1978,17 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 			return fi.Deleted
 		}); idx > -1 {
 			fivs.Versions = fivs.Versions[:idx+1]
+		}
+		// Only physical removals can count an already absent reply toward
+		// write quorum. All entries for a name share one disk result.
+		physical := !slices.ContainsFunc(fivs.Versions, func(v FileInfo) bool {
+			return v.Deleted || v.MarkDeleted || v.ReplicationState.ReplicationStatusInternal != "" ||
+				v.ReplicationState.VersionPurgeStatusInternal != "" || v.ReplicationState.ReplicaStatus != ""
+		})
+		if physical {
+			for _, v := range fivs.Versions {
+				allowAbsent[v.Idx] = true
+			}
 		}
 		dedupVersions = append(dedupVersions, fivs)
 	}
@@ -2002,23 +2014,6 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 				if err == nil {
 					continue
 				}
-				if err == errFileNotFound || err == errFileVersionNotFound {
-					// A retry after partial physical deletion may mix removals
-					// with already-absent replies. Both prove the desired outcome.
-					// Marker creation and replication-state updates still require
-					// successful writes; absence cannot acknowledge those operations.
-					physical := true
-					for _, v := range dedupVersions[i].Versions {
-						if v.Deleted || v.MarkDeleted || v.ReplicationState.ReplicationStatusInternal != "" ||
-							v.ReplicationState.VersionPurgeStatusInternal != "" || v.ReplicationState.ReplicaStatus != "" {
-							physical = false
-							break
-						}
-					}
-					if physical {
-						continue
-					}
-				}
 				for _, v := range dedupVersions[i].Versions {
 					delObjErrs[index][v.Idx] = err
 				}
@@ -2030,17 +2025,22 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 	// Reduce errors for each object
 	for objIndex := range objects {
 		diskErrs := make([]error, len(storageDisks))
-		// Iterate over disks to fetch the error
-		// of deleting of the current object
+		// A retry can mix successful removals with already absent replies.
+		// Keep track of whether any disk actually reported a removal.
+		removed := false
 		for i := range delObjErrs {
-			// delObjErrs[i] is not nil when disks[i] is also not nil
-			if delObjErrs[i] != nil {
-				diskErrs[i] = delObjErrs[i][objIndex]
+			err := delObjErrs[i][objIndex]
+			if err == nil {
+				removed = true
+			} else if allowAbsent[objIndex] && (err == errFileNotFound || err == errFileVersionNotFound) {
+				continue
 			}
+			diskErrs[i] = err
 		}
 		err := reduceWriteQuorumErrs(ctx, diskErrs, objectOpIgnoredErrs, writeQuorums[objIndex])
 		if err == nil {
 			dobjects[objIndex].found = true
+			dobjects[objIndex].noOp = !removed
 		} else if isErrVersionNotFound(err) || isErrObjectNotFound(err) {
 			if !dobjects[objIndex].DeleteMarker {
 				err = nil

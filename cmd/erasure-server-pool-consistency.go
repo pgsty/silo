@@ -601,6 +601,11 @@ func (z *erasureServerPools) deleteObjectsReconciled(ctx context.Context, bucket
 				if batch.errs[j] != nil {
 					errs[i] = batch.errs[j]
 				} else if phase == 1 || primary[i] == -1 {
+					// With no known primary, a removal in any pool takes
+					// precedence over an already absent reply elsewhere.
+					if primary[i] == -1 && deleted[i].found && batch.deleted[j].noOp {
+						continue
+					}
 					deleted[i] = batch.deleted[j]
 				}
 			}
