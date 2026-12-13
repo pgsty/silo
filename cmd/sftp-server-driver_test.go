@@ -6,11 +6,13 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,66 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
+
+func TestSFTPWriterAtQueuedWrite(t *testing.T) {
+	pr, pw := io.Pipe()
+	w := &writerAt{r: pr, w: pw, wg: &sync.WaitGroup{}, buffer: make(map[int64][]byte)}
+	var got bytes.Buffer
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		defer pr.Close()
+		_, w.uploadErr = io.Copy(&got, pr)
+	}()
+	defer pw.Close()
+	for _, part := range []struct {
+		offset int64
+		data   string
+	}{{4, "efg"}, {1, "bcd"}, {0, "a"}} {
+		n, err := w.WriteAt([]byte(part.data), part.offset)
+		if err != nil || n != len(part.data) {
+			t.Fatalf("write at %d: n=%d, err=%v", part.offset, n, err)
+		}
+	}
+	if err := w.Close(); err != nil || got.String() != "abcdefg" {
+		t.Fatalf("received %q, close: %v", got.String(), err)
+	}
+}
+
+func TestSFTPWriterAtPipeFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		queued bool
+	}{
+		{"direct", false},
+		{"queued", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			w := &writerAt{r: pr, w: pw, wg: &sync.WaitGroup{}, buffer: make(map[int64][]byte)}
+			defer w.Close()
+			defer pr.Close()
+			if tc.queued {
+				if n, err := w.WriteAt([]byte("cd"), 2); n != 2 || err != nil {
+					t.Fatalf("queue: n=%d, err=%v", n, err)
+				}
+			}
+			// Stop reading midway through the direct write or the queued segment.
+			want := 1
+			if tc.queued {
+				want = 3
+			}
+			go func() {
+				_, _ = io.ReadFull(pr, make([]byte, want))
+				_ = pr.CloseWithError(io.ErrUnexpectedEOF)
+			}()
+			n, err := w.WriteAt([]byte("ab"), 0)
+			if n != min(want, 2) || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("write: n=%d, err=%v", n, err)
+			}
+		})
+	}
+}
 
 // Exercise the production RequestServer driver against a real S3 backend.
 // The library's filesystem Server and its ReadOnly option are a different path.
@@ -107,9 +169,10 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			if f, err := readonly.OpenFile(name, os.O_WRONLY|os.O_TRUNC); err == nil {
 				_, writeErr := f.Write([]byte("forbidden"))
 				closeErr := f.Close()
-				// The streaming driver can acknowledge buffered bytes before S3
-				// rejects the PUT. Verify the object, not just the write status.
-				t.Logf("readonly write: write=%v close=%v", writeErr, closeErr)
+				// The backend may reject publication after all bytes were buffered.
+				if writeErr == nil && closeErr == nil {
+					t.Error("SFTP reported success for a rejected upload")
+				}
 			}
 			if !bytes.Equal(read(client, name), original) {
 				t.Fatal("readonly upload modified content")
