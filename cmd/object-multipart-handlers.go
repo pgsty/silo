@@ -1300,6 +1300,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 
 	// Notify object created event.
 	evt := eventArgs{
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    event.ObjectCreatedCompleteMultipartUpload,
 		BucketName:   bucket,
 		Object:       objInfo,
