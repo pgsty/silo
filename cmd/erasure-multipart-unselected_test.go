@@ -250,6 +250,15 @@ func TestUnselectedPartOwnership(t *testing.T) {
 	}
 }
 
+type missingMultipartStageDisk struct{ StorageAPI }
+
+func (d missingMultipartStageDisk) ListDir(ctx context.Context, origvolume, volume, dir string, count int) ([]string, error) {
+	if volume == minioMetaMultipartBucket {
+		return nil, errFileNotFound
+	}
+	return d.StorageAPI.ListDir(ctx, origvolume, volume, dir, count)
+}
+
 type failMultipartPruneDisk struct{ StorageAPI }
 
 func (d failMultipartPruneDisk) DeleteBulk(ctx context.Context, volume string, paths ...string) error {
@@ -282,6 +291,14 @@ func TestMultipartPruneRetry(t *testing.T) {
 	}
 	disks, swap := installListingDiskSwitch(z.serverPools[0].getHashedSet(key))
 	defer swap(disks)
+	missing := slices.Clone(disks)
+	for i, disk := range disks {
+		missing[i] = missingMultipartStageDisk{disk}
+	}
+	swap(missing)
+	if _, err := z.CompleteMultipartUpload(ctx, bucket, key, up.UploadID, selected, ObjectOptions{}); !isErrWriteQuorum(err) {
+		t.Fatalf("lost staging after part validation must be retryable: %v", err)
+	}
 	failed := slices.Clone(disks)
 	for i := range 2 {
 		failed[i] = failMultipartPruneDisk{disks[i]}

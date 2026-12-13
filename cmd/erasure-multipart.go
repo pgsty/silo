@@ -181,7 +181,13 @@ func pruneMultipartUpload(ctx context.Context, disks []StorageAPI, dir string, p
 		}, i)
 	}
 	errs := g.Wait()
-	return evalDisks(disks, errs), reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum)
+	err := reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum)
+	if errors.Is(err, errFileNotFound) {
+		// We already validated the upload and its selected parts. A lost
+		// staging directory is a write failure, not a missing destination.
+		err = errErasureWriteQuorum
+	}
+	return evalDisks(disks, errs), err
 }
 
 // Clean-up the old multipart uploads. Should be run in a Go routine.
@@ -1129,10 +1135,9 @@ func readParts(ctx context.Context, disks []StorageAPI, bucket string, partMetaP
 
 	partInfosInQuorum := make([]ObjectPartInfo, len(partMetaPaths))
 	for pidx := range partMetaPaths {
-		// partMetaQuorumMap uses
-		//  - path/to/part.N as key to collate errors from failed drives.
-		//  - part ETag to collate part metadata
-		partMetaQuorumMap := make(map[string]int, len(partNumbers))
+		// Each disk contributes one vote per part, keyed by ETag on
+		// success or by the part's metadata path on failure.
+		partMetaQuorumMap := make(map[string]int, len(disks))
 		var pinfos []*ObjectPartInfo
 		for idx := range disks {
 			if len(objectPartInfos[idx]) != len(partMetaPaths) {
