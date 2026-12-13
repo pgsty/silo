@@ -709,6 +709,43 @@ func TestBatchReplicatePushS3LiteralKeys(t *testing.T) {
 	}
 }
 
+// LIST with metadata carries tags separately from user metadata. Each
+// version must keep its own tags through the pull and the destination write.
+func TestBatchReplicatePullVersionTags(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	job := batchPullJob(f.bucket)
+	sub := batchRootSubmitter(t)
+	core := batchLockRemote(t, "payload")
+	const key = "pull/tagged"
+	for _, value := range []string{"first", "second", ""} {
+		listed := minio.ObjectInfo{
+			VersionID: mustGetUUID(), LastModified: UTCNow(), ETag: "batchetag",
+			UserMetadata: minio.StringMap{"X-Amz-Meta-Origin": "source"},
+		}
+		if value != "" {
+			listed.UserTags = minio.URLMap{"stage": value}
+		}
+		src := toObjectInfo(job.Source.Bucket, key, listed)
+		if err := job.ReplicateFromSource(f.ctx, f.obj, core, src, false, sub); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.obj.GetObjectInfo(f.ctx, f.bucket, key, ObjectOptions{VersionID: listed.VersionID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := ""
+		if value != "" {
+			want = "stage=" + value
+		}
+		if got.UserTags != want || got.UserDefined["X-Amz-Meta-Origin"] != "source" {
+			t.Errorf("pull tags = %q, want %q, origin = %q", got.UserTags, want, got.UserDefined["X-Amz-Meta-Origin"])
+		}
+		if _, ok := src.UserDefined[xhttp.AmzObjectTagging]; ok {
+			t.Error("pull changed source metadata")
+		}
+	}
+}
+
 func TestBatchReplicatePullLiteralKeys(t *testing.T) {
 	md5Hex := func(b []byte) string {
 		s := md5.Sum(b)

@@ -365,6 +365,12 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	}
 
 	userDefined := cloneMSS(srcObjInfo.UserDefined)
+	// The remote listing carries tags separately from user metadata.
+	// Use the same tags for the destination checks and both write paths.
+	if srcObjInfo.UserTags != "" {
+		maps.DeleteFunc(userDefined, func(k, _ string) bool { return strings.EqualFold(k, xhttp.AmzObjectTagging) })
+		userDefined[xhttp.AmzObjectTagging] = srcObjInfo.UserTags
+	}
 	retention, legalHold, err := batchPullObjectLock(tgtBucket, userDefined)
 	if err != nil {
 		return err
@@ -677,12 +683,16 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 			}
 			oi := toObjectInfo(r.Source.Bucket, obj.Key, obj)
 			if !minioSrc {
+				needTags := hasTags
 				// Check if metadata filter was requested and it is expected to have
 				// all user metadata or just storageClass. If its only storageClass
 				// List() already returns relevant information for filter to be applied.
 				if isMetadata && !isStorageClassOnly {
 					oi2, err := c.StatObject(ctx, r.Source.Bucket, obj.Key, minio.StatObjectOptions{})
 					if err == nil {
+						// HEAD returns a count, not the tag set. Reload tags for
+						// this version when replacing a tagged listing with HEAD.
+						needTags = needTags || oi.UserTags != "" || oi2.UserTagCount > 0
 						oi = toObjectInfo(r.Source.Bucket, obj.Key, oi2)
 					} else {
 						if !isErrMethodNotAllowed(ErrorRespToObjectError(err, r.Source.Bucket, obj.Key)) &&
@@ -692,8 +702,8 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 						continue
 					}
 				}
-				if hasTags {
-					tags, err := c.GetObjectTagging(ctx, r.Source.Bucket, obj.Key, minio.GetObjectTaggingOptions{})
+				if needTags {
+					tags, err := c.GetObjectTagging(ctx, r.Source.Bucket, obj.Key, minio.GetObjectTaggingOptions{VersionID: oi.VersionID})
 					if err == nil {
 						oi.UserTags = tags.String()
 					} else {
