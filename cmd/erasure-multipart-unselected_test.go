@@ -271,6 +271,8 @@ func (d failMultipartPruneDisk) DeleteBulk(ctx context.Context, volume string, p
 }
 
 func TestMultipartPruneRetry(t *testing.T) {
+	// This fixture requires a write quorum of three on four drives.
+	setTestStandardParity(t, 2)
 	ctx := t.Context()
 	z, bucket := bulkDeletePools(t, 1)
 	const key = "retry"

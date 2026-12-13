@@ -266,6 +266,8 @@ func TestInitConfigSubsystemReturnsLegacyDatabaseTargetError(t *testing.T) {
 }
 
 func TestServerConfigLDAPProxyMigration(t *testing.T) {
+	// prepareFS loads the single-drive defaults into the global storage class.
+	setTestStandardParity(t, 0)
 	ctx := t.Context()
 	obj, dir, err := prepareFS(ctx)
 	if err != nil {
