@@ -222,6 +222,7 @@ type TransitionOptions struct {
 
 // MakeBucketOptions represents bucket options for ObjectLayer bucket operations
 type MakeBucketOptions struct {
+	srScope           string // pinned locally, never encoded in the node RPC
 	LockEnabled       bool
 	VersioningEnabled bool
 	ForceCreate       bool      // Create buckets even if they are already created.
@@ -231,10 +232,10 @@ type MakeBucketOptions struct {
 
 // DeleteBucketOptions provides options for DeleteBucket calls.
 type DeleteBucketOptions struct {
-	NoLock     bool             // does not lock the delete bucket call if set to 'true'
-	NoRecreate bool             // do not recreate bucket on delete failures
-	Force      bool             // Force deletion
-	SRDeleteOp SRBucketDeleteOp // only when site replication is enabled
+	NoLock     bool            // does not lock the delete bucket call if set to 'true'
+	NoRecreate bool            // do not recreate bucket on delete failures
+	Force      bool            // Force deletion
+	srDelete   *srBucketDelete // conditional site replication deletion
 }
 
 // BucketOptions provides options for ListBuckets and GetBucketInfo call.

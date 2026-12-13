@@ -457,13 +457,21 @@ func TestPeerBucketAdoptionRebasesOnlyDefaults(t *testing.T) {
 				if err := globalBucketMetadataSys.save(t.Context(), meta); err != nil {
 					t.Fatal(err)
 				}
-				if err := globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(t.Context(), bucket, MakeBucketOptions{CreatedAt: created.Add(shift)}); err != nil {
-					t.Fatal(err)
+				err := globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(t.Context(), bucket, MakeBucketOptions{CreatedAt: created.Add(shift)})
+				if (err == nil) != (shift == 0) {
+					t.Fatalf("shift %v: %v", shift, err)
 				}
 				got, err := readBucketMetadata(t.Context(), obj, bucket)
 				if err != nil {
 					t.Fatal(err)
 				}
+				if !got.Created.Equal(created) {
+					t.Fatalf("changed the live creation: %v", got.Created)
+				}
+				// Exercise the legacy migration helper separately. Replicated
+				// makes are no longer allowed to rebase a live generation.
+				got.Created = created.Add(shift)
+				rebaseBucketConfigDefaults(&got, created)
 				if !got.PolicyConfigUpdatedAt.Equal(got.Created) || !got.QuotaConfigUpdatedAt.Equal(got.Created) {
 					t.Fatal("default turned into tombstone or invalid source")
 				}

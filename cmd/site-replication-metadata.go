@@ -229,7 +229,7 @@ func (c *SiteReplicationSys) healBucketConfig(ctx context.Context, bucket, file 
 			var client *madmin.AdminClient
 			client, err = state.getAdminClient(id)
 			if err == nil {
-				err = client.SRPeerReplicateBucketMeta(ctx, newBucketConfigReplicationEvent(bucket, file, incoming))
+				err = sendSRBucketMeta(ctx, client, newBucketConfigReplicationEvent(bucket, file, incoming))
 			}
 		}
 		if err != nil {

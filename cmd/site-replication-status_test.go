@@ -273,13 +273,15 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 				deleting:    entered,
 				resume:      proceed,
 			}
-			if tc == "peer-bucket-delete" || tc == "heal-bucket-delete" {
+			if tc == "peer-bucket-delete" {
 				setObjectLayer(pausedObj)
 				defer setObjectLayer(site.obj)
 			}
 
 			local := globalDeploymentID()
-			now := UTCNow().Truncate(time.Second)
+			meta, err := readBucketMetadata(site.ctx, site.obj, bucket)
+			mustIAM(t, err)
+			now := meta.Created
 			peers := site.peers(peer.URL)
 			for id, p := range peers {
 				p.ReplicateILMExpiry = true
@@ -288,6 +290,7 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 			c.Lock()
 			c.enabled = true
 			c.state = srState{
+				bucketScope:             "fixture",
 				Name:                    "local",
 				ServiceAccountAccessKey: site.parent.AccessKey,
 				Peers:                   peers,
@@ -295,13 +298,16 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 			}
 			c.Unlock()
 
+			if tc == "delete-bucket-hook" || tc == "heal-bucket-delete" {
+				mustIAM(t, c.deleteSRBucket(site.ctx, site.obj, bucket, nil, false))
+			}
 			done := make(chan error, 1)
 			go func() {
 				switch tc {
 				case "make-bucket-hook":
 					done <- c.MakeBucketHook(site.ctx, bucket, MakeBucketOptions{CreatedAt: now})
 				case "delete-bucket-hook":
-					done <- c.DeleteBucketHook(site.ctx, bucket, true)
+					done <- c.DeleteBucketHook(site.ctx, site.obj, bucket)
 				case "bucket-meta-hook":
 					done <- c.BucketMetaHook(site.ctx, madmin.SRBucketMeta{
 						Type:      madmin.SRBucketMetaTypeTags,
@@ -318,7 +324,7 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 				case "configure-repl":
 					done <- c.PeerBucketConfigureReplHandler(site.ctx, bucket)
 				case "peer-bucket-delete":
-					done <- c.PeerBucketDeleteHandler(site.ctx, bucket, DeleteBucketOptions{Force: true})
+					done <- c.deleteSRBucket(site.ctx, pausedObj, bucket, &srBucketDelete{Scope: "fixture", TargetCreatedAt: now, DeletedAt: now.Add(time.Second)}, false)
 				case "heal-bucket-make":
 					info := srStatusInfo{
 						Sites: site.peers(peer.URL),
@@ -335,12 +341,12 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 						Sites: site.peers(peer.URL),
 						BucketStats: map[string]map[string]srBucketStatsSummary{
 							bucket: {
-								local:    {HasBucket: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{CreatedAt: now.Add(-time.Minute), DeletedAt: now}}},
-								"remote": {HasBucket: false, BucketMarkedDeleted: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{DeletedAt: now.Add(-2 * time.Minute)}}},
+								local:    {BucketMarkedDeleted: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{DeletedAt: now.Add(time.Second)}}},
+								"remote": {HasBucket: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{CreatedAt: now}}},
 							},
 						},
 					}
-					done <- c.healBucket(site.ctx, pausedObj, bucket, info)
+					done <- c.healBucket(site.ctx, site.obj, bucket, info)
 				case "heal-bucket-repl-config":
 					info := srStatusInfo{
 						Sites: site.peers(peer.URL),

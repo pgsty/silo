@@ -859,10 +859,7 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 	return firstErr
 }
 
-// checkBucketVolumes distinguishes a new name from an existing bucket with
-// missing volumes. HeadBucket's quorum reduction can hide a minority of
-// existing volumes. Even one prevents us from resetting the configuration.
-func (z *erasureServerPools) checkBucketVolumes(ctx context.Context, bucket string) (partial bool, err error) {
+func (z *erasureServerPools) probeBucketVolumes(ctx context.Context, bucket string) ([]VolInfo, []error) {
 	var disks []StorageAPI
 	for _, pool := range z.serverPools {
 		for _, set := range pool.sets {
@@ -871,17 +868,27 @@ func (z *erasureServerPools) checkBucketVolumes(ctx context.Context, bucket stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
 	defer cancel()
+	vols := make([]VolInfo, len(disks))
 	g := errgroup.WithNErrs(len(disks)).WithConcurrency(32)
 	for i, disk := range disks {
 		g.Go(func() error {
 			if disk == OfflineDisk {
 				return errDiskNotFound
 			}
-			_, err := disk.StatVol(ctx, bucket)
+			v, err := disk.StatVol(ctx, bucket)
+			vols[i] = v
 			return err
 		}, i)
 	}
 	errs := g.Wait()
+	return vols, errs
+}
+
+// checkBucketVolumes distinguishes a new name from an existing bucket with
+// missing volumes. HeadBucket's quorum reduction can hide a minority of
+// existing volumes. Even one prevents us from resetting the configuration.
+func (z *erasureServerPools) checkBucketVolumes(ctx context.Context, bucket string) (partial bool, err error) {
+	_, errs := z.probeBucketVolumes(ctx, bucket)
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -894,13 +901,13 @@ func (z *erasureServerPools) checkBucketVolumes(ctx context.Context, bucket stri
 		}
 	}
 	switch {
-	case len(disks) == 0:
+	case len(errs) == 0:
 		return false, InsufficientWriteQuorum{Bucket: bucket}
-	case present == len(disks):
+	case present == len(errs):
 		return false, BucketExists{Bucket: bucket}
 	case present > 0:
 		return true, nil
-	case missing == len(disks):
+	case missing == len(errs):
 		// Only unanimous absence permits replacing stale metadata from a
 		// deleted bucket. A genuine recreate must not inherit its policy.
 		return false, nil
@@ -2845,8 +2852,9 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 			}
 		}
 
-		// Always pass force to the lower level
-		opts.Force = true
+		// A site delete must use rmdir, even if Walk saw an empty bucket.
+		// Object writers do not take the bucket name lock.
+		opts.Force = opts.srDelete == nil
 	}
 
 	// Take the metadata writer lock before deleting anything. Failure or
@@ -2857,11 +2865,28 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 	}
 	defer unlock()
 
+	if d := opts.srDelete; d != nil {
+		// Read again under metadata.lock. A failed write here must leave
+		// the bucket intact. This record alone never schedules a deletion.
+		meta, err := readBucketMetadata(ctx, z, bucket)
+		if err != nil || meta.Name != bucket || !meta.Created.Equal(d.TargetCreatedAt) {
+			return errSRBucketConflict
+		}
+		if err := d.save(ctx, z, bucket); err != nil {
+			return err
+		}
+	}
 	err = z.s3Peer.DeleteBucket(ctx, bucket, opts)
-	if err == nil || isErrBucketNotFound(err) {
-		// If site replication is configured, hold on to deleted bucket state until sites sync
-		if opts.SRDeleteOp == MarkDelete {
-			z.s3Peer.MakeBucket(context.Background(), pathJoin(minioMetaBucket, bucketMetaPrefix, deletedBucketsPrefix, bucket), MakeBucketOptions{})
+	if err == nil && opts.srDelete != nil && !opts.Force {
+		// A peer may have reduced a minority ENOTEMPTY to quorum success.
+		// Keep the metadata and restore empty directories in that case.
+		if absent, checkErr := srVolumesAbsent(context.WithoutCancel(ctx), z, bucket); !absent || checkErr != nil {
+			rollbackErr := z.s3Peer.MakeBucket(context.WithoutCancel(ctx), bucket, MakeBucketOptions{ForceCreate: true})
+			replLogIf(ctx, rollbackErr)
+			if checkErr != nil {
+				return checkErr
+			}
+			return BucketNotEmpty{Bucket: bucket}
 		}
 	}
 
@@ -2977,6 +3002,26 @@ func (z *erasureServerPools) HealFormat(ctx context.Context, dryRun bool) (madmi
 }
 
 func (z *erasureServerPools) HealBucket(ctx context.Context, bucket string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
+	// The startup list can predate a completed delete. Serialize its
+	// recreate with bucket operations and only repair missing volumes
+	// when at least one still exists.
+	if opts.Recreate && !opts.DryRun && !isMinioMetaBucketName(bucket) {
+		locked, unlock, err := lockBucketName(ctx, z, bucket)
+		if err != nil {
+			return madmin.HealResultItem{}, err
+		}
+		defer unlock()
+		ctx = locked
+		partial, err := z.checkBucketVolumes(ctx, bucket)
+		if !partial {
+			if _, exists := err.(BucketExists); !exists {
+				if err == nil {
+					err = BucketNotFound{Bucket: bucket}
+				}
+				return madmin.HealResultItem{}, err
+			}
+		}
+	}
 	// .metadata.bin healing is not needed here, it is automatically healed via read() call.
 	return z.s3Peer.HealBucket(ctx, bucket, opts)
 }

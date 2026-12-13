@@ -370,6 +370,19 @@ func (sys *BucketTargetSys) SetTarget(ctx context.Context, bucket string, tgt *m
 		return RemoteTargetConnectionErr{Err: err}
 	}
 
+	// Remote probes above may have spanned a delete/recreate. Publish
+	// only to the bucket for which this replication setup was requested.
+	if at := srExpectedCreated(ctx); !at.IsZero() {
+		obj := newObjectLayerFn()
+		locked, unlock, err := lockBucketName(ctx, obj, bucket)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := verifySRSource(locked, obj, bucket, at); err != nil {
+			return err
+		}
+	}
 	sys.Lock()
 	defer sys.Unlock()
 

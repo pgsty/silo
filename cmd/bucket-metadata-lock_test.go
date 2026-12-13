@@ -318,7 +318,11 @@ func testPeerBucketMetadataSaveSurvivesCallerCancellation(obj ObjectLayer, insta
 	setObjectLayer(barrier)
 	defer setObjectLayer(previousObjectAPI)
 
-	err := globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{VersioningEnabled: true})
+	current, err := readBucketMetadata(ctx, obj, bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{VersioningEnabled: true, CreatedAt: current.Created})
 	if err != nil {
 		t.Fatalf("%s: peer metadata save failed after caller cancellation: %v", instanceType, err)
 	}
