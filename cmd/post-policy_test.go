@@ -44,8 +44,7 @@ const (
 	iso8601DateFormat = "20060102T150405Z"
 )
 
-func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey string, expiration time.Time) []byte {
-	t := UTCNow()
+func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey string, t, expiration time.Time) []byte {
 	// Add the expiration date.
 	expirationStr := fmt.Sprintf(`"expiration": "%s"`, expiration.Format(iso8601TimeFormat))
 	// Add the bucket condition, only accept buckets equal to the one passed.
@@ -56,7 +55,7 @@ func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey stri
 	contentLengthCondStr := `["content-length-range", 1024, 1048576]`
 	// Add the algorithm condition, only accept AWS SignV4 Sha256.
 	algorithmConditionStr := `["eq", "$x-amz-algorithm", "AWS4-HMAC-SHA256"]`
-	// Add the date condition, only accept the current date.
+	// Use the same timestamp as the signed form.
 	dateConditionStr := fmt.Sprintf(`["eq", "$x-amz-date", "%s"]`, t.Format(iso8601DateFormat))
 	// Add the credential string, only accept the credential passed.
 	credentialConditionStr := fmt.Sprintf(`["eq", "$x-amz-credential", "%s"]`, credential)
@@ -77,8 +76,7 @@ func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey stri
 }
 
 // newPostPolicyBytesV4 - creates a bare bones postpolicy string with key and bucket matches.
-func newPostPolicyBytesV4(credential, bucketName, objectKey string, expiration time.Time) []byte {
-	t := UTCNow()
+func newPostPolicyBytesV4(credential, bucketName, objectKey string, t, expiration time.Time) []byte {
 	// Add the expiration date.
 	expirationStr := fmt.Sprintf(`"expiration": "%s"`, expiration.Format(iso8601TimeFormat))
 	// Add the bucket condition, only accept buckets equal to the one passed.
@@ -87,7 +85,7 @@ func newPostPolicyBytesV4(credential, bucketName, objectKey string, expiration t
 	keyConditionStr := fmt.Sprintf(`["eq", "$key", "%s/upload.txt"]`, objectKey)
 	// Add the algorithm condition, only accept AWS SignV4 Sha256.
 	algorithmConditionStr := `["eq", "$x-amz-algorithm", "AWS4-HMAC-SHA256"]`
-	// Add the date condition, only accept the current date.
+	// Use the same timestamp as the signed form.
 	dateConditionStr := fmt.Sprintf(`["eq", "$x-amz-date", "%s"]`, t.Format(iso8601DateFormat))
 	// Add the credential string, only accept the credential passed.
 	credentialConditionStr := fmt.Sprintf(`["eq", "$x-amz-credential", "%s"]`, credential)
@@ -840,15 +838,25 @@ func newPostRequestV2(endPoint, bucketName, objectName string, secretKey string,
 	return req, nil
 }
 
+func TestGenericPostPolicyUsesFormTime(t *testing.T) {
+	signedAt := time.Date(2025, 7, 1, 23, 59, 59, 0, time.UTC)
+	for _, withRange := range []bool{false, true} {
+		policy := buildGenericPolicy(signedAt, "example", "test-region", "bucket", "prefix", withRange)
+		if !bytes.Contains(policy, []byte(signedAt.Format(iso8601DateFormat))) {
+			t.Errorf("content length range %v: mismatched form date in %s", withRange, policy)
+		}
+	}
+}
+
 func buildGenericPolicy(t time.Time, accessKey, region, bucketName, objectName string, contentLengthRange bool) []byte {
 	// Expire the request five minutes from now.
 	expirationTime := t.Add(time.Minute * 5)
 
 	credStr := getCredentialString(accessKey, region, t)
 	// Create a new post policy.
-	policy := newPostPolicyBytesV4(credStr, bucketName, objectName, expirationTime)
+	policy := newPostPolicyBytesV4(credStr, bucketName, objectName, t, expirationTime)
 	if contentLengthRange {
-		policy = newPostPolicyBytesV4WithContentRange(credStr, bucketName, objectName, expirationTime)
+		policy = newPostPolicyBytesV4WithContentRange(credStr, bucketName, objectName, t, expirationTime)
 	}
 	return policy
 }
