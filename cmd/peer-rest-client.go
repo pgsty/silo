@@ -535,7 +535,7 @@ func (client *peerRESTClient) doTrace(ctx context.Context, traceCh chan<- []byte
 	})
 }
 
-func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []byte, v url.Values) {
+func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []byte, v url.Values, subscribed func()) {
 	conn := client.gridConn()
 	if conn == nil {
 		return
@@ -545,6 +545,11 @@ func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []by
 		return
 	}
 	st.Results(func(b *grid.Bytes) error {
+		if string(*b) == peerListenHeartbeat {
+			b.Recycle()
+			subscribed()
+			return nil
+		}
 		select {
 		case listenCh <- *b:
 		default:
@@ -556,16 +561,21 @@ func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []by
 }
 
 // Listen - listen on peers.
-func (client *peerRESTClient) Listen(ctx context.Context, listenCh chan<- []byte, v url.Values) {
+func (client *peerRESTClient) Listen(ctx context.Context, listenCh chan<- []byte, v url.Values, ready chan<- struct{}) {
 	go func() {
+		// Each peer owns one buffered slot, including across reconnects.
+		subscribed := func() {
+			if ready != nil {
+				ready <- struct{}{}
+				ready = nil
+			}
+		}
 		for {
-			client.doListen(ctx, listenCh, v)
+			client.doListen(ctx, listenCh, v, subscribed)
 			select {
 			case <-ctx.Done():
 				return
-			default:
-				// There was error in the REST request, retry after sometime as probably the peer is down.
-				time.Sleep(5 * time.Second)
+			case <-time.After(5 * time.Second):
 			}
 		}
 	}()

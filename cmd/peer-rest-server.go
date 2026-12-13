@@ -785,7 +785,7 @@ func (s *peerRESTServer) SignalServiceHandler(vars *grid.MSS) (np grid.NoPayload
 	return np, nil
 }
 
-// ListenHandler sends http trace messages back to peer rest client
+// ListenHandler forwards matching events to the listening peer.
 func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, out chan<- *grid.Bytes) *grid.RemoteErr {
 	values := v.Values()
 	defer v.Recycle()
@@ -845,6 +845,20 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 		return grid.NewRemoteErr(err)
 	}
 
+	send := func(payload []byte) bool {
+		frame := grid.NewBytesWithCopyOf(payload)
+		select {
+		case out <- frame:
+			return true
+		case <-ctx.Done():
+			frame.Recycle()
+			return false
+		}
+	}
+	if values.Get(peerRESTListenReady) == mirrorListenReady && !send([]byte(peerListenHeartbeat)) {
+		return nil
+	}
+
 	// Process until remote disconnects.
 	// Blocks on upstream (out) congestion.
 	// We have however a dynamic downstream buffer (ch).
@@ -863,7 +877,10 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 				peersLogOnceIf(ctx, err, "event: Encode failed")
 				continue
 			}
-			out <- grid.NewBytesWithCopyOf(buf.Bytes())
+			if !send(buf.Bytes()) {
+				grid.PutByteBuffer(buf.Bytes())
+				return nil
+			}
 		}
 	}
 }
