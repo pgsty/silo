@@ -20,6 +20,7 @@ package cmd
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 func Benchmark_bucketMetacache_findCache(b *testing.B) {
@@ -64,5 +65,30 @@ func Benchmark_bucketMetacache_findCache(b *testing.B) {
 			Separator:    slashSeparator,
 			Create:       true,
 		})
+	}
+}
+
+func TestBucketMetacacheEvictsOldestIdleListing(t *testing.T) {
+	b := newBucketMetacache("bucket", false)
+	now := time.Now()
+	for i := 0; i <= metacacheMaxEntries; i++ {
+		id := fmt.Sprint(i)
+		handout := now
+		if i == 0 {
+			handout = now.Add(-2 * metacacheMaxClientWait)
+		}
+		b.caches[id] = metacache{id: id, bucket: b.bucket, status: scanStateSuccess, ended: now, lastUpdate: now, lastHandout: handout}
+	}
+	remove := b.cachesToRemove()
+	if _, ok := remove["0"]; !ok || len(remove) != 1 {
+		t.Fatalf("expected only the oldest idle listing, got %v", remove)
+	}
+
+	// Even above the limit, a recently active listing must not be evicted.
+	c := b.caches["0"]
+	c.lastHandout = now
+	b.caches["0"] = c
+	if remove := b.cachesToRemove(); len(remove) != 0 {
+		t.Fatalf("active listings selected for eviction: %v", remove)
 	}
 }

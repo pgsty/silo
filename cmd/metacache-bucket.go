@@ -123,6 +123,12 @@ func (b *bucketMetacache) findCache(o listPathOptions) metacache {
 
 // cleanup removes redundant and outdated entries.
 func (b *bucketMetacache) cleanup() {
+	for id := range b.cachesToRemove() {
+		b.deleteCache(id)
+	}
+}
+
+func (b *bucketMetacache) cachesToRemove() map[string]struct{} {
 	// Entries to remove.
 	remove := make(map[string]struct{})
 
@@ -160,7 +166,7 @@ func (b *bucketMetacache) cleanup() {
 		if len(remainCaches) > metacacheMaxEntries {
 			// Sort oldest last...
 			sort.Slice(remainCaches, func(i, j int) bool {
-				return remainCaches[i].lastHandout.Before(remainCaches[j].lastHandout)
+				return remainCaches[i].lastHandout.After(remainCaches[j].lastHandout)
 			})
 			// Keep first metacacheMaxEntries...
 			for _, cache := range remainCaches[metacacheMaxEntries:] {
@@ -171,9 +177,7 @@ func (b *bucketMetacache) cleanup() {
 		}
 	}
 
-	for id := range remove {
-		b.deleteCache(id)
-	}
+	return remove
 }
 
 // updateCacheEntry will update a cache.
