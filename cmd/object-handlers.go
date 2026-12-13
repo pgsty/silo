@@ -3236,6 +3236,13 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
+	mirrorReplay := len(r.Header.Values(mirrorReplayHeader)) != 0
+	if mirrorReplay {
+		if code := authorizeMirrorReplay(ctx, r); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
+	}
 	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateDeleteAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
@@ -3417,6 +3424,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	// Notify object deleted event.
 	sendEvent(eventArgs{
+		mirrorReplay: mirrorReplay,
 		EventName:    eventName,
 		BucketName:   bucket,
 		Object:       objInfo,

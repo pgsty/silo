@@ -152,6 +152,7 @@ func (evnot *EventNotifier) Send(args eventArgs) {
 }
 
 type eventArgs struct {
+	mirrorReplay bool
 	EventName    event.Name
 	BucketName   string
 	Object       ObjectInfo
@@ -253,7 +254,17 @@ func sendEvent(args eventArgs) {
 	crypto.RemoveInternalEntries(args.Object.UserDefined)
 
 	if globalHTTPListen.NumSubscribers(pubsub.MaskFromMaskable(args.EventName)) > 0 {
-		globalHTTPListen.Publish(args.ToEvent(false))
+		live := args.ToEvent(false)
+		// Explicit local provenance prevents a client-controlled User-Agent
+		// from masquerading as a replay. Older servers omit this field.
+		switch args.EventName {
+		case event.ObjectRemovedDelete, event.ObjectRemovedDeleteMarkerCreated, event.ILMDelMarkerExpirationDelete:
+			live.ResponseElements[mirrorReplayHeader] = "local"
+			if args.mirrorReplay {
+				live.ResponseElements[mirrorReplayHeader] = mirrorReplayActive
+			}
+		}
+		globalHTTPListen.Publish(live)
 	}
 
 	globalEventNotifier.Send(args)
