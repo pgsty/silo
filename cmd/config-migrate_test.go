@@ -23,11 +23,13 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/minio/minio/internal/config"
+	xldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/config/notify"
 	"github.com/minio/minio/internal/event/target"
 )
@@ -260,5 +262,88 @@ func TestInitConfigSubsystemReturnsLegacyDatabaseTargetError(t *testing.T) {
 	globalServerConfigMu.RUnlock()
 	if !reflect.DeepEqual(after, before) {
 		t.Fatal("failed migration activated a partial server configuration")
+	}
+}
+
+func TestServerConfigLDAPProxyMigration(t *testing.T) {
+	ctx := t.Context()
+	obj, dir, err := prepareFS(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	defer obj.Shutdown(context.Background())
+	oldDir := globalConfigDir
+	globalConfigDir = &ConfigDir{path: t.TempDir()}
+	defer func() { globalConfigDir = oldDir }()
+
+	// Simulate the previous writer, including a subsystem not registered
+	// in this binary. Migration must not save the merged runtime config.
+	file := path.Join(minioConfigPrefix, minioConfigFile)
+	disk := config.Config{
+		config.IdentityLDAPSubSys: {config.Default: {{Key: xldap.STSTrustedProxies}, {Key: config.Comment, Value: "keep"}}},
+		"other":                   {config.Default: {{Key: "extra", Value: "keep"}}},
+	}
+	before, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveConfig(ctx, obj, file, before); err != nil {
+		t.Fatal(err)
+	}
+	_, initial, err := readConfigWithMetadata(ctx, obj, file, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readConfigWithoutMigrate(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := cfg[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); !ok || v != "" {
+		t.Fatal("missing runtime proxy default")
+	}
+	disk[config.IdentityLDAPSubSys][config.Default] = disk[config.IdentityLDAPSubSys][config.Default][1:]
+	want, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, migrated, err := readConfigWithMetadata(ctx, obj, file, ObjectOptions{})
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("unexpected migrated config: %v", err)
+	}
+	// A second node that read the original data may not overwrite a
+	// concurrent write. Restarting must not rewrite an upgraded object.
+	if err := migrateLDAPProxyConfig(ctx, obj, before, initial); !isErrPreconditionFailed(err) {
+		t.Fatalf("stale migration was not rejected: %v", err)
+	}
+	if _, err := readConfigWithoutMigrate(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	_, after, err := readConfigWithMetadata(ctx, obj, file, ObjectOptions{})
+	if err != nil || !after.ModTime.Equal(migrated.ModTime) || after.ETag != migrated.ETag {
+		t.Fatalf("repeated migration changed config: %v", err)
+	}
+
+	// Losing the object between the read and the conditional PUT must
+	// neither recreate it nor keep the old trust list active in memory.
+	old := config.Config{config.IdentityLDAPSubSys: {config.Default: {{Key: xldap.STSTrustedProxies, Value: "192.0.2.7/32"}}}}
+	data, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveConfig(ctx, obj, file, data); err != nil {
+		t.Fatal(err)
+	}
+	racing := &hookBeforeWrite{ObjectLayer: obj, key: file, before: func() {
+		if err := deleteConfig(ctx, obj, file); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	cfg, err = readConfigWithoutMigrate(ctx, racing)
+	if err != nil || cfg[config.IdentityLDAPSubSys][config.Default].Get(xldap.STSTrustedProxies) != "" {
+		t.Fatalf("migration applied a deleted allowlist: %v", err)
+	}
+	if _, err := readConfig(ctx, obj, file); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("migration recreated deleted config: %v", err)
 	}
 }

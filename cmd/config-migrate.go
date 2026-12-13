@@ -18,11 +18,14 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/minio/minio/internal/config"
 	"github.com/minio/minio/internal/config/compress"
@@ -45,6 +48,40 @@ func Save(configFile string, data any) error {
 // Load config from backend
 func Load(configFile string, data any) (quick.Config, error) {
 	return quick.LoadConfig(configFile, globalEtcdClient, data)
+}
+
+// Earlier SILO builds wrote the LDAP proxy key even on fresh disks. Only
+// rewrite the exact config we read, without merged defaults, environment
+// overrides, or losing unrecognized fields. A concurrent edit wins.
+func migrateLDAPProxyConfig(ctx context.Context, objAPI ObjectLayer, data []byte, info ObjectInfo) error {
+	if info.ETag == "" || !bytes.Contains(data, []byte(xldap.STSTrustedProxies)) {
+		return nil
+	}
+	var disk config.Config
+	if err := json.Unmarshal(data, &disk); err != nil {
+		return err
+	}
+	if _, exists := disk[ldapProxyStorage]; exists {
+		return nil
+	}
+	if _, inline := disk[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); !inline {
+		return nil
+	}
+	// Only normalize the canonical JSON produced by the previous writer.
+	original, err := json.Marshal(disk)
+	if err != nil || !bytes.Equal(data, original) {
+		return err
+	}
+	projected := serverConfigForStorage(disk)
+	if _, ambiguous := projected[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); ambiguous {
+		return nil
+	}
+	return writeServerConfig(ctx, objAPI, projected, ObjectOptions{
+		MaxParity: true, HasIfMatch: true,
+		CheckPrecondFn: func(current ObjectInfo) bool {
+			return current.ETag != info.ETag || !current.ModTime.Equal(info.ModTime)
+		},
+	})
 }
 
 func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.Config, error) {
@@ -82,7 +119,8 @@ func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.C
 		logger.Info("Older config found but is not readable %s, proceeding to read config from other places", err)
 	}
 	if osIsNotExist(err) || osIsPermission(err) || len(data) == 0 {
-		data, err = readConfig(GlobalContext, objAPI, configFile)
+		var info ObjectInfo
+		data, info, err = readConfigWithMetadata(ctx, objAPI, configFile, ObjectOptions{})
 		if err != nil {
 			// when config.json is not found, then we freshly initialize.
 			if errors.Is(err, errConfigNotFound) {
@@ -91,13 +129,25 @@ func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.C
 			return nil, err
 		}
 
+		// Never convert a legacy encrypted configuration to plaintext.
+		canRewrite := GlobalKMS != nil || utf8.Valid(data)
 		data, err = decryptData(ctx, data, configFile)
 		if err != nil {
 			return nil, err
 		}
 
-		newCfg, err := readServerConfig(GlobalContext, objAPI, data)
+		newCfg, err := readServerConfig(ctx, objAPI, data)
 		if err == nil {
+			if canRewrite {
+				err := migrateLDAPProxyConfig(ctx, objAPI, data, info)
+				if isErrPreconditionFailed(err) || isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+					return readServerConfig(ctx, objAPI, nil)
+				}
+				if err != nil {
+					// Compatibility maintenance must not prevent startup on a readable store.
+					configLogIf(ctx, fmt.Errorf("unable to normalize LDAP proxy configuration for legacy readers: %w", err))
+				}
+			}
 			return newCfg, nil
 		}
 
