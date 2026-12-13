@@ -121,8 +121,7 @@ func (er erasureObjects) checkUploadIDExists(ctx context.Context, bucket, object
 	return fi, partsMetadata, err
 }
 
-// cleanupMultipartPath removes all extraneous files and parts from the multipart folder, this is used per CompleteMultipart.
-// do not use this function outside of completeMultipartUpload()
+// cleanupMultipartPath removes staging files when replacing a part or completing an upload.
 func (er erasureObjects) cleanupMultipartPath(ctx context.Context, paths ...string) {
 	storageDisks := er.getDisks()
 
@@ -138,6 +137,51 @@ func (er erasureObjects) cleanupMultipartPath(ctx context.Context, paths ...stri
 		}, index)
 	}
 	g.Wait()
+}
+
+// Only accept the exact data file names written by PutObjectPart.
+func multipartPartNumber(name string) (int, bool) {
+	digits, ok := strings.CutPrefix(name, "part.")
+	if !ok || len(digits) == 0 || digits[0] < '1' || digits[0] > '9' {
+		return 0, false
+	}
+	n, err := strconv.Atoi(digits)
+	return n, err == nil && n <= globalMaxPartID
+}
+
+// RenameData publishes the entire directory. Under the upload lock, discard
+// omitted files on each drive, even if a part never reached read quorum.
+// Keep selected sidecars for a retry until enough drives are ready to publish.
+func pruneMultipartUpload(ctx context.Context, disks []StorageAPI, dir string, partNumbers []int, writeQuorum int) ([]StorageAPI, error) {
+	keep := make(map[int]bool, len(partNumbers))
+	for _, n := range partNumbers {
+		keep[n] = true
+	}
+	g := errgroup.WithNErrs(len(disks))
+	for i, disk := range disks {
+		g.Go(func() error {
+			if disk == nil {
+				return errDiskNotFound
+			}
+			entries, err := disk.ListDir(ctx, minioMetaMultipartBucket, minioMetaMultipartBucket, dir, -1)
+			if err != nil {
+				return err
+			}
+			drop := entries[:0]
+			for _, name := range entries {
+				n, ok := multipartPartNumber(strings.TrimSuffix(name, ".meta"))
+				if ok && !keep[n] {
+					drop = append(drop, pathJoin(dir, name))
+				}
+			}
+			if len(drop) == 0 {
+				return nil
+			}
+			return disk.DeleteBulk(ctx, minioMetaMultipartBucket, drop...)
+		}, i)
+	}
+	errs := g.Wait()
+	return evalDisks(disks, errs), reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum)
 }
 
 // Clean-up the old multipart uploads. Should be run in a Go routine.
@@ -1249,7 +1293,7 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	writeQuorum := fi.WriteQuorum(er.defaultWQuorum())
 	readQuorum := fi.ReadQuorum(er.defaultRQuorum())
 
-	// Read Part info for all parts
+	// Read only the parts requested for completion.
 	partPath := pathJoin(uploadIDPath, fi.DataDir) + SlashSeparator
 	partMetaPaths := make([]string, len(parts))
 	partNumbers := make([]int, len(parts))
@@ -1560,22 +1604,6 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 	}
 
-	paths := make([]string, 0, len(currentFI.Parts))
-	// Remove parts that weren't present in CompleteMultipartUpload request.
-	for _, curpart := range currentFI.Parts {
-		paths = append(paths, pathJoin(uploadIDPath, currentFI.DataDir, fmt.Sprintf("part.%d.meta", curpart.Number)))
-
-		if objectPartIndex(fi.Parts, curpart.Number) == -1 {
-			// Delete the missing part files. e.g,
-			// Request 1: NewMultipart
-			// Request 2: PutObjectPart 1
-			// Request 3: PutObjectPart 2
-			// Request 4: CompleteMultipartUpload --part 2
-			// N.B. 1st part is not present. This part should be removed from the storage.
-			paths = append(paths, pathJoin(uploadIDPath, currentFI.DataDir, fmt.Sprintf("part.%d", curpart.Number)))
-		}
-	}
-
 	if !opts.NoLock {
 		lk := er.NewNSLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
@@ -1593,7 +1621,25 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	if err := er.checkReplicaContent(ctx, bucket, object, minioMetaMultipartBucket, uploadIDPath, partsMetadata, onlineDisks, opts); err != nil {
 		return oi, toObjectErr(err, bucket, object)
 	}
-	er.cleanupMultipartPath(ctx, paths...) // cleanup all part.N.meta, and skipped part.N's before final rename().
+	ready, err := pruneMultipartUpload(ctx, onlineDisks, partPath, partNumbers, writeQuorum)
+	if err != nil {
+		return oi, toObjectErr(err, bucket, object, uploadID)
+	}
+	if diskCount(ready) < diskCount(onlineDisks) {
+		// A drive excluded during cleanup may have supplied a necessary
+		// shard for one of the selected parts. Recheck before publishing.
+		verified, err := readParts(ctx, ready, minioMetaMultipartBucket, partMetaPaths, partNumbers, readQuorum)
+		if err != nil {
+			return oi, err
+		}
+		for i, p := range verified {
+			if p.Error != "" || p.ETag != partInfoFiles[i].ETag {
+				return oi, toObjectErr(errErasureWriteQuorum, bucket, object, uploadID)
+			}
+		}
+	}
+	onlineDisks = ready
+	er.cleanupMultipartPath(ctx, partMetaPaths...)
 
 	defer func() {
 		if err == nil {

@@ -1206,27 +1206,37 @@ func openShardDir(dir string) (*os.Root, error) {
 	return object.OpenRoot(retainSlash(pathutil.Base(dir)))
 }
 
-// A transitioned version can still have cached shards. Its UUID can also
-// be the root of a child object. Check both metadata names in migration
-// order before removing residual parts.
-func removeResidualParts(ctx context.Context, dir string, v *xlMetaV2Version) (bool, error) {
+// A UUID directory may also be the root of a legacy or migrated child
+// object. Check both metadata names in migration order before touching
+// shards outside the active version's manifest.
+func openShardDirWithoutChildMeta(dir string) (*os.Root, error) {
 	root, err := openShardDir(dir)
 	if osIsNotExist(err) || isSysErrNotDir(err) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, osErrToFileErr(err)
+		return nil, osErrToFileErr(err)
 	}
-	defer root.Close()
 	for _, meta := range [...]string{xlStorageFormatFileV1, xlStorageFormatFile} {
 		if _, err := root.Lstat(meta); !osIsNotExist(err) {
-			return false, osErrToFileErr(err) // A child keeps its root shards.
+			root.Close()
+			return nil, osErrToFileErr(err)
 		}
 	}
+	return root, nil
+}
+
+// A transitioned version can still have cached shards.
+func removeResidualParts(ctx context.Context, dir string, v *xlMetaV2Version) (bool, error) {
+	root, err := openShardDirWithoutChildMeta(dir)
+	if err != nil || root == nil {
+		return false, err
+	}
+	defer root.Close()
 	return true, unlinkVersionParts(ctx, v, root.Remove)
 }
 
-// deleteVersionParts retires only files named by the removed version. A
+// deleteVersionParts retires only files owned by the removed version. A
 // data directory may also contain metadata or subdirectories of other keys.
 func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object string, xl *xlMetaV2, fi FileInfo) (multipart bool, err error) {
 	removed, err := xl.DeleteVersion(fi)
@@ -1251,9 +1261,11 @@ func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object st
 	} else if err := removeVersionParts(ctx, partDir, removed); err != nil {
 		return false, err
 	}
-	// Only remove an empty directory. It may still contain another object.
-	multipart = (removed.ObjectV2 != nil && len(removed.ObjectV2.PartNumbers) > 1) || (removed.ObjectV1 != nil && len(removed.ObjectV1.Parts) > 1)
-	return multipart, removeEmptyDataDir(partDir)
+	scanned, err := removeEmptyDataDir(ctx, partDir, removed.ObjectV2)
+	// Even a one-part manifest can have left a long list of skipped parts.
+	multipart = scanned || (removed.ObjectV2 != nil && len(removed.ObjectV2.PartNumbers) > 1) ||
+		(removed.ObjectV1 != nil && len(removed.ObjectV1.Parts) > 1)
+	return multipart, err
 }
 
 // A disconnected single-request peer can release its lock before our drive
@@ -1273,12 +1285,106 @@ func checkDeleteSnapshot(ctx context.Context, path string, expected []byte) erro
 	return nil
 }
 
-func removeEmptyDataDir(dir string) error {
-	err := Remove(retainSlash(dir))
+// Most directories are empty once the listed shards have been removed.
+// Only inspect a nonempty UUID directory for leftovers from older uploads.
+func removeEmptyDataDir(ctx context.Context, dir string, obj *xlMetaV2Object) (scanned bool, err error) {
+	err = Remove(retainSlash(dir))
+	if isSysErrNotEmpty(err) && obj != nil {
+		if err := removeUnselectedParts(ctx, dir, obj); err != nil {
+			return false, err
+		}
+		scanned = true
+		err = Remove(retainSlash(dir))
+	}
 	if osIsNotExist(err) || isSysErrNotEmpty(err) || isSysErrNotDir(err) {
+		return scanned, nil
+	}
+	return scanned, osErrToFileErr(err)
+}
+
+// Earlier completions moved omitted parts and their upload sidecars into
+// the final UUID directory. A child object may also use this directory.
+// A part name alone never proves ownership, especially for XLv1 children.
+func removeUnselectedParts(ctx context.Context, dir string, obj *xlMetaV2Object) error {
+	if obj.ErasureM <= 0 || obj.ErasureBlockSize <= 0 {
 		return nil
 	}
-	return osErrToFileErr(err)
+	root, err := openShardDirWithoutChildMeta(dir)
+	if err != nil || root == nil {
+		return err
+	}
+	defer root.Close()
+	f, err := root.Open(".")
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	defer f.Close()
+
+	// Finish enumerating before unlinking. Retain at most globalMaxPartID
+	// candidates even if the directory contains many independent child keys.
+	var candidates []int
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		names, err := f.Readdirnames(256)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return osErrToFileErr(err)
+		}
+		for _, name := range names {
+			if part, ok := strings.CutSuffix(name, ".meta"); ok {
+				if n, ok := multipartPartNumber(part); ok {
+					candidates = append(candidates, n)
+				}
+			}
+		}
+	}
+	erasure := ErasureInfo{DataBlocks: obj.ErasureM, BlockSize: obj.ErasureBlockSize}
+	for _, n := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := unlinkUploadPart(root, n, erasure); err != nil && !osIsNotExist(err) {
+			return osErrToFileErr(err)
+		}
+	}
+	return nil
+}
+
+func unlinkUploadPart(root *os.Root, n int, erasure ErasureInfo) error {
+	part := "part." + strconv.Itoa(n)
+	name := part + ".meta"
+	// Bound reads of unrelated files. A sidecar can include a compression index.
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > humanize.MiByte {
+		return err
+	}
+	buf, err := root.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	// Do not size an allocation from an unverified checksum map header.
+	p := ObjectPartInfo{Checksums: make(map[string]string)}
+	if rest, err := p.UnmarshalMsg(buf); err != nil || len(rest) != 0 ||
+		p.Number != n || p.Error != "" || p.ETag == "" || p.Size < 0 || p.ModTime.IsZero() {
+		return nil
+	}
+	shard, err := root.Lstat(part)
+	if err == nil {
+		want := bitrotShardFileSize(erasure.ShardFileSize(p.Size), erasure.ShardSize(), DefaultBitrotAlgorithm)
+		if !shard.Mode().IsRegular() || shard.Size() != want {
+			return nil
+		}
+		// Leave the sidecar as evidence if cleanup is interrupted.
+		err = root.Remove(part)
+	}
+	if err != nil && !osIsNotExist(err) {
+		return err
+	}
+	return root.Remove(name)
 }
 
 func validRetiredDataDir(dir string) bool {
@@ -1431,6 +1537,7 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volume, dataPath string, 
 		}
 	}
 	dirErr := checkPathLength(dir)
+	var retired *xlMetaV2Object
 	if err := walkRetiredParts(buf, dataDir, func(v *xlMetaV2Version) error {
 		if v.Type == ObjectType && v.ObjectV2.InlineData() {
 			return nil
@@ -1447,14 +1554,22 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volume, dataPath string, 
 			if err := removeVersionParts(ctx, root, v); err != nil {
 				return err
 			}
-			return s.pruneRetiredDir(volumeDir, root)
+			return s.pruneRetiredDir(ctx, volumeDir, root, nil)
+		}
+		if v.Type == ObjectType {
+			retired = v.ObjectV2
 		}
 		return removeVersionParts(ctx, dir, v)
 	}); err != nil {
 		return err
 	}
 	if opts.RetireID != "" && dirErr == nil {
-		if err := s.pruneRetiredDir(volumeDir, dir); err != nil {
+		if err := s.pruneRetiredDir(ctx, volumeDir, dir, retired); err != nil {
+			return err
+		}
+	} else if retired != nil {
+		// A fixed backup keeps the directory nonempty until it is consumed.
+		if err := removeUnselectedParts(ctx, dir, retired); err != nil {
 			return err
 		}
 	}
@@ -1463,8 +1578,15 @@ func (s *xlStorage) retireDataDir(ctx context.Context, volume, dataPath string, 
 
 // Prune empty public ancestors after retiring the last shard. A child object
 // or a regular file at the directory path keeps its name.
-func (s *xlStorage) pruneRetiredDir(volumeDir, dir string) error {
+func (s *xlStorage) pruneRetiredDir(ctx context.Context, volumeDir, dir string, obj *xlMetaV2Object) error {
 	err := s.deleteFile(volumeDir, retainSlash(dir), false, false)
+	// With a trailing slash, deleteFile reports a nonempty directory as missing.
+	if errors.Is(err, errFileNotFound) && obj != nil {
+		if err := removeUnselectedParts(ctx, dir, obj); err != nil {
+			return err
+		}
+		err = s.deleteFile(volumeDir, retainSlash(dir), false, false)
+	}
 	if errors.Is(err, errFileNotFound) || isSysErrNotDir(err) {
 		return nil
 	}
@@ -1488,7 +1610,7 @@ func (s *xlStorage) deleteLegacyObject(ctx context.Context, volumeDir, object st
 		return err
 	}
 	if partDir != dir {
-		if err := removeEmptyDataDir(partDir); err != nil {
+		if _, err := removeEmptyDataDir(ctx, partDir, nil); err != nil {
 			return err
 		}
 	}
