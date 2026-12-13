@@ -3236,6 +3236,13 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
+	mirrorReplay := len(r.Header.Values(mirrorReplayHeader)) != 0
+	if mirrorReplay {
+		if code := authorizeMirrorReplay(ctx, r); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
+	}
 	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateDeleteAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
@@ -3375,9 +3382,11 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		}
 		if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
 			if opts.HasIfMatch {
-				// A conditional (If-Match) delete cannot satisfy its
-				// precondition against a missing object, so surface the
-				// not-found error instead of the idempotent 204 response.
+				// delOpts selects the null version internally for directories.
+				// Only an explicit version selector should surface NoSuchVersion.
+				if isErrVersionNotFound(err) && isDirObject(object) && !r.URL.Query().Has(xhttp.VersionID) {
+					err = ObjectNotFound{Bucket: bucket, Object: object}
+				}
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
 			}
@@ -3415,6 +3424,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	// Notify object deleted event.
 	sendEvent(eventArgs{
+		mirrorReplay: mirrorReplay,
 		EventName:    eventName,
 		BucketName:   bucket,
 		Object:       objInfo,

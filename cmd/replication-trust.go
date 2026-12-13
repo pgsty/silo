@@ -77,6 +77,12 @@ func replicationPermissionAllowed(ctx context.Context, r *http.Request, bucket, 
 // header signature. Query grants and SigV2 requests cannot confer peer trust.
 // Call only after the request's signature has been verified.
 func replicationHeadersSigned(r *http.Request) bool {
+	return requestHeadersSigned(r, replicationRequestHeaders...)
+}
+
+// requestHeadersSigned checks coverage of the listed controls present on an
+// already authenticated request. Callers validate required values separately.
+func requestHeadersSigned(r *http.Request, headers ...string) bool {
 	if !isRequestSignatureV4(r) || isRequestPresignedSignatureV4(r) {
 		return false
 	}
@@ -84,12 +90,39 @@ func replicationHeadersSigned(r *http.Request) bool {
 	if errCode != ErrNone {
 		return false
 	}
-	for _, name := range replicationRequestHeaders {
+	for _, name := range headers {
 		if _, present := r.Header[http.CanonicalHeaderKey(name)]; present && !slices.Contains(sig.SignedHeaders, strings.ToLower(name)) {
 			return false
 		}
 	}
 	return true
+}
+
+const (
+	mirrorReplayHeader = "x-silo-mirror-replay"
+	mirrorReplayActive = "aa-v1"
+)
+
+// A mirror replay is an ordinary conditional DELETE with an additional
+// permission to identify its own notification. It must never enable peer
+// replication, select a historical version, or suppress other consumers.
+// Call after authentication, before resolving any peer replication options.
+func authorizeMirrorReplay(ctx context.Context, r *http.Request) APIErrorCode {
+	if values := r.Header.Values(mirrorReplayHeader); len(values) != 1 || values[0] != mirrorReplayActive {
+		return ErrInvalidArgument
+	}
+	if values := r.Header.Values(xhttp.IfMatch); len(values) != 1 || values[0] != "*" ||
+		r.URL.Query().Has(xhttp.VersionID) || hasReplicationRequestHeaders(r.Header) ||
+		len(r.Header.Values(xhttp.MinIOSourceReplicationCheck)) != 0 ||
+		len(r.Header.Values(xhttp.MinIOForceDelete)) != 0 || len(r.Header.Values(xhttp.AmzObjectLockBypassGovernance)) != 0 {
+		return ErrInvalidArgument
+	}
+
+	info := logger.GetReqInfo(ctx)
+	if info == nil || info.Cred.AccessKey == "" || !requestHeadersSigned(r, mirrorReplayHeader, xhttp.IfMatch) {
+		return ErrAccessDenied
+	}
+	return authorizeRequest(ctx, r, policy.ReplicateDeleteAction)
 }
 
 // evaluateReplicationTrust decides whether a request may carry replication
