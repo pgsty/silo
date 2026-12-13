@@ -299,8 +299,16 @@ func (a adminAPIHandlers) SRPeerGetIDPSettings(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	idpSettings := globalSiteReplicationSys.GetIDPSettings(ctx)
-	if err := json.NewEncoder(w).Encode(idpSettings); err != nil {
+	settings := srIAMSettings{IDPSettings: globalSiteReplicationSys.GetIDPSettings(ctx)}
+	if r.URL.Query().Get("builtins") == "true" {
+		var err error
+		settings.Builtins, err = siteBuiltinPolicies(ctx)
+		if err != nil {
+			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+			return
+		}
+	}
+	if err := json.NewEncoder(w).Encode(settings); err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 		return
 	}

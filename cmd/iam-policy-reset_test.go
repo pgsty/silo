@@ -21,7 +21,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -301,5 +304,189 @@ func TestIAMBuiltinPolicyResetStorageFailurePreservesOverride(t *testing.T) {
 				t.Fatal("failed Reset changed the durable override")
 			}
 		})
+	}
+}
+
+// Initial sync must copy stored policy records without turning the sender's
+// compiled defaults into permanent overrides on the new site.
+func TestSiteReplicationInitialPolicies(t *testing.T) {
+	site := newSvcAccSite(t)
+	narrow, err := site.sys.store.GetPolicy("readonly")
+	mustIAM(t, err)
+	_, err = site.sys.SetPolicy(site.ctx, "readwrite", narrow)
+	mustIAM(t, err)
+	// The fixture also stores a custom policy for its parent user.
+	want := make(map[string]PolicyDoc)
+	mustIAM(t, site.sys.store.loadPolicyDocs(site.ctx, want))
+	if len(want) != 2 {
+		t.Fatalf("expected one override and one custom policy, got %d", len(want))
+	}
+	mustIAM(t, globalSiteReplicationSys.syncToAllPeers(site.ctx, madmin.SRAddOptions{}))
+
+	site.mu.Lock()
+	defer site.mu.Unlock()
+	for _, item := range site.sent {
+		if item.Type != madmin.SRIAMItemPolicy {
+			continue
+		}
+		stored, ok := want[item.Name]
+		if !ok {
+			t.Fatalf("unexpected policy sent during initial sync: %s", item.Name)
+		}
+		var got policy.Policy
+		mustIAM(t, json.Unmarshal(item.Policy, &got))
+		if !got.Equals(stored.Policy) || !item.UpdatedAt.Equal(stored.UpdateDate) {
+			t.Fatalf("policy %s lost its definition or timestamp", item.Name)
+		}
+		delete(want, item.Name)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing stored policies: %v", want)
+	}
+}
+
+func TestSiteReplicationHealPolicies(t *testing.T) {
+	site := newSvcAccSite(t)
+	sys := &globalSiteReplicationSys
+	narrow, err := site.sys.store.GetPolicy("readonly")
+	mustIAM(t, err)
+	_, err = site.sys.SetPolicy(site.ctx, "readwrite", narrow)
+	mustIAM(t, err)
+	// An explicitly stored, undated override can have the exact same
+	// name and contents as a compiled default.
+	mustIAM(t, sys.PeerAddPolicyHandler(site.ctx, "readonly", &narrow, time.Time{}))
+	meta, err := sys.SiteReplicationMetaInfo(site.ctx, site.obj, madmin.SRStatusOptions{Policies: true})
+	mustIAM(t, err)
+	for _, tc := range []struct {
+		name, otherCopy string
+		send            bool
+	}{
+		{"consoleAdmin", "", false},
+		{"readonly", "", true},
+		{"readonly", "readonly", true},
+		{"readonly", "missing", true},
+		{"readonly", "consoleAdmin", false},
+		{"readwrite", "", true},
+		{"readwrite", "conflicting-tie", false},
+		{"readwrite", "stale-cache", false},
+	} {
+		doc, ok := meta.Policies[tc.name]
+		if !ok {
+			t.Fatalf("missing effective policy %q in status", tc.name)
+		}
+		present := func(doc madmin.SRIAMPolicy) srPolicyStatsSummary {
+			return srPolicyStatsSummary{SRPolicyStatsSummary: madmin.SRPolicyStatsSummary{HasPolicy: true}, policy: srPolicy{SRIAMPolicy: doc}}
+		}
+		stats := map[string]srPolicyStatsSummary{globalDeploymentID(): present(doc), "remote": {}}
+		switch tc.otherCopy {
+		case "missing":
+			stats["other"] = srPolicyStatsSummary{}
+		case "conflicting-tie":
+			other := meta.Policies["consoleAdmin"]
+			other.UpdatedAt = doc.UpdatedAt
+			stats["other"] = present(other)
+		case "stale-cache":
+			mustIAM(t, site.sys.DeletePolicy(site.ctx, tc.name, true))
+		case "":
+		default:
+			stats["a-copy"] = present(meta.Policies[tc.otherCopy])
+		}
+		info := srStatusInfo{PolicyStats: map[string]map[string]srPolicyStatsSummary{tc.name: stats}}
+		mustIAM(t, sys.healPolicies(site.ctx, site.obj, tc.name, info))
+		site.mu.Lock()
+		sent := site.sent
+		site.sent = nil
+		site.mu.Unlock()
+		if len(sent) == 0 && !tc.send {
+			continue
+		}
+		if !tc.send || len(sent) != 1 || sent[0].Name != tc.name || len(sent[0].Policy) == 0 {
+			t.Fatalf("healing %s (other copy=%q) sent %d items, want send=%t", tc.name, tc.otherCopy, len(sent), tc.send)
+		}
+	}
+}
+
+func TestSiteReplicationChecksPeerPolicies(t *testing.T) {
+	site := newSvcAccSite(t)
+	sys := &globalSiteReplicationSys
+	policies, err := site.sys.ListPolicies(site.ctx, "")
+	mustIAM(t, err)
+	initial, err := siteBuiltinPolicies(site.ctx)
+	mustIAM(t, err)
+	if _, ok := initial["refresh-parent"]; ok || !initial["readonly"].Implicit {
+		t.Fatal("expected only built-in policies, including the implicit readonly policy")
+	}
+	for _, tc := range []struct {
+		change string
+		accept bool
+	}{
+		{"same", true},
+		{"missing", false},
+		{"broader", false},
+		{"legacy-match", true},
+		{"legacy-conflict", false},
+		{"fresh", true},
+		{"stored", false},
+		{"reset-older", true},
+		{"reset-tied", false},
+		{"reset-newer", false},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			peer, err := siteBuiltinPolicies(site.ctx)
+			mustIAM(t, err)
+			readonly := initial["readonly"]
+			switch tc.change {
+			case "missing":
+				delete(peer, "readonly")
+			case "broader":
+				peer["readonly"] = initial["readwrite"]
+			case "legacy-match":
+				peer = nil
+			case "same":
+			default:
+				at, err := site.sys.SetPolicy(site.ctx, "readonly", policies["writeonly"])
+				mustIAM(t, err)
+				defer func() { mustIAM(t, site.sys.DeletePolicy(site.ctx, "readonly", true)) }()
+				switch tc.change {
+				case "legacy-conflict":
+					peer = nil
+				case "stored":
+					readonly.Implicit = false
+					readonly.UpdatedAt = at.Add(time.Second)
+				case "reset-older", "reset-tied", "reset-newer":
+					readonly.Deleted = true
+					readonly.UpdatedAt = at.Add(map[string]time.Duration{"reset-older": -time.Second, "reset-newer": time.Second}[tc.change])
+				}
+				if peer != nil {
+					peer["readonly"] = readonly
+				}
+			}
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/idp-settings") && r.URL.Query().Get("builtins") == "true":
+					_ = json.NewEncoder(w).Encode(srIAMSettings{IDPSettings: sys.GetIDPSettings(site.ctx), Builtins: peer})
+				case peer == nil && strings.HasSuffix(r.URL.Path, "/list-canned-policies"):
+					_ = json.NewEncoder(w).Encode(policies)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer remote.Close()
+			err = sys.validateIAMSettings(site.ctx, []PeerSiteInfo{
+				{self: true},
+				{PeerSite: madmin.PeerSite{Name: "peer", Endpoint: remote.URL}},
+			})
+			if tc.accept {
+				mustIAM(t, err)
+			} else if err == nil || !strings.Contains(err.Error(), "readonly") {
+				t.Fatalf("expected policy mismatch, got %v", err)
+			}
+		})
+	}
+	after, err := siteBuiltinPolicies(site.ctx)
+	mustIAM(t, err)
+	if got := after["readonly"]; !got.Implicit || !got.Deleted || got.UpdatedAt.IsZero() || got.Digest != initial["readonly"].Digest {
+		t.Fatal("reset policy must expose its fallback and retain its deletion time")
 	}
 }

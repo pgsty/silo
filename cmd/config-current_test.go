@@ -32,6 +32,7 @@ import (
 
 	"github.com/IBM/sarama"
 	"github.com/minio/minio/internal/config"
+	xldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/logger"
 	httpTarget "github.com/minio/minio/internal/logger/target/http"
 	types "github.com/minio/minio/internal/logger/target/loggertypes"
@@ -298,4 +299,97 @@ func TestServerConfig(t *testing.T) {
 	if err := loadConfig(objLayer, nil); err != nil {
 		t.Fatalf("Unable to initialize from updated config file %s", err)
 	}
+}
+
+func TestServerConfigLDAPProxyStorage(t *testing.T) {
+	const key = xldap.STSTrustedProxies
+	for _, value := range []string{"", "192.0.2.8/32,2001:db8::/64", " "} {
+		t.Run("proxy="+value, func(t *testing.T) {
+			cfg := newServerConfig()
+			targets := cfg[config.IdentityLDAPSubSys]
+			kvs := targets[config.Default].Clone()
+			kvs.Set(key, value)
+			kvs.Set(config.Comment, "keep")
+			targets[config.Default] = kvs
+			for range 2 {
+				encoded, err := json.Marshal(serverConfigForStorage(cfg))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var disk config.Config
+				if err := json.Unmarshal(encoded, &disk); err != nil {
+					t.Fatal(err)
+				}
+				saved := disk[config.IdentityLDAPSubSys][config.Default]
+				if _, ok := saved.Lookup(key); ok || saved.Get(config.Comment) != "keep" {
+					t.Fatal("unexpected LDAP settings on disk")
+				}
+				if v, ok := disk[ldapProxyStorage][config.Default].Lookup(key); ok != (value != "") || v != value {
+					t.Fatal("unexpected proxy extension on disk")
+				}
+				live := cfg[config.IdentityLDAPSubSys][config.Default]
+				if v, ok := live.Lookup(key); !ok || v != value || live.Get(config.Comment) != "keep" {
+					t.Fatal("saving changed the in-memory LDAP settings")
+				}
+				cfg, err = readServerConfig(t.Context(), nil, encoded)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := cfg[ldapProxyStorage]; ok {
+					t.Fatal("disk extension leaked into runtime config")
+				}
+				if v, ok := cfg[config.IdentityLDAPSubSys][config.Default].Lookup(key); !ok || v != value {
+					t.Fatal("reload lost LDAP proxy setting")
+				}
+			}
+		})
+	}
+}
+
+func TestServerConfigLDAPProxyDuplicate(t *testing.T) {
+	cfg := newServerConfig()
+	targets := cfg[config.IdentityLDAPSubSys]
+	targets[config.Default] = append(targets[config.Default].Clone(), config.KV{Key: xldap.STSTrustedProxies, Value: "192.0.2.8/32"})
+	saved := serverConfigForStorage(cfg)
+	if v, ok := saved[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); !ok || v != "" {
+		t.Fatal("saving duplicate keys activated a shadowed allowlist")
+	}
+}
+
+func TestServerConfigLDAPProxyLegacyRewrite(t *testing.T) {
+	const key = xldap.STSTrustedProxies
+	const allowed = "192.0.2.7/32"
+	check := func(cfg config.Config, want string) config.Config {
+		t.Helper()
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := readServerConfig(t.Context(), nil, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := got[config.IdentityLDAPSubSys][config.Default].Lookup(key); !ok || v != want {
+			t.Fatalf("loaded proxy list %q, want %q", v, want)
+		}
+		return got
+	}
+	// Previous SILO versions stored the key in the LDAP subsystem.
+	old := config.Config{config.IdentityLDAPSubSys: {config.Default: {{Key: key, Value: allowed}}}}
+	disk := serverConfigForStorage(check(old, allowed))
+	check(disk, allowed)
+
+	// An older writer keeps its own LDAP changes and drops unknown subsystems.
+	legacy := config.Config{config.IdentityLDAPSubSys: {config.Default: {{Key: config.Comment, Value: "changed"}}}}
+	if got := check(legacy, ""); got[config.IdentityLDAPSubSys][config.Default].Get(config.Comment) != "changed" {
+		t.Fatal("lost legacy LDAP change")
+	}
+	// Neither a stale extension next to an explicit reset, nor an ambiguous
+	// extension may enable forwarded headers.
+	legacy[ldapProxyStorage] = disk[ldapProxyStorage]
+	legacy[config.IdentityLDAPSubSys][config.Default] = config.KVS{{Key: key}}
+	check(legacy, "")
+	check(serverConfigForStorage(legacy), "")
+	disk[ldapProxyStorage][config.Default] = append(disk[ldapProxyStorage][config.Default], config.KV{Key: key})
+	check(disk, "")
 }

@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -48,6 +49,7 @@ import (
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	sreplication "github.com/minio/minio/internal/bucket/replication"
 	"github.com/minio/minio/internal/bucket/versioning"
+	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
 	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -453,8 +455,8 @@ func (c *SiteReplicationSys) AddPeerClusters(ctx context.Context, psites []madmi
 		}
 	}
 
-	// validate that all clusters are using the same IDP settings.
-	err = c.validateIDPSettings(ctx, sites)
+	// Check identity providers and built-in policies before creating replication credentials.
+	err = c.validateIAMSettings(ctx, sites)
 	if err != nil {
 		return madmin.ReplicateAddStatus{}, err
 	}
@@ -687,32 +689,140 @@ func (c *SiteReplicationSys) GetIDPSettings(ctx context.Context) madmin.IDPSetti
 	return s
 }
 
-func (c *SiteReplicationSys) validateIDPSettings(ctx context.Context, peers []PeerSiteInfo) error {
-	s := make([]madmin.IDPSettings, 0, len(peers))
+// A policy mapping must not silently acquire different permissions on a
+// peer. Compare only built-in names, without exposing policy documents or
+// requiring the join principal to list all the site's IAM policies.
+type srIAMSettings struct {
+	madmin.IDPSettings
+	Builtins map[string]srBuiltinPolicy `json:"builtins,omitempty"`
+}
+
+type srBuiltinPolicy struct {
+	Digest    string
+	Implicit  bool
+	UpdatedAt time.Time
+	Deleted   bool
+}
+
+func builtinPolicyDigest(p policy.Policy) (string, error) {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	// Policy actions, resources and conditions are unordered sets.
+	data, err = canonicalBucketPolicyJSON(data)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+func siteBuiltinPolicies(ctx context.Context) (map[string]srBuiltinPolicy, error) {
+	if !globalIAMSys.Initialized() {
+		return nil, errServerNotInitialized
+	}
+	store := globalIAMSys.store
+	docs := make(map[string]PolicyDoc, len(policy.DefaultPolicies))
+	policies := make(map[string]srBuiltinPolicy, len(policy.DefaultPolicies))
+	for _, def := range policy.DefaultPolicies {
+		// Look up the record itself: an override can be undated and
+		// identical to the default, and resets are hidden by ListPolicies.
+		if err := store.loadPolicyDoc(ctx, def.Name, docs); err != nil && !errors.Is(err, errNoSuchPolicy) {
+			return nil, err
+		}
+		doc, stored := docs[def.Name]
+		state := srBuiltinPolicy{Implicit: !stored, UpdatedAt: doc.UpdateDate}
+		if !stored {
+			doc.Policy = def.Definition
+			rev := store.revisionIndex().get(getPolicyDocPath(def.Name))
+			state.Deleted, state.UpdatedAt = rev.Deleted, rev.timestamp()
+		}
+		digest, err := builtinPolicyDigest(doc.Policy)
+		if err != nil {
+			return nil, err
+		}
+		state.Digest = digest
+		policies[def.Name] = state
+	}
+	return policies, nil
+}
+
+func peerIAMSettings(ctx context.Context, client *madmin.AdminClient) (settings srIAMSettings, err error) {
+	resp, err := client.ExecuteMethod(ctx, http.MethodGet, madmin.RequestData{
+		RelPath:     adminAPIVersionPrefix + "/site-replication/peer/idp-settings",
+		QueryValues: url.Values{"api-version": {madmin.SiteReplAPIVersion}, "builtins": {"true"}},
+	})
+	if resp != nil {
+		defer xhttp.DrainBody(resp.Body)
+	}
+	if err != nil {
+		return settings, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return settings, fmt.Errorf("IAM settings: %s", resp.Status)
+	}
+	if err = json.NewDecoder(resp.Body).Decode(&settings); err != nil || settings.Builtins != nil {
+		return settings, err
+	}
+
+	// Older peers do not report override or deletion history. Only accept
+	// matching definitions, never assume that a fallback can be replaced.
+	docs, err := client.ListCannedPolicies(ctx)
+	if err != nil {
+		return settings, err
+	}
+	settings.Builtins = make(map[string]srBuiltinPolicy, len(policy.DefaultPolicies))
+	for _, def := range policy.DefaultPolicies {
+		if data, ok := docs[def.Name]; ok {
+			doc, err := parsePolicySnapshotBytes(data)
+			if err != nil {
+				return settings, err
+			}
+			digest, err := builtinPolicyDigest(*doc)
+			if err != nil {
+				return settings, err
+			}
+			settings.Builtins[def.Name] = srBuiltinPolicy{Digest: digest}
+		}
+	}
+	return settings, nil
+}
+
+func (c *SiteReplicationSys) validateIAMSettings(ctx context.Context, peers []PeerSiteInfo) error {
+	local, err := siteBuiltinPolicies(ctx)
+	if err != nil {
+		return errSRBackendIssue(err)
+	}
+	idp := c.GetIDPSettings(ctx)
 	for _, v := range peers {
 		if v.self {
-			s = append(s, c.GetIDPSettings(ctx))
 			continue
 		}
-
 		admClient, err := getAdminClient(v.Endpoint, v.AccessKey, v.SecretKey)
 		if err != nil {
 			return errSRPeerResp(fmt.Errorf("unable to create admin client for %s: %w", v.Name, err))
 		}
-
-		is, err := admClient.SRPeerGetIDPSettings(ctx)
+		peer, err := peerIAMSettings(ctx, admClient)
 		if err != nil {
-			return errSRPeerResp(fmt.Errorf("unable to fetch IDP settings from %s: %v", v.Name, err))
+			return errSRPeerResp(fmt.Errorf("unable to fetch IAM settings from %s: %w", v.Name, err))
 		}
-		s = append(s, is)
-	}
-
-	for i := 1; i < len(s); i++ {
-		if !reflect.DeepEqual(s[i], s[0]) {
-			return errSRIAMConfigMismatch(peers[0].Name, peers[i].Name, s[0], s[i])
+		if !reflect.DeepEqual(idp, peer.IDPSettings) {
+			return errSRIAMConfigMismatch("local", v.Name, idp, peer.IDPSettings)
+		}
+		for name, here := range local {
+			there, ok := peer.Builtins[name]
+			if ok && here.Digest == there.Digest {
+				continue
+			}
+			// Only an actual stored policy will be sent. A peer's reset
+			// wins ties against an incoming override, even when the peer
+			// currently advertises the same policy as a pristine install.
+			if ok && !here.Implicit && there.Implicit && (!there.Deleted || here.UpdatedAt.After(there.UpdatedAt)) {
+				continue
+			}
+			return errSRInvalidRequest(fmt.Errorf("site %s has a missing or conflicting built-in policy %q", v.Name, name))
 		}
 	}
-
 	return nil
 }
 
@@ -2024,9 +2134,11 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 
 	// Policies should be synced first.
 	{
-		// Replicate IAM policies on local to all peers.
-		allPolicyDocs, err := globalIAMSys.ListPolicyDocs(ctx, "")
-		if err != nil {
+		// ListPolicyDocs also adds compiled defaults. Never turn them
+		// into permanent overrides on peers (possibly unreadable by
+		// older binaries). Actual overrides must replicate, even undated.
+		allPolicyDocs := make(map[string]PolicyDoc)
+		if err := globalIAMSys.store.loadPolicyDocs(ctx, allPolicyDocs); err != nil {
 			return errSRBackendIssue(err)
 		}
 
@@ -4919,51 +5031,54 @@ func (c *SiteReplicationSys) healPolicies(ctx context.Context, objAPI ObjectLaye
 		return nil
 	}
 
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestPolicyStat         srPolicyStatsSummary
-	)
-	for dID, ss := range ps {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.policy.UpdatedAt
-			latestID = dID
-			latestPolicyStat = ss
-		}
-		if !ss.policy.UpdatedAt.IsZero() && ss.policy.UpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.policy.UpdatedAt
-			latestID = dID
-			latestPolicyStat = ss
-		}
-	}
-	if latestID != globalDeploymentID() {
-		// heal only from the site with latest info.
+	local := ps[globalDeploymentID()]
+	if !local.HasPolicy {
 		return nil
 	}
-	latestPeerName = info.Sites[latestID].Name
-	// heal policy of peers if peer does not have it.
-	for dID, pStatus := range ps {
-		if dID == globalDeploymentID() {
+	stamp := local.policy.UpdatedAt
+	var missing, mismatch bool
+	for _, ss := range ps {
+		if ss.HasPolicy && ss.policy.UpdatedAt.After(stamp) {
+			return nil
+		}
+		missing = missing || !ss.HasPolicy
+		mismatch = mismatch || ss.PolicyMismatch
+	}
+	if !missing && (!mismatch || stamp.IsZero()) {
+		return nil
+	}
+
+	// Status may be cached and includes compiled defaults. Verify that
+	// this exact revision is still stored before sending it. Never choose
+	// between conflicting copies with equal (including zero) timestamps.
+	stored := make(map[string]PolicyDoc, 1)
+	if err := globalIAMSys.store.loadPolicyDoc(ctx, policy, stored); err != nil {
+		if errors.Is(err, errNoSuchPolicy) {
+			return nil
+		}
+		return err
+	}
+	doc := stored[policy]
+	if !doc.UpdateDate.Equal(stamp) {
+		return nil
+	}
+	for _, ss := range ps {
+		if !ss.HasPolicy || !ss.policy.UpdatedAt.Equal(stamp) {
 			continue
 		}
-		if !pStatus.PolicyMismatch && pStatus.HasPolicy {
-			continue
-		}
-		peerName := info.Sites[dID].Name
-		err := c.IAMChangeHook(ctx, madmin.SRIAMItem{
-			Type:      madmin.SRIAMItemPolicy,
-			Name:      policy,
-			Policy:    latestPolicyStat.policy.Policy,
-			UpdatedAt: lastUpdate,
-		})
-		if err != nil {
-			replLogOnceIf(
-				ctx,
-				fmt.Errorf("Unable to heal IAM policy %s from peer site %s -> site %s : %w", policy, latestPeerName, peerName, err),
-				fmt.Sprintf("heal-policy-%s", policy))
+		p, err := parsePolicySnapshotBytes(ss.policy.Policy)
+		if err != nil || !doc.Policy.Equals(*p) {
+			return nil
 		}
 	}
-	return nil
+	// IAMChangeHook already broadcasts to all peers.
+	err := c.IAMChangeHook(ctx, madmin.SRIAMItem{
+		Type: madmin.SRIAMItemPolicy, Name: policy, Policy: local.policy.Policy, UpdatedAt: stamp,
+	})
+	if err != nil {
+		replLogOnceIf(ctx, fmt.Errorf("unable to heal IAM policy %s: %w", policy, err), fmt.Sprintf("heal-policy-%s", policy))
+	}
+	return err
 }
 
 // heal user policy mappings present on this site to peers, provided current cluster has the most recent update.
