@@ -1787,6 +1787,11 @@ func (api objectAPIHandlers) HeadBucketHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// A same-alias mirror needs a positive capability check before its first
+	// server-side copy. Older servers silently ignore the replay request header.
+	if r.Header.Get("X-Silo-Mirror-Write") == "probe" {
+		w.Header().Set("X-Silo-Mirror-Write", mirrorReplayActive)
+	}
 	writeResponse(w, http.StatusOK, nil, mimeXML)
 }
 

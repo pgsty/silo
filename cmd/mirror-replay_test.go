@@ -199,3 +199,138 @@ func testAPIMirrorDeleteReplay(obj ObjectLayer, instanceType, bucket string, rou
 		})
 	}
 }
+
+func TestAPIMirrorWriteReplay(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, objAPITest: testAPIMirrorWriteReplay,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true, LockEnabled: true},
+	})
+}
+
+func testAPIMirrorWriteReplay(obj ObjectLayer, instanceType, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+	writer := newObjectAttributesAuthzUser(t, instanceType, bucket, `"s3:PutObject","s3:GetObject"`)
+	mirror := newObjectAttributesAuthzUser(t, instanceType, bucket, `"s3:PutObject","s3:GetObject","s3:GetObjectVersion","s3:ReplicateObject"`)
+	noRead := newObjectAttributesAuthzUser(t, instanceType, bucket, `"s3:PutObject","s3:ReplicateObject"`)
+	noPut := newObjectAttributesAuthzUser(t, instanceType, bucket, `"s3:GetObject","s3:ReplicateObject"`)
+	events := make(chan event.Event, 8)
+	done := make(chan struct{})
+	defer close(done)
+	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectCreatedAll), events, done, nil); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, url string, user auth.Credentials, body []byte, headers map[string]string, afterSign string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req, err := newTestSignedRequestV4(method, url, int64(len(body)), bytes.NewReader(body), user.AccessKey, user.SecretKey, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterSign != "" {
+			req.Header.Set(afterSign, mirrorReplayActive)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: got HTTP %d, want %d: %s", method, url, rec.Code, want, rec.Body.String())
+		}
+		if want != http.StatusOK && len(events) != 0 {
+			t.Fatal("rejected write published a notification")
+		}
+		return rec
+	}
+	check := func(name event.Name, key, origin string) string {
+		t.Helper()
+		select {
+		case ev := <-events:
+			if ev.EventName != name || ev.S3.Object.Key != key || ev.ResponseElements[mirrorReplayHeader] != origin {
+				t.Fatalf("got %s %s %q, want %s %s %q", ev.EventName, ev.S3.Object.Key, ev.ResponseElements[mirrorReplayHeader], name, key, origin)
+			}
+		default:
+			t.Fatalf("missing event for %s", key)
+		}
+		stored, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+		if err != nil || stored.VersionID == "" {
+			t.Fatalf("missing version for %s: %v", key, err)
+		}
+		if stored.UserDefined[mirrorReplayHeader] != "" || stored.UserDefined[http.CanonicalHeaderKey(mirrorReplayHeader)] != "" || stored.ReplicationStatus != "" {
+			t.Fatal("replay contaminated persisted object state")
+		}
+		return stored.VersionID
+	}
+	probe := request(http.MethodHead, getHEADBucketURL("", bucket), root, nil, map[string]string{"X-Silo-Mirror-Write": "probe"}, "", 200)
+	if probe.Header().Get("X-Silo-Mirror-Write") != mirrorReplayActive {
+		t.Fatal("missing write capability")
+	}
+	if request(http.MethodHead, getHEADBucketURL("", bucket), root, nil, nil, "", 200).Header().Get("X-Silo-Mirror-Write") != "" {
+		t.Fatal("unexpected capability on ordinary HEAD")
+	}
+	putURL := getPutObjectURL("", bucket, "source")
+	data := []byte("ordinary object")
+	mark := map[string]string{mirrorReplayHeader: mirrorReplayActive}
+	request(http.MethodPut, putURL, writer, data, mark, "", 403)
+	request(http.MethodPut, putURL, noPut, data, mark, "", 403)
+	request(http.MethodPut, putURL, mirror, data, nil, mirrorReplayHeader, 403)
+	request(http.MethodPut, putURL, mirror, data, map[string]string{mirrorReplayHeader: "future"}, "", 400)
+	request(http.MethodPut, putURL, mirror, data, map[string]string{mirrorReplayHeader: mirrorReplayActive, xhttp.MinIOSourceReplicationRequest: "true"}, "", 400)
+	request(http.MethodPut, putURL+"?versionId=null", mirror, data, mark, "", 400)
+	request(http.MethodPut, putURL, mirror, data, mark, "", 200)
+	sourceVersion := check(event.ObjectCreatedPut, "source", mirrorReplayActive)
+	copyURL := getCopyObjectURL("", bucket, "dest")
+	copyHeaders := map[string]string{mirrorReplayHeader: mirrorReplayActive, xhttp.AmzCopySource: "/" + bucket + "/source?versionId=" + sourceVersion}
+	request(http.MethodPut, copyURL, noRead, nil, copyHeaders, "", 403)
+	request(http.MethodPut, copyURL, writer, nil, copyHeaders, "", 403)
+	copied := request(http.MethodPut, copyURL, mirror, nil, copyHeaders, "", 200)
+	if got := copied.Header()["x-amz-copy-source-version-id"]; len(got) != 1 || got[0] != sourceVersion {
+		t.Fatalf("wrong copy source version: %v", got)
+	}
+	check(event.ObjectCreatedCopy, "dest", mirrorReplayActive)
+	request(http.MethodPut, copyURL, writer, nil, map[string]string{xhttp.AmzCopySource: "/" + bucket + "/source"}, "", 200)
+	check(event.ObjectCreatedCopy, "dest", "local")
+	request(http.MethodPut, putURL, writer, []byte("new current bytes"), nil, "", 200)
+	check(event.ObjectCreatedPut, "source", "local")
+
+	for _, tc := range []struct {
+		key            string
+		init, complete map[string]string
+		origin         string
+	}{
+		{"mirror", mark, mark, mirrorReplayActive},
+		{"local", mark, nil, "local"},
+		{"late", nil, mark, mirrorReplayActive},
+	} {
+		target := getNewMultipartURL("", bucket, tc.key)
+		request(http.MethodPost, target, writer, nil, mark, "", 403)
+		rec := request(http.MethodPost, target, mirror, nil, tc.init, "", 200)
+		var init InitiateMultipartUploadResponse
+		if err := xml.Unmarshal(rec.Body.Bytes(), &init); err != nil {
+			t.Fatal(err)
+		}
+		var etag string
+		if tc.key == "mirror" {
+			rec = request(http.MethodPut, getCopyObjectPartURL("", bucket, tc.key, init.UploadID, "1"), mirror, nil, map[string]string{xhttp.AmzCopySource: "/" + bucket + "/source?versionId=" + sourceVersion}, "", 200)
+			var part CopyObjectPartResponse
+			if err := xml.Unmarshal(rec.Body.Bytes(), &part); err != nil {
+				t.Fatal(err)
+			}
+			etag = part.ETag
+		} else {
+			rec = request(http.MethodPut, getPutObjectPartURL("", bucket, tc.key, init.UploadID, "1"), mirror, data, nil, "", 200)
+			etag = rec.Header()[xhttp.ETag][0]
+		}
+		if len(events) != 0 {
+			t.Fatal("an unfinished upload published a data event")
+		}
+		body, err := xml.Marshal(CompleteMultipartUpload{Parts: []CompletePart{{PartNumber: 1, ETag: canonicalizeETag(etag)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completeURL := getCompleteMultipartUploadURL("", bucket, tc.key, init.UploadID)
+		request(http.MethodPost, completeURL, writer, body, mark, "", 403)
+		request(http.MethodPost, completeURL, mirror, body, tc.complete, "", 200)
+		check(event.ObjectCreatedCompleteMultipartUpload, tc.key, tc.origin)
+		stored, err := obj.GetObjectInfo(t.Context(), bucket, tc.key, ObjectOptions{})
+		if err != nil || stored.Size != int64(len(data)) {
+			t.Fatalf("committed wrong source for %s: size %d, error %v", tc.key, stored.Size, err)
+		}
+	}
+}

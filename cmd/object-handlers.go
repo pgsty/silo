@@ -1493,6 +1493,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// fails the length check or, for SSE to SSE, has the remote encrypt the
 	// ciphertext a second time and store an unreadable object (#158).
 	remoteCallRequired := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
+	if remoteCallRequired && r.Header.Get(mirrorReplayHeader) != "" {
+		// The federated copy path cannot preserve the signed destination grant.
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
+		return
+	}
 
 	// Evaluate deferred source/destination authorization against the client's
 	// request headers before destination bucket encryption defaults mutate r.Header.
@@ -2226,6 +2231,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// Notify object created event.
 	sendEvent(eventArgs{
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    event.ObjectCreatedCopy,
 		BucketName:   dstBucket,
 		Object:       objInfo,
@@ -2767,6 +2773,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 	// Notify object created event.
 	evt := eventArgs{
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    event.ObjectCreatedPut,
 		BucketName:   bucket,
 		Object:       objInfo,
@@ -3236,13 +3243,6 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	mirrorReplay := len(r.Header.Values(mirrorReplayHeader)) != 0
-	if mirrorReplay {
-		if code := authorizeMirrorReplay(ctx, r); code != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
-			return
-		}
-	}
 	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateDeleteAction)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
@@ -3424,7 +3424,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	// Notify object deleted event.
 	sendEvent(eventArgs{
-		mirrorReplay: mirrorReplay,
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    eventName,
 		BucketName:   bucket,
 		Object:       objInfo,

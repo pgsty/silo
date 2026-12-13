@@ -103,26 +103,35 @@ const (
 	mirrorReplayActive = "aa-v1"
 )
 
-// A mirror replay is an ordinary conditional DELETE with an additional
-// permission to identify its own notification. It must never enable peer
-// replication, select a historical version, or suppress other consumers.
-// Call after authentication, before resolving any peer replication options.
-func authorizeMirrorReplay(ctx context.Context, r *http.Request) APIErrorCode {
+// An active-active mirror is an ordinary S3 mutation with an extra grant
+// to identify its own live notification. It never gains peer semantics.
+// Validate only after authenticating the original operation.
+func authorizeMirrorReplay(ctx context.Context, r *http.Request, bucket, object string, action policy.Action) APIErrorCode {
 	if values := r.Header.Values(mirrorReplayHeader); len(values) != 1 || values[0] != mirrorReplayActive {
 		return ErrInvalidArgument
 	}
-	if values := r.Header.Values(xhttp.IfMatch); len(values) != 1 || values[0] != "*" ||
-		r.URL.Query().Has(xhttp.VersionID) || hasReplicationRequestHeaders(r.Header) ||
+	if r.URL.Query().Has(xhttp.VersionID) || hasReplicationRequestHeaders(r.Header) ||
 		len(r.Header.Values(xhttp.MinIOSourceReplicationCheck)) != 0 ||
 		len(r.Header.Values(xhttp.MinIOForceDelete)) != 0 || len(r.Header.Values(xhttp.AmzObjectLockBypassGovernance)) != 0 {
 		return ErrInvalidArgument
 	}
-
+	switch action {
+	case policy.ReplicateDeleteAction:
+		if values := r.Header.Values(xhttp.IfMatch); len(values) != 1 || values[0] != "*" {
+			return ErrInvalidArgument
+		}
+	case policy.ReplicateObjectAction:
+		if values := r.Header.Values(xhttp.AmzCopySource); len(values) > 1 || len(values) == 1 && values[0] == "" {
+			return ErrInvalidArgument
+		}
+	default:
+		return ErrInvalidArgument
+	}
 	info := logger.GetReqInfo(ctx)
-	if info == nil || info.Cred.AccessKey == "" || !requestHeadersSigned(r, mirrorReplayHeader, xhttp.IfMatch) {
+	if info == nil || info.Cred.AccessKey == "" || !requestHeadersSigned(r, mirrorReplayHeader, xhttp.IfMatch, xhttp.AmzCopySource) {
 		return ErrAccessDenied
 	}
-	return authorizeRequest(ctx, r, policy.ReplicateDeleteAction)
+	return authorizeTargetWithTags(ctx, r, action, bucket, object, "", "", nil)
 }
 
 // evaluateReplicationTrust decides whether a request may carry replication
@@ -162,6 +171,11 @@ func evaluateReplicationTrustFn(r *http.Request, allowed func() bool) (trusted, 
 // resolveWriteReplicationTrust evaluates replication trust for a write handler
 // and applies or strips internal headers when any are present.
 func resolveWriteReplicationTrust(ctx context.Context, r *http.Request, bucket, object string, action policy.Action) (context.Context, *http.Request, bool, bool, APIErrorCode) {
+	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
+		// Check both initiation (before allocating parts) and completion.
+		// The signed completion request alone determines notification origin.
+		return ctx, r, false, false, authorizeMirrorReplay(ctx, r, bucket, object, action)
+	}
 	trusted, replica, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, action)
 	if trustErr != ErrNone {
 		return ctx, r, false, false, trustErr
