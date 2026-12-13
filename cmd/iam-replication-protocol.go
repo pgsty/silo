@@ -57,6 +57,20 @@ type iamReplicationItem struct {
 	RevokedBefore   time.Time            `json:"revokedBefore,omitempty"`
 }
 
+// Preserve a missing document on a policy deletion across JSON transport.
+// A nil json.RawMessage otherwise becomes a nonempty literal null, which
+// the receiving peer correctly rejects as a policy document.
+func (item iamReplicationItem) MarshalJSON() ([]byte, error) {
+	type wire iamReplicationItem
+	if item.Type != madmin.SRIAMItemPolicy || item.Policy != nil {
+		return json.Marshal(wire(item))
+	}
+	return json.Marshal(struct {
+		wire
+		Policy json.RawMessage `json:"policy,omitempty"`
+	}{wire: wire(item)})
+}
+
 type iamRevisionBatch struct {
 	Version int                  `json:"version"`
 	Items   []iamReplicationItem `json:"items"`

@@ -159,3 +159,37 @@ func TestIAMRevisionIndexRebuildsFromStorage(t *testing.T) {
 		t.Fatal("index retained credentials")
 	}
 }
+
+func TestIAMPolicyDeleteWireRoundTrip(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	const name = "temporary-policy"
+	p, err := sys.store.GetPolicy("readonly")
+	mustIAM(t, err)
+	written, err := sys.SetPolicy(ctx, name, p)
+	mustIAM(t, err)
+	stamp := written.Add(time.Second)
+	wire := func(doc json.RawMessage) iamReplicationItem {
+		t.Helper()
+		item := iamReplicationItem{SRIAMItem: madmin.SRIAMItem{Type: madmin.SRIAMItemPolicy, Name: name, UpdatedAt: stamp, Policy: doc}}
+		data, err := json.Marshal(iamRevisionBatch{Version: iamRevisionProtocol, Items: []iamReplicationItem{item}})
+		mustIAM(t, err)
+		var got iamRevisionBatch
+		mustIAM(t, json.Unmarshal(data, &got))
+		return got.Items[0]
+	}
+	if err := applyIAMReplicationItem(ctx, wire(json.RawMessage("null"))); err == nil {
+		t.Fatal("explicit null must not erase a policy")
+	}
+	_, err = sys.store.GetPolicy(name)
+	mustIAM(t, err)
+	deleteItem := wire(nil)
+	if iamDeletionPath(deleteItem.SRIAMItem) != getPolicyDocPath(name) {
+		t.Fatal("lost policy deletion on the wire")
+	}
+	mustIAM(t, applyIAMReplicationItem(ctx, deleteItem))
+	r, err := loadIAMRevision(ctx, sys.store, getPolicyDocPath(name))
+	mustIAM(t, err)
+	if !r.Deleted || !r.timestamp().Equal(stamp) {
+		t.Fatal("lost policy tombstone")
+	}
+}
