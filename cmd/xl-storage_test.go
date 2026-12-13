@@ -1852,6 +1852,66 @@ func TestXLStorageCleanAbandonedInlineData(t *testing.T) {
 	}
 }
 
+// A metadata reader may still have the old file open while a new snapshot
+// is published. Keep a link to that file so this check needs no timing race.
+func TestXLStorageMetadataSnapshot(t *testing.T) {
+	for _, op := range []string{"write", "cleanup"} {
+		t.Run(op, func(t *testing.T) {
+			disk, root, err := newXLStorageTestSetup(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disk.Close()
+			ctx := t.Context()
+			const volume, object = "test-bucket", "snapshot"
+			if err := disk.MakeVol(ctx, volume); err != nil {
+				t.Fatal(err)
+			}
+			fi := newFileInfo(object, 2, 2)
+			fi.VersionID, fi.DataDir = mustGetUUID(), mustGetUUID()
+			fi.Erasure.Index, fi.ModTime = 1, UTCNow()
+			var meta xlMetaV2
+			if err := meta.AddVersion(fi); err != nil {
+				t.Fatal(err)
+			}
+			if op == "cleanup" {
+				meta.data.replace(mustGetUUID(), []byte("abandoned"))
+			}
+			before, err := meta.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := pathJoin(object, xlStorageFormatFile)
+			if err := disk.WriteAll(ctx, volume, path, before); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := pathJoin(root, "old-metadata")
+			if err := os.Link(pathJoin(root, volume, path), snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if op == "cleanup" {
+				err = disk.CleanAbandonedData(ctx, volume, object)
+			} else {
+				fi.Metadata = map[string]string{"x-amz-meta-stage": "new"}
+				err = disk.WriteMetadata(ctx, "", volume, object, fi)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := disk.ReadAll(ctx, volume, path)
+			if err != nil || bytes.Equal(after, before) {
+				t.Fatalf("new metadata not published: %v", err)
+			}
+			if _, err := disk.ReadVersion(ctx, "", volume, object, fi.VersionID, ReadOptions{}); err != nil {
+				t.Fatalf("version lost: %v", err)
+			}
+			if old, err := os.ReadFile(snapshot); err != nil || !bytes.Equal(old, before) {
+				t.Fatalf("previously published metadata changed in place: %v", err)
+			}
+		})
+	}
+}
+
 // TestXLStorageDeleteVersion will test if version deletes and bulk deletes work as expected.
 func TestXLStorageDeleteVersion(t *testing.T) {
 	// create xlStorage test setup

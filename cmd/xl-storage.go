@@ -2035,7 +2035,9 @@ func (s *xlStorage) WriteMetadata(ctx context.Context, origvolume, volume, path 
 		}
 	}
 
-	return s.WriteAll(ctx, volume, pathJoin(path, xlStorageFormatFile), buf)
+	// Readers can still hold the old metadata during restore convergence.
+	// Publish the replacement only after the complete write succeeds.
+	return s.writeAllMeta(ctx, volume, pathJoin(path, xlStorageFormatFile), buf, true)
 }
 
 func (s *xlStorage) renameLegacyMetadata(volumeDir, path string) (err error) {
@@ -3826,7 +3828,7 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 		newBuf, err := xl.AppendTo(metaDataPoolGet())
 		if err == nil {
 			defer metaDataPoolPut(newBuf)
-			return s.WriteAll(ctx, volume, pathJoin(path, xlStorageFormatFile), newBuf)
+			return s.writeAllMeta(ctx, volume, pathJoin(path, xlStorageFormatFile), newBuf, true)
 		}
 	}
 	return nil
