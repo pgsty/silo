@@ -103,7 +103,7 @@ func TestMain(m *testing.M) {
 	// Disable printing console messages during tests.
 	color.Output = io.Discard
 	// Disable Error logging in testing.
-	logger.DisableLog = true
+	logger.DisableLog.Store(true)
 
 	// Uncomment the following line to see trace logs during unit tests.
 	// logger.AddTarget(console.New())

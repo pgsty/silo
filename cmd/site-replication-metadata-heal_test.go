@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -51,9 +52,20 @@ type bucketConfigLogCapture struct {
 }
 
 func (c *bucketConfigLogCapture) Logf(format string, args ...any) {
+	// The logger also receives messages from unrelated background tasks.
+	line := fmt.Sprintf(format, args...)
+	if !strings.Contains(line, "bucket metadata replication:") {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.lines = append(c.lines, fmt.Sprintf(format, args...))
+	c.lines = append(c.lines, line)
+}
+
+func (c *bucketConfigLogCapture) diagnostics() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.lines)
 }
 
 func TestHealBucketConfigDiagnostics(t *testing.T) {
@@ -62,9 +74,8 @@ func TestHealBucketConfigDiagnostics(t *testing.T) {
 			recordBucketConfigPeer(t, cred)
 			capture := &bucketConfigLogCapture{TB: t}
 			defer testlogger.T.SetLogTB(capture)()
-			disabled := logger.DisableLog
-			logger.DisableLog = false
-			defer func() { logger.DisableLog = disabled }()
+			disabled := logger.DisableLog.Swap(false)
+			defer logger.DisableLog.Store(disabled)
 			created := UTCNow().Add(-time.Hour)
 			local := globalDeploymentID()
 			bs := map[string]srBucketStatsSummary{
@@ -76,7 +87,7 @@ func TestHealBucketConfigDiagnostics(t *testing.T) {
 			if err := globalSiteReplicationSys.healBucketConfig(t.Context(), bucket, bucketTaggingConfig, info); err != nil {
 				t.Fatal(err)
 			}
-			if len(capture.lines) != 0 {
+			if len(capture.diagnostics()) != 0 {
 				t.Fatal("empty baselines produced diagnostics")
 			}
 			bs[local] = bucketConfigTestInfo(bucket, bucketTaggingConfig, bucketConfigTestData(bucket)[bucketTaggingConfig], created.Add(time.Minute), created)
@@ -85,10 +96,9 @@ func TestHealBucketConfigDiagnostics(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			capture.mu.Lock()
-			defer capture.mu.Unlock()
+			lines := capture.diagnostics()
 			var unreachable, peerError int
-			for _, line := range capture.lines {
+			for _, line := range lines {
 				switch {
 				case strings.Contains(line, "bucket metadata replication: unreachable"):
 					unreachable++
@@ -112,9 +122,8 @@ func TestHealBucketConfigWithoutSourceDiagnostics(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, backend, bucket string, _ http.Handler, cred auth.Credentials, t *testing.T) {
 		t.Run(backend, func(t *testing.T) {
 			events := recordBucketConfigPeer(t, cred)
-			disabled := logger.DisableLog
-			logger.DisableLog = false
-			defer func() { logger.DisableLog = disabled }()
+			disabled := logger.DisableLog.Swap(false)
+			defer logger.DisableLog.Store(disabled)
 			created := UTCNow().Add(-time.Hour)
 			data := bucketConfigTestData(bucket)[bucketTaggingConfig]
 			for _, tc := range []struct {
@@ -148,16 +157,15 @@ func TestHealBucketConfigWithoutSourceDiagnostics(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					capture.mu.Lock()
-					defer capture.mu.Unlock()
+					lines := capture.diagnostics()
 					want := 0
 					if tc.wantLog {
 						want = 1
 					}
-					if len(capture.lines) != want {
-						t.Fatalf("got %d diagnostics, want %d: %v", len(capture.lines), want, capture.lines)
+					if len(lines) != want {
+						t.Fatalf("got %d diagnostics, want %d: %v", len(lines), want, lines)
 					}
-					for _, line := range capture.lines {
+					for _, line := range lines {
 						if !strings.HasPrefix(line, "WARNING:") || !strings.Contains(line, "bucket metadata replication: indeterminate") {
 							t.Fatalf("unexpected diagnostic: %s", line)
 						}

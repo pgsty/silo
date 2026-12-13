@@ -225,7 +225,7 @@ func (i errorMsg) pretty(msg string, args ...any) {
 
 // Error :
 func Error(msg string, data ...any) {
-	if DisableLog {
+	if DisableLog.Load() {
 		return
 	}
 	consoleLog(errorMessage, msg, data...)
@@ -233,7 +233,7 @@ func Error(msg string, data ...any) {
 
 // Info :
 func Info(msg string, data ...any) {
-	if DisableLog {
+	if DisableLog.Load() {
 		return
 	}
 	consoleLog(info, msg, data...)
@@ -241,7 +241,7 @@ func Info(msg string, data ...any) {
 
 // Startup :
 func Startup(msg string, data ...any) {
-	if DisableLog {
+	if DisableLog.Load() {
 		return
 	}
 	consoleLog(startup, msg, data...)
@@ -317,7 +317,7 @@ func (i warningMsg) pretty(msg string, args ...any) {
 
 // Warning :
 func Warning(msg string, data ...any) {
-	if DisableLog {
+	if DisableLog.Load() {
 		return
 	}
 	consoleLog(warningMessage, msg, data...)

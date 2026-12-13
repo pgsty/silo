@@ -107,13 +107,16 @@ func TestAPICompressedEncryptedRange(t *testing.T) {
 
 func TestAPICompressedEncryptedRangeCorruptBlockRejected(t *testing.T) {
 	resetTestGlobals()
-	ctx := GlobalContext
+	ctx := t.Context()
 	obj, fsDir, err := prepareFSWithDisks(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer removeAll(fsDir)
-	defer obj.Shutdown(ctx)
+	// Cancel the IAM workers with the test before tearing down their storage.
+	t.Cleanup(func() {
+		obj.Shutdown(GlobalContext)
+		removeAll(fsDir)
+	})
 
 	bucket, router, err := initAPIHandlerTest(ctx, obj, nil, MakeBucketOptions{})
 	if err != nil {
