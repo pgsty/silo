@@ -3375,9 +3375,11 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		}
 		if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
 			if opts.HasIfMatch {
-				// A conditional (If-Match) delete cannot satisfy its
-				// precondition against a missing object, so surface the
-				// not-found error instead of the idempotent 204 response.
+				// delOpts selects the null version internally for directories.
+				// Only an explicit version selector should surface NoSuchVersion.
+				if isErrVersionNotFound(err) && isDirObject(object) && !r.URL.Query().Has(xhttp.VersionID) {
+					err = ObjectNotFound{Bucket: bucket, Object: object}
+				}
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
 			}

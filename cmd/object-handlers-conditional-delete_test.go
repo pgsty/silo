@@ -62,12 +62,12 @@ func testAPIDeleteObjectHandlerIfMatch(obj ObjectLayer, instanceType, bucketName
 	}
 
 	// doDelete issues a signed DELETE, optionally with an If-Match header.
-	doDelete := func(object, ifMatch string) *httptest.ResponseRecorder {
+	doDelete := func(object, ifMatch, query string) *httptest.ResponseRecorder {
 		var hdrs map[string]string
 		if ifMatch != "" {
 			hdrs = map[string]string{xhttp.IfMatch: ifMatch}
 		}
-		req, err := newTestSignedRequestV4(http.MethodDelete, getDeleteObjectURL("", bucketName, object),
+		req, err := newTestSignedRequestV4(http.MethodDelete, getDeleteObjectURL("", bucketName, object)+query,
 			0, nil, credentials.AccessKey, credentials.SecretKey, hdrs)
 		if err != nil {
 			t.Fatalf("%s: failed to create DELETE request: %v", instanceType, err)
@@ -81,7 +81,7 @@ func testAPIDeleteObjectHandlerIfMatch(obj ObjectLayer, instanceType, bucketName
 	t.Run("wrong-etag-412", func(t *testing.T) {
 		object := "precond-wrong-etag"
 		putObject(object)
-		rec := doDelete(object, `"non-matching-etag"`)
+		rec := doDelete(object, `"non-matching-etag"`, "")
 		if rec.Code != http.StatusPreconditionFailed {
 			t.Fatalf("%s: expected %d, got %d (body: %s)", instanceType, http.StatusPreconditionFailed, rec.Code, rec.Body.String())
 		}
@@ -94,7 +94,7 @@ func testAPIDeleteObjectHandlerIfMatch(obj ObjectLayer, instanceType, bucketName
 	t.Run("correct-etag-204", func(t *testing.T) {
 		object := "precond-correct-etag"
 		etag := putObject(object)
-		rec := doDelete(object, `"`+etag+`"`)
+		rec := doDelete(object, `"`+etag+`"`, "")
 		if rec.Code != http.StatusNoContent {
 			t.Fatalf("%s: expected %d, got %d (body: %s)", instanceType, http.StatusNoContent, rec.Code, rec.Body.String())
 		}
@@ -107,7 +107,7 @@ func testAPIDeleteObjectHandlerIfMatch(obj ObjectLayer, instanceType, bucketName
 	t.Run("wildcard-204", func(t *testing.T) {
 		object := "precond-wildcard"
 		putObject(object)
-		rec := doDelete(object, "*")
+		rec := doDelete(object, "*", "")
 		if rec.Code != http.StatusNoContent {
 			t.Fatalf("%s: expected %d, got %d (body: %s)", instanceType, http.StatusNoContent, rec.Code, rec.Body.String())
 		}
@@ -120,7 +120,7 @@ func testAPIDeleteObjectHandlerIfMatch(obj ObjectLayer, instanceType, bucketName
 	t.Run("no-ifmatch-204", func(t *testing.T) {
 		object := "precond-none"
 		putObject(object)
-		rec := doDelete(object, "")
+		rec := doDelete(object, "", "")
 		if rec.Code != http.StatusNoContent {
 			t.Fatalf("%s: expected %d, got %d (body: %s)", instanceType, http.StatusNoContent, rec.Code, rec.Body.String())
 		}
@@ -129,18 +129,26 @@ func testAPIDeleteObjectHandlerIfMatch(obj ObjectLayer, instanceType, bucketName
 		}
 	})
 
-	// (5) If-Match against a non-existent key: 404 NoSuchKey, not the idempotent 204.
-	t.Run("missing-key-404", func(t *testing.T) {
-		rec := doDelete("precond-missing-key", `"some-etag"`)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("%s: expected %d, got %d (body: %s)", instanceType, http.StatusNotFound, rec.Code, rec.Body.String())
-		}
-		var apiErr APIErrorResponse
-		if err := xml.Unmarshal(rec.Body.Bytes(), &apiErr); err != nil {
-			t.Fatalf("%s: failed to parse error response: %v", instanceType, err)
-		}
-		if apiErr.Code != "NoSuchKey" {
-			t.Fatalf("%s: expected error code NoSuchKey, got %q", instanceType, apiErr.Code)
-		}
-	})
+	// Directory objects use the null version internally. A caller requesting
+	// the current key must not see this internal version selector on a miss.
+	for _, tc := range []struct {
+		key, query, want string
+	}{
+		{"missing", "", "NoSuchKey"},
+		{"missing/", "", "NoSuchKey"},
+		{"missing/", "?versionId=null", "NoSuchVersion"},
+		{"missing/", "?versionId=" + mustGetUUID(), "NoSuchVersion"},
+		{"missing", "?versionId=null", "NoSuchVersion"},
+	} {
+		t.Run(tc.key+tc.query, func(t *testing.T) {
+			rec := doDelete(tc.key, `"some-etag"`, tc.query)
+			var apiErr APIErrorResponse
+			if err := xml.Unmarshal(rec.Body.Bytes(), &apiErr); err != nil {
+				t.Fatalf("%s: failed to parse error response: %v", instanceType, err)
+			}
+			if rec.Code != http.StatusNotFound || apiErr.Code != tc.want {
+				t.Fatalf("%s: got %d %s, want 404 %s", instanceType, rec.Code, apiErr.Code, tc.want)
+			}
+		})
+	}
 }
