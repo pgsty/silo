@@ -319,6 +319,12 @@ func (api objectAPIHandlers) ListBucketsHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Whole-site mirrors check both existing inventories before issuing
+	// bucket mutations. Ordinary list responses stay unchanged.
+	if r.Header.Get("X-Silo-Mirror-Bucket") == "probe" {
+		w.Header().Set("X-Silo-Mirror-Bucket", mirrorReplayActive)
+	}
+
 	// If etcd, dns federation configured list buckets from etcd.
 	var bucketsInfo []BucketInfo
 	if globalDNSConfig != nil && globalBucketFederation {
@@ -871,6 +877,13 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
+		if code := authorizeMirrorReplay(ctx, r, bucket, "", policy.CreateBucketAction); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
+	}
+
 	if objectLockEnabled {
 		// Creating a bucket with locking requires the user having more permissions
 		for _, action := range []policy.Action{policy.PutBucketObjectLockConfigurationAction, policy.PutBucketVersioningAction} {
@@ -950,6 +963,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 				sendEvent(eventArgs{
 					EventName:    event.BucketCreated,
+					mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 					BucketName:   bucket,
 					ReqParams:    extractReqParams(r),
 					RespElements: extractRespElements(w),
@@ -990,6 +1004,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 	sendEvent(eventArgs{
 		EventName:    event.BucketCreated,
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		BucketName:   bucket,
 		ReqParams:    extractReqParams(r),
 		RespElements: extractRespElements(w),
@@ -1816,6 +1831,13 @@ func (api objectAPIHandlers) DeleteBucketHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
+	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
+		if code := authorizeMirrorReplay(ctx, r, bucket, "", policy.DeleteBucketAction); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
+	}
+
 	forceDelete := false
 	if value := r.Header.Get(xhttp.MinIOForceDelete); value != "" {
 		var err error
@@ -1900,6 +1922,7 @@ func (api objectAPIHandlers) DeleteBucketHandler(w http.ResponseWriter, r *http.
 
 	sendEvent(eventArgs{
 		EventName:    event.BucketRemoved,
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		BucketName:   bucket,
 		ReqParams:    extractReqParams(r),
 		RespElements: extractRespElements(w),
