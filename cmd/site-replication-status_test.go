@@ -20,8 +20,6 @@ import (
 )
 
 // Pause before the real IAM loader, which can itself read replication state.
-// TryLock below proves that a configuration writer can proceed at this point
-// without leaving deadlocked goroutines behind when this test regresses.
 type siteStatusPausedStore struct {
 	IAMStorageAPI
 	once             sync.Once
@@ -31,6 +29,20 @@ type siteStatusPausedStore struct {
 func (s *siteStatusPausedStore) loadUsers(ctx context.Context, typ IAMUserType, users map[string]UserIdentity) error {
 	s.once.Do(func() { close(s.loading); <-s.proceed })
 	return s.IAMStorageAPI.loadUsers(ctx, typ, users)
+}
+
+// Each caller holds the I/O pause until this check returns. A single failed
+// TryLock can be an unrelated reader. A lock held across I/O will instead
+// fail every attempt, without leaving a blocked writer behind.
+func trySiteLockWhilePaused(c *SiteReplicationSys) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for !c.TryLock() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return true
 }
 
 func TestSiteReplicationStatusReadsStorageUnlocked(t *testing.T) {
@@ -74,7 +86,7 @@ func TestSiteReplicationStatusReadsStorageUnlocked(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("did not reach IAM loader")
 				}
-				if c.TryLock() {
+				if trySiteLockWhilePaused(c) {
 					switch change {
 					case "disable":
 						c.enabled = false
@@ -149,7 +161,7 @@ func TestSiteReplicationStatusRemoteUnlocked(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("did not reach peer")
 			}
-			if c.TryLock() {
+			if trySiteLockWhilePaused(c) {
 				delete(c.state.Peers, "remote")
 				c.state.UpdatedAt = updated.Add(time.Second)
 				c.Unlock()
@@ -419,7 +431,7 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 				t.Fatal("timed out waiting for storage/peer pause point")
 			}
 
-			if c.TryLock() {
+			if trySiteLockWhilePaused(c) {
 				c.state.Name = "mutated-while-in-flight"
 				delete(c.state.Peers, "remote")
 				c.state.UpdatedAt = now.Add(time.Second)
