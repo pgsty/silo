@@ -1872,8 +1872,7 @@ func makeObjectPerfBucket(ctx context.Context, objectAPI ObjectLayer, bucketName
 
 func deleteObjectPerfBucket(objectAPI ObjectLayer) {
 	objectAPI.DeleteBucket(context.Background(), globalObjectPerfBucket, DeleteBucketOptions{
-		Force:      true,
-		SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
+		Force: true,
 	})
 }
 

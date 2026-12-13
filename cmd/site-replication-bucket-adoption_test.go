@@ -56,6 +56,12 @@ func testPeerBucketAdoptionPreservesLockAndVersioningConfigs(_ ObjectLayer, inst
 	if err := globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(t.Context(), bucketName, MakeBucketOptions{
 		CreatedAt:   before.Created.Add(-time.Hour),
 		LockEnabled: true,
+	}); err == nil {
+		t.Fatal("adopted a different creation")
+	}
+	if err := globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(t.Context(), bucketName, MakeBucketOptions{
+		CreatedAt:   before.Created,
+		LockEnabled: true,
 	}); err != nil {
 		t.Fatalf("%s: adopting existing bucket failed: %v", instanceType, err)
 	}
@@ -63,7 +69,7 @@ func testPeerBucketAdoptionPreservesLockAndVersioningConfigs(_ ObjectLayer, inst
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(after.ObjectLockConfigXML, before.ObjectLockConfigXML) || !after.ObjectLockConfigUpdatedAt.Equal(before.ObjectLockConfigUpdatedAt) {
+	if !after.Created.Equal(before.Created) || !bytes.Equal(after.ObjectLockConfigXML, before.ObjectLockConfigXML) || !after.ObjectLockConfigUpdatedAt.Equal(before.ObjectLockConfigUpdatedAt) {
 		t.Fatalf("%s: Object Lock config changed during adoption", instanceType)
 	}
 	if !bytes.Equal(after.VersioningConfigXML, before.VersioningConfigXML) || !after.VersioningConfigUpdatedAt.Equal(before.VersioningConfigUpdatedAt) {

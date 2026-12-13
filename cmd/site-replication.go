@@ -223,7 +223,9 @@ type srState srStateV1
 // srStateV1 represents version 1 of the site replication state persistence
 // format.
 type srStateV1 struct {
-	Name string `json:"name"`
+	// Kept in a separate SILO config object, never encoded in state.json.
+	bucketScope string
+	Name        string `json:"name"`
 
 	// Peers maps peers by their deploymentID
 	Peers                   map[string]madmin.PeerInfo `json:"peers"`
@@ -296,9 +298,16 @@ func (c *SiteReplicationSys) loadFromDisk(ctx context.Context, objAPI ObjectLaye
 		return err
 	}
 
+	state := srState(sdata.SRState)
+	if len(state.Peers) != 0 {
+		state.bucketScope, err = loadSRBucketScope(ctx, objAPI, state, buf)
+		if err != nil {
+			replLogIf(ctx, err)
+		}
+	}
 	c.Lock()
 	defer c.Unlock()
-	c.state = srState(sdata.SRState)
+	c.state = state
 	c.enabled = len(c.state.Peers) != 0
 	return nil
 }
@@ -318,6 +327,14 @@ func (c *SiteReplicationSys) saveToDisk(ctx context.Context, state srState) erro
 		return errServerNotInitialized
 	}
 
+	if len(state.Peers) != 0 {
+		if state.bucketScope == "" {
+			return errSRBucketConflict
+		}
+		if err = saveSRBucketScope(ctx, objAPI, state.bucketScope, buf); err != nil {
+			return err
+		}
+	}
 	if err = saveConfig(ctx, objAPI, getSRStateFilePath(), buf); err != nil {
 		return err
 	}
@@ -595,6 +612,7 @@ func (c *SiteReplicationSys) AddPeerClusters(ctx context.Context, psites []madmi
 		ServiceAccountAccessKey: svcCred.AccessKey,
 		UpdatedAt:               currTime,
 	}
+	state.bucketScope = state.newBucketScope()
 
 	if err = c.saveToDisk(ctx, state); err != nil {
 		return madmin.ReplicateAddStatus{
@@ -661,6 +679,7 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 		ServiceAccountAccessKey: arg.SvcAcctAccessKey,
 		UpdatedAt:               arg.UpdatedAt,
 	}
+	state.bucketScope = state.newBucketScope()
 	if err = c.saveToDisk(ctx, state); err != nil {
 		return errSRBackendIssue(fmt.Errorf("unable to save cluster-replication state to drive on %s: %v", ourName, err))
 	}
@@ -917,44 +936,59 @@ func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, 
 		return nil
 	}
 
-	optsMap := make(map[string]string)
+	obj := newObjectLayerFn()
+	if err := c.applySRMake(ctx, obj, bucket, opts, true); err != nil {
+		return err
+	}
+	optsMap := map[string]string{
+		"versioningEnabled": "true",
+		"createdAt":         opts.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"scope":             state.bucketScope,
+	}
 	if opts.LockEnabled {
 		optsMap["lockEnabled"] = "true"
-		optsMap["versioningEnabled"] = "true"
 	}
-	if opts.VersioningEnabled {
-		optsMap["versioningEnabled"] = "true"
-	}
-	if opts.ForceCreate {
-		optsMap["forceCreate"] = "true"
-	}
-	createdAt, _ := globalBucketMetadataSys.CreatedAt(bucket)
-	if createdAt.IsZero() {
-		createdAt = opts.CreatedAt
-	}
-	optsMap["createdAt"] = createdAt.UTC().Format(time.RFC3339Nano)
-	opts.CreatedAt = createdAt
-
-	// Create bucket and enable versioning on all peers.
-	makeBucketConcErr := state.concDo(
-		func() error {
-			return state.annotateErr(makeBucketWithVersion, c.PeerBucketMakeWithVersioningHandler(ctx, bucket, opts))
-		},
-		func(deploymentID string, p madmin.PeerInfo) error {
-			admClient, err := state.getAdminClient(deploymentID)
-			if err != nil {
+	makeErr := state.concDo(nil, func(id string, p madmin.PeerInfo) error {
+		client, err := state.getAdminClient(id)
+		if err != nil {
+			return err
+		}
+		return state.annotatePeerErr(p.Name, makeBucketWithVersion, client.SRPeerBucketOps(ctx, bucket, madmin.MakeWithVersioningBktOp, optsMap))
+	}, makeBucketWithVersion)
+	// An explicit rejection can indicate a different bucket. On transport
+	// failure alone, let the sites that confirmed this creation replicate
+	// among themselves. Do not add an unconfirmed site if it comes back
+	// between the make and configure calls.
+	var confirmed []string
+	if err := errors.Unwrap(makeErr); err != nil {
+		var results concErr
+		if !errors.As(makeErr, &results) {
+			return err
+		}
+		for id, failure := range results.errMap {
+			if failure == nil {
+				continue
+			}
+			var transport *url.Error
+			if !errors.As(failure, &transport) || !minio.IsNetworkOrHostDown(transport, true) {
 				return err
 			}
-
-			return state.annotatePeerErr(p.Name, makeBucketWithVersion, admClient.SRPeerBucketOps(ctx, bucket, madmin.MakeWithVersioningBktOp, optsMap))
-		},
-		makeBucketWithVersion,
-	)
+			delete(state.Peers, id)
+		}
+		if len(state.Peers) < 2 {
+			return err
+		}
+		confirmed = slices.Sorted(maps.Keys(state.Peers))
+	}
+	if err := verifySRSource(ctx, obj, bucket, opts.CreatedAt); err != nil {
+		return err
+	}
+	ctx = withSRCreation(ctx, opts.CreatedAt)
 
 	// Create bucket remotes and add replication rules for the bucket on self and peers.
 	makeRemotesConcErr := state.concDo(
 		func() error {
-			return state.annotateErr(configureReplication, c.PeerBucketConfigureReplHandler(ctx, bucket))
+			return state.annotateErr(configureReplication, c.PeerBucketConfigureReplHandler(ctx, bucket, confirmed...))
 		},
 		func(deploymentID string, p madmin.PeerInfo) error {
 			admClient, err := state.getAdminClient(deploymentID)
@@ -962,45 +996,13 @@ func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, 
 				return err
 			}
 
-			return state.annotatePeerErr(p.Name, configureReplication, admClient.SRPeerBucketOps(ctx, bucket, madmin.ConfigureReplBktOp, nil))
+			q := url.Values{"bucket": {bucket}, "operation": {string(madmin.ConfigureReplBktOp)}, "confirmedPeer": confirmed}
+			return state.annotatePeerErr(p.Name, configureReplication, sendSRBucketRequest(ctx, admClient, "/site-replication/peer/bucket-ops", q, nil))
 		},
 		configureReplication,
 	)
 
-	if err := errors.Unwrap(makeBucketConcErr); err != nil {
-		return err
-	}
-	return errors.Unwrap(makeRemotesConcErr)
-}
-
-// DeleteBucketHook - called during a regular delete bucket call when cluster
-// replication is enabled. It is responsible for the deletion of the same bucket
-// on remote clusters.
-func (c *SiteReplicationSys) DeleteBucketHook(ctx context.Context, bucket string, forceDelete bool) error {
-	// At this point, the local bucket is deleted.
-
-	state, ok := c.stateSnapshot()
-	if !ok {
-		return nil
-	}
-
-	op := madmin.DeleteBucketBktOp
-	if forceDelete {
-		op = madmin.ForceDeleteBucketBktOp
-	}
-
-	// Send bucket delete to other clusters.
-	cerr := state.concDo(nil, func(deploymentID string, p madmin.PeerInfo) error {
-		admClient, err := state.getAdminClient(deploymentID)
-		if err != nil {
-			return wrapSRErr(err)
-		}
-
-		return state.annotatePeerErr(p.Name, deleteBucket, admClient.SRPeerBucketOps(ctx, bucket, op, nil))
-	},
-		deleteBucket,
-	)
-	return errors.Unwrap(cerr)
+	return errors.Join(errors.Unwrap(makeErr), errors.Unwrap(makeRemotesConcErr))
 }
 
 // enablePeerBucketVersioning turns versioning on for a bucket that is being
@@ -1035,57 +1037,21 @@ func enablePeerBucketVersioning(meta *BucketMetadata, lockEnabled bool) error {
 
 // PeerBucketMakeWithVersioningHandler - creates bucket and enables versioning.
 func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Context, bucket string, opts MakeBucketOptions) error {
-	objAPI := newObjectLayerFn()
-	if objAPI == nil {
-		return errServerNotInitialized
-	}
-
-	err := objAPI.MakeBucket(ctx, bucket, opts)
-	if err != nil {
-		// Check if this is a bucket exists error.
-		_, ok1 := err.(BucketExists)
-		_, ok2 := err.(BucketAlreadyExists)
-		if !ok1 && !ok2 {
-			return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
-		}
-	}
-	ctx, unlock, err := lockBucketMetadata(ctx, objAPI, bucket)
-	if err != nil {
+	if err := c.applySRMake(ctx, newObjectLayerFn(), bucket, opts, false); err != nil {
 		return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
 	}
-	err = func() error {
-		defer unlock()
-		meta, err := loadBucketMetadataParse(ctx, objAPI, bucket, true)
-		if err != nil {
-			return err
-		}
-		oldCreated := meta.Created
-		meta.SetCreatedAt(opts.CreatedAt)
-		rebaseBucketConfigDefaults(&meta, oldCreated)
-
-		if err = enablePeerBucketVersioning(&meta, opts.LockEnabled || len(meta.ObjectLockConfigXML) != 0); err != nil {
-			return err
-		}
-		if opts.LockEnabled && len(meta.ObjectLockConfigXML) == 0 {
-			meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
-			if meta.ObjectLockConfigUpdatedAt.IsZero() {
-				meta.ObjectLockConfigUpdatedAt = meta.Created
-			}
-		}
-		return globalBucketMetadataSys.saveMetadata(bgContext(ctx), objAPI, &meta)
-	}()
-	if err != nil {
-		return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
-	}
-
-	// Load updated bucket metadata into memory as new metadata updated.
-	globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
 	return nil
 }
 
 // PeerBucketConfigureReplHandler - configures replication remote and
-// replication rules to all other peers for the local bucket.
-func (c *SiteReplicationSys) PeerBucketConfigureReplHandler(ctx context.Context, bucket string) error {
+// replication rules for the local bucket. A partial make restricts the
+// target list to peers that confirmed the creation.
+func (c *SiteReplicationSys) PeerBucketConfigureReplHandler(ctx context.Context, bucket string, confirmed ...string) error {
+	if at := srExpectedCreated(ctx); !at.IsZero() {
+		if err := verifySRSource(ctx, newObjectLayerFn(), bucket, at); err != nil {
+			return err
+		}
+	}
 	state := c.cloneState()
 	creds, err := state.getPeerCreds()
 	if err != nil {
@@ -1297,44 +1263,12 @@ func (c *SiteReplicationSys) PeerBucketConfigureReplHandler(ctx context.Context,
 
 	errMap := make(map[string]error, len(state.Peers))
 	for d, peer := range state.Peers {
-		if d == globalDeploymentID() {
+		if d == globalDeploymentID() || len(confirmed) > 0 && !slices.Contains(confirmed, d) {
 			continue
 		}
 		errMap[d] = configurePeerFn(d, peer)
 	}
 	return state.toErrorFromErrMap(errMap, configureReplication)
-}
-
-// PeerBucketDeleteHandler - deletes bucket on local in response to a delete
-// bucket request from a peer.
-func (c *SiteReplicationSys) PeerBucketDeleteHandler(ctx context.Context, bucket string, opts DeleteBucketOptions) error {
-	if !c.isEnabled() {
-		return errSRNotEnabled
-	}
-
-	objAPI := newObjectLayerFn()
-	if objAPI == nil {
-		return errServerNotInitialized
-	}
-
-	if globalDNSConfig != nil {
-		if err := globalDNSConfig.Delete(bucket); err != nil {
-			return err
-		}
-	}
-	err := objAPI.DeleteBucket(ctx, bucket, opts)
-	if err != nil {
-		if globalDNSConfig != nil {
-			if err2 := globalDNSConfig.Put(bucket); err2 != nil {
-				replLogIf(ctx, fmt.Errorf("Unable to restore bucket DNS entry %w, please fix it manually", err2))
-			}
-		}
-		return err
-	}
-
-	globalNotificationSys.DeleteBucketMetadata(ctx, bucket)
-
-	return nil
 }
 
 // IAMChangeHook - called when IAM items need to be replicated to peer clusters.
@@ -1720,7 +1654,7 @@ func (c *SiteReplicationSys) BucketMetaHook(ctx context.Context, item madmin.SRB
 			return wrapSRErr(err)
 		}
 
-		return state.annotatePeerErr(p.Name, replicateBucketMetadata, admClient.SRPeerReplicateBucketMeta(ctx, item))
+		return state.annotatePeerErr(p.Name, replicateBucketMetadata, sendSRBucketMeta(ctx, admClient, item))
 	},
 		replicateBucketMetadata,
 	)
@@ -2061,19 +1995,29 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 		return err
 	}
 
+	state, _ := c.stateSnapshot()
+	var syncErr error
+bucketsLoop:
 	for _, bucketInfo := range buckets {
 		bucket := bucketInfo.Name
 
 		meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
 		if err != nil && !errors.Is(err, errConfigNotFound) {
-			return errSRBackendIssue(err)
+			syncErr = errSRBackendIssue(err)
+			continue
 		}
 		if err := ensureBucketMetadataCreated(ctx, objAPI, &meta); err != nil {
 			logBucketConfigReplication(ctx, bucket, "initial-sync", "indeterminate", time.Time{}, meta.Created, err.Error())
-			return errSRBackendIssue(err)
+			syncErr = errSRBackendIssue(err)
+			continue
 		}
 
+		if !bucketInfo.Created.IsZero() && !bucketInfo.Created.Equal(meta.Created) {
+			syncErr = errSRBucketConfigError(errSRBucketConflict)
+			continue
+		}
 		opts := MakeBucketOptions{
+			srScope:     state.bucketScope,
 			LockEnabled: meta.ObjectLocking(),
 			CreatedAt:   meta.Created.UTC(),
 		}
@@ -2081,19 +2025,24 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 		// Now call the MakeBucketHook on existing bucket - this will
 		// create buckets and replication rules on peer clusters.
 		if err = c.MakeBucketHook(ctx, bucket, opts); err != nil {
-			return errSRBucketConfigError(err)
+			syncErr = errSRBucketConfigError(fmt.Errorf("bucket %s: %w", bucket, err))
+			replLogIf(ctx, syncErr)
+			continue
 		}
 
+		ctx := withSRCreation(ctx, meta.Created)
 		// Versioning is bootstrapped by MakeBucketHook and then reconciled by
 		// heal. Preserve the existing initial-sync fields during rolling upgrades.
 		for _, file := range []string{bucketPolicyConfig, bucketTaggingConfig, objectLockConfig, bucketSSEConfig, bucketQuotaConfigFile, bucketCorsConfig} {
 			event, send, err := initialBucketConfigReplicationEvent(meta, file)
 			if err != nil {
-				return errSRBucketMetaError(err)
+				syncErr = errSRBucketMetaError(err)
+				continue bucketsLoop
 			}
 			if send {
 				if err := c.BucketMetaHook(ctx, event); err != nil {
-					return errSRBucketMetaError(err)
+					syncErr = errSRBucketMetaError(err)
+					continue bucketsLoop
 				}
 			}
 		}
@@ -2112,7 +2061,8 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 			expLclCfg.ExpiryUpdatedAt = &currtime
 			ilmConfigData, err := xml.Marshal(expLclCfg)
 			if err != nil {
-				return errSRBucketMetaError(err)
+				syncErr = errSRBucketMetaError(err)
+				continue bucketsLoop
 			}
 			if len(ilmConfigData) > 0 {
 				configStr := base64.StdEncoding.EncodeToString(ilmConfigData)
@@ -2123,7 +2073,8 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 					UpdatedAt:      time.Now(),
 				})
 				if err != nil {
-					return errSRBucketMetaError(err)
+					syncErr = errSRBucketMetaError(err)
+					continue bucketsLoop
 				}
 			}
 		}
@@ -2324,7 +2275,7 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 		}
 	}
 
-	return nil
+	return syncErr
 }
 
 // Concurrency helpers
@@ -2574,8 +2525,9 @@ func (c *SiteReplicationSys) RemovePeerCluster(ctx context.Context, objectAPI Ob
 
 	// Update cluster state
 	var state srState
-	if len(updatedPeers) > 1 {
+	if _, member := updatedPeers[globalDeploymentID()]; member && len(updatedPeers) > 1 {
 		state = srState{
+			bucketScope:             srMembershipScope(c.cloneState().bucketScope, updatedPeers),
 			Name:                    info.Name,
 			Peers:                   updatedPeers,
 			ServiceAccountAccessKey: info.ServiceAccountAccessKey,
@@ -2653,8 +2605,9 @@ func (c *SiteReplicationSys) InternalRemoveReq(ctx context.Context, objectAPI Ob
 		return err
 	}
 	var state srState
-	if !unlinkSelf {
+	if !unlinkSelf && len(updatedPeers) > 1 {
 		state = srState{
+			bucketScope:             srMembershipScope(snapshot.bucketScope, updatedPeers),
 			Name:                    snapshot.Name,
 			Peers:                   updatedPeers,
 			ServiceAccountAccessKey: snapshot.ServiceAccountAccessKey,
@@ -4550,32 +4503,6 @@ type srStatusInfo struct {
 	UpdatedAt  time.Time
 }
 
-// SRBucketDeleteOp - type of delete op
-type SRBucketDeleteOp string
-
-const (
-	// MarkDelete creates .minio.sys/buckets/.deleted/<bucket> vol entry to hold onto deleted bucket's state
-	// until peers are synced in site replication setup.
-	MarkDelete SRBucketDeleteOp = "MarkDelete"
-
-	// Purge deletes the .minio.sys/buckets/.deleted/<bucket> vol entry
-	Purge SRBucketDeleteOp = "Purge"
-	// NoOp no action needed
-	NoOp SRBucketDeleteOp = "NoOp"
-)
-
-// Empty returns true if this Op is not set
-func (s SRBucketDeleteOp) Empty() bool {
-	return string(s) == "" || string(s) == string(NoOp)
-}
-
-func getSRBucketDeleteOp(isSiteReplicated bool) SRBucketDeleteOp {
-	if !isSiteReplicated {
-		return NoOp
-	}
-	return MarkDelete
-}
-
 func (c *SiteReplicationSys) healILMExpiryConfig(ctx context.Context, objAPI ObjectLayer, info srStatusInfo) error {
 	state, ok := c.stateSnapshot()
 	if !ok {
@@ -4650,12 +4577,18 @@ func (c *SiteReplicationSys) healBuckets(ctx context.Context, objAPI ObjectLayer
 			PeerState:      true,
 		})
 		if err != nil {
-			return err
+			replLogOnceIf(ctx, err, "site-replication-bucket-status-"+bucket)
+			continue
 		}
 
-		c.healBucket(ctx, objAPI, bucket, info)
+		if err := c.healBucket(ctx, objAPI, bucket, info); err != nil {
+			replLogOnceIf(ctx, fmt.Errorf("bucket %s: %w", bucket, err), "site-replication-bucket-"+bucket)
+			continue
+		}
 
-		if bi.Deleted.IsZero() || (!bi.Created.IsZero() && bi.Deleted.Before(bi.Created)) {
+		local := info.BucketStats[bucket][globalDeploymentID()]
+		if local.HasBucket && local.meta.CreatedAt.Equal(bi.Created) {
+			ctx := withSRCreation(ctx, bi.Created)
 			for _, file := range []string{bucketVersioningConfig, objectLockConfig, bucketSSEConfig, bucketCorsConfig} {
 				c.healBucketConfig(ctx, bucket, file, info)
 			}
@@ -4737,7 +4670,7 @@ func (c *SiteReplicationSys) healBucketILMExpiry(ctx context.Context, objAPI Obj
 			return wrapSRErr(err)
 		}
 		peerName := info.Sites[dID].Name
-		if err = admClient.SRPeerReplicateBucketMeta(ctx, madmin.SRBucketMeta{
+		if err = sendSRBucketMeta(ctx, admClient, madmin.SRBucketMeta{
 			Type:           madmin.SRBucketMetaLCConfig,
 			Bucket:         bucket,
 			ExpiryLCConfig: latestExpLCConfig,
@@ -4759,171 +4692,47 @@ func (c *SiteReplicationSys) healOLockConfigMetadata(ctx context.Context, _ Obje
 	return c.healBucketConfig(ctx, bucket, objectLockConfig, info)
 }
 
-func (c *SiteReplicationSys) purgeDeletedBucket(ctx context.Context, objAPI ObjectLayer, bucket string) {
-	z, ok := objAPI.(*erasureServerPools)
-	if !ok {
-		return
-	}
-	z.s3Peer.DeleteBucket(context.Background(), pathJoin(minioMetaBucket, bucketMetaPrefix, deletedBucketsPrefix, bucket), DeleteBucketOptions{})
-}
-
-// healBucket creates/deletes the bucket according to latest state across clusters participating in site replication.
+// healBucket never derives a delete from a remote timestamp or directory.
+// Only the originating site may retry its own committed, conditional delete.
 func (c *SiteReplicationSys) healBucket(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
-	bs := info.BucketStats[bucket]
 	state, ok := c.stateSnapshot()
 	if !ok {
 		return nil
 	}
-	numSites := len(state.Peers)
-	mostRecent := func(d1, d2 time.Time) time.Time {
-		if d1.IsZero() {
-			return d2
-		}
-		if d2.IsZero() {
-			return d1
-		}
-		if d1.After(d2) {
-			return d1
-		}
-		return d2
+	local := globalDeploymentID()
+	bs := info.BucketStats[bucket]
+	here := bs[local]
+	if !here.HasBucket {
+		return c.DeleteBucketHook(ctx, objAPI, bucket)
 	}
-
-	var (
-		latestID   string
-		lastUpdate time.Time
-		withB      []string
-		missingB   []string
-		deletedCnt int
-	)
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = mostRecent(ss.meta.CreatedAt, ss.meta.DeletedAt)
-			latestID = dID
-		}
-		recentUpdt := mostRecent(ss.meta.CreatedAt, ss.meta.DeletedAt)
-		if recentUpdt.After(lastUpdate) {
-			lastUpdate = recentUpdt
-			latestID = dID
-		}
-		if ss.BucketMarkedDeleted {
-			deletedCnt++
-		}
-		if ss.HasBucket {
-			withB = append(withB, dID)
-		} else {
-			missingB = append(missingB, dID)
-		}
+	at := here.meta.CreatedAt
+	if err := verifySRSource(ctx, objAPI, bucket, at); err != nil {
+		return err
 	}
-
-	latestPeerName := info.Sites[latestID].Name
-	bStatus := info.BucketStats[bucket][latestID].meta
-	isMakeBucket := len(missingB) > 0
-	deleteOp := NoOp
-	if latestID != globalDeploymentID() {
+	missing := false
+	for id, peer := range bs {
+		if id == "" || id == local {
+			continue
+		}
+		if peer.HasBucket {
+			if !peer.meta.CreatedAt.Equal(at) {
+				return errSRBucketConflict
+			}
+			continue
+		}
+		if peer.BucketMarkedDeleted && !at.After(peer.meta.DeletedAt) {
+			return errSRBucketConflict
+		}
+		missing = true
+	}
+	if !missing {
 		return nil
 	}
-	if lastUpdate.Equal(bStatus.DeletedAt) {
-		isMakeBucket = false
-		switch {
-		case len(withB) == numSites && deletedCnt == numSites:
-			deleteOp = NoOp
-		case len(withB) == 0 && len(missingB) == numSites:
-			deleteOp = Purge
-		default:
-			deleteOp = MarkDelete
-		}
-	}
-	if isMakeBucket {
-		var opts MakeBucketOptions
-		optsMap := make(map[string]string)
-		optsMap["versioningEnabled"] = "true"
-		opts.VersioningEnabled = true
-		opts.CreatedAt = bStatus.CreatedAt
-		optsMap["createdAt"] = bStatus.CreatedAt.UTC().Format(time.RFC3339Nano)
-
-		if bStatus.ObjectLockConfig != nil {
-			config, err := base64.StdEncoding.DecodeString(*bStatus.ObjectLockConfig)
-			if err != nil {
-				return err
-			}
-			if bytes.Equal([]byte(string(config)), enabledBucketObjectLockConfig) {
-				optsMap["lockEnabled"] = "true"
-				opts.LockEnabled = true
-			}
-		}
-		for _, dID := range missingB {
-			peerName := info.Sites[dID].Name
-			if dID == globalDeploymentID() {
-				err := c.PeerBucketMakeWithVersioningHandler(ctx, bucket, opts)
-				if err != nil {
-					return state.annotateErr(makeBucketWithVersion, fmt.Errorf("error healing bucket for site replication %w from %s -> %s",
-						err, latestPeerName, peerName))
-				}
-			} else {
-				admClient, err := state.getAdminClient(dID)
-				if err != nil {
-					return state.annotateErr(configureReplication, fmt.Errorf("unable to use admin client for %s: %w", dID, err))
-				}
-				if err = admClient.SRPeerBucketOps(ctx, bucket, madmin.MakeWithVersioningBktOp, optsMap); err != nil {
-					return state.annotatePeerErr(peerName, makeBucketWithVersion, err)
-				}
-				if err = admClient.SRPeerBucketOps(ctx, bucket, madmin.ConfigureReplBktOp, nil); err != nil {
-					return state.annotatePeerErr(peerName, configureReplication, err)
-				}
-			}
-		}
-		if len(missingB) > 0 {
-			// configure replication from current cluster to other clusters
-			err := c.PeerBucketConfigureReplHandler(ctx, bucket)
-			if err != nil {
-				return state.annotateErr(configureReplication, err)
-			}
-		}
-		return nil
-	}
-	// all buckets are marked deleted across sites at this point. It should be safe to purge the .minio.sys/buckets/.deleted/<bucket> entry
-	// from disk
-	if deleteOp == Purge {
-		for _, dID := range missingB {
-			peerName := info.Sites[dID].Name
-			if dID == globalDeploymentID() {
-				c.purgeDeletedBucket(ctx, objAPI, bucket)
-			} else {
-				admClient, err := state.getAdminClient(dID)
-				if err != nil {
-					return state.annotateErr(configureReplication, fmt.Errorf("unable to use admin client for %s: %w", dID, err))
-				}
-				if err = admClient.SRPeerBucketOps(ctx, bucket, madmin.PurgeDeletedBucketOp, nil); err != nil {
-					return state.annotatePeerErr(peerName, deleteBucket, err)
-				}
-			}
-		}
-	}
-	// Mark buckets deleted on remaining peers
-	if deleteOp == MarkDelete {
-		for _, dID := range withB {
-			peerName := info.Sites[dID].Name
-			if dID == globalDeploymentID() {
-				err := c.PeerBucketDeleteHandler(ctx, bucket, DeleteBucketOptions{
-					Force: true,
-				})
-				if err != nil {
-					return state.annotateErr(deleteBucket, fmt.Errorf("error healing bucket for site replication %w from %s -> %s",
-						err, latestPeerName, peerName))
-				}
-			} else {
-				admClient, err := state.getAdminClient(dID)
-				if err != nil {
-					return state.annotateErr(configureReplication, fmt.Errorf("unable to use admin client for %s: %w", dID, err))
-				}
-				if err = admClient.SRPeerBucketOps(ctx, bucket, madmin.ForceDeleteBucketBktOp, nil); err != nil {
-					return state.annotatePeerErr(peerName, deleteBucket, err)
-				}
-			}
-		}
-	}
-
-	return nil
+	// Use the hook's checked source and receiver paths. Never replace a
+	// live generation just because another site's timestamp is newer.
+	return c.MakeBucketHook(ctx, bucket, MakeBucketOptions{
+		CreatedAt: at, LockEnabled: here.meta.ObjectLockConfig != nil && *here.meta.ObjectLockConfig != "", srScope: state.bucketScope,
+	})
 }
 
 func (c *SiteReplicationSys) healBucketReplicationConfig(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo, opts *validateReplicationDestinationOptions) error {

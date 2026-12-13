@@ -929,16 +929,16 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 			// exists elsewhere
 			if err == dns.ErrNoEntriesFound || err == dns.ErrNotImplemented {
 				// Proceed to creating a bucket.
-				if err = objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
+				if err = globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts); err != nil {
 					writeCreateError(err)
 					return
 				}
 
 				if err = globalDNSConfig.Put(bucket); err != nil {
-					objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
-						Force:      true,
-						SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
-					})
+					// A replicated bucket is already visible to writers.
+					if !globalSiteReplicationSys.isEnabled() {
+						objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{Force: true})
+					}
 					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 					return
 				}
@@ -975,7 +975,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// Proceed to creating a bucket.
-	if err := objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
+	if err := globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts); err != nil {
 		writeCreateError(err)
 		return
 	}
@@ -1857,10 +1857,14 @@ func (api objectAPIHandlers) DeleteBucketHandler(w http.ResponseWriter, r *http.
 	}
 
 	// Attempt to delete bucket.
-	if err := objectAPI.DeleteBucket(ctx, bucket, DeleteBucketOptions{
-		Force:      forceDelete,
-		SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
-	}); err != nil {
+	replicated := globalSiteReplicationSys.isEnabled()
+	var err error
+	if replicated {
+		err = globalSiteReplicationSys.deleteSRBucket(ctx, objectAPI, bucket, nil, forceDelete)
+	} else {
+		err = objectAPI.DeleteBucket(ctx, bucket, DeleteBucketOptions{Force: forceDelete})
+	}
+	if err != nil {
 		apiErr := toAPIError(ctx, err)
 		if _, ok := err.(BucketNotEmpty); ok {
 			if globalBucketVersioningSys.Enabled(bucket) || globalBucketVersioningSys.Suspended(bucket) {
@@ -1879,11 +1883,12 @@ func (api objectAPIHandlers) DeleteBucketHandler(w http.ResponseWriter, r *http.
 		}
 	}
 
-	globalNotificationSys.DeleteBucketMetadata(ctx, bucket)
-	globalReplicationPool.Get().deleteResyncMetadata(ctx, bucket)
-
-	// Call site replication hook.
-	replLogIf(ctx, globalSiteReplicationSys.DeleteBucketHook(ctx, bucket, forceDelete))
+	if replicated {
+		replLogIf(ctx, globalSiteReplicationSys.DeleteBucketHook(ctx, objectAPI, bucket))
+	} else {
+		globalNotificationSys.DeleteBucketMetadata(ctx, bucket)
+		globalReplicationPool.Get().deleteResyncMetadata(ctx, bucket)
+	}
 
 	// Write success response.
 	writeSuccessNoContent(w)

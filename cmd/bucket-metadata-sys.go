@@ -168,6 +168,9 @@ func (sys *BucketMetadataSys) mutateLocked(ctx context.Context, bucket string, p
 				return err
 			}
 		}
+		if at := srExpectedCreated(ctx); !at.IsZero() && !meta.Created.Equal(at) {
+			return errSRBucketConflict
+		}
 		changed, err = fn(lockCtx, objAPI, &meta)
 		if err != nil || !changed {
 			return err
@@ -730,7 +733,9 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []stri
 			// herd upon start up sequence.
 			time.Sleep(25*time.Millisecond + time.Duration(rand.Int63n(int64(100*time.Millisecond))))
 
-			_, _ = sys.objAPI.HealBucket(ctx, buckets[index], madmin.HealOpts{Recreate: true})
+			if _, err := sys.objAPI.HealBucket(ctx, buckets[index], madmin.HealOpts{Recreate: true}); isErrBucketNotFound(err) {
+				return err
+			}
 			meta, err := loadBucketMetadata(ctx, sys.objAPI, buckets[index])
 			if err != nil {
 				return err
