@@ -19,7 +19,9 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"strconv"
 	"time"
@@ -33,8 +35,35 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
+// The SDK starts its listener asynchronously. A mirror must know when the
+// source is subscribed before it inventories either side. Keep this opt-in:
+// ordinary watchers can still observe the available nodes during an outage.
+const (
+	mirrorListenHeader = "X-Silo-Mirror-Listen"
+	mirrorListenReady  = "ready-v1"
+)
+
+func waitForListenPeers(ctx context.Context, ready <-chan struct{}, peers int) bool {
+	if peers == 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range peers {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
 func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := newContext(r, w, "ListenNotification")
+	ctx, cancel := context.WithCancel(newContext(r, w, "ListenNotification"))
+	defer cancel()
 
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
 
@@ -60,7 +89,7 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 		}
 	}
 
-	values := r.Form
+	values := maps.Clone(r.Form)
 
 	var prefix string
 	if len(values[peerRESTListenPrefix]) > 1 {
@@ -136,7 +165,15 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 					bugLogIf(ctx, err, "event: Encode failed")
 					continue
 				}
-				mergeCh <- append(grid.GetByteBuffer()[:0], buf.Bytes()...)
+				data := grid.GetByteBuffer()
+				data = append(data[:0], buf.Bytes()...)
+				select {
+				case mergeCh <- data:
+				case <-ctx.Done():
+					grid.PutByteBuffer(data)
+					grid.PutByteBuffer(buf.Bytes())
+					return
+				}
 			case <-ctx.Done():
 				grid.PutByteBuffer(buf.Bytes())
 				return
@@ -159,13 +196,6 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 	if bucketName != "" {
 		values.Set(peerRESTListenBucket, bucketName)
 	}
-	for _, peer := range peers {
-		if peer == nil {
-			continue
-		}
-		peer.Listen(ctx, mergeCh, values)
-	}
-
 	var (
 		emptyEventTicker <-chan time.Time
 		keepAliveTicker  <-chan time.Time
@@ -191,11 +221,40 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 		keepAliveTicker = t.C
 	}
 
+	// The private grid request flag must not come from the public query.
+	values.Del(peerRESTListenReady)
+	var ready chan struct{}
+	if r.Header.Get(mirrorListenHeader) == mirrorListenReady {
+		ready = make(chan struct{}, len(peers))
+		values.Set(peerRESTListenReady, mirrorListenReady)
+	}
+	for _, peer := range peers {
+		if peer != nil {
+			peer.Listen(ctx, mergeCh, values, ready)
+		}
+	}
+
 	enc := json.NewEncoder(w)
+	if ready != nil {
+		if !waitForListenPeers(ctx, ready, len(peers)) {
+			if ctx.Err() == nil {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrSlowDown), r.URL)
+			}
+			return
+		}
+		// Flush the existing empty heartbeat immediately. No object event
+		// is synthesized and the normal periodic ping cadence is unchanged.
+		w.Header().Set(mirrorListenHeader, mirrorListenReady)
+		if err := enc.Encode(struct{ Records []event.Event }{}); err != nil {
+			return
+		}
+		xhttp.Flush(w)
+	}
 	for {
 		select {
 		case ev := <-mergeCh:
 			_, err := w.Write(ev)
+			grid.PutByteBuffer(ev)
 			if err != nil {
 				return
 			}
@@ -203,7 +262,6 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 				// Flush if nothing is queued
 				xhttp.Flush(w)
 			}
-			grid.PutByteBuffer(ev)
 		case <-emptyEventTicker:
 			if err := enc.Encode(struct{ Records []event.Event }{}); err != nil {
 				return

@@ -78,6 +78,8 @@ const (
 	peerRESTListenPrefix = "prefix"
 	peerRESTListenSuffix = "suffix"
 	peerRESTListenEvents = "events"
+	peerRESTListenReady  = "listen-ready"
+	peerListenHeartbeat  = "{\"Records\":null}\n"
 	peerRESTLogMask      = "log-mask"
 )
 
