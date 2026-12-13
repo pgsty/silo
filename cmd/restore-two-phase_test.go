@@ -655,12 +655,14 @@ func TestRestoreStagingDropsRecreatedTmp(t *testing.T) {
 			}
 			disks := restoreTwoPhaseFaulty(t, r, wrap...)
 			err := r.z.RestoreTransitionedObject(t.Context(), r.bucket, r.object, nativeRestoreOptions(r, oi.VersionID))
-			entries := restoreTwoPhaseEntries(t, r, disks, oi.VersionID)
 			if recreated == 2 {
 				if err == nil {
 					t.Fatal("a copy staged completely on two of four drives was published")
 				}
-				for i, fi := range entries {
+				// A failed stage can return before the background retry clears
+				// the ongoing marker. Still verify the final state of every drive.
+				restoreIsolationSettled(t, r, oi.VersionID)
+				for i, fi := range restoreTwoPhaseEntries(t, r, disks, oi.VersionID) {
 					if !restoreTwoPhaseUnrestored(fi) {
 						t.Errorf("drive %d after a failed staging: %q", i, fi.Metadata[xhttp.AmzRestore])
 					}
@@ -670,6 +672,7 @@ func TestRestoreStagingDropsRecreatedTmp(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			entries := restoreTwoPhaseEntries(t, r, disks, oi.VersionID)
 			if restoreTwoPhaseRestored(entries[0]) {
 				t.Error("the drive with missing parts got the restored copy")
 			}
