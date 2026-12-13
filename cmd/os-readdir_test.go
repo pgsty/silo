@@ -247,3 +247,40 @@ func TestReadDirN(t *testing.T) {
 		os.RemoveAll(dir)
 	}
 }
+
+// A directory can change between reads, but a sibling added during the
+// walk must not cause stable entries to be returned a second time.
+func TestReadDirConcurrentInsert(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin directory cursor regression")
+	}
+	dir := t.TempDir()
+	create := func(prefix string, n int) {
+		for i := range n {
+			if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("%s-%03d", prefix, i)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const stable = 64
+	create("stable", stable)
+	seen := make(map[string]bool)
+	err := readDirFn(dir, func(name string, typ os.FileMode) error {
+		if len(seen) == 0 {
+			create("added", 128)
+		}
+		if seen[name] {
+			t.Fatalf("duplicate directory entry %q", name)
+		}
+		seen[name] = true
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range stable {
+		if name := fmt.Sprintf("stable-%03d", i); !seen[name] {
+			t.Fatalf("missing directory entry %q", name)
+		}
+	}
+}

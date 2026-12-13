@@ -23,7 +23,9 @@ package cmd
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -161,10 +163,68 @@ func parseDirEnt(buf []byte) (consumed int, name []byte, typ os.FileMode, err er
 	return consumed, nameBuf[:nameLen], typ, nil
 }
 
+// Darwin emulates syscall.ReadDirent by reopening the directory and
+// skipping the number of entries read so far. Inserting a sibling between
+// batches can repeat a name, even at EOF. File.ReadDir keeps one directory
+// stream open for the entire walk.
+func readDirStream(dirPath string, opts readDirOpts, fn func(string, os.FileMode) error) error {
+	d, err := Open(dirPath)
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	defer d.Close()
+
+	for opts.count != 0 {
+		batch := 1000
+		if opts.count > 0 {
+			batch = min(batch, opts.count)
+		}
+		stop := globalOSMetrics.time(osMetricReadDirent)
+		items, readErr := d.ReadDir(batch)
+		stop()
+		for _, item := range items {
+			name, typ := item.Name(), item.Type()
+			if typ&os.ModeSymlink != 0 {
+				fi, err := Stat(pathJoin(dirPath, name))
+				if err != nil {
+					if osIsNotExist(err) || isSysErrPathNotFound(err) || isSysErrTooManySymlinks(err) {
+						continue
+					}
+					return err
+				}
+				if !opts.followDirSymlink && fi.IsDir() {
+					continue
+				}
+				typ = fi.Mode().Type()
+			}
+			if fn(name, typ) == errDoneForNow {
+				return nil
+			}
+			if opts.count > 0 {
+				opts.count--
+			}
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr != nil {
+			return osErrToFileErr(readErr)
+		}
+	}
+	return nil
+}
+
 // readDirFn applies the fn() function on each entries at dirPath, doesn't recurse into
 // the directory itself, if the dirPath doesn't exist this function doesn't return
 // an error.
 func readDirFn(dirPath string, fn func(name string, typ os.FileMode) error) error {
+	if runtime.GOOS == "darwin" {
+		err := readDirStream(dirPath, readDirOpts{count: -1}, fn)
+		if err == errFileNotFound {
+			return nil
+		}
+		return err
+	}
 	fd, err := openFileWithFD(dirPath, readMode, 0o666)
 	if err != nil {
 		if osErrToFileErr(err) == errFileNotFound {
@@ -257,6 +317,20 @@ func readDirFn(dirPath string, fn func(name string, typ os.FileMode) error) erro
 // Return count entries at the directory dirPath and all entries
 // if count is set to -1
 func readDirWithOpts(dirPath string, opts readDirOpts) (entries []string, err error) {
+	if runtime.GOOS == "darwin" {
+		err = readDirStream(dirPath, opts, func(name string, typ os.FileMode) error {
+			if typ.IsDir() {
+				entries = append(entries, name+SlashSeparator)
+			} else if typ.IsRegular() {
+				entries = append(entries, name)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return entries, nil
+	}
 	fd, err := openFileWithFD(dirPath, readMode, 0o666)
 	if err != nil {
 		if !osIsPermission(err) {
