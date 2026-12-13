@@ -4017,7 +4017,7 @@ func (s *TestSuiteIAM) TestOpenIDServiceAcc(c *check) {
 var testAppParams = OpenIDClientAppParams{
 	ClientID:     "minio-client-app",
 	ClientSecret: "minio-client-app-secret",
-	ProviderURL:  "http://127.0.0.1:5556/dex",
+	ProviderURL:  os.Getenv(EnvTestOpenIDServer),
 	RedirectURL:  "http://127.0.0.1:10000/oauth_callback",
 }
 
