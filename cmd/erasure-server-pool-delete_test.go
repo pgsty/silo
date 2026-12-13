@@ -295,6 +295,56 @@ func TestPoolsBulkDeleteReplicationIdentity(t *testing.T) {
 	}
 }
 
+// A suspended DELETE reuses the null ID, but a previous null marker may
+// now be older than data written while versioning was enabled again.
+func TestPoolsReplaceHistoricalNullMarker(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pools=%d", n), func(t *testing.T) {
+			z, bucket := bulkDeletePools(t, n)
+			const key = "re-enabled"
+			ctx := t.Context()
+			base := UTCNow().Add(-time.Hour)
+			put := func(value string, offset time.Duration) string {
+				return putConsistencyObject(t, z, bucket, key, 0, value, ObjectOptions{
+					Versioned: true, MTime: base.Add(offset),
+				}).VersionID
+			}
+			remove := func(offset time.Duration) {
+				t.Helper()
+				when := base.Add(offset)
+				oi, err := z.DeleteObject(ctx, bucket, key, ObjectOptions{VersionSuspended: true, MTime: when})
+				if err != nil || !oi.DeleteMarker || oi.VersionID != nullVersionID {
+					t.Fatalf("delete: marker=%v version=%q err=%v", oi.DeleteMarker, oi.VersionID, err)
+				}
+				oi, err = z.GetObjectInfo(ctx, bucket, key, ObjectOptions{VersionSuspended: true})
+				if !isErrObjectNotFound(err) || !oi.DeleteMarker || !oi.ModTime.Equal(when) {
+					t.Fatalf("expected current null marker at %v, got version=%q marker=%v time=%v err=%v",
+						when, oi.VersionID, oi.DeleteMarker, oi.ModTime, err)
+				}
+			}
+			first := put("before", 0)
+			remove(time.Minute)
+			second := put("after", 2*time.Minute)
+			if body := bulkDeleteBody(t, z, bucket, key, ""); body != "after" {
+				t.Fatalf("expected live data after enabling versioning, got %q", body)
+			}
+			remove(3 * time.Minute)
+			for id, want := range map[string]string{first: "before", second: "after"} {
+				if got := bulkDeleteBody(t, z, bucket, key, id); got != want {
+					t.Errorf("version %q: got %q, want %q", id, got, want)
+				}
+			}
+			_, err := z.DeleteObject(ctx, bucket, key, ObjectOptions{VersionSuspended: true, VersionID: nullVersionID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if body := bulkDeleteBody(t, z, bucket, key, ""); body != "after" {
+				t.Errorf("removing the marker did not reveal the newest data: %q", body)
+			}
+		})
+	}
+}
+
 func TestPoolsBulkDeleteNullBeforeMarker(t *testing.T) {
 	for _, n := range []int{1, 2, 3} {
 		t.Run(fmt.Sprintf("pools=%d", n), func(t *testing.T) {

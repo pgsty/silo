@@ -2469,10 +2469,15 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		if opts.SkipFreeVersion {
 			fi.SetSkipTierFreeVersion()
 		}
-		if opts.VersionID != "" {
+		switch {
+		case opts.VersionID != "":
 			fi.VersionID = opts.VersionID
-		} else if opts.Versioned {
+		case opts.Versioned:
 			fi.VersionID = mustGetUUID()
+		default:
+			// Replace any historical null marker, as in DeleteObjects.
+			// MarkDeleted would update it in place, leaving newer data visible.
+			fi.MarkDeleted = false
 		}
 		// versioning suspended means we add `null` version as
 		// delete marker. Add delete marker, since we don't have
