@@ -431,7 +431,7 @@ func (sys *S3PeerSys) MakeBucket(ctx context.Context, bucket string, opts MakeBu
 func (client *remotePeerS3Client) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
 	conn := client.gridConn()
 	if conn == nil {
-		return nil
+		return errPeerOffline
 	}
 
 	mss := grid.NewMSSWith(map[string]string{

@@ -185,6 +185,42 @@ func (b BucketMetadata) ObjectLocking() bool {
 	return b.LockEnabled || (b.objectLockConfig != nil && b.objectLockConfig.Enabled())
 }
 
+// hasFullObjectLock checks the stored documents before parseAllConfigs can
+// normalize an explicitly suspended or prefix-excluded versioning document.
+func (b BucketMetadata) hasFullObjectLock() (bool, error) {
+	if len(b.ObjectLockConfigXML) == 0 {
+		return false, nil
+	}
+	// ParseObjectLockConfig requires ObjectLockEnabled to be Enabled.
+	if _, err := objectlock.ParseObjectLockConfig(bytes.NewReader(b.ObjectLockConfigXML)); err != nil {
+		return false, err
+	}
+	if len(b.VersioningConfigXML) == 0 {
+		// Older locked buckets stored only the lock XML. The metadata loader
+		// enables full-bucket versioning for that representation.
+		return true, nil
+	}
+	versions, err := versioning.ParseConfig(bytes.NewReader(b.VersioningConfigXML))
+	if err != nil {
+		return false, err
+	}
+	return versions.Enabled() && !versions.PrefixesExcluded(), nil
+}
+
+// publishStored refreshes the resident configuration without saving or
+// migrating it. The caller holds metadata.lock across the read and publication.
+func (b *BucketMetadata) publishStored(ctx context.Context, obj ObjectLayer, bucket string) error {
+	if b.Name != bucket {
+		return InsufficientWriteQuorum{Bucket: bucket}
+	}
+	b.defaultTimestamps()
+	if err := b.parseAllConfigs(ctx, obj); err != nil {
+		return err
+	}
+	globalBucketMetadataSys.Set(bucket, *b)
+	return nil
+}
+
 // SetCreatedAt preserves the CreatedAt time for bucket across sites in site replication. It defaults to
 // creation time of bucket on this cluster in all other cases.
 func (b *BucketMetadata) SetCreatedAt(createdAt time.Time) {

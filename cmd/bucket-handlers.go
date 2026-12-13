@@ -52,7 +52,6 @@ import (
 	sse "github.com/minio/minio/internal/bucket/encryption"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/bucket/versioning"
 	"github.com/minio/minio/internal/config/dns"
 	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/etag"
@@ -782,36 +781,45 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 // the stored configuration. Apply legacy files in memory to avoid migrating
 // an existing bucket as a side effect of the retry.
 func checkExistingBucketLock(ctx context.Context, obj ObjectLayer, bucket string) APIError {
-	meta, err := readBucketMetadata(ctx, obj, bucket)
+	lockCtx, unlock, err := lockBucketMetadata(ctx, obj, bucket)
+	if err != nil {
+		return toAPIError(ctx, err)
+	}
+	var published bool
+	defer func() {
+		unlock()
+		if published && globalIsDistErasure {
+			globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
+		}
+	}()
+	meta, err := readBucketMetadata(lockCtx, obj, bucket)
 	if err != nil && !errors.Is(err, errConfigNotFound) {
 		return toAPIError(ctx, err)
 	}
-	if meta.Created.IsZero() {
+	legacy := meta.Created.IsZero()
+	if legacy {
 		meta.Name = bucket
-		configs, err := meta.getAllLegacyConfigs(ctx, obj)
+		configs, err := meta.getAllLegacyConfigs(lockCtx, obj)
 		if err != nil {
 			return toAPIError(ctx, err)
 		}
 		meta.applyLegacyConfigs(configs)
 	}
-	if len(meta.ObjectLockConfigXML) == 0 {
-		return errorCodes.ToAPIErr(ErrObjectLockConfigurationNotAllowed)
-	}
-	// ParseObjectLockConfig requires ObjectLockEnabled to be Enabled.
-	if _, err := objectlock.ParseObjectLockConfig(bytes.NewReader(meta.ObjectLockConfigXML)); err != nil {
-		return toAPIError(ctx, err)
-	}
-	if len(meta.VersioningConfigXML) == 0 {
-		// Older locked buckets stored only the lock XML. The metadata loader
-		// enables full-bucket versioning for that representation.
-		return noError
-	}
-	versions, err := versioning.ParseConfig(bytes.NewReader(meta.VersioningConfigXML))
+	locked, err := meta.hasFullObjectLock()
 	if err != nil {
 		return toAPIError(ctx, err)
 	}
-	if !versions.Enabled() || versions.PrefixesExcluded() {
+	if !locked {
 		return errorCodes.ToAPIErr(ErrObjectLockConfigurationNotAllowed)
+	}
+	// An earlier ForceCreate can have committed but lost both its replies
+	// and the immediate readback. Make object writers see the protection
+	// we just verified. Keep legacy retries free of peer-triggered migration.
+	if !legacy {
+		if err := meta.publishStored(lockCtx, obj, bucket); err != nil {
+			return toAPIError(ctx, err)
+		}
+		published = true
 	}
 	return noError
 }
@@ -935,9 +943,6 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 					return
 				}
 
-				// Load updated bucket metadata into memory.
-				globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
-
 				// Make sure to add Location information here only for bucket
 				w.Header().Set(xhttp.Location, pathJoin(SlashSeparator, bucket))
 
@@ -974,9 +979,6 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 		writeCreateError(err)
 		return
 	}
-
-	// Load updated bucket metadata into memory.
-	globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
 
 	// Call site replication hook
 	replLogIf(ctx, globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts))
@@ -1986,6 +1988,12 @@ func (api objectAPIHandlers) GetBucketObjectLockConfigHandler(w http.ResponseWri
 	// check if user has permissions to perform this operation
 	if s3Error := checkRequestAuthType(ctx, r, policy.GetBucketObjectLockConfigurationAction, bucket, ""); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+		return
+	}
+
+	// A failed creation can leave a durable configuration without a bucket.
+	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true}); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
 
