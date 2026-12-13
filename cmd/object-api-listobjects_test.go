@@ -1105,6 +1105,17 @@ func testDeleteObjectVersion(obj ObjectLayer, instanceType string, t1 TestErrHan
 }
 
 // Wrapper for calling ListObjectVersions tests for both Erasure multiple disks and single node setup.
+// S3 rejects a version-id-marker without a key-marker with 400 InvalidArgument
+// ("A version-id marker cannot be specified without a key marker"), not 501.
+func TestListObjectVersionsVersionMarkerWithoutKeyMarker(t *testing.T) {
+	z := &erasureServerPools{}
+	_, err := z.ListObjectVersions(t.Context(), "bucket", "", "", "some-version-id", "", 10)
+	apiErr := toAPIError(t.Context(), err)
+	if apiErr.Code != "InvalidArgument" || apiErr.HTTPStatusCode != 400 {
+		t.Fatalf("got %s (%d), want InvalidArgument (400)", apiErr.Code, apiErr.HTTPStatusCode)
+	}
+}
+
 func TestListObjectVersions(t *testing.T) {
 	ExecObjectLayerTest(t, testListObjectVersions)
 }

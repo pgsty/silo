@@ -2205,7 +2205,7 @@ func (z *erasureServerPools) ListObjectsV2(ctx context.Context, bucket, prefix, 
 func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, prefix, marker, versionMarker, delimiter string, maxKeys int) (ListObjectVersionsInfo, error) {
 	loi := ListObjectVersionsInfo{}
 	if marker == "" && versionMarker != "" {
-		return loi, NotImplemented{}
+		return loi, InvalidArgument{Bucket: bucket, Err: errors.New("A version-id marker cannot be specified without a key marker")}
 	}
 
 	opts := listPathOptions{
