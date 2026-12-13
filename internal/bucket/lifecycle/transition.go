@@ -90,8 +90,7 @@ func (tDays *TransitionDays) UnmarshalXML(d *xml.Decoder, startElement xml.Start
 	return nil
 }
 
-// MarshalXML encodes number of days to expire if it is non-zero and
-// encodes empty string otherwise
+// MarshalXML encodes the transition delay, including an immediate transition.
 func (tDays TransitionDays) MarshalXML(e *xml.Encoder, startElement xml.StartElement) error {
 	return e.EncodeElement(int(tDays), startElement)
 }
@@ -116,8 +115,17 @@ func (t Transition) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
 	if !t.set {
 		return nil
 	}
-	type transitionWrapper Transition
-	return enc.EncodeElement(transitionWrapper(t), start)
+	// A zero delay means immediate transition. Older configurations may
+	// omit both fields. Only a date-based schedule should omit Days.
+	var days *TransitionDays
+	if t.IsDateNull() || t.Days != 0 {
+		days = &t.Days
+	}
+	return enc.EncodeElement(struct {
+		Days         *TransitionDays `xml:"Days,omitempty"`
+		Date         TransitionDate  `xml:"Date,omitempty"`
+		StorageClass string          `xml:"StorageClass,omitempty"`
+	}{days, t.Date, t.StorageClass}, start)
 }
 
 // UnmarshalXML decodes transition field from the XML form.

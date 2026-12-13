@@ -91,3 +91,37 @@ func TestTransitionUnmarshalXML(t *testing.T) {
 		}
 	}
 }
+
+func TestTransitionScheduleRoundTrip(t *testing.T) {
+	const date = "<Date>2030-01-01T00:00:00Z</Date>"
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"immediate", "<Days>0</Days>", "<Days>0</Days>"},
+		{"legacy implicit zero", "", "<Days>0</Days>"},
+		{"delayed", "<Days>30</Days>", "<Days>30</Days>"},
+		{"absolute", date, date},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const begin = "<Transition>"
+			const end = "<StorageClass>WARM</StorageClass></Transition>"
+			var tr Transition
+			if err := xml.Unmarshal([]byte(begin+tc.input+end), &tr); err != nil {
+				t.Fatal(err)
+			}
+			if err := tr.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			out, err := xml.Marshal(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := begin + tc.want + end; string(out) != want {
+				t.Fatalf("got %s, want %s", out, want)
+			}
+		})
+	}
+	if b, err := xml.Marshal(Transition{}); err != nil || len(b) != 0 {
+		t.Fatalf("unexpected unset action %q, err %v", b, err)
+	}
+}
