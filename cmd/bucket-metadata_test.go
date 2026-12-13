@@ -17,7 +17,11 @@
 
 package cmd
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/tinylib/msgp/msgp"
+)
 
 func TestBucketMetadataCorsRoundTrip(t *testing.T) {
 	meta := newBucketMetadata("test-cors")
@@ -62,5 +66,38 @@ func TestBucketMetadataRetiredAccessTiering(t *testing.T) {
 	}
 	if got.versioningConfig == nil || !got.versioningConfig.Enabled() {
 		t.Fatal("unrelated versioning lost")
+	}
+}
+
+// A legacy writer re-encodes just the fields it understands. Its tag
+// edit must survive, and an absent CORS extension must stay absent.
+func TestBucketMetadataLegacyTagRewrite(t *testing.T) {
+	meta := newBucketMetadata("legacy-tags")
+	meta.Created = UTCNow()
+	meta.VersioningConfigXML = enabledBucketVersioningConfig
+	meta.TaggingConfigXML = []byte(`<Tagging><TagSet><Tag><Key>k</Key><Value>after</Value></Tag></TagSet></Tagging>`)
+	meta.TaggingConfigUpdatedAt = UTCNow()
+	meta.CorsConfigXML = []byte(`<CORSConfiguration><CORSRule><AllowedOrigin>https://old.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>`)
+	meta.CorsConfigUpdatedAt = UTCNow()
+	data, err := meta.MarshalMsg(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = msgp.Remove("CorsConfigXML", data)
+	data = msgp.Remove("CorsConfigUpdatedAt", data)
+	got := newBucketMetadata(meta.Name)
+	if _, err := got.UnmarshalMsg(data); err != nil {
+		t.Fatal(err)
+	}
+	got.defaultTimestamps()
+	if err := got.parseAllConfigs(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got.taggingConfig == nil || got.taggingConfig.ToMap()["k"] != "after" ||
+		!got.TaggingConfigUpdatedAt.Equal(meta.TaggingConfigUpdatedAt) || got.versioningConfig == nil || !got.versioningConfig.Enabled() {
+		t.Fatal("lost shared metadata on legacy rewrite")
+	}
+	if got.corsConfig != nil || got.corsConfigErr != nil || len(got.CorsConfigXML) != 0 || !got.CorsConfigUpdatedAt.IsZero() {
+		t.Fatal("unexpected CORS state after legacy rewrite")
 	}
 }
