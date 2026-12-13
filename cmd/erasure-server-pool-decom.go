@@ -18,12 +18,16 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math/rand"
 	"net/http"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -698,6 +702,101 @@ func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi dec
 	return err
 }
 
+// resumeDecommissionRetirement handles an interruption after removing the
+// source shards but before publishing the source xl.meta change. A concurrent
+// application delete is also reported as NotFound. Never authorize retirement
+// on the basis of that error or a destination metadata lookup alone.
+//
+// Limit recovery to an unambiguous two-pool move of a single, immutable
+// plain PUT. Leave other cases for the existing post-walk verification.
+func (z *erasureServerPools) resumeDecommissionRetirement(ctx context.Context, source int, bucket string, version FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(z.serverPools) != 2 || isMinioMetaBucketName(bucket) || normalizeVersionID(version.VersionID) == nullVersionID ||
+		version.Size <= 0 || version.Deleted || version.IsRemote() || version.InlineData() || len(version.Parts) != 1 {
+		return nil
+	}
+	object := encodeDirObject(version.Name)
+	lock := z.NewNSLock(bucket, object)
+	lkctx, err := lock.GetLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock(lkctx)
+	ctx = lkctx.Context()
+	if !z.IsSuspended(source) || z.IsSuspended(1-source) {
+		return nil
+	}
+
+	// Use metadata-only reads to see the source version even though
+	// ReadVersion with ReadData can return NotFound for a missing shard.
+	src := z.serverPools[source].getHashedSet(object).getDisks()
+	dst := z.serverPools[1-source].getHashedSet(object).getDisks()
+	if len(src) == 0 || len(src) != len(dst) {
+		return nil
+	}
+	vid := version.VersionID
+	metas, errs := readAllFileInfo(ctx, src, "", bucket, object, vid, false, false)
+	for i, fi := range metas {
+		if errs[i] != nil || fi.VersionID != vid || fi.NumVersions != 1 || fi.InlineData() || !fi.ModTime.Equal(version.ModTime) {
+			return nil
+		}
+	}
+	ref, digests, err := healETagQuorum(metas[0], metas, errs)
+	if err != nil {
+		return nil
+	}
+	_, missing := readAllFileInfo(ctx, src, "", bucket, object, vid, true, false)
+	if countErrs(missing, errFileNotFound) != len(src) {
+		return nil
+	}
+
+	// Only the inline flag and drive-local fields may differ. Verify the
+	// destination bytes against the original ETag and any stored checksum.
+	copies, errs := readAllFileInfo(ctx, dst, "", bucket, object, vid, true, false)
+	want := healObjectIdentity(ref)
+	for i, fi := range copies {
+		if errs[i] != nil || !fi.InlineData() || len(fi.Data) == 0 || !fi.ModTime.Equal(ref.ModTime) ||
+			fi.Erasure.Index != ref.Erasure.Distribution[i] {
+			return nil
+		}
+		got := healObjectIdentity(fi)
+		got.Metadata = maps.Clone(got.Metadata)
+		delete(got.Metadata, ReservedMetadataPrefixLower+"inline-data")
+		if !reflect.DeepEqual(got, want) {
+			return nil
+		}
+	}
+	gr, err := z.serverPools[1-source].GetObjectNInfo(ctx, bucket, object, nil, nil, ObjectOptions{
+		VersionID: vid, NoLock: true, NoDecryption: true, NoAuditLog: true,
+	})
+	if err != nil {
+		return err
+	}
+	defer gr.Close()
+	writers := make([]io.Writer, len(digests))
+	for i := range digests {
+		writers[i] = digests[i].Hash
+	}
+	n, err := io.Copy(io.MultiWriter(writers...), gr)
+	if err != nil {
+		return err
+	}
+	if n != ref.Size {
+		return errHealInconsistent
+	}
+	for _, d := range digests {
+		if !bytes.Equal(d.Sum(nil), d.want) {
+			return errHealInconsistent
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return z.retireMovedVersionsLocked(ctx, bucket, object, source, []FileInfo{ref}, nil)
+}
+
 // decommissionPool repeats the walk while persistent versions leave the
 // source. A pass can miss a late child or one hidden by an older peer's walk.
 func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool *erasureSets, bi decomBucketInfo) error {
@@ -866,9 +965,10 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 							NoAuditLog:   true,
 						})
 					if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
-						// object deleted by the application, nothing to do here we move on.
+						err = z.resumeDecommissionRetirement(ctx, idx, bi.Name, version)
+						decomLogIf(ctx, err)
 						ignore = true
-						stopFn(0, nil)
+						stopFn(0, err)
 						break
 					}
 					if err != nil {
