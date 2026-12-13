@@ -62,14 +62,4 @@ We found the following APIs to be redundant or less useful outside of AWS S3. If
 
 Silo recommends using Linux operating system for production workloads.
 
-- Objects must not have conflicting objects as parent objects, applications using this behavior should change their behavior and use non-conflicting unique keys, for example situations such as following conflicting key patterns are not supported.
-
-```
-PUT <bucketname>/a/b/1.txt
-PUT <bucketname>/a/b
-```
-
-```
-PUT <bucketname>/a/b
-PUT <bucketname>/a/b/1.txt
-```
+- When both `a/b` and `a/b/1.txt` are stored, Silo 20261207 and earlier affected versions may omit the child from listings and scans. Builds with [#396](https://github.com/pgsty/silo/pull/396) include both visible keys. Use distinct file and directory names for filesystem backups. See [conflicting objects and upgrade considerations](https://silo.pgsty.com/operations/concepts/thresholds/#conflicting-objects).
