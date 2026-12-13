@@ -321,11 +321,15 @@ func TestServerConfigLDAPProxyStorage(t *testing.T) {
 					t.Fatal(err)
 				}
 				saved := disk[config.IdentityLDAPSubSys][config.Default]
-				if _, ok := saved.Lookup(key); ok || saved.Get(config.Comment) != "keep" {
+				if v, ok := saved.Lookup(key); ok != (value != "") || v != value || saved.Get(config.Comment) != "keep" {
 					t.Fatal("unexpected LDAP settings on disk")
 				}
-				if v, ok := disk[ldapProxyStorage][config.Default].Lookup(key); ok != (value != "") || v != value {
+				if _, ok := disk[ldapProxyStorage]; ok {
 					t.Fatal("unexpected proxy extension on disk")
+				}
+				// Released SILO merges defaults without consulting the extension.
+				if got := disk.Merge()[config.IdentityLDAPSubSys][config.Default].Get(key); got != value {
+					t.Fatalf("previous SILO would read %q, want %q", got, value)
 				}
 				live := cfg[config.IdentityLDAPSubSys][config.Default]
 				if v, ok := live.Lookup(key); !ok || v != value || live.Get(config.Comment) != "keep" {
@@ -379,7 +383,16 @@ func TestServerConfigLDAPProxyLegacyRewrite(t *testing.T) {
 	disk := serverConfigForStorage(check(old, allowed))
 	check(disk, allowed)
 
-	// An older writer keeps its own LDAP changes and drops unknown subsystems.
+	// Read the development format, but only ever write the released format.
+	disk = config.Config{
+		config.IdentityLDAPSubSys: {config.Default: {{Key: config.Comment, Value: "keep"}}},
+		ldapProxyStorage:          {config.Default: {{Key: key, Value: allowed}}},
+	}
+	roundTrip := serverConfigForStorage(check(disk, allowed))
+	if got := roundTrip[config.IdentityLDAPSubSys][config.Default].Get(key); got != allowed {
+		t.Fatalf("proxy list after rewrite = %q", got)
+	}
+	// A writer with no explicit proxy list keeps its own LDAP changes.
 	legacy := config.Config{config.IdentityLDAPSubSys: {config.Default: {{Key: config.Comment, Value: "changed"}}}}
 	if got := check(legacy, ""); got[config.IdentityLDAPSubSys][config.Default].Get(config.Comment) != "changed" {
 		t.Fatal("lost legacy LDAP change")

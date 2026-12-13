@@ -61,10 +61,9 @@ func migrateLDAPProxyConfig(ctx context.Context, objAPI ObjectLayer, data []byte
 	if err := json.Unmarshal(data, &disk); err != nil {
 		return err
 	}
-	if _, exists := disk[ldapProxyStorage]; exists {
-		return nil
-	}
-	if _, inline := disk[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); !inline {
+	_, extension := disk[ldapProxyStorage]
+	value, inline := disk[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies)
+	if !extension && (!inline || value != "") {
 		return nil
 	}
 	// Only normalize the canonical JSON produced by the previous writer.
@@ -72,8 +71,13 @@ func migrateLDAPProxyConfig(ctx context.Context, objAPI ObjectLayer, data []byte
 	if err != nil || !bytes.Equal(data, original) {
 		return err
 	}
+	// Only migrate an unambiguous extension. Do not rewrite a conflict,
+	// including an inline reset next to an older list.
+	if extension && !restoreLDAPProxySetting(disk) {
+		return nil
+	}
 	projected := serverConfigForStorage(disk)
-	if _, ambiguous := projected[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); ambiguous {
+	if _, remains := projected[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); !extension && remains {
 		return nil
 	}
 	return writeServerConfig(ctx, objAPI, projected, ObjectOptions{

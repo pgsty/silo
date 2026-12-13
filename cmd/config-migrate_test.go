@@ -326,13 +326,38 @@ func TestServerConfigLDAPProxyMigration(t *testing.T) {
 		t.Fatalf("repeated migration changed config: %v", err)
 	}
 
-	// Losing the object between the read and the conditional PUT must
-	// neither recreate it nor keep the old trust list active in memory.
-	old := config.Config{config.IdentityLDAPSubSys: {config.Default: {{Key: xldap.STSTrustedProxies, Value: "192.0.2.7/32"}}}}
+	// A development build stored explicit trust outside the LDAP subsystem.
+	// Move it back exactly once, so a released SILO can also read the list.
+	const allowed = "192.0.2.7/32"
+	old := config.Config{
+		config.IdentityLDAPSubSys: {config.Default: {{Key: config.Comment, Value: "keep"}}},
+		ldapProxyStorage:          {config.Default: {{Key: xldap.STSTrustedProxies, Value: allowed}}},
+	}
 	data, err := json.Marshal(old)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := saveConfig(ctx, obj, file, data); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		cfg, err = readConfigWithoutMigrate(ctx, obj)
+		if err != nil || cfg[config.IdentityLDAPSubSys][config.Default].Get(xldap.STSTrustedProxies) != allowed {
+			t.Fatalf("explicit proxy migration: %v", err)
+		}
+		raw, info, err := readConfigWithMetadata(ctx, obj, file, ObjectOptions{})
+		var stored config.Config
+		if err != nil || json.Unmarshal(raw, &stored) != nil || stored[ldapProxyStorage] != nil ||
+			stored[config.IdentityLDAPSubSys][config.Default].Get(xldap.STSTrustedProxies) != allowed {
+			t.Fatalf("proxy setting not readable on rollback: %v", err)
+		}
+		if i > 0 && !info.ModTime.Equal(migrated.ModTime) {
+			t.Fatal("restart rewrote the explicit list")
+		}
+		migrated = info
+	}
+	// Losing the object between the read and the conditional PUT must
+	// neither recreate it nor keep the old trust list active in memory.
 	if err := saveConfig(ctx, obj, file, data); err != nil {
 		t.Fatal(err)
 	}

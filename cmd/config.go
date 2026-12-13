@@ -131,17 +131,18 @@ func saveServerConfigHistory(ctx context.Context, objAPI ObjectLayer, kv []byte)
 	return saveConfig(ctx, objAPI, historyFile, kv)
 }
 
-// Older MinIO checks every LDAP key even when LDAP is disabled, but
-// ignores unknown subsystems. Keep a configured allowlist in the same
-// object, outside that key set. A legacy rewrite can drop the extension,
-// in which case Merge supplies the default of trusting no proxies.
+// Read the short-lived development format. Released SILO versions only
+// recognize an explicit proxy list in identity_ldap.
 const ldapProxyStorage = "silo_identity_ldap"
 
+// Omit the empty default, which unmodified MinIO rejects even with LDAP
+// disabled. Preserve explicit lists where previous SILO can read and edit
+// them. Never retain a second copy that could outlive an explicit reset.
 func serverConfigForStorage(cfg config.Config) config.Config {
 	targets := cfg[config.IdentityLDAPSubSys]
 	kvs := targets[config.Default]
 	proxies, ok := kvs.LookupKV(xldap.STSTrustedProxies)
-	if !ok {
+	if !ok || proxies.Value != "" {
 		return cfg
 	}
 	// New can share its KVS backing arrays with the registered defaults.
@@ -155,28 +156,26 @@ func serverConfigForStorage(cfg config.Config) config.Config {
 	targets = maps.Clone(targets)
 	targets[config.Default] = kvs
 	cfg[config.IdentityLDAPSubSys] = targets
-	if proxies.Value == "" {
-		delete(cfg, ldapProxyStorage)
-	} else {
-		cfg[ldapProxyStorage] = map[string]config.KVS{config.Default: {proxies}}
-	}
+	delete(cfg, ldapProxyStorage)
 	return cfg
 }
 
 // Read the extension only alongside its LDAP configuration. An inline
 // value from an earlier SILO takes precedence, including an explicit reset.
-func restoreLDAPProxySetting(cfg config.Config) {
+func restoreLDAPProxySetting(cfg config.Config) bool {
 	ext := cfg[ldapProxyStorage]
 	delete(cfg, ldapProxyStorage)
 	proxies := ext[config.Default]
 	ldap := cfg[config.IdentityLDAPSubSys]
 	kvs, ok := ldap[config.Default]
 	if !ok || len(ext) != 1 || len(proxies) != 1 || proxies[0].Key != xldap.STSTrustedProxies {
-		return
+		return false
 	}
 	if _, present := kvs.Lookup(xldap.STSTrustedProxies); !present {
 		ldap[config.Default] = append(kvs, proxies[0])
+		return true
 	}
+	return false
 }
 
 func saveServerConfig(ctx context.Context, objAPI ObjectLayer, cfg config.Config) error {
