@@ -370,6 +370,54 @@ func TestPoolsBulkDeleteNullBeforeMarker(t *testing.T) {
 	}
 }
 
+// An explicit null DELETE must remove the marker even if versioning was
+// re-enabled. Recreating a historical marker would hide the newest data.
+func TestPoolsPurgeNullMarkerAfterEnable(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pools=%d", n), func(t *testing.T) {
+			z, bucket := bulkDeletePools(t, n)
+			ctx := t.Context()
+			for _, bulk := range []bool{false, true} {
+				for _, newer := range []bool{false, true} {
+					key := fmt.Sprintf("bulk=%t-newer=%t", bulk, newer)
+					base := UTCNow().Add(-time.Hour)
+					old := putConsistencyObject(t, z, bucket, key, 0, "old", ObjectOptions{Versioned: true, MTime: base})
+					oi, err := z.DeleteObject(ctx, bucket, key, ObjectOptions{VersionSuspended: true, MTime: base.Add(time.Minute)})
+					if err != nil || !oi.DeleteMarker || oi.VersionID != nullVersionID {
+						t.Fatalf("%s: create marker: %v, %v", key, oi.DeleteMarker, err)
+					}
+					want := "old"
+					if newer {
+						want = "new"
+						putConsistencyObject(t, z, bucket, key, 0, want, ObjectOptions{Versioned: true, MTime: base.Add(2 * time.Minute)})
+					}
+					if bulk {
+						objects := []ObjectToDelete{{ObjectV: ObjectV{ObjectName: key, VersionID: nullVersionID}}}
+						_, errs := z.DeleteObjects(ctx, bucket, objects, ObjectOptions{Versioned: true})
+						if errs[0] != nil {
+							t.Fatalf("%s: bulk purge: %v", key, errs[0])
+						}
+					} else {
+						oi, err = z.DeleteObject(ctx, bucket, key, ObjectOptions{Versioned: true, VersionID: nullVersionID})
+						if err != nil || !oi.DeleteMarker || oi.VersionID != nullVersionID {
+							t.Fatalf("%s: purge response: marker=%v version=%q err=%v", key, oi.DeleteMarker, oi.VersionID, err)
+						}
+					}
+					if _, err := z.GetObjectInfo(ctx, bucket, key, ObjectOptions{VersionID: nullVersionID}); !isErrVersionNotFound(err) {
+						t.Errorf("%s: expected null marker to be removed, got %v", key, err)
+					}
+					if got := bulkDeleteBody(t, z, bucket, key, old.VersionID); got != "old" {
+						t.Errorf("%s: prior version changed to %q", key, got)
+					}
+					if got := bulkDeleteBody(t, z, bucket, key, ""); got != want {
+						t.Errorf("%s: latest is %q, want %q", key, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestPoolsBulkDeletePartialCleanupRetry(t *testing.T) {
 	for _, kind := range []string{"unversioned", "null", "uuid"} {
 		t.Run(kind, func(t *testing.T) {
