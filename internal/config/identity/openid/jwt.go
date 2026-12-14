@@ -152,6 +152,9 @@ const (
 	azpClaim = "azp"
 	issClaim = "iss"
 	subClaim = "sub"
+
+	// Match the encoded session token buffer size in internal/jwt.
+	maxIDTokenSize = 64 * 1024
 )
 
 func (p *providerCfg) matchesIssuer(issuer string) bool {
@@ -189,6 +192,11 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 	pCfg, ok := r.arnProviderCfgsMap[arn]
 	if !ok {
 		return fmt.Errorf("Role %s does not exist", arn)
+	}
+
+	// Bound the input before decoding claims or retrying with refreshed keys.
+	if len(token) > maxIDTokenSize {
+		return fmt.Errorf("STS JWT token exceeds %d bytes", maxIDTokenSize)
 	}
 
 	mclaims := jwtgo.MapClaims(claims)

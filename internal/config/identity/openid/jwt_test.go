@@ -281,6 +281,63 @@ func TestJWTAcceptsRS256(t *testing.T) {
 	}
 }
 
+func TestJWTSizeLimit(t *testing.T) {
+	const (
+		limit = 64 * 1024
+		kid   = "rsa-kid"
+	)
+	key := mustGenerateRSAKey(t)
+	server, hits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &key.PublicKey))
+	defer server.Close()
+	cfg := newTestOpenIDConfig(t, server.URL, "client", "")
+	if err := cfg.PopulatePublicKey(DummyRoleARN); err != nil {
+		t.Fatal(err)
+	}
+
+	sign := func(n int) string {
+		t.Helper()
+		token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, jwtgo.MapClaims{
+			"iss":    testIssuer,
+			"aud":    "client",
+			"sub":    "user",
+			"exp":    time.Now().Add(time.Hour).Unix(),
+			"groups": []string{strings.Repeat("g", n)},
+		})
+		token.Header["kid"] = kid
+		signed, err := token.SignedString(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+
+	// Fill the remaining encoded space with complete base64 groups.
+	n := base64.RawURLEncoding.DecodedLen(limit - len(sign(0)))
+	atLimit, overLimit := sign(n), sign(n+1)
+	if len(atLimit) != limit || len(overLimit) != limit+1 {
+		t.Fatalf("unexpected signed token sizes: %d and %d", len(atLimit), len(overLimit))
+	}
+	claims := map[string]any{}
+	if err := cfg.Validate(t.Context(), DummyRoleARN, atLimit, "", "", claims); err != nil {
+		t.Fatalf("valid token at the size limit: %v", err)
+	}
+	if claims["sub"] != "user" {
+		t.Error("missing subject at the size limit")
+	}
+
+	claims = map[string]any{"iss": "original"}
+	err := cfg.Validate(t.Context(), DummyRoleARN, overLimit, "", "", claims)
+	if err == nil || !strings.Contains(err.Error(), "65536 bytes") {
+		t.Fatalf("expected a token size error, got %v", err)
+	}
+	if len(claims) != 1 || claims["iss"] != "original" {
+		t.Error("oversized token changed the caller's claims")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("expected only the initial JWKS fetch, got %d requests", got)
+	}
+}
+
 func TestJWTRetryRefreshesPublicKey(t *testing.T) {
 	const (
 		clientID = "client-id"
