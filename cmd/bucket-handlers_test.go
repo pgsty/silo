@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
@@ -793,6 +794,86 @@ func testListBucketsHandler(obj ObjectLayer, instanceType, bucketName string, ap
 	// execute the object layer set to `nil` test.
 	// `ExecObjectLayerAPINilTest` manages the operation.
 	ExecObjectLayerAPINilTest(t, "", "", instanceType, apiRouter, nilReq)
+}
+
+func TestDeleteObjectsRequestLimit(t *testing.T) {
+	// A full batch of escaped, maximum-length keys and version IDs must fit.
+	const version = "384be953-12b9-4be0-88ab-1cbf272db48d"
+	entry := "<Object><Key>" + strings.Repeat("&quot;", 1024) + "</Key><VersionId>" + version + "</VersionId></Object>"
+	body := `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + strings.Repeat(entry, maxDeleteList) + "<Quiet>true</Quiet></Delete>"
+	var req DeleteObjectsRequest
+	if err := xmlDecoder(strings.NewReader(body), &req, maxDeleteRequestSize); err != nil {
+		t.Fatal(err)
+	}
+	if !req.Quiet || len(req.Objects) != maxDeleteList {
+		t.Fatalf("quiet=%v, objects=%d", req.Quiet, len(req.Objects))
+	}
+	want := ObjectV{ObjectName: strings.Repeat(`"`, 1024), VersionID: version}
+	for i, obj := range req.Objects {
+		if obj.ObjectV != want {
+			t.Fatalf("unexpected key or version at index %d", i)
+		}
+	}
+
+	// Stop at the opening tag of the first object beyond the limit.
+	prefix := "<Delete>" + strings.Repeat("<Object><Key>item</Key></Object>", maxDeleteList) + "<Object>"
+	d := xml.NewDecoder(strings.NewReader(prefix + "<Key>next</Key></Object></Delete>"))
+	var over DeleteObjectsRequest
+	if err := d.Decode(&over); !errors.Is(err, errTooManyDeleteObjects) {
+		t.Fatalf("extra object: got %v, want %v", err, errTooManyDeleteObjects)
+	}
+	if len(over.Objects) != maxDeleteList || d.InputOffset() != int64(len(prefix)) {
+		t.Fatalf("decoded %d objects through byte %d, want %d through byte %d", len(over.Objects), d.InputOffset(), maxDeleteList, len(prefix))
+	}
+}
+
+func TestAPIDeleteMultipleObjectsLimits(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, []string{"DeleteMultipleObjects"}, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const entry = "<Object><Key>item</Key></Object>"
+	full := "<Delete>" + strings.Repeat(entry, maxDeleteList) + "</Delete>"
+	extra := "<Delete>" + strings.Repeat(entry, maxDeleteList+1) + "</Delete>"
+	for _, tc := range []struct {
+		name, body, accessKey string
+		declaredSize          int64
+		want                  APIErrorCode
+	}{
+		{"full batch", full, globalActiveCred.AccessKey, 0, ErrNone},
+		{"empty batch", "<Delete/>", globalActiveCred.AccessKey, 0, ErrMalformedXML},
+		{"incomplete object", "<Delete><Object>", globalActiveCred.AccessKey, 0, ErrMalformedXML},
+		{"extra object", extra, globalActiveCred.AccessKey, 0, ErrMalformedXML},
+		{"anonymous", extra, "", 0, ErrMalformedXML},
+		{"authentication takes precedence", extra, "Invalid-AccessID", 0, ErrInvalidAccessKeyID},
+		{"declared size", full, globalActiveCred.AccessKey, maxDeleteRequestSize + 1, ErrEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := tc.declaredSize
+			if size == 0 {
+				size = int64(len(tc.body))
+			}
+			req, err := newTestSignedRequestV4(http.MethodPost, getDeleteMultipleObjectsURL("", bucket),
+				size, strings.NewReader(tc.body), tc.accessKey, globalActiveCred.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if tc.want == ErrNone {
+				var resp DeleteObjectsResponse
+				if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &resp) != nil || len(resp.Errors) != 0 || len(resp.DeletedObjects) != maxDeleteList {
+					t.Fatalf("status %d, deleted %d, errors %d", rec.Code, len(resp.DeletedObjects), len(resp.Errors))
+				}
+				return
+			}
+			want := errorCodes[tc.want]
+			if got := apiErrorCode(t, rec); rec.Code != want.HTTPStatusCode || got != want.Code {
+				t.Fatalf("got %d %s, want %d %s", rec.Code, got, want.HTTPStatusCode, want.Code)
+			}
+		})
+	}
 }
 
 // Wrapper for calling DeleteMultipleObjects HTTP handler tests for both Erasure multiple disks and single node setup.

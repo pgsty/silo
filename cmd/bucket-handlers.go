@@ -437,17 +437,16 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		return
 	}
 
-	// The max. XML contains 100000 object names (each at most 1024 bytes long) + XML overhead
-	const maxBodySize = 2 * 100000 * 1024
-
-	if r.ContentLength > maxBodySize {
+	if r.ContentLength > maxDeleteRequestSize {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
 		return
 	}
 
 	// Unmarshal list of keys to be deleted.
 	deleteObjectsReq := &DeleteObjectsRequest{}
-	if err := xmlDecoder(r.Body, deleteObjectsReq, maxBodySize); err != nil {
+	err := xmlDecoder(r.Body, deleteObjectsReq, maxDeleteRequestSize)
+	tooManyObjects := errors.Is(err, errTooManyDeleteObjects)
+	if err != nil && !tooManyObjects {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
@@ -475,8 +474,8 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
-	// Return Malformed XML as S3 spec if the number of objects is empty.
-	if len(deleteObjectsReq.Objects) == 0 || len(deleteObjectsReq.Objects) > maxDeleteList {
+	// Keep authentication errors ahead of object count errors.
+	if len(deleteObjectsReq.Objects) == 0 || tooManyObjects {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedXML), r.URL)
 		return
 	}
