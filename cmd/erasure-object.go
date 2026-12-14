@@ -1468,6 +1468,14 @@ func (er erasureObjects) preflightPutObject(ctx context.Context, bucket, object 
 	return er.checkPutObject(held.Context(), bucket, object, opts, nil)
 }
 
+// A copy or pool move can change the shard layout. Only the writer that
+// stores the new data can mark it inline. Keep the source metadata intact.
+func cloneMetadataForDataWrite(src map[string]string) map[string]string {
+	metadata := cloneMSS(src)
+	delete(metadata, ReservedMetadataPrefixLower+"inline-data")
+	return metadata
+}
+
 // putObject wrapper for erasureObjects PutObject
 func (er erasureObjects) putObject(ctx context.Context, bucket string, object string, r *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
 	if !opts.NoAuditLog {
@@ -1479,7 +1487,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	// Refuse an already failed condition before reading the body. Pooled
 	// writes do this during pool selection. A caller holding the write lock
 	// for the whole operation needs just one check.
-	userDefined := cloneMSS(opts.UserDefined)
+	userDefined := cloneMetadataForDataWrite(opts.UserDefined)
 	checkStored := opts.CheckPrecondFn != nil || opts.ReplicaLockReconcile
 	if opts.NoLock && checkStored {
 		if err := er.checkPutObject(ctx, bucket, object, opts, userDefined); err != nil {

@@ -30,6 +30,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1020,6 +1021,85 @@ func TestPutObjectSmallInlineData(t *testing.T) {
 	gr.Close()
 	if !bytes.Equal(output.Bytes(), bigData) {
 		t.Fatalf("Corrupted data found")
+	}
+}
+
+func TestDataWriteInlineMetadata(t *testing.T) {
+	ctx := t.Context()
+	z, set, bucket := multipartListingFixture(t)
+	// With a zero inline threshold only the empty object is inlined.
+	setTestStandardParity(t, 2)
+	const note = "x-amz-meta-note"
+	source := putConsistencyObject(t, z, bucket, "empty", 0, "", ObjectOptions{
+		UserDefined: map[string]string{note: "keep"},
+	})
+	if !source.Inlined {
+		t.Fatal("empty PUT did not set its inline marker")
+	}
+
+	opts := ObjectOptions{UserDefined: source.UserDefined}
+	putConsistencyObject(t, z, bucket, "external", 0, "data", opts)
+	id, parts := multipartConditionUpload(t, z, bucket, "multipart", 0, opts)
+	staged, _, err := set.checkUploadIDExists(ctx, bucket, "multipart", id, false)
+	if err != nil || staged.InlineData() || staged.Metadata[note] != "keep" {
+		t.Fatalf("staged upload: inline=%v note=%q err=%v", staged.InlineData(), staged.Metadata[note], err)
+	}
+	// A pending upload initiated before an upgrade can still have the marker.
+	rewriteMultipartIdentity(t, set, bucket, "multipart", id, func(metadata map[string]string) {
+		metadata[ReservedMetadataPrefixLower+"inline-data"] = "true"
+	})
+	if _, err := z.CompleteMultipartUpload(ctx, bucket, "multipart", id, parts, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !(FileInfo{Metadata: source.UserDefined}).InlineData() {
+		t.Fatal("data write cleared the caller's inline marker")
+	}
+	for _, key := range []string{"external", "multipart"} {
+		for i, disk := range set.getDisks() {
+			fi, err := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+			if err != nil || fi.InlineData() || fi.Metadata[note] != "keep" {
+				t.Fatalf("%s disk %d: inline=%v note=%q err=%v", key, i, fi.InlineData(), fi.Metadata[note], err)
+			}
+		}
+	}
+}
+
+func TestHealLegacyMultipartLayout(t *testing.T) {
+	ctx := t.Context()
+	z, set, bucket := multipartListingFixture(t)
+	setTestStandardParity(t, 2)
+	const key = "multipart"
+	disks, swap := installListingDiskSwitch(set)
+	defer swap(disks)
+	offline := slices.Clone(disks)
+	offline[0] = nil
+	swap(offline)
+	parts := []string{strings.Repeat("a", globalMinPartSize), "tail"}
+	migrationTestObject(t, z, bucket, key, 0, true, parts, ObjectOptions{Speedtest: true})
+	swap(disks)
+
+	// Model an older copy whose metadata kept the source layout. The
+	// returning drive must receive both parts as independently readable files.
+	for _, disk := range disks[1:] {
+		fi, err := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi.SetInlineData()
+		if err := disk.WriteMetadata(ctx, "", bucket, key, fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := set.HealObject(ctx, bucket, key, "", madmin.HealOpts{ScanMode: madmin.HealDeepScan}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := disks[0].ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+	if err != nil || fi.InlineData() || len(fi.Parts) != len(parts) {
+		t.Fatalf("repaired layout: inline=%v parts=%d err=%v", fi.InlineData(), len(fi.Parts), err)
+	}
+	resp, err := disks[0].VerifyFile(ctx, bucket, key, fi)
+	if err != nil || resp == nil || !slices.Equal(resp.Results, []int{checkPartSuccess, checkPartSuccess}) {
+		t.Fatalf("repaired parts: %v, %v", resp, err)
 	}
 }
 

@@ -395,12 +395,6 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		if err != nil {
 			return er.failHealResult(refMeta, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
 		}
-		if !latestMeta.InlineData() {
-			// RenameData replaces the destination data directory before
-			// committing xl.meta. Keep every live source intact if that rename
-			// fails, including when exactly a read quorum remains.
-			latestMeta.DataDir = mustGetUUID()
-		}
 	}
 	// The restore fields fence native restores and restored-copy cleanup.
 	// Heal copies them only as a quorum of the drives holds them; while the
@@ -416,6 +410,23 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	dataErrsByDisk, dataErrsByPart := checkObjectWithAllParts(ctx, onlineDisks, partsMetadata,
 		errs, latestMeta, filterDisksByETag, bucket, object, scanMode)
+
+	// Keep verified external parts in part files on repaired drives. A
+	// missing inline payload alone is insufficient to change the layout.
+	if latestMeta.Size > 0 && len(latestMeta.Data) == 0 && latestMeta.InlineData() {
+		for i, parts := range dataErrsByDisk {
+			if len(partsMetadata[i].Data) == 0 && slices.Contains(parts, checkPartSuccess) {
+				latestMeta.Metadata = cloneMetadataForDataWrite(latestMeta.Metadata)
+				break
+			}
+		}
+	}
+	if filterDisksByETag && !latestMeta.InlineData() {
+		// RenameData replaces the destination data directory before
+		// committing xl.meta. Keep every live source intact if that rename
+		// fails, including when exactly a read quorum remains.
+		latestMeta.DataDir = mustGetUUID()
+	}
 
 	var erasure Erasure
 	if !latestMeta.Deleted && !latestMeta.IsRemote() {

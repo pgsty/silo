@@ -559,7 +559,7 @@ func (er erasureObjects) newMultipartUpload(ctx context.Context, bucket string, 
 		}
 	}
 
-	userDefined := cloneMSS(opts.UserDefined)
+	userDefined := cloneMetadataForDataWrite(opts.UserDefined)
 	userDefined[multipartMetaBucket] = bucket
 	userDefined[multipartMetaObject] = object
 	if opts.DataMovement {
@@ -1630,6 +1630,8 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	delete(fi.Metadata, multipartMetaBucket)
 	delete(fi.Metadata, multipartMetaObject)
 	delete(fi.Metadata, multipartMetaDataMovement)
+	// Uploads started on older servers may still carry the source layout.
+	delete(fi.Metadata, ReservedMetadataPrefixLower+"inline-data")
 
 	// Save the final object size and modtime.
 	fi.Size = objectSize

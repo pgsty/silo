@@ -532,12 +532,6 @@ func checkObjectWithAllParts(ctx context.Context, onlineDisks []StorageAPI, part
 			dataErrsByPart[0][i] = convPartErrToInt(verifyErr)
 			continue
 		}
-		if meta.InlineData() && meta.Size > 0 && len(meta.Data) == 0 {
-			for p := range latestMeta.Parts {
-				dataErrsByPart[p][i] = checkPartFileCorrupt
-			}
-			continue
-		}
 
 		var (
 			verifyErr  error
@@ -560,11 +554,18 @@ func checkObjectWithAllParts(ctx context.Context, onlineDisks []StorageAPI, part
 			verifyErr = errDiskNotFound
 		}
 
+		// Older copies can have an inline marker but store their shards
+		// in part files. If both are absent, retain the corruption verdict
+		// so a lost inline payload cannot count toward dangling cleanup.
+		missingInline := meta.Size > 0 && len(meta.Data) == 0 && meta.InlineData()
 		for p := range latestMeta.Parts {
 			if verifyErr != nil {
 				dataErrsByPart[p][i] = convPartErrToInt(verifyErr)
 			} else {
 				dataErrsByPart[p][i] = verifyResp.Results[p]
+			}
+			if missingInline && dataErrsByPart[p][i] == checkPartFileNotFound {
+				dataErrsByPart[p][i] = checkPartFileCorrupt
 			}
 		}
 	}

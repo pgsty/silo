@@ -825,3 +825,36 @@ func TestCheckObjectWithAllPartsMissingResult(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckObjectWithAllPartsInlineMetadata(t *testing.T) {
+	for _, mode := range []madmin.HealScanMode{madmin.HealNormalScan, madmin.HealDeepScan} {
+		t.Run(fmt.Sprintf("scanMode=%d", mode), func(t *testing.T) {
+			meta := nativeAuditMetadata()
+			for i := range meta[:3] {
+				meta[i].SetInlineData()
+			}
+			mixed := &CheckPartsResp{Results: []int{checkPartSuccess, checkPartFileNotFound}}
+			disks := []StorageAPI{
+				&checkPartsResultDisk{resp: mixed},
+				&checkPartsResultDisk{err: errFileNotFound},
+				&checkPartsResultDisk{err: errDiskNotFound},
+				&checkPartsResultDisk{resp: mixed}, // ordinary external parts
+			}
+			byDisk, byPart := checkObjectWithAllParts(t.Context(), disks, meta, make([]error, len(disks)),
+				meta[0], false, "bucket", "object", mode)
+			want := map[int][]int{
+				0: {checkPartSuccess, checkPartFileCorrupt},
+				1: {checkPartFileCorrupt, checkPartFileCorrupt},
+				2: {checkPartDiskNotFound, checkPartDiskNotFound},
+				3: {checkPartSuccess, checkPartFileNotFound},
+			}
+			if !reflect.DeepEqual(byDisk, want) {
+				t.Errorf("results by disk: got %v, want %v", byDisk, want)
+			}
+			second := []int{checkPartFileCorrupt, checkPartFileCorrupt, checkPartDiskNotFound, checkPartFileNotFound}
+			if !reflect.DeepEqual(byPart[1], second) {
+				t.Errorf("second part: got %v, want %v", byPart[1], second)
+			}
+		})
+	}
+}
