@@ -22,12 +22,22 @@ type RulesMap map[Name]Rules
 
 // add - adds event names, prefixes, suffixes and target ID to rules map.
 func (rulesMap RulesMap) add(eventNames []Name, pattern string, targetID TargetID) {
-	rules := make(Rules)
-	rules.Add(pattern, targetID)
+	// If pattern is empty, add '*' wildcard to match all.
+	if pattern == "" {
+		pattern = "*"
+	}
 
 	for _, eventName := range eventNames {
 		for _, name := range eventName.Expand() {
-			rulesMap[name] = rulesMap[name].Union(rules)
+			rules := rulesMap[name]
+			if rules == nil {
+				rules = make(Rules)
+				rulesMap[name] = rules
+			}
+			if rules[pattern] == nil {
+				rules[pattern] = NewTargetIDSet()
+			}
+			rules[pattern].add(targetID)
 		}
 	}
 }
@@ -73,11 +83,6 @@ func (rulesMap RulesMap) Match(eventName Name, objectName string) TargetIDSet {
 
 // NewRulesMap - creates new rules map with given values.
 func NewRulesMap(eventNames []Name, pattern string, targetID TargetID) RulesMap {
-	// If pattern is empty, add '*' wildcard to match all.
-	if pattern == "" {
-		pattern = "*"
-	}
-
 	rulesMap := make(RulesMap)
 	rulesMap.add(eventNames, pattern, targetID)
 	return rulesMap

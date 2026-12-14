@@ -18,10 +18,10 @@
 package event
 
 import (
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"io"
-	"reflect"
 	"strings"
 	"unicode/utf8"
 
@@ -252,19 +252,8 @@ func (conf *Config) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		return err
 	}
 
-	// Empty queue list means user wants to delete the notification configuration.
-	if len(parsedConfig.QueueList) > 0 {
-		for i, q1 := range parsedConfig.QueueList[:len(parsedConfig.QueueList)-1] {
-			for _, q2 := range parsedConfig.QueueList[i+1:] {
-				// Removes the region from ARN if server region is not set
-				if q2.ARN.region != "" && q1.ARN.region == "" {
-					q2.ARN.region = ""
-				}
-				if reflect.DeepEqual(q1, q2) {
-					return &ErrDuplicateQueueConfiguration{q1}
-				}
-			}
-		}
+	if err := checkDuplicateQueues(parsedConfig.QueueList); err != nil {
+		return err
 	}
 
 	if len(parsedConfig.LambdaList) > 0 || len(parsedConfig.TopicList) > 0 {
@@ -273,6 +262,46 @@ func (conf *Config) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 
 	*conf = Config(parsedConfig)
 
+	return nil
+}
+
+// checkDuplicateQueues reports the first decoded queue with a later duplicate.
+func checkDuplicateQueues(queues []Queue) error {
+	if len(queues) < 2 {
+		return nil
+	}
+
+	type queueKey struct {
+		arn    ARN
+		id     string
+		rules  [2]FilterRule // At most one prefix and one suffix after XML decoding.
+		events string
+	}
+	seen := make(map[queueKey]struct{}, len(queues))
+	duplicate := -1
+	for i := len(queues) - 1; i >= 0; i-- {
+		q := &queues[i]
+		// Keep the original order of both lists. Varints delimit the event IDs.
+		events := make([]byte, 0, len(q.Events))
+		for _, name := range q.Events {
+			events = binary.AppendUvarint(events, uint64(name))
+		}
+		key := queueKey{arn: q.ARN, id: q.ID, events: string(events)}
+		copy(key.rules[:], q.Filter.RuleList.Rules)
+
+		if _, ok := seen[key]; ok {
+			duplicate = i
+		}
+		seen[key] = struct{}{}
+		// Only an earlier queue with no region can match any later region.
+		if key.arn.region != "" {
+			key.arn.region = ""
+			seen[key] = struct{}{}
+		}
+	}
+	if duplicate >= 0 {
+		return &ErrDuplicateQueueConfiguration{queues[duplicate]}
+	}
 	return nil
 }
 
@@ -299,7 +328,7 @@ func (conf *Config) ToRulesMap() RulesMap {
 	rulesMap := make(RulesMap)
 
 	for _, queue := range conf.QueueList {
-		rulesMap.Add(queue.ToRulesMap())
+		rulesMap.add(queue.Events, queue.Filter.RuleList.Pattern(), queue.ARN.TargetID)
 	}
 
 	return rulesMap

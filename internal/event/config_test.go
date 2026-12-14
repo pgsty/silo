@@ -517,6 +517,62 @@ func TestConfigUnmarshalXML(t *testing.T) {
 	}
 }
 
+func TestConfigDuplicateQueues(t *testing.T) {
+	east := Queue{
+		common: common{ID: "photos", Events: []Name{ObjectCreatedPut, ObjectCreatedPost}},
+		ARN:    TargetID{"1", "webhook"}.ToARN("us-east-1"),
+	}
+	west, noRegion := east, east
+	west.SetRegion("us-west-1")
+	noRegion.SetRegion("")
+	otherID, otherTarget, reversed := east, east, east
+	otherID.ID = "archive"
+	otherTarget.ARN.ID = "2"
+	reversed.Events = []Name{ObjectCreatedPost, ObjectCreatedPut}
+
+	prefix, suffix := FilterRule{"prefix", "photos/"}, FilterRule{"suffix", ".jpg"}
+	filtered, reordered := east, east
+	filtered.Filter.RuleList.Rules = []FilterRule{prefix, suffix}
+	reordered.Filter.RuleList.Rules = []FilterRule{suffix, prefix}
+
+	for _, tc := range []struct {
+		name      string
+		queues    []Queue
+		duplicate *Queue
+	}{
+		{"distinct fields and order", []Queue{east, west, otherID, otherTarget, reversed, filtered, reordered}, nil},
+		{"exact match", []Queue{filtered, filtered}, &filtered},
+		{"both regions omitted", []Queue{noRegion, noRegion}, &noRegion},
+		{"earlier region omitted", []Queue{noRegion, east}, &noRegion},
+		{"later region omitted", []Queue{east, noRegion}, nil},
+		{"middle region omitted", []Queue{east, noRegion, west}, &noRegion},
+		{"first original wins", []Queue{east, west, west, east}, &east},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := xml.Marshal(Config{QueueList: tc.queues})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got Config
+			err = xml.Unmarshal(data, &got)
+			if tc.duplicate != nil {
+				want := &ErrDuplicateQueueConfiguration{*tc.duplicate}
+				if !reflect.DeepEqual(err, want) {
+					t.Fatalf("got %v, want %v", err, want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.QueueList, tc.queues) {
+				t.Fatalf("got queues %v, want %v", got.QueueList, tc.queues)
+			}
+		})
+	}
+}
+
 func TestConfigValidate(t *testing.T) {
 	data := []byte(`
 <NotificationConfiguration  xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -828,6 +884,26 @@ func TestConfigToRulesMap(t *testing.T) {
 		if !reflect.DeepEqual(result, testCase.expectedResult) {
 			t.Fatalf("test %v: data: expected: %v, got: %v", i+1, testCase.expectedResult, result)
 		}
+	}
+}
+
+func TestConfigToRulesMapOverlappingQueues(t *testing.T) {
+	a, b := TargetID{"1", "webhook"}, TargetID{"2", "webhook"}
+	config := Config{QueueList: []Queue{
+		{common: common{Events: []Name{ObjectCreatedPut, ObjectCreatedPost}}, ARN: a.ToARN("")},
+		{common: common{Events: []Name{ObjectCreatedPut}}, ARN: b.ToARN("")},
+		{common: common{Events: []Name{ObjectCreatedPut}}, ARN: a.ToARN("")},
+		{common: common{Events: []Name{ObjectCreatedPut}, Filter: S3Key{
+			RuleList: FilterRuleList{Rules: []FilterRule{{"prefix", "photos/"}}},
+		}}, ARN: b.ToARN("")},
+	}}
+	want := RulesMap{
+		ObjectCreatedPut:  {"*": NewTargetIDSet(a, b), "photos/*": NewTargetIDSet(b)},
+		ObjectCreatedPost: {"*": NewTargetIDSet(a)},
+	}
+	got := config.ToRulesMap()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
 
