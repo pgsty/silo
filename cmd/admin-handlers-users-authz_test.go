@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7/pkg/signer"
+	"github.com/minio/minio/internal/arn"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/config"
 	"github.com/minio/minio/internal/config/identity/openid"
@@ -205,6 +208,27 @@ func TestIAMAdminGroupMembershipActions(t *testing.T) {
 	}
 }
 
+func iamAdminAssumeRole(t *testing.T, parent auth.Credentials, session string) auth.Credentials {
+	t.Helper()
+	form := url.Values{stsAction: {assumeRole}, stsVersion: {stsAPIVersion}}
+	if session != "" {
+		form.Set(stsPolicy, session)
+	}
+	body := form.Encode()
+	req := httptest.NewRequest(http.MethodPost, "https://example.org/", strings.NewReader(body))
+	req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+	req.Header.Set(xhttp.AmzContentSha256, getSHA256Hash([]byte(body)))
+	req = signer.SignV4STS(*req, parent.AccessKey, parent.SecretKey, globalSite.Region())
+	rec := httptest.NewRecorder()
+	(&stsAPIHandlers{}).AssumeRole(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("AssumeRole returned HTTP %d", rec.Code)
+	}
+	var resp AssumeRoleResponse
+	mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+	return resp.Result.Credentials
+}
+
 func TestIAMAdminPolicyMappingActions(t *testing.T) {
 	ctx, sys := iamAdminFixture(t)
 	api := adminAPIHandlers{}
@@ -256,13 +280,16 @@ func TestIAMAdminPolicyMappingActions(t *testing.T) {
 		{"mapping-parent-deny", restricted, "", http.StatusForbidden},
 		{"mapping-session", groups, listGroups, http.StatusOK},
 		{"mapping-session-deny", groups, listGroups + "," + denyUsers, http.StatusForbidden},
+		{"mapping-root", globalActiveCred, listGroups, http.StatusOK},
+		{"mapping-root-deny", globalActiveCred, listGroups + "," + denyUsers, http.StatusForbidden},
 	} {
 		doc := ""
 		if tc.session != "" {
 			doc = `{"Version":"2012-10-17","Statement":[` + tc.session + `]}`
 		}
 		caller := iamAdminServiceAccount(ctx, t, sys, tc.parent.AccessKey, tc.name, doc)
-		list(t, tc.name, caller, tc.want)
+		list(t, "service "+tc.name, caller, tc.want)
+		list(t, "STS "+tc.name, iamAdminAssumeRole(t, tc.parent, doc), tc.want)
 	}
 
 	t.Run("plugin", func(t *testing.T) {
@@ -280,9 +307,58 @@ func TestIAMAdminPolicyMappingActions(t *testing.T) {
 	}
 }
 
+func TestIAMAdminPolicyMappingExternalParents(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	api := adminAPIHandlers{}
+	const grant = `{"Effect":"Allow","Action":"admin:ListGroups"}`
+	batchAuthzPolicy(ctx, t, sys, "list-groups", grant)
+	batchAuthzPolicy(ctx, t, sys, "list-restricted", grant+`,{"Effect":"Deny","Action":"admin:ListUsers"}`)
+
+	// Use the same virtual parents and claims as the identity providers.
+	session := func(parent string, claims map[string]any, groups ...string) auth.Credentials {
+		t.Helper()
+		claims[expClaim] = UTCNow().Add(time.Hour).Unix()
+		cred, err := auth.GetNewCredentialsWithMetadata(claims, globalActiveCred.SecretKey)
+		mustIAM(t, err)
+		cred.ParentUser, cred.Groups = parent, groups
+		_, err = sys.SetTempUser(ctx, cred.AccessKey, cred, "")
+		mustIAM(t, err)
+		return cred
+	}
+	cases := []struct {
+		mapping string
+		want    int
+	}{
+		{"list-groups", http.StatusOK},
+		{"list-restricted", http.StatusForbidden},
+	}
+
+	const subject, issuer = "member", "https://idp.example"
+	role, err := arn.NewIAMRoleARN("mapping-reader", "")
+	mustIAM(t, err)
+	oidc := session(openIDParentUser(subject, issuer), map[string]any{subClaim: subject, issClaim: issuer, roleArnClaim: role.String()})
+	for _, tc := range cases {
+		sys.rolesMap = map[arn.ARN]string{role: tc.mapping}
+		rec := iamAdminCall(t, oidc, http.MethodGet, adminPathPrefix+adminAPIVersionPrefix+"/idp/builtin/policy-entities", nil, nil, api.ListPolicyMappingEntities)
+		assertIAMAdminStatus(t, "OpenID role "+tc.mapping, rec, tc.want)
+	}
+
+	// With no DN selectors the LDAP handler only reads local mappings.
+	store := sys.store.IAMStorageAPI.(*IAMObjectStore)
+	store.usersSysType = LDAPUsersSysType
+	sys.LDAPConfig.LDAP.Enabled = true
+	const dn, group = "uid=member,ou=people,dc=example", "cn=staff,ou=groups,dc=example"
+	ldap := session(dn, map[string]any{ldapUser: dn, ldapUserN: "member"}, group)
+	for _, tc := range cases {
+		_, err = sys.PolicyDBSet(ctx, group, tc.mapping, stsUser, true)
+		mustIAM(t, err)
+		rec := iamAdminCall(t, ldap, http.MethodGet, adminPathPrefix+adminAPIVersionPrefix+"/idp/ldap/policy-entities", nil, nil, api.ListLDAPPolicyMappingEntities)
+		assertIAMAdminStatus(t, "LDAP group "+tc.mapping, rec, tc.want)
+	}
+}
+
 func TestIAMAdminPolicyAssociationActions(t *testing.T) {
 	ctx, sys := iamAdminFixture(t)
-	target := iamAdminUser(ctx, t, sys, "mapping-target", "")
 	router := mux.NewRouter()
 	registerAdminRouter(router, true)
 	const (
@@ -300,12 +376,26 @@ func TestIAMAdminPolicyAssociationActions(t *testing.T) {
 	} {
 		batchAuthzPolicy(ctx, t, sys, tc.name, tc.statements)
 		caller := iamAdminUser(ctx, t, sys, tc.name, tc.name)
+		initial := ""
+		if tc.operation == "detach" {
+			initial = "readonly"
+		}
+		target := iamAdminUser(ctx, t, sys, tc.name+"-target", initial)
 		path := adminPathPrefix + adminAPIVersionPrefix + "/idp/builtin/policy/" + tc.operation
 		req := iamAdminRequest(t, caller, http.MethodPost, path, madmin.PolicyAssociationReq{User: target.AccessKey, Policies: []string{"readonly"}})
 		req.Header.Set("Content-Type", "application/octet-stream")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		assertIAMAdminStatus(t, tc.name, rec, tc.want)
+		got, err := sys.PolicyDBGet(target.AccessKey)
+		mustIAM(t, err)
+		wantAttached := initial != ""
+		if tc.want == http.StatusOK {
+			wantAttached = tc.operation == "attach"
+		}
+		if slices.Contains(got, "readonly") != wantAttached {
+			t.Errorf("%s: target policies = %v, want readonly attached = %t", tc.name, got, wantAttached)
+		}
 	}
 }
 

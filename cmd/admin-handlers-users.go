@@ -1904,6 +1904,7 @@ func (a adminAPIHandlers) SetPolicyForUserOrGroup(w http.ResponseWriter, r *http
 // pool status) can have independent grants and keep validateAdminReq semantics.
 func validatePolicyMappingReq(ctx context.Context, w http.ResponseWriter, r *http.Request, actions ...policy.AdminAction) (ObjectLayer, auth.Credentials) {
 	objectAPI, cred := validateAdminReq(ctx, w, r, actions...)
+	// Signature validation records ownership in the request context.
 	// Plugins return only a boolean per action and own the entire decision.
 	if objectAPI == nil || logger.GetReqInfo(ctx).Owner || newGlobalAuthZPluginFn() != nil {
 		return objectAPI, cred
@@ -1919,7 +1920,11 @@ func policyMappingDenied(r *http.Request, cred auth.Credentials, actions []polic
 	// Check the resolved policies directly. IAMSys.IsAllowed requires a
 	// positive session grant even in DenyOnly mode.
 	sets, err := globalIAMSys.resolveCredentialPolicySets(cred, false)
-	if err != nil || len(sets) == 0 {
+	if err != nil {
+		iamLogIf(r.Context(), err)
+		return true
+	}
+	if len(sets) == 0 {
 		return true
 	}
 	args := policy.Args{
