@@ -805,8 +805,8 @@ func getDecryptedETag(headers http.Header, objInfo ObjectInfo, copySource bool) 
 		key [32]byte
 		err error
 	)
-	// If ETag is contentMD5Sum return it as is.
-	if len(objInfo.ETag) == 32 {
+	// A plain MD5 sum or a shorter, preserved ETag cannot be sealed.
+	if len(objInfo.ETag) <= 32 {
 		return objInfo.ETag
 	}
 
@@ -838,10 +838,12 @@ func getDecryptedETag(headers http.Header, objInfo ObjectInfo, copySource bool) 
 
 // helper to decrypt Etag given object encryption key and encrypted ETag
 func tryDecryptETag(key []byte, encryptedETag string, sses3 bool) string {
-	// ETag for SSE-C or SSE-KMS encrypted objects need not be content MD5Sum.While encrypted
-	// md5sum is stored internally, return just the last 32 bytes of hex-encoded and
-	// encrypted md5sum string for SSE-C
+	// SSE-C and SSE-KMS expose the last 32 bytes of the encoded ETag.
+	// Replicated parts may carry a shorter ETag that must be kept intact.
 	if !sses3 {
+		if len(encryptedETag) <= 32 {
+			return encryptedETag
+		}
 		return encryptedETag[len(encryptedETag)-32:]
 	}
 	var objectKey crypto.ObjectKey

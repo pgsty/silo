@@ -210,6 +210,39 @@ func TestDecryptETag(t *testing.T) {
 	}
 }
 
+func TestDecryptETagFormatting(t *testing.T) {
+	const digest = "916516b396f0f4d4f2a0e7177557bec4"
+	for _, tt := range []struct {
+		stored string
+		want   string
+	}{
+		{"", ""},
+		{"opaque", "opaque"},
+		{digest[:31], digest[:31]},
+		{digest, digest},
+		{"a" + digest, digest},
+		{strings.Repeat("ab", 32) + digest, digest},
+	} {
+		if got := tryDecryptETag(nil, tt.stored, false); got != tt.want {
+			t.Errorf("part ETag %q: got %q, want %q", tt.stored, got, tt.want)
+		}
+		for _, field := range []string{crypto.MetaSealedKeySSEC, crypto.MetaSealedKeyKMS} {
+			obj := ObjectInfo{ETag: tt.stored, UserDefined: map[string]string{field: ""}}
+			if got := getDecryptedETag(nil, obj, false); got != tt.want {
+				t.Errorf("%s object ETag %q: got %q, want %q", field, tt.stored, got, tt.want)
+			}
+		}
+	}
+
+	multipart := ObjectInfo{
+		ETag:        digest + "-2",
+		UserDefined: crypto.CreateMultipartMetadata(map[string]string{crypto.MetaSealedKeySSEC: ""}),
+	}
+	if got := getDecryptedETag(nil, multipart, false); got != multipart.ETag {
+		t.Errorf("multipart object ETag: got %q, want %q", got, multipart.ETag)
+	}
+}
+
 func TestDecryptETagsWithoutKeys(t *testing.T) {
 	const digest = "916516b396f0f4d4f2a0e7177557bec4"
 	sealed := strings.Repeat("ab", 32) + digest
