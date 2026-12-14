@@ -113,6 +113,10 @@ func ftpTrace(s *ftp.Context, startTime time.Time, source, objPath string, err e
 	if err != nil {
 		errStr = err.Error()
 	}
+	param := s.Param
+	if strings.EqualFold(s.Cmd, "PASS") {
+		param = "*REDACTED*"
+	}
 	return madmin.TraceInfo{
 		TraceType: madmin.TraceFTP,
 		Time:      startTime,
@@ -125,7 +129,7 @@ func ftpTrace(s *ftp.Context, startTime time.Time, source, objPath string, err e
 		Custom: map[string]string{
 			"user":   s.Sess.LoginUser(),
 			"cmd":    s.Cmd,
-			"param":  s.Param,
+			"param":  param,
 			"login":  fmt.Sprintf("%t", s.Sess.IsLogin()),
 			"source": source,
 		},

@@ -4,6 +4,8 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -13,6 +15,36 @@ import (
 	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	ftp "goftp.io/server/v2"
 )
+
+func TestFTPTraceRedactsPassword(t *testing.T) {
+	const password = "example-password"
+	for _, test := range []struct {
+		cmd, param, want string
+		err              error
+	}{
+		{"PASS", password, "*REDACTED*", nil},
+		{"pass", password, "*REDACTED*", errAuthentication},
+		{"RETR", "/bucket/object", "/bucket/object", nil},
+	} {
+		t.Run(test.cmd, func(t *testing.T) {
+			ctx := &ftp.Context{Sess: &ftp.Session{}, Cmd: test.cmd, Param: test.param}
+			trace := ftpTrace(ctx, time.Now(), "source", "target", test.err, 0)
+			if got := trace.Custom["param"]; got != test.want {
+				t.Errorf("trace parameter = %q, want %q", got, test.want)
+			}
+			if ctx.Param != test.param {
+				t.Error("tracing changed the command parameter")
+			}
+			data, err := json.Marshal(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(data, []byte(password)) {
+				t.Error("serialized trace contains the password")
+			}
+		})
+	}
+}
 
 type ftpTestDirectory struct {
 	username string
