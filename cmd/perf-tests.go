@@ -250,6 +250,7 @@ type netPerfRX struct {
 	firstToDisconnect time.Time // time at which the first peer disconnects from us
 	RXSample          uint64    // RX bytes between lastToConnect and firstToDisconnect
 	activeConnections uint64
+	resetPending      bool
 	sync.RWMutex
 }
 
@@ -265,6 +266,12 @@ func (n *netPerfRX) Disconnect() {
 	n.Lock()
 	defer n.Unlock()
 	n.activeConnections--
+	if n.resetPending {
+		if n.activeConnections == 0 {
+			n.clearLocked()
+		}
+		return
+	}
 	if n.firstToDisconnect.IsZero() {
 		n.RXSample = atomic.LoadUint64(&n.RX)
 		n.firstToDisconnect = time.Now()
@@ -277,18 +284,27 @@ func (n *netPerfRX) ActiveConnections() uint64 {
 	return n.activeConnections
 }
 
-// Reset returns the previous sample and clears it under the same lock.
-// Canceled measurements can still have receivers updating RX.
+// Reset returns a completed sample. When a measurement is canceled, let
+// the last receiver clear it so a late disconnect cannot seed the next one.
 func (n *netPerfRX) Reset() (uint64, time.Duration) {
 	n.Lock()
 	defer n.Unlock()
+	if n.activeConnections != 0 {
+		n.resetPending = true
+		return 0, 0
+	}
 	sample := n.RXSample
 	elapsed := n.firstToDisconnect.Sub(n.lastToConnect)
+	n.clearLocked()
+	return sample, elapsed
+}
+
+func (n *netPerfRX) clearLocked() {
 	atomic.StoreUint64(&n.RX, 0)
 	n.RXSample = 0
 	n.lastToConnect = time.Time{}
 	n.firstToDisconnect = time.Time{}
-	return sample, elapsed
+	n.resetPending = false
 }
 
 // Reader to read random data.
@@ -469,6 +485,10 @@ func perfNetRequest(ctx context.Context, deploymentID, reqPath string, reader io
 	}
 	defer xhttp.DrainBody(resp.Body)
 	if reader != nil && resp.StatusCode == http.StatusNoContent {
+		return result
+	}
+	if resp.StatusCode != http.StatusOK {
+		result.Error = resp.Status
 		return result
 	}
 	err = gob.NewDecoder(resp.Body).Decode(&result)
