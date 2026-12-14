@@ -373,6 +373,73 @@ func testAPIDeleteObjectVersionDenyAndReplicationCompatibility(obj ObjectLayer, 
 	})
 }
 
+func TestAPIForceDeleteObjectAuthorization(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:                 t,
+		objAPITest:        testAPIForceDeleteObjectAuthorization,
+		endpoints:         []string{"DeleteObject"},
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+	})
+}
+
+func testAPIForceDeleteObjectAuthorization(obj ObjectLayer, instanceType, bucket string,
+	router http.Handler, _ auth.Credentials, t *testing.T,
+) {
+	objectGrant := `{"Effect":"Allow","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::` + bucket + `/*"}`
+	bucketGrant := `{"Effect":"Allow","Action":"s3:DeleteBucket","Resource":"arn:aws:s3:::` + bucket + `"}`
+	forceGrant := `{"Effect":"Allow","Action":"s3:ForceDeleteBucket","Resource":"arn:aws:s3:::` + bucket + `"}`
+	user := func(grants ...string) auth.Credentials {
+		t.Helper()
+		return newDeleteAuthzPolicyUser(t, instanceType, bucket, "["+strings.Join(grants, ",")+"]")
+	}
+	objectOnly := user(objectGrant)
+	versionOnly := newObjectAttributesAuthzUser(t, instanceType, bucket, `"s3:DeleteObjectVersion"`)
+	replicator := newObjectAttributesAuthzUser(t, instanceType, bucket, `"s3:DeleteObject","s3:ReplicateDelete"`)
+
+	for _, tc := range []struct {
+		name  string
+		creds auth.Credentials
+		force string
+		want  int
+	}{
+		{"ordinary", objectOnly, "false", http.StatusNoContent},
+		{"object-only", objectOnly, "true", http.StatusForbidden},
+		{"missing-force", user(objectGrant, bucketGrant), "true", http.StatusForbidden},
+		{"missing-bucket", user(objectGrant, forceGrant), "true", http.StatusForbidden},
+		{"missing-object", user(bucketGrant, forceGrant), "true", http.StatusForbidden},
+		{"version", versionOnly, "true", http.StatusForbidden},
+		{"replication", replicator, "true", http.StatusForbidden},
+		{"authorized", user(objectGrant, bucketGrant, forceGrant), "true", http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "force-authz/" + tc.name
+			versionID := putObjectLockVersion(t, obj, bucket, key, nil)
+			target := getDeleteObjectURL("", bucket, key)
+			headers := map[string]string{xhttp.MinIOForceDelete: tc.force}
+			switch tc.name {
+			case "version":
+				target += "?" + url.Values{xhttp.VersionID: {versionID}}.Encode()
+			case "replication":
+				headers[xhttp.MinIOSourceReplicationRequest] = "true"
+				headers[xhttp.AmzBucketReplicationStatus] = "REPLICA"
+			}
+			rec := r5Request(t, router, tc.creds, http.MethodDelete, target, "", headers)
+			if rec.Code != tc.want {
+				t.Fatalf("status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+			_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: versionID})
+			if tc.want == http.StatusNoContent && tc.force == "true" {
+				if !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+					t.Fatalf("expected version to be removed, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("expected version to remain readable: %v", err)
+			}
+		})
+	}
+}
+
 func newDeleteAuthzPolicyUser(t *testing.T, instanceType, bucket, statements string) auth.Credentials {
 	t.Helper()
 	accessKey, secretKey, err := auth.GenerateCredentials()

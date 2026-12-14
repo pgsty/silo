@@ -3264,6 +3264,17 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
+	forceDelete, _ := strconv.ParseBool(r.Header.Get(xhttp.MinIOForceDelete))
+	if forceDelete {
+		// A prefix delete covers multiple keys and versions. Require the same
+		// bucket permissions as a forced DeleteBucket in addition to the object grant.
+		for _, action := range []policy.Action{policy.DeleteBucketAction, policy.ForceDeleteBucketAction} {
+			if code := authorizeBucketRequest(ctx, r, action); code != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+				return
+			}
+		}
+	}
 	if _, ok := r.Header[xhttp.MinIOSourceReplicationCheck]; ok {
 		// requests to just validate replication settings and permissions are not allowed to delete data
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrReplicationPermissionCheckError), r.URL)
@@ -3280,7 +3291,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	// Check before delOpts reads bucket versioning: unavailable bucket metadata
 	// must fail the request before a force-delete can reach the object layer.
-	if forceDelete, _ := strconv.ParseBool(r.Header.Get(xhttp.MinIOForceDelete)); forceDelete {
+	if forceDelete {
 		rcfg, err := globalBucketObjectLockSys.Get(bucket)
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
