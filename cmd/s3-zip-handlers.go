@@ -271,7 +271,8 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 	// Always set this
 	listObjectsInfo.ContinuationToken = token
 
-	// Open and iterate through the files in the archive.
+	// Apply the same page limit as the object layer to files and common prefixes.
+	maxKeys = clampListLimit(maxKeys)
 	for _, file := range files {
 		objName := zipObjInfo.Name + archiveSeparator + file.Name
 		if objName <= startAfter || objName <= token {

@@ -20,6 +20,7 @@ package cmd
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -27,6 +28,8 @@ import (
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/logger"
+	"github.com/minio/zipindex"
 )
 
 func TestAPIArchiveReadsDoNotPersistMetadata(t *testing.T) {
@@ -106,4 +109,68 @@ func TestAPIArchiveReadsDoNotPersistMetadata(t *testing.T) {
 			}
 		},
 	})
+}
+
+type archiveListingLayer struct {
+	ObjectLayer
+	index string
+}
+
+func (l archiveListingLayer) GetObjectInfo(_ context.Context, bucket, object string, _ ObjectOptions) (ObjectInfo, error) {
+	return ObjectInfo{
+		Bucket:      bucket,
+		Name:        object,
+		UserDefined: map[string]string{archiveInfoMetadataKey: l.index},
+	}, nil
+}
+
+func TestListObjectsV2InArchivePageLimit(t *testing.T) {
+	const prefix = "archive.zip/"
+	fileName := func(i int) string { return fmt.Sprintf("file-%04d.txt", i) }
+	files := make(zipindex.Files, maxObjectList+1)
+	files[0].Name = "docs/readme.txt"
+	for i := 1; i < len(files); i++ {
+		files[i].Name = fileName(i)
+	}
+	index, err := files.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := archiveListingLayer{index: string(index)}
+	list := func(maxKeys int, token, delimiter string) ListObjectsV2Info {
+		t.Helper()
+		ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{BucketName: "bucket", Cred: globalActiveCred, Owner: true})
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bucket", nil)
+		page, err := listObjectsV2InArchive(ctx, layer, "bucket", prefix, token, delimiter, maxKeys, "", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+
+	first := list(maxObjectList+1, "", "/")
+	if len(first.Prefixes) != 1 || first.Prefixes[0] != prefix+"docs/" || len(first.Objects) != maxObjectList-1 {
+		t.Fatalf("first page: %d objects, prefixes %v", len(first.Objects), first.Prefixes)
+	}
+	if !first.IsTruncated || first.NextContinuationToken != prefix+fileName(maxObjectList-1) {
+		t.Fatalf("first page: truncated=%v, next=%q", first.IsTruncated, first.NextContinuationToken)
+	}
+	last := list(maxObjectList+1, first.NextContinuationToken, "/")
+	if len(last.Objects) != 1 || len(last.Prefixes) != 0 {
+		t.Fatalf("last page: %d objects, prefixes %v", len(last.Objects), last.Prefixes)
+	}
+	if last.Objects[0].Name != prefix+fileName(maxObjectList) || last.IsTruncated || last.NextContinuationToken != "" {
+		t.Fatalf("last page: key=%q, truncated=%v, next=%q", last.Objects[0].Name, last.IsTruncated, last.NextContinuationToken)
+	}
+
+	small := list(1, "", "")
+	if len(small.Objects) != 1 || small.Objects[0].Name != prefix+"docs/readme.txt" {
+		t.Fatalf("single entry page: expected just the first file, got %d objects", len(small.Objects))
+	}
+	if !small.IsTruncated || small.NextContinuationToken != small.Objects[0].Name {
+		t.Fatalf("single entry page: truncated=%v, next=%q", small.IsTruncated, small.NextContinuationToken)
+	}
+	if empty := list(0, "", "/"); len(empty.Objects)+len(empty.Prefixes) != 0 {
+		t.Fatal("max-keys=0 returned entries")
+	}
 }
