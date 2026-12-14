@@ -220,6 +220,17 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 			// ignore symlink'ed
 			continue
 		}
+		// Validate the cleaned entry before pathJoin can resolve any
+		// remaining parent components against the destination prefix.
+		if hasBadPathComponent(name) {
+			err := ObjectNameInvalid{Object: name}
+			if o.ignoreErrs {
+				s3LogIf(ctx, err)
+				continue
+			}
+			wg.Wait()
+			return err
+		}
 		if o.prefixAll != "" {
 			name = pathJoin(o.prefixAll, name)
 		}
