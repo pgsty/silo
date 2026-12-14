@@ -54,16 +54,26 @@ const (
 	multipartMetadataScanConcurrency = 4
 )
 
+func encodeMultipartUploadID(uploadUUID string) string {
+	return base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, "%s.%s", globalDeploymentID(), uploadUUID))
+}
+
+// getUploadIDDir returns an empty string for invalid IDs. The lock key uses
+// the wire ID, so accept only the exact encoding issued by this deployment.
+// Older uploads may have a directory name without a timestamp.
 func (er erasureObjects) getUploadIDDir(bucket, object, uploadID string) string {
-	uploadUUID := uploadID
-	uploadBytes, err := base64.RawURLEncoding.DecodeString(uploadID)
-	if err == nil {
-		slc := strings.SplitN(string(uploadBytes), ".", 2)
-		if len(slc) == 2 {
-			uploadUUID = slc[1]
-		}
+	decoded, err := base64.RawURLEncoding.DecodeString(uploadID)
+	if err != nil {
+		return ""
 	}
-	return pathJoin(er.getMultipartSHADir(bucket, object), uploadUUID)
+	_, name, ok := strings.Cut(string(decoded), ".")
+	if !ok || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return ""
+	}
+	if encodeMultipartUploadID(name) != uploadID {
+		return ""
+	}
+	return pathJoin(er.getMultipartSHADir(bucket, object), name)
 }
 
 func (er erasureObjects) getMultipartSHADir(bucket, object string) string {
@@ -79,6 +89,12 @@ func (er erasureObjects) checkUploadIDExists(ctx context.Context, bucket, object
 	}()
 
 	uploadIDPath := er.getUploadIDDir(bucket, object, uploadID)
+	invalidID := uploadIDPath == ""
+	if invalidID {
+		// ReadVersion checks the bucket first. Preserve bucket and quorum
+		// errors using a lookup name outside the generated UUID formats.
+		uploadIDPath = pathJoin(er.getMultipartSHADir(bucket, object), getSHA256Hash([]byte(uploadID)))
+	}
 
 	storageDisks := er.getDisks()
 
@@ -89,6 +105,10 @@ func (er erasureObjects) checkUploadIDExists(ctx context.Context, bucket, object
 	readQuorum, writeQuorum, err := objectQuorumFromMeta(ctx, partsMetadata, errs, er.defaultParityCount)
 	if err != nil {
 		return fi, nil, err
+	}
+
+	if invalidID {
+		return fi, nil, errUploadIDNotFound
 	}
 
 	if readQuorum < 0 {
@@ -322,7 +342,7 @@ func multipartUploadInfo(bucket, object, uploadUUID string, fallback time.Time) 
 	return MultipartInfo{
 		Bucket:    bucket,
 		Object:    object,
-		UploadID:  base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, "%s.%s", globalDeploymentID(), uploadUUID)),
+		UploadID:  encodeMultipartUploadID(uploadUUID),
 		Initiated: initiated,
 	}
 }
@@ -609,8 +629,8 @@ func (er erasureObjects) newMultipartUpload(ctx context.Context, bucket string, 
 		partsMetadata[index].Metadata = userDefined
 	}
 	uploadUUID := fmt.Sprintf("%sx%d", mustGetUUID(), modTime.UnixNano())
-	uploadID := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, "%s.%s", globalDeploymentID(), uploadUUID))
-	uploadIDPath := er.getUploadIDDir(bucket, object, uploadUUID)
+	uploadID := encodeMultipartUploadID(uploadUUID)
+	uploadIDPath := pathJoin(er.getMultipartSHADir(bucket, object), uploadUUID)
 
 	// Write updated `xl.meta` to all disks.
 	if _, err := writeAllMetadata(ctx, onlineDisks, bucket, minioMetaMultipartBucket, uploadIDPath, partsMetadata, writeQuorum); err != nil {
@@ -1711,16 +1731,15 @@ func (er erasureObjects) abortMultipartUpload(ctx context.Context, bucket, objec
 	if !opts.NoAuditLog {
 		auditObjectErasureSet(ctx, "AbortMultipartUpload", object, &er)
 	}
-	b, err := base64.RawURLEncoding.DecodeString(uploadID)
-	if err != nil {
-		return false, MalformedUploadID{UploadID: uploadID}
-	}
-	_, internalID, ok := strings.Cut(string(b), ".")
-	if !ok || internalID == "" || internalID == "." || internalID == ".." || strings.ContainsAny(internalID, "/\\") {
+	uploadIDPath := er.getUploadIDDir(bucket, object, uploadID)
+	if uploadIDPath == "" {
+		if _, err := base64.RawURLEncoding.DecodeString(uploadID); err != nil {
+			return false, MalformedUploadID{UploadID: uploadID}
+		}
 		return false, InvalidUploadID{Bucket: bucket, Object: object, UploadID: uploadID}
 	}
-	defer er.deleteAll(ctx, minioMetaMultipartBucket, er.getUploadIDDir(bucket, object, uploadID))
-	_, _, err = er.checkUploadIDExists(ctx, bucket, object, uploadID, false)
+	defer er.deleteAll(ctx, minioMetaMultipartBucket, uploadIDPath)
+	_, _, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, false)
 	err = toObjectErr(err, bucket, object, uploadID)
 	if _, absent := err.(InvalidUploadID); absent {
 		return false, nil

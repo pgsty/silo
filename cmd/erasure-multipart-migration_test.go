@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/minio/minio/internal/config/storageclass"
 	"github.com/minio/minio/internal/dsync"
@@ -129,6 +130,55 @@ func TestMultipartAbortWrongTargetKeepsCache(t *testing.T) {
 	}
 }
 
+func TestMultipartUploadIDRoundTrip(t *testing.T) {
+	const bucket, key = "multipart-test", "object"
+	const uuid = "01234567-89ab-4cde-8123-456789abcdef"
+	var er erasureObjects
+	for _, name := range []string{uuid, uuid + "x1700000000000000000"} {
+		wantID := base64.RawURLEncoding.EncodeToString([]byte(globalDeploymentID() + "." + name))
+		info := multipartUploadInfo(bucket, key, name, time.Time{})
+		if info.UploadID != wantID {
+			t.Fatalf("listed ID = %q, want %q", info.UploadID, wantID)
+		}
+		want := pathJoin(er.getMultipartSHADir(bucket, key), name)
+		if got := er.getUploadIDDir(bucket, key, info.UploadID); got != want {
+			t.Fatalf("upload directory = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestMultipartUploadIDValidation(t *testing.T) {
+	_, er, bucket := multipartListingFixture(t)
+	const key = "object"
+	const name = "01234567-89ab-4cde-8123-456789abcdef"
+	id := encodeMultipartUploadID(name)
+	for _, tc := range []struct {
+		label, id string
+		wantErr   error
+	}{
+		{"malformed", "!", MalformedUploadID{}},
+		{"raw name", name, InvalidUploadID{}},
+		{"missing deployment separator", base64.RawURLEncoding.EncodeToString([]byte(name)), InvalidUploadID{}},
+		{"other deployment", base64.RawURLEncoding.EncodeToString([]byte("other." + name)), InvalidUploadID{}},
+		{"line break", id + "\n", InvalidUploadID{}},
+		// For an empty or UUID deployment ID the final 'f' encodes as "Zg".
+		{"nonzero trailing bits", strings.TrimSuffix(id, "Zg") + "Zh", InvalidUploadID{}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if got := er.getUploadIDDir(bucket, key, tc.id); got != "" {
+				t.Fatalf("unexpected upload directory %q", got)
+			}
+			if _, _, err := er.checkUploadIDExists(t.Context(), bucket, key, tc.id, true); !errors.Is(err, errUploadIDNotFound) {
+				t.Fatalf("lookup error = %v, want %v", err, errUploadIDNotFound)
+			}
+			err := er.AbortMultipartUpload(t.Context(), bucket, key, tc.id, ObjectOptions{NoAuditLog: true})
+			if !isSameType(err, tc.wantErr) {
+				t.Fatalf("abort error = %T, want %T", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestMultipartAbortRejectsUnsafeID(t *testing.T) {
 	z, _, bucket := multipartListingFixture(t)
 
@@ -137,7 +187,7 @@ func TestMultipartAbortRejectsUnsafeID(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, suffix := range []string{".", "..", "../other", "a/b", "a\\b", ""} {
-		id := base64.RawURLEncoding.EncodeToString([]byte("deployment." + suffix))
+		id := encodeMultipartUploadID(suffix)
 		err := z.AbortMultipartUpload(t.Context(), bucket, "keep", id, ObjectOptions{})
 		var invalid InvalidUploadID
 		if !errors.As(err, &invalid) {
