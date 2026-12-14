@@ -461,12 +461,18 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			invalidName = ErrInvalidObjectName
 		}
 		if invalidName != ErrNone {
+			headersOnly := r.Method == http.MethodHead && invalidName == ErrInvalidObjectName
 			if ok {
 				tc.FuncName = "handler.ValidRequest"
-				tc.ResponseRecorder.LogErrBody = true
+				tc.ResponseRecorder.LogErrBody = !headersOnly
 			}
 			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-			writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(invalidName), r.URL)
+			apiErr := errorCodes.ToAPIErr(invalidName)
+			if headersOnly {
+				writeErrorResponseHeadersOnly(w, apiErr)
+			} else {
+				writeErrorResponse(r.Context(), w, apiErr, r.URL)
+			}
 			return
 		}
 		// Deny SSE-C requests if not made over TLS

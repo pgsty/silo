@@ -224,6 +224,25 @@ func TestRequestObjectNames(t *testing.T) {
 			t.Errorf("%s: got %d %s, want %s", tc.target, rec.Code, rec.Body, want.Code)
 		}
 	}
+
+	t.Run("HEAD", func(t *testing.T) {
+		target := "/photos/album" + globalDirSuffix
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, target, nil))
+		want := errorCodes[ErrInvalidObjectName]
+		if rec.Code != want.HTTPStatusCode || rec.Body.Len() != 0 {
+			t.Errorf("HEAD: got status %d and %d body bytes, want %d and no body", rec.Code, rec.Body.Len(), want.HTTPStatusCode)
+		}
+		if rec.Header().Get(xMinIOErrCodeHeader) != want.Code || rec.Header().Get(xMinIOErrDescHeader) != strconv.Quote(want.Description) {
+			t.Errorf("HEAD: unexpected error headers: %v", rec.Header())
+		}
+
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, target+"/", nil))
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("HEAD: expected directory request to pass, got %d", rec.Code)
+		}
+	})
 }
 
 func Benchmark_hasBadPathComponent(t *testing.B) {
