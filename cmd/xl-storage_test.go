@@ -2164,6 +2164,62 @@ func TestXLStorageStatInfoFile(t *testing.T) {
 	}
 }
 
+func TestXLStorageStatInfoFileGlob(t *testing.T) {
+	const volume = "foo"
+	check := func(t *testing.T, disk StorageAPI) {
+		t.Helper()
+		ctx := t.Context()
+		const name = "reports/2026/.summary.txt"
+		if err := disk.AppendFile(ctx, volume, name, []byte("data")); err != nil {
+			t.Fatal(err)
+		}
+		for _, pattern := range []string{"reports/*/*.txt", "reports/**/.summary.txt", "reports/**.summary.txt"} {
+			got, err := disk.StatInfoFile(ctx, volume, pattern, true)
+			if err != nil || len(got) != 1 || got[0].Name != name || got[0].Size != 4 {
+				t.Errorf("StatInfoFile(%q) = %+v, %v, want %q with size 4", pattern, got, err, name)
+			}
+		}
+
+		for _, tc := range []struct{ volume, path string }{
+			{volume, "unused**.."},
+			{volume, "unused**.**file"},
+			{"unused**..", "file"},
+		} {
+			got, err := disk.StatInfoFile(ctx, tc.volume, tc.path, true)
+			if err != errFileAccessDenied || len(got) != 0 {
+				t.Errorf("StatInfoFile(%q, %q) = %+v, %v, want no matches and %v", tc.volume, tc.path, got, err, errFileAccessDenied)
+			}
+		}
+
+		// Asterisks are literal filename characters when globbing is off.
+		if runtime.GOOS != globalWindowsOSName {
+			const literal = "reports/.**"
+			if err := disk.AppendFile(ctx, volume, literal, []byte("literal")); err != nil {
+				t.Fatal(err)
+			}
+			got, err := disk.StatInfoFile(ctx, volume, literal, false)
+			if err != nil || len(got) != 1 || got[0].Name != literal {
+				t.Errorf("literal StatInfoFile(%q) = %+v, %v", literal, got, err)
+			}
+		}
+	}
+
+	t.Run("local", func(t *testing.T) {
+		disk, _, err := newXLStorageTestSetup(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer disk.Close()
+		if err := disk.MakeVol(t.Context(), volume); err != nil {
+			t.Fatal(err)
+		}
+		check(t, disk)
+	})
+	t.Run("REST", func(t *testing.T) {
+		check(t, newStorageRESTHTTPServerClient(t))
+	})
+}
+
 // Test xlStorage.VerifyFile()
 func TestXLStorageVerifyFile(t *testing.T) {
 	// We test 4 cases:

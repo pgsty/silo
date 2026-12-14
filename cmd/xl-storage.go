@@ -3736,18 +3736,35 @@ func (s *xlStorage) ReadParts(ctx context.Context, volume string, partMetaPaths 
 	return parts, nil
 }
 
+// filepathx.Glob expands the parts on either side of each "**" as
+// separate paths. Check their components using the same boundaries.
+func hasBadGlobComponent(pattern string) bool {
+	for part := range strings.SplitSeq(pattern, "**") {
+		if hasBadPathComponent(part) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *xlStorage) StatInfoFile(ctx context.Context, volume, path string, glob bool) (stat []StatInfo, err error) {
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {
 		return stat, err
 	}
 
-	files := []string{pathJoin(volumeDir, path)}
+	var files []string
 	if glob {
+		// Both arguments contribute to the pattern passed to filepathx.
+		if hasBadGlobComponent(volume) || hasBadGlobComponent(path) {
+			return nil, errFileAccessDenied
+		}
 		files, err = filepathx.Glob(filepath.Join(volumeDir, path))
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		files = []string{pathJoin(volumeDir, path)}
 	}
 	for _, filePath := range files {
 		if err := checkPathLength(filePath); err != nil {
