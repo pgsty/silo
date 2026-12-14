@@ -3090,19 +3090,22 @@ func (z *erasureServerPools) HealFormat(ctx context.Context, dryRun bool) (madmi
 }
 
 func (z *erasureServerPools) HealBucket(ctx context.Context, bucket string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
-	// The startup list can predate a completed delete. Serialize its
-	// recreate with bucket operations and only repair missing volumes
-	// when at least one still exists.
-	if opts.Recreate && !opts.DryRun && !isMinioMetaBucketName(bucket) {
+	// Keep the bucket name locked from peer lookup through repair, since
+	// peers can choose to recreate or remove volumes even without an
+	// explicit Recreate. NoLock applies only to object healing.
+	if !opts.DryRun && !isMinioMetaBucketName(bucket) {
 		locked, unlock, err := lockBucketName(ctx, z, bucket)
 		if err != nil {
 			return madmin.HealResultItem{}, err
 		}
 		defer unlock()
 		ctx = locked
-		partial, err := z.checkBucketVolumes(ctx, bucket)
-		if !partial {
-			if _, exists := err.(BucketExists); !exists {
+
+		// The startup list can predate a completed delete. Only recreate
+		// missing volumes if at least one still exists.
+		if opts.Recreate {
+			partial, err := z.checkBucketVolumes(ctx, bucket)
+			if _, exists := err.(BucketExists); !partial && !exists {
 				if err == nil {
 					err = BucketNotFound{Bucket: bucket}
 				}

@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/minio/madmin-go/v3"
@@ -14,13 +15,20 @@ type bucketHealPeer struct {
 	localPeerS3Client
 	infoErr error
 	got     madmin.HealOpts
+	observe func(string)
 }
 
 func (p *bucketHealPeer) GetBucketInfo(context.Context, string, BucketOptions) (BucketInfo, error) {
+	if p.observe != nil {
+		p.observe("lookup")
+	}
 	return BucketInfo{}, p.infoErr
 }
 
 func (p *bucketHealPeer) HealBucket(_ context.Context, _ string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
+	if p.observe != nil {
+		p.observe("heal")
+	}
 	p.got = opts
 	return madmin.HealResultItem{}, nil
 }
@@ -71,6 +79,49 @@ func TestPeerHealBucketOptions(t *testing.T) {
 				if peer.got != tc.want {
 					t.Errorf("peer %d got %+v, want %+v", i, peer.got, tc.want)
 				}
+			}
+		})
+	}
+}
+
+func TestHealBucketNameLock(t *testing.T) {
+	const bucket = "heal-lock"
+	for _, tc := range []struct {
+		name, bucket string
+		opts         madmin.HealOpts
+		infoErr      error
+		wantLocked   bool
+	}{
+		{"repair", bucket, madmin.HealOpts{}, nil, true},
+		{"remove with object locking disabled", bucket, madmin.HealOpts{NoLock: true}, errVolumeNotFound, true},
+		{"dry run", bucket, madmin.HealOpts{DryRun: true, Recreate: true}, nil, false},
+		{"internal metadata", minioMetaBucket, madmin.HealOpts{}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := &bucketHealPeer{infoErr: tc.infoErr}
+			peer.SetPools([]int{0})
+			set := &erasureObjects{nsMutex: newNSLock(false)}
+			z := &erasureServerPools{
+				serverPools: []*erasureSets{{sets: []*erasureObjects{set}}},
+				s3Peer:      &S3PeerSys{poolsCount: 1, peerClients: []peerS3Client{peer}},
+			}
+			// A reader on the MakeBucket/DeleteBucket name must wait during both phases.
+			nameLock := func() RWLocker { return z.NewNSLock(minioMetaTmpBucket, tc.bucket+".lck") }
+			var calls []string
+			peer.observe = func(stage string) {
+				calls = append(calls, stage)
+				if locked := !ldTry(t, nameLock(), false); locked != tc.wantLocked {
+					t.Errorf("%s: bucket name write lock held = %v, want %v", stage, locked, tc.wantLocked)
+				}
+			}
+			if _, err := z.HealBucket(t.Context(), tc.bucket, tc.opts); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(calls, []string{"lookup", "heal"}) {
+				t.Fatalf("unexpected peer calls: %v", calls)
+			}
+			if !ldTry(t, nameLock(), true) {
+				t.Fatal("bucket name still locked after heal")
 			}
 		})
 	}
