@@ -166,9 +166,41 @@ func loadIAMRevision(ctx context.Context, store IAMStorageAPI, path string) (iam
 	return r, err
 }
 
-func (r iamRevision) localCredentialConflict(ctx context.Context) bool {
-	return !r.Deleted && iamReplicationMetaOf(ctx).peerCredential &&
-		(isSiteLocalIAMKey(r.Credentials.AccessKey) || isSiteLocalIAMKey(r.Credentials.ParentUser))
+// The three identity kinds share access keys in the IAM cache but have
+// separate records in storage. Check the other derived credentials too,
+// even when this node has not loaded them. Reuse the current path's read.
+func (r iamRevision) checkPeerCredential(ctx context.Context, store IAMStorageAPI, path string) error {
+	if !iamReplicationMetaOf(ctx).peerCredential {
+		return nil
+	}
+	var key string
+	for _, prefix := range []string{iamConfigUsersPrefix, iamConfigServiceAccountsPrefix, iamConfigSTSPrefix} {
+		if name, ok := strings.CutPrefix(path, prefix); ok {
+			key = strings.TrimSuffix(name, "/"+iamIdentityFile)
+			break
+		}
+	}
+	if key == "" {
+		return nil // A policy mapping, not an identity.
+	}
+	if isSiteLocalIAMKey(key) {
+		return errIAMLocalCredential
+	}
+	for _, kind := range []IAMUserType{svcUser, stsUser} {
+		other := getUserIdentityPath(key, kind)
+		stored := r
+		if other != path {
+			var err error
+			stored, err = loadIAMRevision(ctx, store, other)
+			if err != nil {
+				return err
+			}
+		}
+		if !stored.Deleted && isSiteLocalIAMKey(stored.Credentials.ParentUser) {
+			return errIAMLocalCredential
+		}
+	}
+	return nil
 }
 
 func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, deleting bool) error {
@@ -182,8 +214,8 @@ func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, del
 			return err
 		}
 		// SetTempUser checks the token before saving its parent mapping.
-		if r.localCredentialConflict(ctx) {
-			return errIAMLocalCredential
+		if err := r.checkPeerCredential(ctx, store.IAMStorageAPI, path); err != nil {
+			return err
 		}
 		if r.rejects(at, deleting) {
 			return errIAMStaleUpdate
@@ -455,8 +487,8 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		// Check the live owner under the same lock as the snapshot, edit
 		// or deletion. A sibling may have recreated the key for root since
 		// this node last refreshed its cache.
-		if previous.localCredentialConflict(ctx) {
-			return errIAMLocalCredential
+		if err := previous.checkPeerCredential(ctx, store, path); err != nil {
+			return err
 		}
 		retained := false
 		switch op := item.(type) {

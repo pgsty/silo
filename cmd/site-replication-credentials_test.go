@@ -356,6 +356,44 @@ func TestSiteReplicationReplicatorSetup(t *testing.T) {
 	}
 }
 
+func TestSiteReplicationReplicatorOwnerRevocation(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	account, err := replicatorAccount(f.ctx, f.parent.AccessKey, true)
+	mustIAM(t, err)
+	at := UTCNow()
+	newer := at.Add(time.Minute)
+	_, err = f.sys.CreateUser(withIAMReplicationTime(f.ctx, newer), f.parent.AccessKey, madmin.AddOrUpdateUserReq{
+		SecretKey: f.parent.SecretKey, Status: madmin.AccountEnabled,
+	})
+	mustIAM(t, err)
+	for _, retained := range []bool{true, false} {
+		if retained {
+			mustIAM(t, applyIAMReplicationItem(f.ctx, iamReplicationItem{
+				SRIAMItem:      madmin.SRIAMItem{Type: iamUserBoundaryType, UpdatedAt: newer},
+				UserRevocation: &iamUserBoundary{User: f.parent.AccessKey, Before: at},
+			}))
+		} else {
+			mustIAM(t, globalSiteReplicationSys.PeerIAMUserChangeHandler(f.ctx, &madmin.SRIAMUser{
+				AccessKey: f.parent.AccessKey, IsDeleteReq: true,
+			}, newer.Add(time.Minute)))
+		}
+		if _, ok := f.sys.store.GetUser(f.parent.AccessKey); ok != retained {
+			t.Fatalf("unexpected parent state, retained=%t", retained)
+		}
+		cache := f.sys.store.rlock()
+		cached, ok := cache.iamUsersMap[siteReplicatorSvcAcc]
+		f.sys.store.runlock()
+		key, err := f.sys.store.loadSecretKey(f.ctx, siteReplicatorSvcAcc, svcUser)
+		mustIAM(t, err)
+		if !ok || cached.Credentials.SecretKey != account.SecretKey || key != account.SecretKey {
+			t.Fatalf("parent revocation changed the provisioned account, retained=%t", retained)
+		}
+		if _, ok := f.sys.store.GetUser(siteReplicatorSvcAcc); ok {
+			t.Fatal("retaining the record must not defeat the parent's revocation")
+		}
+	}
+}
+
 func TestSiteReplicationReplicatorJoinRetry(t *testing.T) {
 	f := newRemovalFixture(t, "b")
 	c := &globalSiteReplicationSys

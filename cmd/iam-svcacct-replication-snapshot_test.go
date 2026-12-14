@@ -431,6 +431,70 @@ func TestSiteReplicationPeerSTSOwner(t *testing.T) {
 	}
 }
 
+func TestSiteReplicationPeerCredentialKinds(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	peer := &globalSiteReplicationSys
+	root := globalActiveCred.AccessKey
+	service := iamAdminServiceAccount(f.ctx, t, f.sys, root, "local-service", "")
+	secret, err := getTokenSigningKey()
+	mustIAM(t, err)
+	exp := UTCNow().Add(time.Hour).Unix()
+	token, err := auth.GetNewCredentialsWithMetadata(map[string]any{"exp": exp, parentClaim: root}, secret)
+	mustIAM(t, err)
+	token.ParentUser = root
+	_, err = f.sibling(t).SetTempUser(f.ctx, token.AccessKey, token, "")
+	mustIAM(t, err)
+
+	// A regular account must not displace either a cached service
+	// account or a temporary credential known only to storage.
+	at := UTCNow().Add(time.Minute)
+	for _, key := range []string{service.AccessKey, token.AccessKey} {
+		req := madmin.AddOrUpdateUserReq{SecretKey: "ordinary-user-secret", Status: madmin.AccountEnabled}
+		wantLocalCredentialError(t, peer.PeerIAMUserChangeHandler(f.ctx, &madmin.SRIAMUser{AccessKey: key, UserReq: &req}, at))
+		wantLocalCredentialError(t, peer.PeerIAMUserChangeHandler(f.ctx, &madmin.SRIAMUser{AccessKey: key, IsDeleteReq: true}, at))
+	}
+	candidate, err := auth.CreateNewCredentialsWithMetadata(service.AccessKey, "temporary-test-secret", map[string]any{
+		"exp": exp, parentClaim: f.parent.AccessKey,
+	}, secret)
+	mustIAM(t, err)
+	wantLocalCredentialError(t, peer.PeerSTSAccHandler(f.ctx, &madmin.SRSTSCredential{
+		AccessKey: service.AccessKey, SecretKey: candidate.SecretKey, SessionToken: candidate.SessionToken, ParentUser: f.parent.AccessKey,
+	}, at))
+	wantLocalCredentialError(t, applyIAMReplicationItem(f.ctx, iamReplicationItem{
+		SRIAMItem: madmin.SRIAMItem{Type: iamSTSDeleteType, Name: service.AccessKey, UpdatedAt: at},
+	}))
+	// A user lookup may have populated the token cache. Use a cold
+	// cache to exercise the storage check for service snapshots too.
+	cache := f.sys.store.lock()
+	delete(cache.iamSTSAccountsMap, token.AccessKey)
+	f.sys.store.unlock()
+	wantLocalCredentialError(t, peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{
+		Create: &madmin.SRSvcAccCreate{AccessKey: token.AccessKey, Parent: f.parent.AccessKey, SecretKey: "shared-service-secret"},
+	}, at))
+	mustIAM(t, f.sys.store.UserNotificationHandler(f.ctx, token.AccessKey, stsUser))
+	if _, ok := f.sys.store.GetUser(token.AccessKey); !ok {
+		t.Fatal("expected the local token in the cache before the service account deletion")
+	}
+	wantLocalCredentialError(t, peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{
+		Delete: &madmin.SRSvcAccDelete{AccessKey: token.AccessKey},
+	}, at))
+
+	for _, cred := range []auth.Credentials{service, token} {
+		if u, ok := f.sys.store.GetUser(cred.AccessKey); !ok || u.Credentials.ParentUser != root || u.Credentials.SecretKey != cred.SecretKey {
+			t.Fatal("peer item displaced a local credential in the cache")
+		}
+		for _, kind := range []IAMUserType{regUser, svcUser, stsUser} {
+			if kind == svcUser && cred.AccessKey == service.AccessKey || kind == stsUser && cred.AccessKey == token.AccessKey {
+				continue
+			}
+			var u UserIdentity
+			if err := f.sys.store.loadIAMConfig(f.ctx, &u, getUserIdentityPath(cred.AccessKey, kind)); !errors.Is(err, errConfigNotFound) {
+				t.Fatalf("unexpected record of kind %v: %v", kind, err)
+			}
+		}
+	}
+}
+
 func TestSiteReplicationPeerServiceAccountOwner(t *testing.T) {
 	f := newGroupRefreshFixture(t)
 	const key = "local-owner"

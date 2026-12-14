@@ -2143,13 +2143,12 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 	}
 	if retained {
 		cache.iamUsersMap[accessKey] = identity
+		cache.updatedAt = time.Now()
+		if store.group != nil {
+			store.group.Forget(accessKey)
+		}
 	} else {
-		delete(cache.iamUsersMap, accessKey)
-		delete(cache.iamSTSAccountsMap, accessKey)
-	}
-	cache.updatedAt = time.Now()
-	if store.group != nil {
-		store.group.Forget(accessKey)
+		store.forgetCachedIdentity(cache, accessKey, userType)
 	}
 	boundary := identity.RevokedBefore
 	if boundary.IsZero() {
@@ -2165,9 +2164,15 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 	}
 	var cleanupErrors []error
 	if userType == regUser {
+		peer := iamReplicationMetaOf(ctx).peerCredential
 		for _, users := range []map[string]UserIdentity{cache.iamUsersMap, cache.iamSTSAccountsMap} {
 			for key, child := range users {
 				if child.Credentials.ParentUser != accessKey || iamCredentialSurvivesRevocation(child.Credentials, boundary) {
+					continue
+				}
+				// Membership manages the replicator separately. The parent's
+				// revocation still governs whether this credential is usable.
+				if peer && isSiteLocalIAMKey(key) {
 					continue
 				}
 				delete(users, key)
