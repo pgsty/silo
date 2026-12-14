@@ -154,7 +154,7 @@ func (idx *iamRevisionIndex) forget(path string) {
 
 func (c *iamCache) userRevocation(user string) iamRevision {
 	r := c.revisions.parentRevision(user)
-	if u, ok := c.iamUsersMap[user]; ok && u.RevokedBefore.After(r.RevokedBefore) {
+	if u, ok := c.cachedRegularUser(user); ok && u.RevokedBefore.After(r.RevokedBefore) {
 		r.RevokedBefore = u.RevokedBefore
 	}
 	return r

@@ -318,7 +318,7 @@ type iamCache struct {
 	// map of policy names to policy definitions
 	iamPolicyDocsMap map[string]PolicyDoc
 
-	// map of regular username to credentials
+	// map of regular users and service accounts by access key
 	iamUsersMap map[string]UserIdentity
 	// map of regular username to policy names
 	iamUserPolicyMap *xsync.MapOf[string, MappedPolicy]
@@ -348,6 +348,17 @@ func newIamCache() *iamCache {
 		iamUserGroupMemberships: map[string]set.StringSet{},
 		iamGroupPolicyMap:       xsync.NewMapOf[string, MappedPolicy](),
 	}
+}
+
+// cachedRegularUser looks up a user or the local parent of a derived
+// credential. A service account sharing a virtual parent's name has its
+// own status, groups and revocation history.
+func (c *iamCache) cachedRegularUser(name string) (UserIdentity, bool) {
+	u, ok := c.iamUsersMap[name]
+	if ok && u.Credentials.IsServiceAccount() {
+		return UserIdentity{}, false
+	}
+	return u, ok
 }
 
 // buildUserGroupMemberships - builds the memberships map. IMPORTANT:
@@ -529,13 +540,9 @@ func (c *iamCache) policyDBGet(store iamMappingLoader, name string, isGroup bool
 		policies = set.CreateStringSet(mp.toSlice()...)
 		updatedAt = mp.UpdatedAt
 	} else {
-		// When looking for a user's policies, we also check if the user
-		// and the groups they are member of are enabled.
-		u, ok := c.iamUsersMap[name]
-		if ok {
-			if !u.Credentials.IsValid() {
-				return nil, time.Time{}, nil
-			}
+		u, ok := c.cachedRegularUser(name)
+		if ok && !u.Credentials.IsValid() {
+			return nil, time.Time{}, nil
 		}
 
 		// For internal IDP regular/service account user accounts, the policy

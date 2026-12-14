@@ -2430,7 +2430,7 @@ func (sys *IAMSys) resolveMappedPolicyNames(cache *iamCache, loader iamMappingLo
 		if cache.userRevocation(name).Deleted {
 			return nil, errNoSuchPolicy
 		}
-		if parent, ok := cache.iamUsersMap[name]; ok {
+		if parent, ok := cache.cachedRegularUser(name); ok {
 			if !parent.Credentials.IsValid() || parent.Credentials.ParentUser != "" {
 				return nil, errNoSuchPolicy
 			}

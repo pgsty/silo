@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/grid"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -328,6 +330,85 @@ func testIAMGroupRevocationCommitAndRecreation(t *testing.T, backend string) {
 	mustIAM(t, err)
 	if !item.RevokedBefore.Equal(lateBoundary) || !item.GroupGrants[user].After(lateBoundary) {
 		t.Fatal("group snapshot lost revision metadata")
+	}
+}
+
+func TestIAMParentRevocationSources(t *testing.T) {
+	const name = "member"
+	cache := newIamCache()
+	service := newUserIdentity(auth.Credentials{
+		AccessKey: name, ParentUser: "owner",
+		Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType},
+	})
+	service.RevokedBefore = time.Unix(200, 0).UTC()
+	cache.iamUsersMap[name] = service
+	if got := cache.userRevocation(name); !got.RevokedBefore.IsZero() {
+		t.Fatalf("unexpected parent boundary %v", got.RevokedBefore)
+	}
+
+	before := service.RevokedBefore.Add(-time.Minute)
+	cache.revisions = &iamRevisionIndex{parents: map[string]iamParentRevision{
+		name: {before: before, deleted: true},
+	}}
+	if got := cache.userRevocation(name); !got.Deleted || !got.RevokedBefore.Equal(before) {
+		t.Fatalf("lost indexed deletion at %v, got deleted=%t before=%v", before, got.Deleted, got.RevokedBefore)
+	}
+
+	cache.revisions.parents[name] = iamParentRevision{before: before}
+	regular := newUserIdentity(auth.Credentials{AccessKey: name})
+	regular.RevokedBefore = before.Add(time.Second)
+	cache.iamUsersMap[name] = regular
+	if got := cache.userRevocation(name); !got.RevokedBefore.Equal(regular.RevokedBefore) {
+		t.Fatalf("expected newer regular user boundary %v, got %v", regular.RevokedBefore, got.RevokedBefore)
+	}
+}
+
+func TestIAMParentPolicySources(t *testing.T) {
+	const subject, issuer = "member", "https://idp.example"
+	name := openIDParentUser(subject, issuer)
+	claims := map[string]any{subClaim: subject, issClaim: issuer}
+	backend := newIAMObjectStore(nil, MinIOUsersSysType)
+	cache := backend.iamCache
+	sys := &IAMSys{store: &IAMStoreSys{IAMStorageAPI: backend}}
+	loader := cacheOnlyMappingLoader{IAMStoreSys: sys.store, missErr: errNoSuchPolicy}
+	cache.iamGroupsMap["editors"] = newGroupInfo(nil)
+	cache.iamGroupPolicyMap.Store("editors", newMappedPolicy("edit"))
+	cache.iamSTSPolicyMap.Store(name, newMappedPolicy("read"))
+
+	service := newUserIdentity(auth.Credentials{
+		AccessKey: name, SecretKey: "service-secret", ParentUser: "owner",
+		Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType}, Groups: []string{"editors"},
+	})
+	for _, status := range []string{auth.AccountOn, auth.AccountOff} {
+		service.Credentials.Status = status
+		cache.iamUsersMap[name] = service
+		got, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false)
+		mustIAM(t, err)
+		if !slices.Equal(got, []string{"read"}) {
+			t.Fatalf("virtual parent policies with service status %q = %v, want [read]", status, got)
+		}
+	}
+
+	cache.iamSTSPolicyMap.Delete(name)
+	if _, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, nil, false); !errors.Is(err, errNoSuchPolicy) {
+		t.Fatalf("service account alone cannot establish a parent, got %v", err)
+	}
+
+	regular := newUserIdentity(auth.Credentials{
+		AccessKey: name, SecretKey: "regular-secret", Status: auth.AccountOn, Groups: []string{"editors"},
+	})
+	cache.iamUsersMap[name] = regular
+	cache.iamUserPolicyMap.Store(name, newMappedPolicy("read"))
+	got, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false)
+	mustIAM(t, err)
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"edit", "read"}) {
+		t.Fatalf("regular parent policies = %v, want [edit read]", got)
+	}
+	regular.Credentials.Status = auth.AccountOff
+	cache.iamUsersMap[name] = regular
+	if _, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false); !errors.Is(err, errNoSuchPolicy) {
+		t.Fatalf("expected disabled regular parent to be rejected, got %v", err)
 	}
 }
 
