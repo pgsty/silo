@@ -731,13 +731,7 @@ func (d *DecryptBlocksReader) Read(p []byte) (int, error) {
 	var n1 int
 	decPartSize, _ := sio.DecryptedSize(uint64(d.parts[d.partIndex].Size))
 	unreadPartLen := int64(decPartSize) - d.partDecRelOffset
-	if int64(len(p)) < unreadPartLen {
-		n1, err = d.decrypter.Read(p)
-		if err != nil {
-			return 0, err
-		}
-		d.partDecRelOffset += int64(n1)
-	} else {
+	if int64(len(p)) >= unreadPartLen {
 		n1, err = io.ReadFull(d.decrypter, p[:unreadPartLen])
 		if err != nil {
 			return 0, err
@@ -758,15 +752,15 @@ func (d *DecryptBlocksReader) Read(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-
-		n1, err = d.decrypter.Read(p[n1:])
-		if err != nil {
-			return 0, err
-		}
-
-		d.partDecRelOffset += int64(n1)
 	}
-	return len(p), nil
+
+	// Only bytes read from the current part advance its relative offset.
+	n2, err := d.decrypter.Read(p[n1:])
+	if err != nil {
+		return 0, err
+	}
+	d.partDecRelOffset += int64(n2)
+	return n1 + n2, nil
 }
 
 // DecryptedSize returns the size of the object after decryption in bytes.

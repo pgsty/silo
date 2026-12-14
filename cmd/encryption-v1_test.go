@@ -20,8 +20,11 @@ package cmd
 import (
 	"bytes"
 	"encoding/base64"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	humanize "github.com/dustin/go-humanize"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
@@ -201,6 +204,41 @@ func TestDecryptETag(t *testing.T) {
 			if etag != test.ETag {
 				t.Fatalf("Test %d: ETag mismatch: got %s - want %s", i, etag, test.ETag)
 			}
+		}
+	}
+}
+
+func TestDecryptBlocksReaderRead(t *testing.T) {
+	var key crypto.ObjectKey
+	var encrypted bytes.Buffer
+	r := DecryptBlocksReader{reader: &encrypted, objectEncryptionKey: key[:]}
+	for i, part := range []string{"abcd", "ef", "ghij"} {
+		n, err := encrypted.ReadFrom(crypto.EncryptMultiPart(strings.NewReader(part), i+1, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.parts = append(r.parts, ObjectPartInfo{Number: i + 1, Size: n})
+	}
+	if err := r.buildDecrypter(r.parts[0].Number); err != nil {
+		t.Fatal(err)
+	}
+	// Allow short reads within the first part as well as across parts.
+	r.decrypter = iotest.OneByteReader(r.decrypter)
+
+	for i, tt := range []struct {
+		size int
+		want string
+		err  error
+	}{
+		{2, "a", nil},
+		{8, "bcdef", nil},
+		{2, "gh", nil},
+		{4, "ij", io.EOF},
+	} {
+		buf := make([]byte, tt.size)
+		n, err := r.Read(buf)
+		if n != len(tt.want) || err != tt.err || string(buf[:n]) != tt.want {
+			t.Fatalf("read %d: got (%d, %q, %v), want (%d, %q, %v)", i, n, buf[:n], err, len(tt.want), tt.want, tt.err)
 		}
 	}
 }
