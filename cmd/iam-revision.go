@@ -286,8 +286,8 @@ func withIAMRevisionLock(ctx context.Context, store IAMStorageAPI, path string, 
 }
 
 func normalizeUserIdentity(u *UserIdentity, accessKey string) error {
-	if u.Credentials.AccessKey == "" {
-		u.Credentials.AccessKey = accessKey
+	if !u.bindAccessKey(accessKey) {
+		return errIAMIdentityGone
 	}
 	if u.Credentials.SessionToken != "" {
 		claims, err := extractJWTClaims(*u)

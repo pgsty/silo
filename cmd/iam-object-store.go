@@ -341,11 +341,11 @@ func (iamOS *IAMObjectStore) loadUserIdentity(ctx context.Context, user string, 
 
 	if u.Credentials.IsExpired() {
 		bestEffortIAMExpiration(ctx, iamOS, getUserIdentityPath(user, userType))
-		return u, errNoSuchUser
+		return UserIdentity{}, errNoSuchUser
 	}
 
-	if u.Credentials.AccessKey == "" {
-		u.Credentials.AccessKey = user
+	if !u.bindAccessKey(user) {
+		return UserIdentity{}, errNoSuchUser
 	}
 
 	if u.Credentials.SessionToken != "" {

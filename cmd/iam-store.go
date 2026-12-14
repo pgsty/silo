@@ -169,6 +169,20 @@ func newUserIdentity(cred auth.Credentials) UserIdentity {
 	return UserIdentity{Version: 1, Credentials: cred, UpdatedAt: UTCNow()}
 }
 
+// bindAccessKey accepts only the exact key of a stored identity. Legacy
+// records may omit the key, so require a name that pathJoin leaves intact
+// before taking it from the storage path.
+func (u *UserIdentity) bindAccessKey(key string) bool {
+	rooted := SlashSeparator + key
+	if key == "" || path.Clean(rooted) != rooted {
+		return false
+	}
+	if u.Credentials.AccessKey == "" {
+		u.Credentials.AccessKey = key
+	}
+	return u.Credentials.AccessKey == key
+}
+
 // GroupInfo contains info about a group
 type GroupInfo struct {
 	RevokedBefore time.Time            `json:"revokedBefore,omitempty"`

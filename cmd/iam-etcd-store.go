@@ -257,8 +257,8 @@ func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMU
 		bestEffortIAMExpiration(ctx, ies, getUserIdentityPath(user, userType))
 		return nil
 	}
-	if u.Credentials.AccessKey == "" {
-		u.Credentials.AccessKey = user
+	if !u.bindAccessKey(user) {
+		return errNoSuchUser
 	}
 	if u.Credentials.SessionToken != "" {
 		jwtClaims, err := extractJWTClaims(u)

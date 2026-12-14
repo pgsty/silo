@@ -299,3 +299,79 @@ func TestIAMRefusedEditDropsStaleCache(t *testing.T) {
 		}
 	})
 }
+
+func TestIAMNormalizeStoredAccessKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, stored string
+		valid             bool
+	}{
+		{"exact", "reader", "reader", true},
+		{"legacy", "team/reader", "", true},
+		{"different key", "reader", "Reader", false},
+		{"empty", "", "", false},
+		{"leading separator", "/reader", "", false},
+		{"trailing separator", "reader/", "reader/", false},
+		{"repeated separator", "team//reader", "", false},
+		{"dot component", "team/./reader", "", false},
+		{"parent component", "team/../reader", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newUserIdentity(auth.Credentials{AccessKey: tc.stored})
+			err := normalizeUserIdentity(&u, tc.key)
+			if !tc.valid {
+				if !errors.Is(err, errIAMIdentityGone) || u.Credentials.AccessKey != tc.stored {
+					t.Fatalf("rejected key: err=%v, stored key=%q", err, u.Credentials.AccessKey)
+				}
+				return
+			}
+			mustIAM(t, err)
+			if u.Credentials.AccessKey != tc.key {
+				t.Fatalf("got key %q, want %q", u.Credentials.AccessKey, tc.key)
+			}
+		})
+	}
+}
+
+func TestIAMLoadStoredAccessKey(t *testing.T) {
+	ctx, _, obj := prepareIAMRevisionFixture(t)
+	objects := newIAMObjectStore(obj, MinIOUsersSysType)
+	etcd := newIAMEtcdStore(nil, MinIOUsersSysType)
+	for _, tc := range []struct {
+		key, stored string
+		valid       bool
+	}{
+		{"reader", "reader", true},
+		{"legacy-reader", "", true},
+		{"editor", "other-editor", false},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			u := newUserIdentity(auth.Credentials{AccessKey: tc.stored})
+			mustIAM(t, objects.saveIAMConfig(ctx, &u, getUserIdentityPath(tc.key, regUser)))
+			got, objErr := objects.loadUserIdentity(ctx, tc.key, regUser)
+			loaded := make(map[string]UserIdentity)
+			etcdErr := etcd.addUser(ctx, tc.key, regUser, u, loaded)
+			if !tc.valid {
+				if !errors.Is(objErr, errNoSuchUser) || got.Credentials.AccessKey != "" {
+					t.Errorf("object store returned key %q, err=%v", got.Credentials.AccessKey, objErr)
+				}
+				if !errors.Is(etcdErr, errNoSuchUser) || len(loaded) != 0 {
+					t.Errorf("etcd added %d identities, err=%v", len(loaded), etcdErr)
+				}
+				return
+			}
+			mustIAM(t, objErr)
+			mustIAM(t, etcdErr)
+			if got.Credentials.AccessKey != tc.key || loaded[tc.key].Credentials.AccessKey != tc.key {
+				t.Errorf("want key %q, got object=%q, etcd=%q", tc.key, got.Credentials.AccessKey, loaded[tc.key].Credentials.AccessKey)
+			}
+		})
+	}
+
+	// Concurrent object loads use a nonempty key to identify records to cache.
+	u := newUserIdentity(auth.Credentials{AccessKey: "expired-reader", Expiration: UTCNow().Add(-time.Hour)})
+	mustIAM(t, objects.saveIAMConfig(ctx, &u, getUserIdentityPath("expired-reader", regUser)))
+	got, err := objects.loadUserIdentity(ctx, "expired-reader", regUser)
+	if !errors.Is(err, errNoSuchUser) || got.Credentials.AccessKey != "" {
+		t.Errorf("expired record returned key %q, err=%v", got.Credentials.AccessKey, err)
+	}
+}
