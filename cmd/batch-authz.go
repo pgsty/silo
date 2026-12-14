@@ -852,9 +852,9 @@ func (r *batchFilterReads) add(tags, metadata []BatchJobKV) {
 	}
 	for _, kv := range metadata {
 		switch {
-		case equals(kv.Key, xhttp.AmzObjectTagging, xhttp.AmzTagCount):
+		case strings.EqualFold(kv.Key, xhttp.AmzObjectTagging), strings.EqualFold(kv.Key, xhttp.AmzTagCount):
 			r.tagging = true
-		case equals(kv.Key, xhttp.AmzObjectLockMode, xhttp.AmzObjectLockRetainUntilDate):
+		case strings.EqualFold(kv.Key, xhttp.AmzObjectLockMode), strings.EqualFold(kv.Key, xhttp.AmzObjectLockRetainUntilDate):
 			r.retention = true
 		case strings.EqualFold(kv.Key, xhttp.AmzObjectLockLegalHold):
 			r.legalHold = true

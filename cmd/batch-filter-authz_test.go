@@ -4,12 +4,19 @@
 package cmd
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
 
+	polplugin "github.com/minio/minio/internal/config/policy/plugin"
 	xhttp "github.com/minio/minio/internal/http"
+	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"github.com/pgsty/silo-pkg/v3/xtime"
 )
 
 func TestBatchFilterReadActions(t *testing.T) {
@@ -26,7 +33,11 @@ func TestBatchFilterReadActions(t *testing.T) {
 		{"user", nil, []BatchJobKV{{Key: "x-amz-meta-state"}}, read},
 		{"tags-first", tags, hold, tagged},
 		{"tag-header", nil, []BatchJobKV{{Key: "X-Amz-Tagging"}}, tagged},
-		{"count", nil, []BatchJobKV{{Key: xhttp.AmzTagCount}}, tagged},
+		{"tag-lower", nil, []BatchJobKV{{Key: "x-amz-tagging"}}, tagged},
+		{"count", nil, []BatchJobKV{{Key: "X-aMz-TaGgInG-CoUnT"}}, tagged},
+		{"mode", nil, []BatchJobKV{{Key: "x-amz-object-lock-mode"}}, append(read, policy.GetObjectRetentionAction)},
+		{"until", nil, []BatchJobKV{{Key: "x-AMZ-Object-Lock-Retain-Until-Date"}}, append(read, policy.GetObjectRetentionAction)},
+		{"hold-mixed", nil, []BatchJobKV{{Key: "X-amZ-OBJECT-lock-Legal-Hold"}}, append(read, policy.GetObjectLegalHoldAction)},
 		{"hold", nil, hold, append(read, policy.GetObjectLegalHoldAction)},
 		{"retention", nil, []BatchJobKV{{Key: xhttp.AmzObjectLockRetainUntilDate}, {Key: xhttp.AmzObjectLockMode}}, append(read, policy.GetObjectRetentionAction)},
 	} {
@@ -46,6 +57,23 @@ func TestBatchFilterReadActions(t *testing.T) {
 	}
 }
 
+const batchFilterListPolicy = `{"Effect":"Allow","Action":["s3:ListBucket","s3:ListBucketVersions"],"Resource":"arn:aws:s3:::batch-authz"}`
+
+func runBatchFilterJob(t *testing.T, f *batchAuthzFixture, job BatchJobRequest) *batchJobInfo {
+	t.Helper()
+	switch {
+	case job.Replicate != nil:
+		mustIAM(t, job.Replicate.Start(f.ctx, f.obj, job))
+	case job.KeyRotate != nil:
+		mustIAM(t, job.KeyRotate.Start(f.ctx, f.obj, job))
+	case job.Expire != nil:
+		mustIAM(t, job.Expire.Start(f.ctx, f.obj, job))
+	default:
+		t.Fatal("missing batch job")
+	}
+	return f.jobInfo(t, &job)
+}
+
 // A filter needs read access even when the requested field is absent.
 // Check the persisted result from each local walk before any work is scheduled.
 func TestBatchFilterAuthorization(t *testing.T) {
@@ -53,9 +81,8 @@ func TestBatchFilterAuthorization(t *testing.T) {
 	t.Setenv("_MINIO_BATCH_KEYROTATION_WORKERS", "2")
 	t.Setenv("_MINIO_BATCH_EXPIRATION_WORKERS", "2")
 	f := newBatchAuthzFixture(t)
-	const list = `{"Effect":"Allow","Action":["s3:ListBucket","s3:ListBucketVersions"],"Resource":"arn:aws:s3:::batch-authz"}`
-	_, lister := batchContextUser(t, f, "filter-list", list)
-	_, reader := batchContextUser(t, f, "filter-read", list+`,
+	_, lister := batchContextUser(t, f, "filter-list", batchFilterListPolicy)
+	_, reader := batchContextUser(t, f, "filter-read", batchFilterListPolicy+`,
 {"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::batch-authz/*"}`)
 	oi := batchPutVersion(t, f.obj, f.bucket, "docs/item", nil)
 	tags := []BatchJobKV{{Key: "state", Value: "ready"}}
@@ -80,15 +107,7 @@ func TestBatchFilterAuthorization(t *testing.T) {
 		for _, job := range []BatchJobRequest{{Replicate: &push}, {KeyRotate: rotate}, {Expire: expire}} {
 			t.Run(tc.name+"/"+string(job.Type()), func(t *testing.T) {
 				job.ID, job.Started, job.Submitter = string(job.Type())+"-"+tc.name+getKeySeparator()+"0", UTCNow(), tc.sub
-				switch {
-				case job.Replicate != nil:
-					mustIAM(t, push.Start(f.ctx, f.obj, job))
-				case job.KeyRotate != nil:
-					mustIAM(t, rotate.Start(f.ctx, f.obj, job))
-				case job.Expire != nil:
-					mustIAM(t, expire.Start(f.ctx, f.obj, job))
-				}
-				ri := f.jobInfo(t, &job)
+				ri := runBatchFilterJob(t, f, job)
 				var reason string
 				if tc.denied != "" {
 					reason = batchDeniedReason(batchAuthzRequest{action: tc.denied, bucket: f.bucket, object: oi.Name, versionID: oi.VersionID})
@@ -138,5 +157,123 @@ func TestBatchExpireFilterRules(t *testing.T) {
 	obj.UserDefined = map[string]string{"X-Amz-Meta-Format": "png"}
 	if got, err = expire.matchRule(f.ctx, sub, obj, now); !isBatchJobAuthzError(err) || got != nil {
 		t.Fatalf("expected authorization for all candidate rules, got %v, %v", got, err)
+	}
+}
+
+// A listing-only submitter can finish walks with no work to perform.
+// A real copy, rotation or deletion still requires its own permissions.
+func TestBatchFilterListingOnly(t *testing.T) {
+	t.Setenv("_MINIO_BATCH_REPLICATION_WORKERS", "2")
+	t.Setenv("_MINIO_BATCH_KEYROTATION_WORKERS", "2")
+	t.Setenv("_MINIO_BATCH_EXPIRATION_WORKERS", "2")
+	f := newBatchAuthzFixture(t)
+	_, sub := batchContextUser(t, f, "filter-list", batchFilterListPolicy)
+	plain := batchPutVersion(t, f.obj, f.bucket, "docs/item", nil)
+	for _, name := range []string{"hidden/item", "marker/item"} {
+		data := batchPutVersion(t, f.obj, f.bucket, name, nil)
+		oi, err := f.obj.DeleteObject(f.ctx, f.bucket, name, ObjectOptions{Versioned: true})
+		mustIAM(t, err)
+		if !oi.DeleteMarker {
+			t.Fatalf("expected a delete marker for %q", name)
+		}
+		if name == "marker/item" {
+			_, err = f.obj.DeleteObject(f.ctx, f.bucket, name, ObjectOptions{Versioned: true, VersionID: data.VersionID})
+			mustIAM(t, err)
+			if ids := batchPurgeVersionIDs(t, f, name); len(ids) != 1 || ids[0] != oi.VersionID {
+				t.Fatalf("expected only the marker version, got %v", ids)
+			}
+		}
+	}
+
+	tags := []BatchJobKV{{Key: "state", Value: "ready"}}
+	for _, tc := range []struct {
+		name, prefix string
+		tags         []BatchJobKV
+		olderThan    time.Duration
+	}{
+		{"unfiltered", "docs/", nil, 0},
+		{"date", "docs/", tags, time.Hour},
+		{"marker", "marker/", tags, 0},
+	} {
+		push := batchPullJob("target")
+		push.Source.Bucket, push.Source.Prefix = f.bucket, BatchJobPrefix{tc.prefix}
+		push.Target.Type, push.Target.Endpoint = BatchJobReplicateResourceS3, "https://target.invalid"
+		push.Flags.Filter = BatchReplicateFilter{Tags: tc.tags, OlderThan: xtime.Duration(tc.olderThan)}
+		if tc.name == "unfiltered" {
+			// Only the latest is eligible for a generic S3 target.
+			push.Source.Prefix = BatchJobPrefix{"hidden/"}
+		}
+		rotate := &BatchJobKeyRotateV1{Bucket: f.bucket, Prefix: tc.prefix, Encryption: BatchJobKeyRotateEncryption{Type: sses3}}
+		rotate.Flags.Filter = BatchKeyRotateFilter{Tags: tc.tags, OlderThan: tc.olderThan}
+		rule := BatchJobExpireFilter{Type: BatchJobExpireObject, Tags: tc.tags, OlderThan: xtime.Duration(tc.olderThan), Purge: BatchJobExpirePurge{RetainVersions: 1}}
+		expire := &BatchJobExpire{Bucket: f.bucket, Prefix: BatchJobPrefix{tc.prefix}, Rules: []BatchJobExpireFilter{rule}}
+		for _, job := range []BatchJobRequest{{Replicate: &push}, {KeyRotate: rotate}, {Expire: expire}} {
+			t.Run(tc.name+"/"+string(job.Type()), func(t *testing.T) {
+				job.ID, job.Started, job.Submitter = string(job.Type())+"-"+tc.name+getKeySeparator()+"0", UTCNow(), sub
+				ri := runBatchFilterJob(t, f, job)
+				if !ri.Complete || ri.Failed || ri.FailureReason != "" || ri.PausedReason != "" || ri.Objects != 0 || ri.DeleteMarkers != 0 {
+					t.Fatalf("expected completed walk with no work, got %+v", ri)
+				}
+			})
+		}
+	}
+
+	t.Run("s3-current-only", func(t *testing.T) {
+		push := batchPullJob("target")
+		push.Source.Bucket, push.Source.Prefix = f.bucket, BatchJobPrefix{"hidden/"}
+		push.Target.Type, push.Target.Endpoint = BatchJobReplicateResourceS3, "https://target.invalid"
+		push.Flags.Filter.Tags = tags
+		job := BatchJobRequest{ID: "replicate-current" + getKeySeparator() + "0", Started: UTCNow(), Submitter: sub, Replicate: &push}
+		if ri := runBatchFilterJob(t, f, job); !ri.Complete || ri.Failed || ri.Objects != 0 {
+			t.Fatalf("expected the noncurrent version to be skipped, got %+v", ri)
+		}
+	})
+
+	t.Run("resume", func(t *testing.T) {
+		rotate := &BatchJobKeyRotateV1{Bucket: f.bucket, Prefix: "docs/", Encryption: BatchJobKeyRotateEncryption{Type: sses3}}
+		rotate.Flags.Filter.Tags = tags
+		job := BatchJobRequest{ID: "keyrotate-resume" + getKeySeparator() + "0", Started: UTCNow(), Submitter: sub, KeyRotate: rotate}
+		ri := &batchJobInfo{JobID: job.ID, JobType: string(job.Type()), StartTime: job.Started, Bucket: f.bucket, Object: plain.Name, Objects: 1}
+		mustIAM(t, ri.updateAfter(f.ctx, f.obj, 0, job))
+		if got := runBatchFilterJob(t, f, job); !got.Complete || got.Failed || got.Object != plain.Name || got.Objects != 1 {
+			t.Fatalf("completed key should remain at the cursor, got %+v", got)
+		}
+	})
+}
+
+func TestBatchFilterUnavailable(t *testing.T) {
+	t.Setenv("_MINIO_BATCH_REPLICATION_WORKERS", "2")
+	f := newBatchAuthzFixture(t)
+	batchPutVersion(t, f.obj, f.bucket, "docs/item", nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Input policy.Args `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if request.Input.Action == policy.GetObjectTaggingAction {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		io.WriteString(w, `{"result":true}`)
+	}))
+	defer srv.Close()
+	url, err := xnet.ParseHTTPURL(srv.URL)
+	mustIAM(t, err)
+	previous := newGlobalAuthZPluginFn()
+	setGlobalAuthZPlugin(polplugin.New(polplugin.Args{URL: url, CloseRespFn: func(r io.ReadCloser) { r.Close() }}))
+	defer setGlobalAuthZPlugin(previous)
+
+	push := batchPullJob("target")
+	push.Source.Bucket, push.Target.Endpoint = f.bucket, "https://target.invalid"
+	push.Flags.Filter.Tags = []BatchJobKV{{Key: "state", Value: "ready"}}
+	job := BatchJobRequest{ID: "replicate-paused" + getKeySeparator() + "0", Started: UTCNow(), Submitter: batchRootSubmitter(t), Replicate: &push}
+	if err := push.Start(f.ctx, f.obj, job); !isBatchJobUnavailable(err) {
+		t.Fatalf("expected a temporary failure, got %v", err)
+	}
+	if ri := f.jobInfo(t, &job); ri.PausedReason == "" || ri.FailureReason != "" || ri.Failed || ri.Complete || ri.Objects != 0 {
+		t.Fatalf("expected a paused job, got %+v", ri)
 	}
 }

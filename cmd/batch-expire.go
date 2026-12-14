@@ -237,7 +237,7 @@ func (ef BatchJobExpireFilter) matchesMetadata(obj ObjectInfo) bool {
 func (r *BatchJobExpire) matchRule(ctx context.Context, sub *batchJobSubmitter, obj ObjectInfo, now time.Time) (*BatchJobExpireFilter, error) {
 	var reads batchFilterReads
 	var fallback *BatchJobExpireFilter
-	candidates := make([]*BatchJobExpireFilter, 0, maxBatchRules)
+	var candidates []*BatchJobExpireFilter
 	for i := range r.Rules {
 		rule := &r.Rules[i]
 		if !rule.matchesListing(obj, now) {
