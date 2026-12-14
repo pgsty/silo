@@ -146,11 +146,12 @@ func validateTargetBandwidth(limit int64) error {
 // where other metadata errors are returned as XML.
 func writeBucketTargetsError(ctx context.Context, w http.ResponseWriter, r *http.Request, err error, asJSON bool) {
 	var marshalErr *json.MarshalerError
-	if errors.As(err, &marshalErr) {
+	switch {
+	case errors.As(err, &marshalErr):
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrAdminConfigBadJSON, err), r.URL)
-	} else if asJSON {
+	case asJSON:
 		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
-	} else {
+	default:
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 	}
 }
