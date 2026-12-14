@@ -1284,6 +1284,8 @@ func extractHealInitParams(vars map[string]string, qParams url.Values, r io.Read
 			err = ErrRequestBodyParse
 			return hip, err
 		}
+		// Only internal callers can already hold the namespace lock.
+		hip.hs.NoLock = false
 	}
 
 	err = ErrNone

@@ -395,6 +395,26 @@ func TestExtractHealInitParams(t *testing.T) {
 	}
 }
 
+func TestExtractHealInitParamsLocking(t *testing.T) {
+	want := madmin.HealOpts{Recursive: true, DryRun: true, ScanMode: madmin.HealDeepScan}
+	for _, noLock := range []bool{false, true} {
+		opts := want
+		opts.NoLock = noLock
+		body, err := json.Marshal(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got, code := extractHealInitParams(nil, nil, bytes.NewReader(body))
+		if code != ErrNone {
+			t.Fatalf("NoLock=%t: unexpected error %v", noLock, code)
+		}
+		if got.hs != want {
+			t.Errorf("NoLock=%t: got %+v, want %+v", noLock, got.hs, want)
+		}
+	}
+}
+
 type byResourceUID struct{ madmin.LockEntries }
 
 func (b byResourceUID) Less(i, j int) bool {
