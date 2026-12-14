@@ -393,7 +393,7 @@ func TestLargeOverwriteDeleteListsEmptyBucket(t *testing.T) {
 }
 
 func TestUndoOverwritePreservesVersionHistory(t *testing.T) {
-	for _, mode := range []string{"suspended", "shared", "tiered-null"} {
+	for _, mode := range []string{"suspended", "shared", "tiered-null", "delete-marker"} {
 		t.Run(mode, func(t *testing.T) {
 			d, root, err := newXLStorageTestSetup(t)
 			if err != nil {
@@ -414,7 +414,15 @@ func TestUndoOverwritePreservesVersionHistory(t *testing.T) {
 				return fi
 			}
 			prior := inline("previous")
-			if mode != "suspended" {
+			wantDir := prior.DataDir
+			if mode == "delete-marker" {
+				prior = FileInfo{
+					Deleted:  true,
+					ModTime:  UTCNow(),
+					Metadata: map[string]string{ReservedMetadataPrefixLower + ReplicaStatus: "REPLICA"},
+				}
+				wantDir = emptyUUID
+			} else if mode != "suspended" {
 				prior.Metadata = nil
 				prior.Data = nil
 				if mode == "tiered-null" {
@@ -447,7 +455,7 @@ func TestUndoOverwritePreservesVersionHistory(t *testing.T) {
 			next := inline("rejected replacement")
 			next.SetTierFreeVersionID(tx)
 			res, err := d.RenameData(ctx, minioMetaTmpBucket, mustGetUUID(), next, bucket, object, RenameOptions{RetireID: tx})
-			if err != nil || res.OldDataDir != prior.DataDir {
+			if err != nil || res.OldDataDir != wantDir {
 				t.Fatalf("overwrite: %q, %v", res.OldDataDir, err)
 			}
 			if mode == "tiered-null" {
@@ -484,6 +492,9 @@ func TestUndoOverwritePreservesVersionHistory(t *testing.T) {
 			if err != nil || old.DataDir != prior.DataDir || !bytes.Equal(old.Data, wantData) || old.TransitionedObjName != prior.TransitionedObjName {
 				t.Fatalf("prior null version: %+v, %v", old, err)
 			}
+			if prior.Deleted && (!old.Deleted || !old.ModTime.Equal(prior.ModTime) || old.Metadata[ReservedMetadataPrefixLower+ReplicaStatus] != "REPLICA") {
+				t.Fatalf("restored marker: %+v", old)
+			}
 			newer, err := read(added.VersionID)
 			if err != nil || !bytes.Equal(newer.Data, added.Data) {
 				t.Fatalf("independent version: %q, %v", newer.Data, err)
@@ -501,6 +512,96 @@ func TestUndoOverwritePreservesVersionHistory(t *testing.T) {
 				if err != nil || string(body) != "shared shard" {
 					t.Fatalf("shared shard %q, %v", body, err)
 				}
+			}
+		})
+	}
+}
+
+func TestDeleteMarkerOverwriteRetirement(t *testing.T) {
+	ctx := t.Context()
+	d, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	const bucket = "test-bucket"
+	if err := d.MakeVol(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"undo", "commit", "untagged", "heal"} {
+		t.Run(mode, func(t *testing.T) {
+			object := mode
+			marker := FileInfo{Deleted: true, ModTime: UTCNow()}
+			if err := d.WriteMetadata(ctx, "", bucket, object, marker); err != nil {
+				t.Fatal(err)
+			}
+			next := newFileInfo(object, 2, 2)
+			next.DataDir, next.ModTime, next.Erasure.Index = mustGetUUID(), UTCNow(), 1
+			next.Size = 5
+			next.AddObjectPart(1, "", next.Size, next.Size, next.ModTime, nil, nil)
+			stage, tx := mustGetUUID(), mustGetUUID()
+			if mode == "untagged" {
+				tx = ""
+			}
+			if mode == "heal" {
+				next.SetHealing()
+			}
+			part := pathJoin(next.DataDir, "part.1")
+			if err := d.WriteAll(ctx, minioMetaTmpBucket, pathJoin(stage, part), []byte("shard")); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := d.RenameData(ctx, minioMetaTmpBucket, stage, next, bucket, object, RenameOptions{RetireID: tx})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "untagged" || mode == "heal" {
+				if resp.OldDataDir != "" || resp.RetireMode != 0 {
+					t.Fatalf("unexpected marker retirement: %+v", resp)
+				}
+				return
+			}
+			if resp.OldDataDir != emptyUUID || resp.RetireMode != retireBackupOnly {
+				t.Fatalf("expected backup-only receipt, got %+v", resp)
+			}
+			r := dataRetirement{Bucket: bucket, Object: object, ID: tx}
+			name, _ := rollbackFileName(tx)
+			volume, backup := rollbackPath(bucket, pathJoin(object, resp.OldDataDir), name)
+			if mode == "undo" {
+				opts := DeleteOptions{UndoWrite: true, OldDataDir: resp.OldDataDir, RetireID: tx}
+				// An incomplete request must leave the replacement and backup available.
+				incomplete := next
+				incomplete.DataDir = ""
+				if err := d.DeleteVersion(ctx, bucket, object, incomplete, false, opts); !errors.Is(err, errFileCorrupt) {
+					t.Fatalf("undo without a replacement directory: %v", err)
+				}
+				if data, err := d.ReadAll(ctx, bucket, pathJoin(object, part)); err != nil || string(data) != "shard" {
+					t.Fatalf("replacement shard: %q, %v", data, err)
+				}
+				if err := d.DeleteVersion(ctx, bucket, object, next, false, opts); err != nil {
+					t.Fatal(err)
+				}
+				got, err := d.ReadVersion(ctx, "", bucket, object, nullVersionID, ReadOptions{})
+				if err != nil || !got.Deleted || !got.ModTime.Equal(marker.ModTime) {
+					t.Fatalf("original marker: %+v, %v", got, err)
+				}
+				if _, err := d.ReadAll(ctx, bucket, pathJoin(object, part)); !errors.Is(err, errFileNotFound) {
+					t.Fatalf("undone shard: %v", err)
+				}
+			} else {
+				// A missing reply must recover the same backup-only decision.
+				target, err := r.lookupPublishedTarget(ctx, d, name)
+				if err != nil || !target.BackupOnly || target.Dir != resp.OldDataDir {
+					t.Fatalf("recovered retirement: %+v, %v", target, err)
+				}
+				disks := []StorageAPI{d}
+				er := erasureObjects{getDisks: func() []StorageAPI { return disks }}
+				er.retireCommittedData(ctx, r, disks, []RenameDataResp{resp}, false)
+				if data, err := d.ReadAll(ctx, bucket, pathJoin(object, part)); err != nil || string(data) != "shard" {
+					t.Fatalf("committed shard: %q, %v", data, err)
+				}
+			}
+			if _, err := d.ReadAll(ctx, volume, backup); !errors.Is(err, errFileNotFound) {
+				t.Fatalf("consumed marker backup: %v", err)
 			}
 		})
 	}

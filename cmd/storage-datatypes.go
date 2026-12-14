@@ -526,7 +526,7 @@ const (
 type RenameDataResp struct {
 	Sign       []byte `msg:"s"`
 	RetireMode uint8  `msg:"rm,omitempty"` // zero for peers that use an untagged backup
-	OldDataDir string `msg:"od"`           // contains '<uuid>', it is designed to be passed as value to Delete(bucket, pathJoin(object, dataDir))
+	OldDataDir string `msg:"od"`           // rollback key interpreted by RetireMode (zero UUID for a delete marker)
 }
 
 const (

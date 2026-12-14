@@ -227,12 +227,13 @@ func (r dataRetirement) retry(ctx context.Context, z *erasureServerPools, disks 
 		}
 		wg.Go(func() {
 			if target.Dir == "" {
-				dir, err := r.lookupPublishedDir(ctx, disk, name)
-				if err != nil || dir == "" {
+				resolved, err := r.lookupPublishedTarget(ctx, disk, name)
+				if err != nil || resolved.Dir == "" {
 					errs[i] = err
 					return
 				}
-				target.Dir = dir
+				target.Dir = resolved.Dir
+				target.BackupOnly = target.BackupOnly || resolved.BackupOnly
 			}
 			if !validRetiredDataDir(target.Dir) {
 				errs[i] = errFileCorrupt
@@ -278,13 +279,13 @@ func (r dataRetirement) retry(ctx context.Context, z *erasureServerPools, disks 
 	return nil
 }
 
-// Find the old directory on the drive that lost its reply, including when its
-// previous generation differed from every responding drive.
-func (r dataRetirement) lookupPublishedDir(ctx context.Context, disk StorageAPI, name string) (string, error) {
+// Recover a lost receipt from that drive's own previous generation.
+// A delete marker authorizes removal of the private backup alone.
+func (r dataRetirement) lookupPublishedTarget(ctx context.Context, disk StorageAPI, name string) (retireTarget, error) {
 	scope := rollbackScope(r.Bucket, r.Object)
 	entries, err := disk.ListDir(ctx, "", rollbackVolume, scope, -1)
 	if err != nil && !errors.Is(err, errFileNotFound) {
-		return "", err
+		return retireTarget{}, err
 	}
 	for _, entry := range entries {
 		if !strings.HasPrefix(entry, name) || entry == name+"stage" {
@@ -293,27 +294,27 @@ func (r dataRetirement) lookupPublishedDir(ctx context.Context, disk StorageAPI,
 		file := pathJoin(scope, entry)
 		buf, err := disk.ReadAll(ctx, rollbackVolume, file)
 		if err != nil {
-			return "", err
+			return retireTarget{}, err
 		}
 		var xl xlMetaV2
 		if err := xl.LoadOrConvert(buf); err != nil {
-			return "", err
+			return retireTarget{}, err
 		}
 		_, v, err := xl.findVersionStr(normalizeVersionID(r.VersionID))
 		if err != nil {
-			return "", err
+			return retireTarget{}, err
 		}
 		if !v.Valid() {
-			return "", errFileCorrupt
+			return retireTarget{}, errFileCorrupt
 		}
 		dir := v.rollbackDir()
 		_, expected := rollbackPath(r.Bucket, pathJoin(r.Object, dir), name)
 		if !validRetiredDataDir(dir) || file != expected {
-			return "", errFileCorrupt
+			return retireTarget{}, errFileCorrupt
 		}
-		return dir, nil
+		return retireTarget{Dir: dir, BackupOnly: v.Type == DeleteType}, nil
 	}
-	return "", nil
+	return retireTarget{}, nil
 }
 
 // Under the object lock a later restore, copy or heal may now own the

@@ -336,8 +336,13 @@ func (j *xlMetaV2Version) getDataDir() string {
 	return ""
 }
 
-// Use the legacy directory identifier for root-layout XLv1 rollback manifests.
+// rollbackDir identifies the saved manifest. A delete marker has no parts,
+// so its transaction uses the zero UUID only as a backup key.
 func (j *xlMetaV2Version) rollbackDir() string {
+	if j.Type == DeleteType {
+		return emptyUUID
+	}
+	// Use the legacy directory identifier for root-layout XLv1 manifests.
 	if j.Type == LegacyType && j.ObjectV1.DataDir == "" {
 		return legacyDataDir
 	}

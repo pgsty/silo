@@ -1875,6 +1875,10 @@ func (s *xlStorage) undoRenameData(ctx context.Context, volume, volumeDir, objec
 	if !old.Valid() || old.rollbackDir() != opts.OldDataDir {
 		return errFileCorrupt
 	}
+	// A marker backup requires a tagged write and the generation checked by DeleteVersion.
+	if old.Type == DeleteType && (opts.RetireID == "" || fi.DataDir == "") {
+		return errFileCorrupt
+	}
 	remove := FileInfo{VersionID: fi.VersionID}
 	remove.SetSkipTierFreeVersion()
 	multipart, err := s.deleteVersionParts(ctx, volumeDir, object, xl, remove)
@@ -1901,9 +1905,11 @@ func (s *xlStorage) undoRenameData(ctx context.Context, volume, volumeDir, objec
 	if err := xl.addVersion(*old); err != nil {
 		return err
 	}
-	for _, k := range []string{normalizeVersionID(fi.VersionID), opts.OldDataDir} {
-		if data := previous.data.find(k); data != nil {
-			xl.data.replace(k, data)
+	if old.Type != DeleteType {
+		for _, k := range []string{normalizeVersionID(fi.VersionID), opts.OldDataDir} {
+			if data := previous.data.find(k); data != nil {
+				xl.data.replace(k, data)
+			}
 		}
 	}
 	newBuf, err := xl.AppendTo(metaDataPoolGet())
@@ -3279,11 +3285,16 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 			return res, errFileCorrupt
 		}
 		replacingDir := dataDir != fi.DataDir || fi.IsRemote()
-		if dataDir != "" && (replacingDir || len(xlMeta.data) != 0) {
+		// An ordinary tagged overwrite needs an undo even if another
+		// version owns the parts. Older Heal callers discard the receipt.
+		needsUndo := opts.RetireID != "" && !healing && !restoring
+		if ver.Type == DeleteType {
+			// Only tagged writes can keep a private backup without a data directory.
+			if needsUndo && !fi.Deleted && fi.DataDir != "" {
+				res.OldDataDir, res.RetireMode = dataDir, retireBackupOnly
+			}
+		} else if dataDir != "" && (replacingDir || len(xlMeta.data) != 0) {
 			shared := xlMeta.SharedDataDirCountStr(reqVID, dataDir) > 0
-			// An ordinary tagged overwrite needs an undo even if another
-			// version owns the parts. Older Heal callers discard the receipt.
-			needsUndo := opts.RetireID != "" && !healing && !restoring
 			if replacingDir && (needsUndo || (!shared && (!healing || opts.RetireID != ""))) {
 				res.OldDataDir = dataDir
 				res.RetireMode = retireManifestParts
