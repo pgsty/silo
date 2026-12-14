@@ -1221,6 +1221,11 @@ func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLa
 	err := remoteClnt.PutObjectsSnowball(uploadCtx, r.Target.Bucket, opts, input)
 	cancelUpload()
 	<-producerDone
+	// PutObjectsSnowball closes only the entries it consumes. The producer
+	// has closed input, so release any readers still in the buffer.
+	for entry := range input {
+		entry.Close()
+	}
 	if refused != nil {
 		return refused
 	}

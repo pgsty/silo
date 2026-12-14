@@ -5,12 +5,15 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -64,10 +67,8 @@ func (a batchReviewOpenFailure) GetObjectNInfo(ctx context.Context, bucket, obje
 	return a.ObjectLayer.GetObjectNInfo(ctx, bucket, object, rs, h, opts)
 }
 
-func TestBatchReviewSnowballSourceOpenFailure(t *testing.T) {
-	f := newBatchAuthzFixture(t)
-	name := "archive/open-failure"
-	entry := batchPutVersion(t, f.obj, f.bucket, name, nil)
+func batchSnowballUpload(t *testing.T, bucket string) (BatchJobReplicateV1, *minio.Client) {
+	t.Helper()
 	remote, err := minio.New("archive.invalid", &minio.Options{
 		Region: "us-east-1", Creds: credentials.NewStaticV4("test-access", "test-secret", ""),
 		Transport: batchLockTransport(func(r *http.Request) (*http.Response, error) {
@@ -79,15 +80,77 @@ func TestBatchReviewSnowballSourceOpenFailure(t *testing.T) {
 	})
 	mustIAM(t, err)
 	r := BatchJobReplicateV1{
-		Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: f.bucket},
+		Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: bucket},
 		Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: "remote"},
 	}
 	r.Source.Snowball.InMemory = ptr(true)
 	r.Source.Snowball.Compress = ptr(false)
 	r.Source.Snowball.SkipErrs = ptr(false)
+	return r, remote
+}
+
+func TestBatchReviewSnowballSourceOpenFailure(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	name := "archive/open-failure"
+	entry := batchPutVersion(t, f.obj, f.bucket, name, nil)
+	r, remote := batchSnowballUpload(t, f.bucket)
 	api := batchReviewOpenFailure{ObjectLayer: f.obj, name: name}
 	if err := r.writeAsArchive(t.Context(), api, remote, []ObjectInfo{entry}, "", batchRootSubmitter(t)); err == nil {
 		t.Fatal("a source open failure must not be reported as a successful archive")
+	}
+}
+
+type batchSnowballReaders struct {
+	ObjectLayer
+	firstErr error
+	queued   chan struct{}
+	closed   atomic.Int32
+}
+
+func (s *batchSnowballReaders) GetObjectNInfo(ctx context.Context, bucket, object string, _ *HTTPRangeSpec, _ http.Header, opts ObjectOptions) (*GetObjectReader, error) {
+	var content io.Reader = strings.NewReader("x")
+	if object == "first" && s.firstErr != nil {
+		content = iotest.ErrReader(s.firstErr)
+	}
+	if object == "third" {
+		close(s.queued)
+	}
+	return NewGetObjectReaderFromReader(content, ObjectInfo{Bucket: bucket, Name: object, Size: 1}, opts, func() {
+		// Keep the client on the first entry until opening the third proves
+		// the producer has sent the second into the one-entry buffer.
+		if object == "first" {
+			select {
+			case <-s.queued:
+			case <-ctx.Done():
+			}
+		}
+		s.closed.Add(1)
+	})
+}
+
+func TestBatchSnowballClosesReaders(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	job, remote := batchSnowballUpload(t, f.bucket)
+	entries := []ObjectInfo{{Name: "first", Size: 1}, {Name: "second", Size: 1}, {Name: "third", Size: 1}}
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"success", nil},
+		{"read error", errors.New("source read failed")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			api := &batchSnowballReaders{firstErr: tt.err, queued: make(chan struct{})}
+			err := job.writeAsArchive(ctx, api, remote, entries, "", batchRootSubmitter(t))
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("writeAsArchive returned %v, want %v", err, tt.err)
+			}
+			if got := api.closed.Load(); got != 3 {
+				t.Fatalf("closed %d readers before returning, want 3", got)
+			}
+		})
 	}
 }
 
