@@ -77,6 +77,27 @@ func TestParsePostPolicyForm(t *testing.T) {
 	}
 }
 
+func TestParsePostPolicyFormEscapedConditionName(t *testing.T) {
+	const doc = `{"expiration":"2030-01-01T00:00:00Z","conditions":[{"Label\"A\\B":"Report"}]}`
+	policy, err := parsePostPolicyForm(strings.NewReader(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conds := policy.Conditions.Policies
+	if len(conds) != 1 || conds[0].Operator != policyCondEqual || conds[0].Key != `$label"a\b` || conds[0].Value != "Report" {
+		t.Fatalf("unexpected conditions: %+v", conds)
+	}
+}
+
+func TestSanitizePolicyEncodingError(t *testing.T) {
+	// The decoded upper bound exceeds the finite range of float64.
+	limit := strings.Repeat("9", 310)
+	doc := `{"expiration":"2030-01-01T00:00:00Z","conditions":[["content-length-range",0,` + limit + `]]}`
+	if reader, err := sanitizePolicy(strings.NewReader(doc)); err == nil || reader != nil {
+		t.Fatalf("expected an error and no policy reader, got %v, %v", reader, err)
+	}
+}
+
 type formValues struct {
 	http.Header
 }

@@ -120,19 +120,20 @@ type PostPolicyForm struct {
 	}
 }
 
-// implemented to ensure that duplicate keys in JSON
-// are merged together into a single JSON key, also
-// to remove any extraneous JSON bodies.
-//
-// Go stdlib doesn't support parsing JSON with duplicate
-// keys, so we need to use this technique to merge the
-// keys.
+// sanitizePolicy rejects duplicate top-level keys and re-encodes policy
+// objects for strict decoding.
 func sanitizePolicy(r io.Reader) (io.Reader, error) {
 	var buf bytes.Buffer
 	e := json.NewEncoder(&buf)
 	d := jstream.NewDecoder(r, 0).ObjectAsKVS().MaxDepth(10)
 	sset := set.NewStringSet()
-	for mv := range d.Stream() {
+	stream := d.Stream()
+	defer func() {
+		// Drain the stream on early return so the decoder goroutine can finish.
+		for range stream {
+		}
+	}()
+	for mv := range stream {
 		if mv.ValueType == jstream.Object {
 			// This is a JSON object type (that preserves key order)
 			kvs, ok := mv.Value.(jstream.KVS)
@@ -145,7 +146,9 @@ func sanitizePolicy(r io.Reader) (io.Reader, error) {
 					sset.Add(kv.Key)
 				}
 			}
-			e.Encode(kvs)
+			if err := e.Encode(kvs); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &buf, d.Err()
