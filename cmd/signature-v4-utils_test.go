@@ -21,6 +21,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -316,6 +317,39 @@ func TestExtractSignedHeadersRequestHost(t *testing.T) {
 		if got := headers.Values("Host"); len(got) != 1 || got[0] != r.Host {
 			t.Errorf("signed headers %v: got Host %q, want [%q]", signed, got, r.Host)
 		}
+	}
+}
+
+func TestExtractSignedHeadersWhitespace(t *testing.T) {
+	signed := []string{"host", "x-label"}
+	for _, tc := range []struct {
+		values []string
+		want   APIErrorCode
+	}{
+		{[]string{"north  east", "south\twest"}, ErrNone},
+		{[]string{""}, ErrNone},
+		{[]string{" north"}, ErrSignatureDoesNotMatch},
+		{[]string{"north\t"}, ErrSignatureDoesNotMatch},
+		{[]string{"\u00a0north"}, ErrSignatureDoesNotMatch},
+		{[]string{"north", "south\u2003"}, ErrSignatureDoesNotMatch},
+		{[]string{" "}, ErrSignatureDoesNotMatch},
+	} {
+		r := &http.Request{Host: "storage.example.org", Header: make(http.Header)}
+		for _, v := range tc.values {
+			r.Header.Add("X-Label", v)
+		}
+		headers, code := extractSignedHeaders(signed, r)
+		if code != tc.want {
+			t.Errorf("values %q: got %v, want %v", tc.values, code, tc.want)
+		} else if code == ErrNone && !slices.Equal(headers.Values("X-Label"), tc.values) {
+			t.Errorf("got values %q, want %q", headers.Values("X-Label"), tc.values)
+		}
+	}
+
+	// Query parameters are signed separately and retain their whitespace.
+	r := &http.Request{Host: "storage.example.org", Form: map[string][]string{"x-label": {" north "}}}
+	if headers, code := extractSignedHeaders(signed, r); code != ErrNone || headers.Get("X-Label") != " north " {
+		t.Errorf("query fallback: got %q, code %v", headers.Get("X-Label"), code)
 	}
 }
 

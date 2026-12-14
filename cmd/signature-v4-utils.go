@@ -225,6 +225,13 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 			if len(val) > 1 && strings.EqualFold(header, strings.ToLower(xhttp.AmzCopySource)) {
 				return nil, ErrInvalidCopySource
 			}
+			// Handlers read the original values. Reject surrounding whitespace
+			// that signV4TrimAll would omit from each signed header value.
+			for _, v := range val {
+				if strings.TrimSpace(v) != v {
+					return nil, ErrSignatureDoesNotMatch
+				}
+			}
 		} else {
 			// try to set headers from Query String
 			val, ok = reqQueries[header]
