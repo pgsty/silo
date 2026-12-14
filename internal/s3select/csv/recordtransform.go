@@ -41,7 +41,7 @@ func (rr *recordTransform) Read(p []byte) (n int, err error) {
 		n, err = rr.reader.Read(p)
 	}
 
-	if err != nil {
+	if err != nil || n == 0 {
 		return n, err
 	}
 
@@ -49,6 +49,9 @@ func (rr *recordTransform) Read(p []byte) (n int, err error) {
 	if string(rr.recordDelimiter) == "\n" {
 		return n, nil
 	}
+
+	// A short read can leave data from a previous read in the rest of p.
+	p = p[:n]
 
 	// Change record delimiters to newline.
 	if len(rr.recordDelimiter) == 1 {

@@ -285,6 +285,40 @@ func (e errReader) Read(p []byte) (n int, err error) {
 	return 0, e.err
 }
 
+func TestRecordTransformShortRead(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		delimiter string
+		reader    io.Reader
+		want      string
+	}{
+		{"single byte", "|", strings.NewReader("a|b"), "a\nb"},
+		{"two bytes", "\r\n", strings.NewReader("a\r\nb"), "a\nb"},
+		{"split delimiter", "\r\n", io.MultiReader(strings.NewReader("a\r"), strings.NewReader("\n")), "a\n"},
+		{"no progress", "\r\n", errReader{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := recordTransform{
+				reader:          tc.reader,
+				recordDelimiter: []byte(tc.delimiter),
+				oneByte:         make([]byte, len(tc.delimiter)-1),
+			}
+			// Reuse a buffer that still contains a previous record.
+			buf := []byte("previous|row\r\n")
+			n, err := r.Read(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(buf[:n]); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+			if !bytes.HasSuffix(buf, []byte("|row\r\n")) {
+				t.Errorf("transformed bytes beyond the input: %q", buf)
+			}
+		})
+	}
+}
+
 func TestReadFailures(t *testing.T) {
 	customErr := errors.New("unable to read file :(")
 	cases := []struct {
