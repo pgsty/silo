@@ -945,32 +945,20 @@ func preSignV2(req *http.Request, accessKeyID, secretAccessKey string, expires i
 		req.Header.Set("Expires", expiresStr)
 	}
 
-	// url.RawPath will be valid if path has any encoded characters, if not it will
-	// be empty - in which case we need to consider url.Path (bug in net/http?)
-	encodedResource := req.URL.RawPath
-	encodedQuery := req.URL.RawQuery
-	if encodedResource == "" {
-		splits := strings.SplitN(req.URL.Path, "?", 2)
-		encodedResource = splits[0]
-		if len(splits) == 2 {
-			encodedQuery = splits[1]
-		}
-	}
-
-	unescapedQueries, err := unescapeQueries(encodedQuery)
+	query, err := parseV2Query(req.URL.RawQuery)
 	if err != nil {
 		return err
 	}
 
 	// Get presigned string to sign.
-	stringToSign := getStringToSignV2(req.Method, encodedResource, strings.Join(unescapedQueries, "&"), req.Header, expiresStr)
+	encodedResource, _, _ := strings.Cut(req.URL.RequestURI(), "?")
+	stringToSign := getStringToSignV2(req.Method, encodedResource, query, req.Header, expiresStr)
 	hm := hmac.New(sha1.New, []byte(secretAccessKey))
 	hm.Write([]byte(stringToSign))
 
 	// Calculate signature.
 	signature := base64.StdEncoding.EncodeToString(hm.Sum(nil))
 
-	query := req.URL.Query()
 	// Handle specially for Google Cloud Storage.
 	query.Set("AWSAccessKeyId", accessKeyID)
 	// Fill in Expires for presigned query.

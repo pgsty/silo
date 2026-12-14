@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"sort"
@@ -36,6 +37,57 @@ func TestResourceListSorting(t *testing.T) {
 		if resourceList[i] != sortedResourceList[i] {
 			t.Errorf("Expected resourceList[%d] = \"%s\", resourceList is not correctly sorted.", i, sortedResourceList[i])
 			break
+		}
+	}
+}
+
+func TestCanonicalizedResourceV2(t *testing.T) {
+	const resource = "/bucket/month%20end"
+	for _, tc := range []struct {
+		rawQuery string
+		want     string
+	}{
+		{"", resource},
+		{"prefix=R%26D", resource},
+		{"uploads&acl=", resource + "?acl&uploads"},
+		{"response-content-type=text%2Fplain%3B+charset%3Dutf-8", resource + "?response-content-type=text/plain; charset=utf-8"},
+		{"versionId=a%2Bb%2526", resource + "?versionId=a+b%26"},
+		{"versionId=z&partNumber=2&versionId=&versionId=a", resource + "?partNumber=2&versionId=z&versionId&versionId=a"},
+	} {
+		query, err := parseV2Query(tc.rawQuery)
+		if err != nil {
+			t.Errorf("parseV2Query(%q): %v", tc.rawQuery, err)
+			continue
+		}
+		if got := canonicalizedResourceV2(resource, query); got != tc.want {
+			t.Errorf("query %q: got %q, want %q", tc.rawQuery, got, tc.want)
+		}
+	}
+}
+
+func TestParseV2QueryInvalid(t *testing.T) {
+	for _, rawQuery := range []string{
+		"acl&prefix=%",
+		"versionId=R%26D&versionId=final",
+		"versionId=draft&versionId=R%26D",
+	} {
+		if query, err := parseV2Query(rawQuery); err == nil || query != nil {
+			t.Errorf("parseV2Query(%q) = (%v, %v), want nil and an error", rawQuery, query, err)
+		}
+	}
+}
+
+func TestPresignedV2RequiresFirstValue(t *testing.T) {
+	for _, key := range []string{"AWSAccessKeyId", "Expires", "Signature"} {
+		query := url.Values{
+			"AWSAccessKeyId": {"example"},
+			"Expires":        {"60"},
+			"Signature":      {"example"},
+		}
+		query[key] = []string{"", query.Get(key)}
+		req := httptest.NewRequest(http.MethodGet, "/bucket/object?"+query.Encode(), nil)
+		if got := doesPresignV2SignatureMatch(req); got != ErrInvalidQueryParams {
+			t.Errorf("empty first %s: got %v, want %v", key, got, ErrInvalidQueryParams)
 		}
 	}
 }
