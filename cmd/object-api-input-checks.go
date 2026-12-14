@@ -27,8 +27,9 @@ import (
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 )
 
-// CopyObject writes its destination under the same name rules as PutObject.
-// The source is an existing object and uses checkGetObjArgs.
+// All CopyObject destinations follow PutObject rules, including metadata-only
+// self-copies and replica updates. A legacy key that only passes checkGetObjArgs
+// can still be copied to a valid destination.
 func checkCopyObjArgs(ctx context.Context, bucket, object string) error {
 	return checkPutObjectArgs(ctx, bucket, object)
 }

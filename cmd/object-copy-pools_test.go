@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -43,30 +44,48 @@ func TestCopyObjectNameLimits(t *testing.T) {
 			t.Errorf("prepareCopyObject: got %v, want %v", err, tc.want)
 		}
 		// A supplied plan must still honor the destination checks.
-		_, err = z.CopyObject(ctx, bucket, "src", bucket, tc.dst, ObjectInfo{}, ObjectOptions{}, ObjectOptions{copyPlan: &copyObjectPlan{}})
+		src := ObjectInfo{PutObjReader: ldReader(strings.NewReader(""), 0)}
+		_, err = z.CopyObject(ctx, bucket, "src", bucket, tc.dst, src, ObjectOptions{}, ObjectOptions{copyPlan: &copyObjectPlan{}})
 		if err != tc.want {
 			t.Errorf("CopyObject: got %v, want %v", err, tc.want)
 		}
 	}
 
-	// Supply the reader for a legacy source. Exercise the full-length marker
-	// through placement wherever the filesystem accepts its encoded name.
-	marker := dir
-	if checkPathLength(encodeDirObject(dir)) == errFileNameTooLong {
-		marker = "marker/"
+	// A self-copy writes the destination even when only metadata changes.
+	for _, reconcile := range []bool{false, true} {
+		opts := ObjectOptions{ReplicationRequest: reconcile, ReplicaLockReconcile: reconcile}
+		_, err := z.CopyObject(ctx, bucket, tooLong, bucket, tooLong, ObjectInfo{metadataOnly: true}, ObjectOptions{}, opts)
+		if err != (ObjectNameTooLong{Bucket: bucket, Object: tooLong}) {
+			t.Errorf("metadata self-copy (reconcile=%v): got %v, want ObjectNameTooLong", reconcile, err)
+		}
 	}
+
+	// Supply the reader for a legacy source. Linux can store the full-length
+	// marker plus its directory suffix even under the temporary disk root.
+	marker := "marker/"
+	if runtime.GOOS == "linux" {
+		marker = dir
+	}
+	t.Logf("%s: copying a %d-byte marker (%d bytes encoded)", runtime.GOOS, len(marker), len(encodeDirObject(marker)))
 	src := ObjectInfo{PutObjReader: ldReader(strings.NewReader(""), 0)}
 	if _, err := z.CopyObject(ctx, bucket, tooLong, bucket, marker, src, ObjectOptions{}, ObjectOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := z.GetObjectInfo(ctx, bucket, marker, ObjectOptions{}); err != nil || !info.IsDir || info.Name != marker {
-		t.Fatalf("copied marker: name=%q, IsDir=%v, err=%v", info.Name, info.IsDir, err)
+	if err := ldMetadataCopy(ctx, z, bucket, marker, "yes"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := z.GetObjectInfo(ctx, bucket, marker, ObjectOptions{})
+	if err != nil || !info.IsDir || info.Name != marker || info.UserDefined["x-amz-meta-copied"] != "yes" {
+		t.Fatalf("copied marker: name=%q, IsDir=%v, metadata=%v, err=%v", info.Name, info.IsDir, info.UserDefined, err)
 	}
 
 	ldMustPut(t, z, bucket, "src", "data")
 	rec := ldCopyRequest(ctx, t, router, bucket, "src", tooLong, nil)
 	if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "KeyTooLongError" {
 		t.Fatalf("copy response: %d %s", rec.Code, rec.Body.String())
+	}
+	if runtime.GOOS == "linux" {
+		ldAbsent(t, z, bucket, tooLong)
 	}
 }
 
