@@ -54,7 +54,7 @@ type SelectStatement struct {
 // and analyzes it.
 func ParseSelectStatement(s string) (stmt SelectStatement, err error) {
 	var selectAST Select
-	err = SQLParser.ParseString(s, &selectAST)
+	err = parseSelect(s, &selectAST)
 	if err != nil {
 		err = errQueryParseFailure(err)
 		return stmt, err
