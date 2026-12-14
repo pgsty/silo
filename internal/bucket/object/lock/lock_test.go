@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/minio/internal/amztime"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -408,7 +409,49 @@ func TestParseObjectLockRetentionHeaders(t *testing.T) {
 	}
 }
 
+func TestRetentionDateUTCRange(t *testing.T) {
+	for _, tt := range []struct {
+		date           string
+		wantErr        error
+		wantReplicaErr error
+	}{
+		{"9999-12-31T22:59:59.999-01:00", nil, nil},
+		{"9999-12-31T23:00:00-01:00", ErrInvalidRetentionDate, ErrInvalidRetentionDate},
+		{"0000-01-01T01:00:00+01:00", ErrPastObjectLockRetainDate, nil},
+		{"0000-01-01T00:59:59+01:00", ErrInvalidRetentionDate, ErrInvalidRetentionDate},
+	} {
+		t.Run(tt.date, func(t *testing.T) {
+			body := "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>" + tt.date + "</RetainUntilDate></Retention>"
+			if _, err := ParseObjectRetention(strings.NewReader(body)); !errors.Is(err, tt.wantErr) {
+				t.Errorf("XML: got %v, want %v", err, tt.wantErr)
+			}
+
+			header := http.Header{
+				AmzObjectLockMode:            {"COMPLIANCE"},
+				AmzObjectLockRetainUntilDate: {tt.date},
+			}
+			if _, _, err := ParseObjectLockRetentionHeaders(header, false); !errors.Is(err, tt.wantErr) {
+				t.Errorf("headers: got %v, want %v", err, tt.wantErr)
+			}
+			mode, until, err := ParseObjectLockRetentionHeaders(header, true)
+			if !errors.Is(err, tt.wantReplicaErr) {
+				t.Fatalf("replica headers: got %v, want %v", err, tt.wantReplicaErr)
+			}
+			if err == nil {
+				stored := GetObjectRetentionMeta(map[string]string{
+					AmzObjectLockMode:            string(mode),
+					AmzObjectLockRetainUntilDate: amztime.ISO8601Format(until.UTC()),
+				})
+				if stored.Mode != RetCompliance || !stored.RetainUntilDate.Equal(until.Time) {
+					t.Errorf("stored retention = %v, want COMPLIANCE until %v", stored, until.Time)
+				}
+			}
+		})
+	}
+}
+
 func TestGetObjectRetentionMeta(t *testing.T) {
+	lastSecond := RetentionDate{time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)}
 	tests := []struct {
 		metadata map[string]string
 		expected ObjectRetention
@@ -431,14 +474,38 @@ func TestGetObjectRetentionMeta(t *testing.T) {
 			metadata: map[string]string{
 				"x-amz-object-lock-retain-until-date": "2020-02-01",
 			},
-			expected: ObjectRetention{RetainUntilDate: RetentionDate{time.Date(2020, 2, 1, 12, 0, 0, 0, time.UTC)}},
+			expected: ObjectRetention{},
+		},
+		{
+			metadata: map[string]string{AmzObjectLockMode: "COMPLIANCE", AmzObjectLockRetainUntilDate: "10000-01-01T00:00:00.000Z"},
+			expected: ObjectRetention{Mode: RetCompliance, RetainUntilDate: lastSecond},
+		},
+		{
+			metadata: map[string]string{AmzObjectLockMode: "governance", AmzObjectLockRetainUntilDate: "invalid"},
+			expected: ObjectRetention{Mode: RetGovernance, RetainUntilDate: lastSecond},
+		},
+		{
+			metadata: map[string]string{AmzObjectLockMode: "GOVERNANCE", AmzObjectLockRetainUntilDate: "2020-02-01T13:00:00+01:00"},
+			expected: ObjectRetention{Mode: RetGovernance, RetainUntilDate: RetentionDate{time.Date(2020, 2, 1, 12, 0, 0, 0, time.UTC)}},
+		},
+		{
+			metadata: map[string]string{AmzObjectLockMode: "COMPLIANCE", AmzObjectLockRetainUntilDate: ""},
+			expected: ObjectRetention{Mode: RetCompliance},
+		},
+		{
+			metadata: map[string]string{AmzObjectLockMode: "", AmzObjectLockRetainUntilDate: ""},
+			expected: ObjectRetention{},
+		},
+		{
+			metadata: map[string]string{AmzObjectLockMode: "unknown", AmzObjectLockRetainUntilDate: "invalid"},
+			expected: ObjectRetention{},
 		},
 	}
 
 	for i, tt := range tests {
 		o := GetObjectRetentionMeta(tt.metadata)
-		if o.Mode != tt.expected.Mode {
-			t.Fatalf("Case %d expected %v, got %v", i, tt.expected.Mode, o.Mode)
+		if o.Mode != tt.expected.Mode || !o.RetainUntilDate.Equal(tt.expected.RetainUntilDate.Time) {
+			t.Errorf("Case %d expected %v, got %v", i, tt.expected, o)
 		}
 	}
 }
