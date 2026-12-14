@@ -453,6 +453,8 @@ func mockTierProbe(t *testing.T, reject string) {
 			body = `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`
 		case r.Method == reject:
 			code, body = http.StatusForbidden, `<Error><Code>AccessDenied</Code></Error>`
+		case r.Method == http.MethodPut && r.Header.Get("If-None-Match") == "*" && objects[key]:
+			code, body = http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code></Error>`
 		case r.Method == http.MethodPut:
 			objects[key] = true
 		case r.Method == http.MethodGet && !objects[key]:
@@ -470,6 +472,99 @@ func mockTierProbe(t *testing.T, reject string) {
 			ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body)),
 		}, nil
 	})
+}
+
+// A suspended bucket replaces its null delete marker on each PUT. A new
+// name per probe would accumulate a new marker for every successful check.
+func TestTierProbeReuse(t *testing.T) {
+	for _, backend := range []string{"S3", "MINIO"} {
+		for _, tc := range []struct {
+			mode, version string
+		}{
+			{"unversioned", ""},
+			{"enabled", "cfddb9b8-98c3-42af-8ab7-bfc50e6fc910"},
+			{"suspended", ""},
+			{"explicit-null", "null"},
+		} {
+			t.Run(backend+"/"+tc.mode, func(t *testing.T) {
+				mockTierProbe(t, "")
+				transport := globalRemoteTargetTransport
+				markers := make(map[string]bool)
+				const tag = `"probe-etag"`
+				globalRemoteTargetTransport = batchLockTransport(func(r *http.Request) (*http.Response, error) {
+					resp, err := transport.RoundTrip(r)
+					switch r.Method {
+					case http.MethodPut:
+						if r.Header.Get("If-None-Match") != "*" {
+							t.Error("probe could overwrite an existing object")
+						}
+						delete(markers, r.URL.Path)
+						resp.Header.Set("ETag", tag)
+						if tc.version != "" {
+							resp.Header.Set("X-Amz-Version-Id", tc.version)
+						}
+					case http.MethodDelete:
+						if r.URL.Query().Get("versionId") != tc.version || (tc.version == "" && r.URL.Query().Has("versionId")) {
+							t.Error("probe cleanup did not use the version returned by PUT")
+						}
+						if (tc.version == "" || tc.version == "null") && r.Header.Get("If-Match") != tag {
+							t.Error("probe could delete a replacement object")
+						}
+						if tc.mode == "suspended" {
+							markers[r.URL.Path] = true
+						}
+					}
+					return resp, err
+				})
+				for range 3 {
+					_, err := newWarmBackend(t.Context(), tierEditFixture()[backend], true)
+					mustIAM(t, err)
+				}
+				if tc.mode == "suspended" && len(markers) != 1 {
+					t.Errorf("got %d delete markers after three probes, want one", len(markers))
+				}
+			})
+		}
+	}
+}
+
+func TestTierProbeConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		status, attempts int
+		code             string
+	}{
+		{"occupied", http.StatusPreconditionFailed, 16, "PreconditionFailed"},
+		{"cancel", http.StatusPreconditionFailed, 1, "PreconditionFailed"},
+		{"denied", http.StatusForbidden, 1, "AccessDenied"},
+		{"unsupported", http.StatusBadRequest, 1, "InvalidRequest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			mockTierProbe(t, "")
+			seen := make(map[string]bool)
+			globalRemoteTargetTransport = batchLockTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Body != nil {
+					r.Body.Close()
+				}
+				if r.Method != http.MethodPut || r.Header.Get("If-None-Match") != "*" || seen[r.URL.Path] {
+					t.Fatalf("unsafe probe request %s %s", r.Method, r.URL.Path)
+				}
+				seen[r.URL.Path] = true
+				if tc.name == "cancel" {
+					cancel()
+				}
+				body := "<Error><Code>" + tc.code + "</Code></Error>"
+				return &http.Response{Request: r, StatusCode: tc.status, Header: make(http.Header), ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			_, err := newWarmBackend(ctx, tierEditFixture()["S3"], true)
+			var perm tierPermErr
+			if !errors.As(err, &perm) || perm.Op != tierPut || len(seen) != tc.attempts {
+				t.Fatalf("got error %v after %d PUTs, want PUT failure after %d", err, len(seen), tc.attempts)
+			}
+		})
+	}
 }
 
 type rejectedTierEdit struct {
@@ -671,7 +766,7 @@ func TestTierHandlerPublishAfterSave(t *testing.T) {
 					t.Error("successful removal retained the old driver")
 				}
 			}
-			if store.writes != 2 || !reflect.DeepEqual(mgr.Tiers, want) || mgr.refreshedAt() == refreshed {
+			if store.writes != 2 || !reflect.DeepEqual(mgr.Tiers, want) || mgr.refreshedAt().Equal(refreshed) {
 				t.Error("successful retry did not publish the saved configuration")
 			}
 			checkRestart(want)

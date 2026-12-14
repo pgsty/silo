@@ -69,6 +69,46 @@ func (s3 *warmBackendS3) Put(ctx context.Context, object string, r io.Reader, le
 	return s3.PutWithMeta(ctx, object, r, length, map[string]string{})
 }
 
+// putProbe reuses keys so a bucket with versioning suspended does not
+// accumulate a new null delete marker on every check. Claim each key
+// conditionally, even across nodes sharing the same deployment and prefix.
+func (s3 *warmBackendS3) putProbe(ctx context.Context, opts minio.PutObjectOptions) (string, func() error, error) {
+	const maxKeys = 16
+	deployment := getSHA256Hash([]byte(globalDeploymentID()))[:32]
+	data := mustGetUUID()
+	opts.SetMatchETagExcept("*")
+	for i := range maxKeys {
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		object := fmt.Sprintf("probeobject-%s-%d", deployment, i)
+		dest := s3.getDest(object)
+		res, err := s3.client.PutObject(ctx, s3.Bucket, dest, strings.NewReader(data), int64(len(data)), opts)
+		if err != nil {
+			code := minio.ToErrorResponse(err).Code
+			if code == minio.PreconditionFailed || code == "ConditionalRequestConflict" {
+				continue
+			}
+			return "", nil, s3.ToObjectError(err, object)
+		}
+
+		// A missing version ID can also mean a never-versioned bucket.
+		// Do not request version deletion there. Bind cleanup to this
+		// random payload so a retry cannot delete a subsequent write.
+		remove := minio.RemoveObjectOptions{VersionID: res.VersionID}
+		if res.VersionID == "" || res.VersionID == nullVersionID {
+			if res.ETag == "" {
+				res.ETag = getMD5Hash([]byte(data))
+			}
+			remove.SetMatchETag(res.ETag)
+		}
+		return object, func() error {
+			return s3.ToObjectError(s3.client.RemoveObject(ctx, s3.Bucket, dest, remove), object)
+		}, nil
+	}
+	return "", nil, PreConditionFailed{}
+}
+
 func (s3 *warmBackendS3) Get(ctx context.Context, object string, rv remoteVersionID, opts WarmBackendGetOpts) (io.ReadCloser, error) {
 	gopts := minio.GetObjectOptions{}
 
