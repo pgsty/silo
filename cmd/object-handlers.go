@@ -2867,7 +2867,13 @@ func extractSnowballMetadata(ctx context.Context, hdrs textproto.MIMEHeader, rep
 	}
 	if raw := meta[xhttp.AmzObjectTagging]; raw != "" {
 		if _, err := tags.ParseObjectTags(raw); err != nil {
-			return nil, err
+			// Report tag encoding errors as InvalidTag too. Returning an
+			// entry error lets untar honor the archive's ignore-errors option.
+			return nil, miniogo.ErrorResponse{
+				Code:       "InvalidTag",
+				Message:    err.Error(),
+				StatusCode: http.StatusBadRequest,
+			}
 		}
 	}
 	if replicaTrusted {

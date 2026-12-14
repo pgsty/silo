@@ -710,28 +710,39 @@ func TestBatchReplicatePushS3LiteralKeys(t *testing.T) {
 }
 
 func TestBatchReplicateListingTagLimits(t *testing.T) {
-	value := strings.Repeat("a", 256)
-	listed := minio.ObjectInfo{
-		UserTags:     minio.URLMap{"stage": value},
-		UserMetadata: minio.StringMap{"X-Amz-Meta-Origin": "source"},
-	}
-	if got := toObjectInfo("bucket", "object", listed).UserTags; got != "stage="+value {
-		t.Fatalf("tag at the value limit was not preserved: %q", got)
-	}
-
-	listed.UserTags["stage"] += "a"
-	listed.UserMetadata["x-amz-tagging"] = "stage=old"
-	for _, metadata := range []http.Header{
-		nil, // LIST
-		{"X-Amz-Tagging": {"stage=old"}, "X-Amz-Meta-Origin": {"source"}}, // HEAD
+	limit := strings.Repeat("a", 256)
+	for _, tc := range []struct {
+		name       string
+		tags       minio.URLMap
+		header     string
+		wantTags   string
+		keepHeader bool
+	}{
+		{"at-limit", minio.URLMap{"stage": limit}, "stage=old", "stage=" + limit, false},
+		{"over-limit", minio.URLMap{"stage": limit + "a"}, "stage=old", "", false},
+		{"encoded-header", nil, "stage=in%20review", "", true},
+		{"empty-header", nil, "", "", true},
+		{"invalid-header", nil, "stage=" + limit + "a", "", false},
 	} {
-		listed.Metadata = metadata
-		oi := toObjectInfo("bucket", "object", listed)
-		if _, ok := caseInsensitiveMap(oi.UserDefined).Lookup(xhttp.AmzObjectTagging); ok || oi.UserTags != "" {
-			t.Errorf("kept tags for an invalid tag set (HEAD=%t)", metadata != nil)
-		}
-		if oi.UserDefined["X-Amz-Meta-Origin"] != "source" {
-			t.Errorf("lost unrelated metadata (HEAD=%t)", metadata != nil)
+		for _, source := range []string{"LIST", "HEAD"} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				listed := minio.ObjectInfo{UserTags: tc.tags}
+				if source == "LIST" {
+					listed.UserMetadata = minio.StringMap{"x-amz-tagging": tc.header, "X-Amz-Meta-Origin": "source"}
+				} else {
+					listed.Metadata = http.Header{xhttp.AmzObjectTagging: {tc.header}, "X-Amz-Meta-Origin": {"source"}}
+				}
+				oi := toObjectInfo("bucket", "object", listed)
+				if oi.UserTags != tc.wantTags {
+					t.Errorf("tags = %q, want %q", oi.UserTags, tc.wantTags)
+				}
+				if got, ok := caseInsensitiveMap(oi.UserDefined).Lookup(xhttp.AmzObjectTagging); ok != tc.keepHeader || (ok && got != tc.header) {
+					t.Errorf("tag header = %q, present = %t, want original header present = %t", got, ok, tc.keepHeader)
+				}
+				if oi.UserDefined["X-Amz-Meta-Origin"] != "source" {
+					t.Error("lost unrelated metadata")
+				}
+			})
 		}
 	}
 }

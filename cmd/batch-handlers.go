@@ -918,15 +918,24 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 		maps.Copy(oi.UserDefined, objInfo.UserMetadata)
 	}
 
-	// If the listed tag set is invalid, don't fall back to a second
-	// copy of the tagging header in the metadata.
-	if len(objInfo.UserTags) > 0 {
+	// A listed tag set takes precedence over any raw tagging header,
+	// even when the set is invalid. Keep valid header-only tags as sent.
+	hasTags := len(objInfo.UserTags) > 0
+	if hasTags {
 		if t, err := tags.MapToObjectTags(objInfo.UserTags); err == nil {
 			oi.UserTags = t.String()
-		} else {
-			maps.DeleteFunc(oi.UserDefined, func(k, _ string) bool { return strings.EqualFold(k, xhttp.AmzObjectTagging) })
 		}
 	}
+	maps.DeleteFunc(oi.UserDefined, func(k, v string) bool {
+		if !strings.EqualFold(k, xhttp.AmzObjectTagging) {
+			return false
+		}
+		if hasTags {
+			return true
+		}
+		_, err := tags.ParseObjectTags(v)
+		return err != nil
+	})
 
 	return oi
 }

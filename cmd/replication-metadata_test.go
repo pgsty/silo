@@ -4,6 +4,8 @@
 package cmd
 
 import (
+	"archive/tar"
+	"bytes"
 	"maps"
 	"net/http"
 	"net/textproto"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/minio/minio/internal/auth"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -125,11 +128,73 @@ func TestExtractSnowballMetadataTags(t *testing.T) {
 				t.Errorf("trusted=%t: got replica checksum %q, present=%t", trusted, got, ok)
 			}
 		}
-		header.Set(xhttp.AmzObjectTagging, "stage="+strings.Repeat("a", 257))
-		if _, err := extractSnowballMetadata(t.Context(), header, trusted); err == nil {
-			t.Errorf("trusted=%t: accepted an overlong tag value", trusted)
+		for _, raw := range []string{"stage=" + strings.Repeat("a", 257), "stage=%"} {
+			header.Set(xhttp.AmzObjectTagging, raw)
+			_, err := extractSnowballMetadata(t.Context(), header, trusted)
+			if got := toAPIError(t.Context(), err); got.Code != "InvalidTag" || got.HTTPStatusCode != http.StatusBadRequest {
+				t.Errorf("trusted=%t: tag error = %+v, want InvalidTag (400)", trusted, got)
+			}
 		}
 	}
+}
+
+func TestAPISnowballEntryTags(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+		const tagKey = "minio.metadata." + xhttp.AmzObjectTagging
+		for _, tc := range []struct {
+			name   string
+			ignore bool
+			status int
+		}{
+			{"strict", false, http.StatusBadRequest},
+			{"skip", true, http.StatusOK},
+		} {
+			t.Run(instance+"/"+tc.name, func(t *testing.T) {
+				var body bytes.Buffer
+				tw := tar.NewWriter(&body)
+				entries := []tar.Header{{Name: "over-limit", PAXRecords: map[string]string{tagKey: "stage=" + strings.Repeat("a", 257)}}}
+				if tc.ignore {
+					entries = append(entries,
+						tar.Header{Name: "tagged", PAXRecords: map[string]string{tagKey: "stage=ready"}},
+						tar.Header{Name: "plain"})
+				}
+				for i := range entries {
+					if err := tw.WriteHeader(&entries[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := tw.Close(); err != nil {
+					t.Fatal(err)
+				}
+				headers := map[string]string{xhttp.AmzSnowballExtract: "true", xhttp.AmzObjectTagging: "stage=archive"}
+				if tc.ignore {
+					headers[xhttp.MinIOSnowballIgnoreErrors] = "true"
+				}
+				req, err := newTestSignedRequestV4(http.MethodPut, getPutObjectURL("", bucket, "archive.tar"),
+					int64(body.Len()), bytes.NewReader(body.Bytes()), creds.AccessKey, creds.SecretKey, headers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := replicaEncodingServe(t, router, req, tc.status)
+				if _, err := obj.GetObjectInfo(t.Context(), bucket, "over-limit", ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Fatalf("over-limit entry: got %v, want object not found", err)
+				}
+				if !tc.ignore {
+					if code := apiErrorCode(t, rec); code != "InvalidTag" {
+						t.Errorf("error code = %q, want InvalidTag", code)
+					}
+					return
+				}
+				for key, want := range map[string]string{"tagged": "stage=ready", "plain": ""} {
+					info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+					if err != nil || info.UserTags != want {
+						t.Errorf("%s: tags = %q, err = %v, want %q", key, info.UserTags, err, want)
+					}
+				}
+			})
+		}
+	}})
 }
 
 func TestExtractReplicationMetadataNilHeader(t *testing.T) {
