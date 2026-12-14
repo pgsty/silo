@@ -734,7 +734,7 @@ func (a adminAPIHandlers) StorageInfoHandler(w http.ResponseWriter, r *http.Requ
 func (a adminAPIHandlers) MetricsHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ServerInfoAdminAction)
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.ServerInfoAdminAction)
 	if objectAPI == nil {
 		return
 	}
@@ -831,6 +831,9 @@ func (a adminAPIHandlers) MetricsHandler(w http.ResponseWriter, r *http.Request)
 
 		select {
 		case <-ticker.C:
+			if !adminStreamAllowed(r, cred, policy.ServerInfoAdminAction) {
+				return
+			}
 		case <-done:
 			return
 		}
@@ -2051,7 +2054,7 @@ func (a adminAPIHandlers) TraceHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// Validate request signature.
-	_, adminAPIErr := checkAdminRequestAuth(ctx, r, policy.TraceAdminAction, "")
+	cred, adminAPIErr := checkAdminRequestAuth(ctx, r, policy.TraceAdminAction, "")
 	if adminAPIErr != ErrNone {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(adminAPIErr), r.URL)
 		return
@@ -2104,6 +2107,9 @@ func (a adminAPIHandlers) TraceHandler(w http.ResponseWriter, r *http.Request) {
 				xhttp.Flush(w)
 			}
 		case <-keepAliveTicker.C:
+			if !adminStreamAllowed(r, cred, policy.TraceAdminAction) {
+				return
+			}
 			if len(traceCh) > 0 {
 				continue
 			}
@@ -2120,7 +2126,7 @@ func (a adminAPIHandlers) TraceHandler(w http.ResponseWriter, r *http.Request) {
 // The ConsoleLogHandler handler sends console logs to the connected HTTP client.
 func (a adminAPIHandlers) ConsoleLogHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ConsoleLogAdminAction)
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.ConsoleLogAdminAction)
 	if objectAPI == nil {
 		return
 	}
@@ -2205,6 +2211,9 @@ func (a adminAPIHandlers) ConsoleLogHandler(w http.ResponseWriter, r *http.Reque
 				xhttp.Flush(w)
 			}
 		case <-keepAliveTicker.C:
+			if !adminStreamAllowed(r, cred, policy.ConsoleLogAdminAction) {
+				return
+			}
 			if len(logCh) > 0 {
 				continue
 			}

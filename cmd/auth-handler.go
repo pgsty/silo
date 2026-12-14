@@ -204,6 +204,25 @@ func adminActionAllowed(r *http.Request, cred auth.Credentials, owner bool, acti
 	})
 }
 
+// streamCredential refreshes the identity of an already authenticated stream.
+// Its signing key must still match, but the original request timestamp and
+// body are only verified when the stream opens.
+func streamCredential(r *http.Request, signed auth.Credentials) (auth.Credentials, bool, APIErrorCode) {
+	cred, owner, code := checkKeyValid(r, signed.AccessKey)
+	if code != ErrNone {
+		return auth.Credentials{}, false, code
+	}
+	if subtle.ConstantTimeCompare([]byte(cred.SecretKey), []byte(signed.SecretKey)) != 1 {
+		return auth.Credentials{}, false, ErrSignatureDoesNotMatch
+	}
+	return cred, owner, ErrNone
+}
+
+func adminStreamAllowed(r *http.Request, signed auth.Credentials, action policy.AdminAction) bool {
+	cred, owner, code := streamCredential(r, signed)
+	return code == ErrNone && adminActionAllowed(r, cred, owner, action, "")
+}
+
 // Fetch the security token set by the client.
 func getSessionToken(r *http.Request) (token string) {
 	token = r.Header.Get(xhttp.AmzSecurityToken)

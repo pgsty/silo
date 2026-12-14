@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -34,10 +35,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
+	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -826,4 +829,112 @@ func TestObjectConditionsScope(t *testing.T) {
 	override := "team=design"
 	check(buildAuthConditionValues(ctx, r, policy.PutObjectTaggingAction, "", "east", cred, "", &override), "RequestObjectTag/team", "design")
 	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "", "east", cred, "", nil), "RequestObjectTag/team", "docs")
+}
+
+func TestStreamCredential(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	user := iamAdminUser(ctx, t, sys, "stream-reader", "consoleAdmin")
+	if !adminStreamAllowed(req, user, policy.TraceAdminAction) {
+		t.Fatal("active reader lost access")
+	}
+
+	_, err := sys.SetUserStatus(ctx, user.AccessKey, madmin.AccountDisabled)
+	mustIAM(t, err)
+	if adminStreamAllowed(req, user, policy.TraceAdminAction) {
+		t.Fatal("disabled reader retained access")
+	}
+	_, err = sys.SetUserStatus(ctx, user.AccessKey, madmin.AccountEnabled)
+	mustIAM(t, err)
+	mustIAM(t, sys.SetUserSecretKey(ctx, user.AccessKey, "new-stream-reader-secret"))
+	if _, _, code := streamCredential(req, user); code != ErrSignatureDoesNotMatch {
+		t.Fatalf("old signing key returned %v", code)
+	}
+	user.SecretKey = "new-stream-reader-secret"
+	if !adminStreamAllowed(req, user, policy.TraceAdminAction) {
+		t.Fatal("current signing key rejected")
+	}
+
+	// Service account policy edits refresh the stored claims while the
+	// signing key remains valid for actions still granted.
+	svc := iamAdminServiceAccount(ctx, t, sys, user.AccessKey, "stream-service", "")
+	if !adminStreamAllowed(req, svc, policy.TraceAdminAction) {
+		t.Fatal("inherited permission rejected")
+	}
+	sp, err := policy.ParseConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:ServerInfo"}]}`))
+	mustIAM(t, err)
+	_, err = sys.UpdateServiceAccount(ctx, svc.AccessKey, updateServiceAccountOpts{sessionPolicy: sp})
+	mustIAM(t, err)
+	if adminStreamAllowed(req, svc, policy.TraceAdminAction) || !adminStreamAllowed(req, svc, policy.ServerInfoAdminAction) {
+		t.Fatal("stream did not use the current service account policy")
+	}
+}
+
+// The synctest clock starts at midnight UTC on 2000-01-01. Allow each
+// stream to run through one full second, then end its grant at the next tick.
+func TestStreamPolicyWindow(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	const window = `"Condition":{"DateLessThan":{"aws:CurrentTime":"2000-01-01T00:00:02Z"}}`
+	const bucketGrant = `"Action":"s3:ListenBucketNotification","Resource":"arn:aws:s3:::photos"`
+	const events = "?events=s3:ObjectCreated:*&ping=30"
+	mustIAM(t, newObjectLayerFn().MakeBucket(ctx, "photos", MakeBucketOptions{}))
+	meta := newBucketMetadata("photos")
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",` + bucketGrant + `,` + window + `}]}`
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	admin := adminAPIHandlers{}
+	listen := objectAPIHandlers{ObjectAPI: newObjectLayerFn}.ListenNotificationHandler
+	for _, tc := range []struct {
+		name, path, grant, bucket string
+		handler                   http.HandlerFunc
+	}{
+		{"trace", "/trace?s3=true", `"Action":"admin:ServerTrace"`, "", admin.TraceHandler},
+		{"console", "/log", `"Action":"admin:ConsoleLog"`, "", admin.ConsoleLogHandler},
+		{"metrics", fmt.Sprintf("/metrics?types=%d&n=4", madmin.MetricsScanner), `"Action":"admin:ServerInfo"`, "", admin.MetricsHandler},
+		{"server", "/" + events, `"Action":"s3:ListenNotification","Resource":"arn:aws:s3:::*"`, "", listen},
+		{"bucket", "/photos" + events, bucketGrant, "photos", listen},
+		{"anonymous", "/photos" + events, "", "photos", listen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cred auth.Credentials
+			if tc.grant != "" {
+				cred = createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",`+tc.grant+`,`+window+`}]}`)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				req, err := newTestSignedRequestV4(http.MethodGet, "http://localhost"+tc.path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+				mustIAM(t, err)
+				mustIAM(t, req.ParseForm())
+				if tc.bucket != "" {
+					req = mux.SetURLVars(req, map[string]string{"bucket": tc.bucket})
+				}
+				if req.Form.Has("events") {
+					req.Header.Set(mirrorListenHeader, mirrorListenReady)
+				}
+				rec := httptest.NewRecorder()
+				ctx, cancel := context.WithTimeout(newContext(req, rec, tc.name), 5*time.Second)
+				defer cancel()
+				if tc.name == "console" {
+					// Avoid registering a process-wide log target for this test.
+					mustIAM(t, globalConsoleSys.pubsub.Subscribe(madmin.LogMaskAll, nil, ctx.Done(), nil))
+				}
+				start := time.Now()
+				tc.handler(rec, req.WithContext(ctx))
+				if rec.Code != http.StatusOK || !rec.Flushed {
+					t.Fatalf("stream did not open: %d %q", rec.Code, rec.Body.String())
+				}
+				if elapsed := time.Since(start); elapsed != 2*time.Second {
+					t.Fatalf("stream ended after %v, want 2s", elapsed)
+				}
+				if tc.name == "metrics" && strings.Count(rec.Body.String(), "\n") != 2 {
+					t.Fatalf("expected two samples: %s", rec.Body.String())
+				}
+				if req.Form.Has("events") && rec.Body.String() != peerListenHeartbeat {
+					t.Fatalf("unexpected listener response: %q", rec.Body.String())
+				}
+			})
+		})
+	}
 }

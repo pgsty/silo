@@ -104,16 +104,13 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 	vars := mux.Vars(r)
 	bucketName := vars["bucket"]
 
+	var action policy.Action = policy.ListenBucketNotificationAction
 	if bucketName == "" {
-		if s3Error := checkRequestAuthType(ctx, r, policy.ListenNotificationAction, bucketName, ""); s3Error != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
-			return
-		}
-	} else {
-		if s3Error := checkRequestAuthType(ctx, r, policy.ListenBucketNotificationAction, bucketName, ""); s3Error != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
-			return
-		}
+		action = policy.ListenNotificationAction
+	}
+	if s3Error := checkRequestAuthType(ctx, r, action, bucketName, ""); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+		return
 	}
 
 	values := maps.Clone(r.Form)
@@ -288,11 +285,31 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 		}
 		xhttp.Flush(w)
 	}
+
+	// Keep refreshed credentials local to the policy checks. Peer goroutines
+	// and the audit log share the original request context.
+	info := logger.GetReqInfo(ctx)
+	listener := &logger.ReqInfo{Cred: info.Cred, Owner: info.Owner, BucketName: bucketName}
+	authCtx := logger.SetReqInfo(ctx, listener)
+	// The client's ping interval can be arbitrarily long.
+	authTicker := time.NewTicker(time.Second)
+	defer authTicker.Stop()
 	for {
 		select {
+		case <-authTicker.C:
+			if info.Cred.AccessKey != "" {
+				cred, owner, code := streamCredential(r, info.Cred)
+				if code != ErrNone {
+					return
+				}
+				listener.Cred, listener.Owner = cred, owner
+			}
+			if authorizeRequest(authCtx, r, action) != ErrNone {
+				return
+			}
 		case ev := <-mergeCh:
 			var writeErr error
-			if bucketName != "" || allowListenNotification(ctx, r, ev) {
+			if bucketName != "" || allowListenNotification(authCtx, r, ev) {
 				_, writeErr = w.Write(ev)
 			}
 			grid.PutByteBuffer(ev)
