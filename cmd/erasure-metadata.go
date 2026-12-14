@@ -398,20 +398,26 @@ func findFileInfoInQuorum(ctx context.Context, metaArr []FileInfo, modTime time.
 	otherPropsMap := make(counterMap[objProps])
 	var candidate FileInfo
 	var found bool
+	var locks objectLockReducer
 	for i, hash := range metaHashes {
-		if hash == maxHash {
-			if metaArr[i].IsValid() {
-				if !found {
-					candidate = metaArr[i]
-					found = true
-				}
-				props := objProps{
-					succModTime: metaArr[i].SuccessorModTime,
-					numVersions: metaArr[i].NumVersions,
-				}
-				otherPropsMap[props]++
-			}
+		if hash != maxHash || !metaArr[i].IsValid() {
+			continue
 		}
+		fi := &metaArr[i]
+		if !found {
+			candidate = *fi
+			found = true
+			locks.state = storedObjectLockState(fi.Metadata)
+		} else if !candidate.Deleted && !fi.Deleted && normalizeVersionID(fi.VersionID) == normalizeVersionID(candidate.VersionID) {
+			// Object Lock updates keep ModTime. Reconcile only copies of
+			// this version within the selected data quorum.
+			locks.merge(storedObjectLockState(fi.Metadata))
+		}
+		props := objProps{
+			succModTime: fi.SuccessorModTime,
+			numVersions: fi.NumVersions,
+		}
+		otherPropsMap[props]++
 	}
 
 	if found {
@@ -420,6 +426,10 @@ func findFileInfoInQuorum(ctx context.Context, metaArr []FileInfo, modTime time.
 			candidate.SuccessorModTime = props.succModTime
 			candidate.IsLatest = props.succModTime.IsZero()
 			candidate.NumVersions = props.numVersions
+		}
+		if locks.mixed {
+			candidate.Metadata = cloneMSS(candidate.Metadata)
+			replaceObjectLockMetadata(candidate.Metadata, locks.state)
 		}
 		return candidate, nil
 	}

@@ -476,51 +476,70 @@ type objectLockState struct {
 	legalHold, legalHoldTimestamp         string
 }
 
+// Quorum reads look up these stored keys once per drive.
+var (
+	objectLockModeKey        = strings.ToLower(xhttp.AmzObjectLockMode)
+	objectLockRetainUntilKey = strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)
+	objectLockLegalHoldKey   = strings.ToLower(xhttp.AmzObjectLockLegalHold)
+)
+
 func storedObjectLockState(metadata map[string]string) objectLockState {
 	return objectLockState{
-		mode:               metadata[strings.ToLower(xhttp.AmzObjectLockMode)],
-		retainUntil:        metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)],
+		mode:               metadata[objectLockModeKey],
+		retainUntil:        metadata[objectLockRetainUntilKey],
 		retentionTimestamp: metadata[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp],
-		legalHold:          metadata[strings.ToLower(xhttp.AmzObjectLockLegalHold)],
+		legalHold:          metadata[objectLockLegalHoldKey],
 		legalHoldTimestamp: metadata[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp],
 	}
 }
 
-// reducePoolLockState selects each field independently using a total order,
-// so neither pool enumeration nor the starting copy can change the result.
-// Active COMPLIANCE takes precedence over revisions; among those copies the
-// longest retention wins. Only expired COMPLIANCE may lose to a removal.
 func reducePoolLockState(copies []PoolObjInfo, readState func(map[string]string) objectLockState) objectLockState {
-	var now time.Time
-	clockRead := false
-	state := readState(copies[0].ObjInfo.UserDefined)
+	locks := objectLockReducer{state: readState(copies[0].ObjInfo.UserDefined)}
 	for _, copy := range copies[1:] {
-		next := readState(copy.ObjInfo.UserDefined)
-		if !clockRead && (state.mode == string(objectlock.RetCompliance) || next.mode == string(objectlock.RetCompliance)) {
-			var err error
-			now, err = objectlock.UTCNowNTP()
-			if err != nil {
-				now = time.Time{} // An unavailable clock cannot prove retention expired.
-			}
-			clockRead = true
-		}
-		if comparePoolRetention(next, state, now) > 0 {
-			state.mode, state.retainUntil, state.retentionTimestamp = next.mode, next.retainUntil, next.retentionTimestamp
-		}
-		order := compareLockRevision(next.legalHoldTimestamp, state.legalHoldTimestamp)
-		// Equal or unordered conflicting holds resolve to ON, then OFF, then
-		// absence. A strictly newer valid OFF still releases a prior hold.
-		if order == 0 {
-			order = strings.Compare(next.legalHold, state.legalHold)
-		}
-		if order == 0 {
-			order = strings.Compare(next.legalHoldTimestamp, state.legalHoldTimestamp)
-		}
-		if order > 0 {
-			state.legalHold, state.legalHoldTimestamp = next.legalHold, next.legalHoldTimestamp
-		}
+		locks.merge(readState(copy.ObjInfo.UserDefined))
 	}
-	return state
+	return locks.state
+}
+
+// objectLockReducer orders retention and legal hold independently across
+// copies of one version, using a single clock reading for active COMPLIANCE.
+type objectLockReducer struct {
+	state     objectLockState
+	now       time.Time
+	clockRead bool
+	mixed     bool
+}
+
+func (r *objectLockReducer) merge(next objectLockState) {
+	state := &r.state
+	if next == *state {
+		return
+	}
+	r.mixed = true
+	if !r.clockRead && (state.mode == string(objectlock.RetCompliance) || next.mode == string(objectlock.RetCompliance)) {
+		var err error
+		r.now, err = objectlock.UTCNowNTP()
+		if err != nil {
+			r.now = time.Time{} // An unavailable clock cannot prove retention expired.
+		}
+		r.clockRead = true
+	}
+	// Active COMPLIANCE takes precedence over revisions, longest deadline first.
+	if comparePoolRetention(next, *state, r.now) > 0 {
+		state.mode, state.retainUntil, state.retentionTimestamp = next.mode, next.retainUntil, next.retentionTimestamp
+	}
+	order := compareLockRevision(next.legalHoldTimestamp, state.legalHoldTimestamp)
+	// Equal or unordered conflicting holds resolve to ON, then OFF, then
+	// absence. A strictly newer valid OFF still releases a prior hold.
+	if order == 0 {
+		order = strings.Compare(next.legalHold, state.legalHold)
+	}
+	if order == 0 {
+		order = strings.Compare(next.legalHoldTimestamp, state.legalHoldTimestamp)
+	}
+	if order > 0 {
+		state.legalHold, state.legalHoldTimestamp = next.legalHold, next.legalHoldTimestamp
+	}
 }
 
 func cmpBool(a, b bool) int {

@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"testing"
@@ -290,6 +291,110 @@ func TestFindFileInfoInQuorum(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFindFileInfoInQuorumObjectLock(t *testing.T) {
+	const old, recent, latest = objectLockTestStamp0900, objectLockTestStamp1000, objectLockTestStamp1100
+	until := UTCNow().AddDate(1, 0, 0).Format(time.RFC3339)
+	retained := objectLockState{mode: "GOVERNANCE", retainUntil: until, retentionTimestamp: recent}
+	held := objectLockState{legalHold: "ON", legalHoldTimestamp: old}
+	released := objectLockState{retentionTimestamp: latest, legalHold: "OFF", legalHoldTimestamp: latest}
+	compliance := objectLockState{mode: "COMPLIANCE", retainUntil: until, retentionTimestamp: old}
+	for _, tc := range []struct {
+		name   string
+		states [3]objectLockState
+		want   objectLockState
+	}{
+		{
+			name:   "independent updates",
+			states: [3]objectLockState{{}, retained, held},
+			want:   objectLockState{mode: "GOVERNANCE", retainUntil: until, retentionTimestamp: recent, legalHold: "ON", legalHoldTimestamp: old},
+		},
+		{
+			name:   "newer release",
+			states: [3]objectLockState{held, retained, released},
+			want:   released,
+		},
+		{
+			name:   "active compliance",
+			states: [3]objectLockState{compliance, released, held},
+			want:   objectLockState{mode: "COMPLIANCE", retainUntil: until, retentionTimestamp: old, legalHold: "OFF", legalHoldTimestamp: latest},
+		},
+		{
+			name:   "hold without revisions",
+			states: [3]objectLockState{{legalHold: "OFF"}, {legalHold: "OFF"}, {legalHold: "ON"}},
+			want:   objectLockState{legalHold: "ON"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newFileInfo("test", 2, 2)
+			base.ModTime = time.Unix(1603863445, 0)
+			base.VersionID = mustGetUUID()
+			for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
+				var copies [3]FileInfo
+				var before [3]map[string]string
+				for i, j := range order {
+					copies[i] = base
+					copies[i].Erasure.Index = i + 1
+					state := tc.states[j]
+					if state == (objectLockState{}) {
+						continue // No stored metadata on this copy.
+					}
+					md := map[string]string{"source": strconv.Itoa(j)}
+					state.restoreRetention(md)
+					state.restoreLegalHold(md)
+					copies[i].Metadata = md
+					before[i] = maps.Clone(md)
+				}
+				fi, err := findFileInfoInQuorum(t.Context(), copies[:], base.ModTime, "", 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := storedObjectLockState(fi.Metadata); got != tc.want {
+					t.Errorf("order %v: got %+v, want %+v", order, got, tc.want)
+				}
+				if fi.Metadata["source"] != before[0]["source"] {
+					t.Errorf("order %v: changed unrelated metadata", order)
+				}
+				for i := range copies {
+					if !maps.Equal(copies[i].Metadata, before[i]) {
+						t.Errorf("order %v: changed drive %d metadata", order, i)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestFindFileInfoInQuorumObjectLockScope(t *testing.T) {
+	// The ETag fallback can select copies with different modification times.
+	// Only matching data for the same version contributes Object Lock state.
+	var copies [8]FileInfo
+	for i := range copies {
+		fi := newFileInfo("test", 4, 4)
+		fi.Erasure.Index = i + 1
+		fi.ModTime = time.Unix(1603863445+int64(i), 0)
+		fi.Metadata = map[string]string{"etag": "common"}
+		if i >= 4 {
+			objectLockState{legalHold: "OFF", legalHoldTimestamp: objectLockTestStamp1100}.restoreLegalHold(fi.Metadata)
+		}
+		copies[i] = fi
+	}
+	want := objectLockState{legalHold: "ON", legalHoldTimestamp: objectLockTestStamp1000}
+	copies[3].VersionID = nullVersionID
+	want.restoreLegalHold(copies[3].Metadata)
+	copies[4].VersionID = mustGetUUID()
+	copies[5].XLV1 = true
+	copies[6].Metadata["etag"] = "other"
+	copies[7].Erasure.Index = 0
+
+	fi, err := findFileInfoInQuorum(t.Context(), copies[:], timeSentinel, "common", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := storedObjectLockState(fi.Metadata); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
 
