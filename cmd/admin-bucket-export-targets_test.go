@@ -40,11 +40,15 @@ func TestAdminBucketMetadataExportTargets(t *testing.T) {
 
 		// The archive keeps target order, settings and access key IDs.
 		targets := madmin.BucketTargets{Targets: []madmin.BucketTarget{
-			{SourceBucket: bucket, TargetBucket: "mirror", Endpoint: "mirror.example.org", Secure: true,
-				Type: madmin.ReplicationService, Credentials: &madmin.Credentials{AccessKey: "mirror-user"}},
+			{
+				SourceBucket: bucket, TargetBucket: "mirror", Endpoint: "mirror.example.org", Secure: true,
+				Type: madmin.ReplicationService, Credentials: &madmin.Credentials{AccessKey: "mirror-user"},
+			},
 			{SourceBucket: bucket, TargetBucket: "offline", Endpoint: "offline.example.org", Type: madmin.ReplicationService},
-			{SourceBucket: bucket, TargetBucket: "archive", Endpoint: "archive.example.org", Region: "us-east-1",
-				Type: madmin.ReplicationService, Credentials: &madmin.Credentials{AccessKey: "archive-user"}},
+			{
+				SourceBucket: bucket, TargetBucket: "archive", Endpoint: "archive.example.org", Region: "us-east-1",
+				Type: madmin.ReplicationService, Credentials: &madmin.Credentials{AccessKey: "archive-user"},
+			},
 		}}
 		want, err := xml.Marshal(targets)
 		if err != nil {
