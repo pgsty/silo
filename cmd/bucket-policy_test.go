@@ -171,6 +171,64 @@ func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 	}
 }
 
+func TestGetConditionValuesListFields(t *testing.T) {
+	query := url.Values{
+		"prefix":    {"daily/", "weekly/"},
+		"delimiter": {"", "/"},
+		"max-keys":  {"25", "50"},
+		"view":      {"compact", "summary"},
+	}
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://silo.local/reports?"+query.Encode(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := getConditionValues(r, "", auth.Credentials{})
+	for _, key := range []string{"prefix", "delimiter", "max-keys"} {
+		if want := []string{query.Get(key)}; !slices.Equal(got[key], want) {
+			t.Errorf("%s condition = %q, want %q", key, got[key], want)
+		}
+		if !slices.Equal(r.Form[key], query[key]) {
+			t.Errorf("request %s changed to %q", key, r.Form[key])
+		}
+	}
+	if !slices.Equal(got["view"], query["view"]) {
+		t.Errorf("unrelated query values = %q", got["view"])
+	}
+}
+
+func TestGetConditionValuesScalarHeaders(t *testing.T) {
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "http://silo.local/reports/daily.csv", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header = http.Header{
+		xhttp.AmzCopySource:                {"/archive/a.csv", "/archive/b.csv"},
+		xhttp.AmzMetadataDirective:         {"COPY", "REPLACE"},
+		xhttp.AmzObjectLockMode:            {"GOVERNANCE", "COMPLIANCE"},
+		xhttp.AmzObjectLockLegalHold:       {"ON", "OFF"},
+		xhttp.AmzObjectLockRetainUntilDate: {"2035-01-01T00:00:00Z", "2036-01-01T00:00:00Z"},
+		"X-Amz-Meta-Team":                  {"storage", "reports"},
+	}
+
+	got := getConditionValues(r, "", auth.Credentials{})
+	for key, want := range map[string][]string{
+		xhttp.AmzCopySource:             {"/archive/a.csv"},
+		xhttp.AmzMetadataDirective:      {"COPY"},
+		"Object-Lock-Mode":              {"GOVERNANCE"},
+		"Object-Lock-Legal-Hold":        {"ON"},
+		"Object-Lock-Retain-Until-Date": {"2035-01-01T00:00:00Z"},
+		"X-Amz-Meta-Team":               {"storage", "reports"},
+	} {
+		if !slices.Equal(got[key], want) {
+			t.Errorf("%s condition = %q, want %q", key, got[key], want)
+		}
+	}
+	if !slices.Equal(r.Header.Values(xhttp.AmzMetadataDirective), []string{"COPY", "REPLACE"}) {
+		t.Errorf("request metadata directive changed to %q", r.Header.Values(xhttp.AmzMetadataDirective))
+	}
+}
+
 func TestGetConditionValuesSSEFields(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

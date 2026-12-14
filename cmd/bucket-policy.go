@@ -102,18 +102,6 @@ var clientSuppliedConditionKeys = map[string]conditionValueSource{
 	"x-amz-storage-class":                             conditionValueFromHeader | conditionValueFromQuery,
 }
 
-func acceptsConditionValueSource(key string, source conditionValueSource) bool {
-	name := strings.ToLower(key)
-	allowed, ok := clientSuppliedConditionKeys[name]
-	if !ok {
-		return true
-	}
-	if allowed&source == 0 {
-		return false
-	}
-	return source != conditionValueFromQuery || key == name
-}
-
 // internalConditionKeys holds every other name a condition key can resolve to.
 // Those name values MinIO derives for itself - identity from the credential,
 // time from the clock, transport from the connection - and a request must never
@@ -163,6 +151,34 @@ func isInternalConditionKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// firstConditionValue matches Header.Get and Form.Get for scalar fields.
+// Keep an explicit empty first value and leave the request slices intact.
+func firstConditionValue(values []string) []string {
+	n := min(1, len(values))
+	return values[:n:n]
+}
+
+func addRequestConditionValues(args map[string][]string, key string, values []string, source conditionValueSource) {
+	if isInternalConditionKey(key) {
+		return
+	}
+	name := strings.ToLower(key)
+	if allowed, ok := clientSuppliedConditionKeys[name]; ok {
+		if allowed&source == 0 || (source == conditionValueFromQuery && key != name) {
+			return
+		}
+		args[key] = firstConditionValue(values)
+		return
+	}
+
+	// Keep all values for unrelated fields such as user metadata.
+	if existing, ok := args[key]; ok {
+		args[key] = append(existing, values...)
+	} else {
+		args[key] = values
+	}
 }
 
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
@@ -330,17 +346,11 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
 		if values, ok := cloneHeader[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
+			args[strings.TrimPrefix(objLock, "X-Amz-")] = firstConditionValue(values)
 		}
 		cloneHeader.Del(objLock)
 	}
 
-	// The two loops below fold raw header and query values into the same map
-	// the server just filled in. Anything they add is indistinguishable, to a
-	// condition, from a value the server derived - and they merge by appending,
-	// so a supplied entry sits alongside the real one rather than replacing it.
-	// The source check keeps headers and query parameters in their actual roles;
-	// isInternalConditionKey keeps both apart from server-derived values.
 	for key, values := range cloneHeader {
 		if strings.EqualFold(key, xhttp.AmzObjectTagging) ||
 			strings.EqualFold(key, xhttp.AmzStorageClass) ||
@@ -349,17 +359,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 			strings.EqualFold(key, xhttp.AmzServerSideEncryptionCustomerAlgorithm) {
 			continue
 		}
-		if !acceptsConditionValueSource(key, conditionValueFromHeader) {
-			continue
-		}
-		if isInternalConditionKey(key) {
-			continue
-		}
-		if existingValues, found := args[key]; found {
-			args[key] = append(existingValues, values...)
-		} else {
-			args[key] = values
-		}
+		addRequestConditionValues(args, key, values, conditionValueFromHeader)
 	}
 
 	cloneURLValues := make(url.Values, len(r.Form))
@@ -369,17 +369,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		if strings.EqualFold(key, xhttp.AmzObjectTagging) || strings.EqualFold(key, xhttp.AmzStorageClass) {
 			continue
 		}
-		if !acceptsConditionValueSource(key, conditionValueFromQuery) {
-			continue
-		}
-		if isInternalConditionKey(key) {
-			continue
-		}
-		if existingValues, found := args[key]; found {
-			args[key] = append(existingValues, values...)
-		} else {
-			args[key] = values
-		}
+		addRequestConditionValues(args, key, values, conditionValueFromQuery)
 	}
 
 	// JWT specific values
