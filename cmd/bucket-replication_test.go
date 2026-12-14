@@ -35,6 +35,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/bucket/replication"
+	"github.com/minio/minio/internal/bucket/versioning"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -98,6 +99,44 @@ func TestReplicationResync(t *testing.T) {
 	for i, test := range replicationConfigTests {
 		if sync := test.rcfg.Resync(ctx, test.info, test.tgtStatuses); sync.mustResync() != test.expectedSync {
 			t.Errorf("Test%d (%s): Resync  got %t , want %t", i+1, test.name, sync.mustResync(), test.expectedSync)
+		}
+	}
+}
+
+func TestDeleteMarkerResyncVersioning(t *testing.T) {
+	_, opts := setupResyncCancelTest(t, &resyncCancelObjectLayer{})
+	meta, err := globalBucketMetadataSys.Get(opts.bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := versioning.Versioning{
+		Status:           versioning.Enabled,
+		ExcludedPrefixes: []versioning.ExcludedPrefix{{Prefix: "cache/"}},
+		ExcludeFolders:   true,
+	}
+	rcfg := ilmTestReplicationConfig(t, opts.bucket)
+	for _, tc := range []struct {
+		key    string
+		config versioning.Versioning
+		purge  VersionPurgeStatusType
+		want   bool
+	}{
+		{key: "docs/item", config: enabled, want: true},
+		{key: "cache/item", config: enabled},
+		{key: "docs/", config: enabled},
+		{key: "docs/old", config: enabled, purge: replication.VersionPurgePending, want: true},
+		{key: "cache/old", config: enabled, purge: replication.VersionPurgePending},
+		{key: "suspended", config: versioning.Versioning{Status: versioning.Suspended}},
+	} {
+		meta.versioningConfig = &tc.config
+		globalBucketMetadataSys.Set(opts.bucket, meta)
+		oi := ObjectInfo{
+			Bucket: opts.bucket, Name: tc.key, VersionID: mustGetUUID(), DeleteMarker: true,
+			ModTime: UTCNow(), VersionPurgeStatus: tc.purge,
+		}
+		roi := getHealReplicateObjectInfo(oi, rcfg)
+		if got := objectNeedsResyncForARN(roi, opts.arn); got != tc.want {
+			t.Errorf("%s: marker resync = %t, want %t", tc.key, got, tc.want)
 		}
 	}
 }

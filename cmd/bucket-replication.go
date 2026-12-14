@@ -2837,7 +2837,11 @@ func (c replicationConfig) Resync(ctx context.Context, oi ObjectInfo, tgtStatuse
 
 	// Now overlay existing object replication choices for target
 	if oi.DeleteMarker {
-		// Keep the ordinary heal decision separate from existing-object rules.
+		// Marker resync selects its own targets, so it must check versioning
+		// independently of the ordinary heal decision.
+		if !globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name) {
+			return r
+		}
 		dsc := deleteReplicationRules(c.Config, replication.ObjectOpts{
 			Name: oi.Name, VersionID: deleteRuleVersion(oi), UserTags: oi.UserTags, ExistingObject: true,
 		}, tgtStatuses)

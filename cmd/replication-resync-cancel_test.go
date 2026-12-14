@@ -18,6 +18,7 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio/internal/bucket/versioning"
 	"github.com/minio/minio/internal/once"
 )
 
@@ -301,6 +302,7 @@ func setupResyncCancelTest(t *testing.T, obj *resyncCancelObjectLayer) (*replica
 	cfg := configs[0]
 	cfg.RoleArn = opts.arn
 	meta := newBucketMetadata(opts.bucket)
+	meta.versioningConfig.Status = versioning.Enabled
 	meta.replicationConfig = &cfg
 	oldMeta, oldTargets, oldObj := globalBucketMetadataSys, globalBucketTargetSys, newObjectLayerFn()
 	oldPool := globalReplicationPool
