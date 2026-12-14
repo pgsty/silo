@@ -2202,9 +2202,9 @@ bucketsLoop:
 		}
 
 		for user, acc := range serviceAccounts {
-			if user == siteReplicatorSvcAcc {
-				// skip the site replicate svc account as it is
-				// already replicated.
+			if user == siteReplicatorSvcAcc || acc.Credentials.ParentUser == globalActiveCred.AccessKey {
+				// The site replicator is provisioned separately. Root's
+				// other service accounts stay local to this site.
 				continue
 			}
 

@@ -294,6 +294,38 @@ func TestSiteReplicationServiceAccountEdits(t *testing.T) {
 	})
 }
 
+func TestSiteReplicationServiceAccountScope(t *testing.T) {
+	site := newSvcAccSite(t)
+	local, _, err := site.sys.NewServiceAccount(site.ctx, globalActiveCred.AccessKey, nil, newServiceAccountOpts{})
+	mustIAM(t, err)
+	shared := site.service(t, "snapshot-shared")
+
+	mustIAM(t, globalSiteReplicationSys.syncToAllPeers(site.ctx, madmin.SRAddOptions{}))
+	if sent := site.items(shared.AccessKey); len(sent) != 1 || sent[0].SvcAccChange.Create == nil || sent[0].SvcAccChange.Create.Parent != site.parent.AccessKey {
+		t.Fatal("initial sync must send one snapshot of the user's service account")
+	}
+	if len(site.items(local.AccessKey)) != 0 {
+		t.Fatal("initial sync sent a service account of root")
+	}
+
+	// Healing and edits identify the account by key alone.
+	for _, change := range []*madmin.SRSvcAccChange{
+		{Create: &madmin.SRSvcAccCreate{AccessKey: local.AccessKey}},
+		{Update: &madmin.SRSvcAccUpdate{AccessKey: local.AccessKey}},
+	} {
+		mustIAM(t, globalSiteReplicationSys.IAMChangeHook(site.ctx, madmin.SRIAMItem{
+			Type:         madmin.SRIAMItemSvcAcc,
+			SvcAccChange: change,
+		}))
+	}
+	if len(site.items(local.AccessKey)) != 0 {
+		t.Error("the change hook sent a service account of root")
+	}
+	if u, ok := site.stored(t, local.AccessKey); !ok || u.Credentials.ParentUser != globalActiveCred.AccessKey {
+		t.Error("root's service account must remain available locally")
+	}
+}
+
 // Another server of the site restricted, rotated and disabled the account,
 // and this server's cache has not heard of it. What this server sends, and
 // exports, is the account that is stored.

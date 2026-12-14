@@ -208,6 +208,11 @@ func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SR
 				}
 				return out, errIAMStaleUpdate
 			}
+			// Root's service accounts stay local. Check the owner of the
+			// stored revision since the account may have been recreated.
+			if u.Credentials.ParentUser == globalActiveCred.AccessKey {
+				return out, errIAMStaleUpdate
+			}
 			snapshot, err := serviceAccountSnapshot(u)
 			if err != nil {
 				return out, err
