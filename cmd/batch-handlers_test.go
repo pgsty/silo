@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -73,6 +74,50 @@ prefix:
 				t.Errorf("UnmarshalYAML() = %v, want %v", tt.b.Prefix.F(), tt.want)
 			}
 		})
+	}
+}
+
+func TestBatchJobYAMLAliases(t *testing.T) {
+	const definition = `expire:
+  apiVersion: v1
+  bucket: logs
+  rules:
+    - {type: object, olderThan: &age 7d, name: daily/*}
+    - &rule {type: object, olderThan: *age, name: weekly/*}
+    - <<: *rule
+      name: monthly/*
+`
+	var job BatchJobRequest
+	if err := yaml.Unmarshal([]byte(definition), &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Expire == nil || len(job.Expire.Rules) != 3 {
+		t.Fatal("expected three expiration rules")
+	}
+	for i, name := range []string{"daily/*", "weekly/*", "monthly/*"} {
+		rule := job.Expire.Rules[i]
+		if rule.Name != name || rule.Type != BatchJobExpireObject || rule.OlderThan.D() != 7*24*time.Hour {
+			t.Errorf("unexpected rule %d: %+v", i, rule)
+		}
+	}
+
+	// The second rule references one scalar. The merge visits the mapping,
+	// three key/value pairs and the scalar reached through its nested alias.
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(definition), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var accepted, rejected BatchJobRequest
+	if err := accepted.decodeYAML(&doc, 9); err != nil {
+		t.Fatalf("at the alias limit: %v", err)
+	}
+	err := rejected.decodeYAML(&doc, 8)
+	var yamlErr BatchJobYamlErr
+	if !errors.As(err, &yamlErr) || yamlErr.line != 7 || yamlErr.col != 11 {
+		t.Fatalf("one node over the limit: got %v, want an error at the merge alias", err)
+	}
+	if rejected.Expire != nil {
+		t.Fatal("decoded job fields before checking the alias limit")
 	}
 }
 

@@ -71,6 +71,8 @@ const (
 	maxBatchJobBodySize = 4 * humanize.MiByte
 	// Allow extra space for MessagePack field names and encoding overhead.
 	maxBatchJobEncodedSize = 4 * maxBatchJobBodySize
+	// Count only nodes visited through YAML aliases, across the whole job.
+	maxBatchJobAliasedNodes = 100_000
 
 	// In-memory Snowball uploads buffer the entire archive. Limit object data
 	// to the default batch of 100 objects smaller than 5 MiB each.
@@ -2362,6 +2364,53 @@ func (a adminAPIHandlers) DescribeBatchJob(w http.ResponseWriter, r *http.Reques
 	w.Write(buf)
 }
 
+var _ yaml.Unmarshaler = &BatchJobRequest{}
+
+// UnmarshalYAML checks alias expansion before decoding any job fields.
+// Nested UnmarshalYAML methods use Node.Decode, each with its own counters.
+func (j *BatchJobRequest) UnmarshalYAML(node *yaml.Node) error {
+	return j.decodeYAML(node, maxBatchJobAliasedNodes)
+}
+
+func (j *BatchJobRequest) decodeYAML(root *yaml.Node, remainingAliasedNodes int) error {
+	active := make(map[*yaml.Node]bool)
+	var walk func(node, alias *yaml.Node) error
+	walk = func(node, alias *yaml.Node) error {
+		if alias != nil {
+			if remainingAliasedNodes == 0 {
+				return BatchJobYamlErr{
+					line: alias.Line, col: alias.Column,
+					msg: "batch job definition contains too many aliased nodes",
+				}
+			}
+			remainingAliasedNodes--
+		}
+		if node.Kind == yaml.AliasNode {
+			// Leave recursive references to the YAML decoder. Only skip
+			// active aliases so each independent use counts again.
+			if node.Alias == nil || active[node] {
+				return nil
+			}
+			active[node] = true
+			err := walk(node.Alias, node)
+			delete(active, node)
+			return err
+		}
+		for _, child := range node.Content {
+			if err := walk(child, alias); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(root, nil); err != nil {
+		return err
+	}
+
+	type request BatchJobRequest
+	return root.Decode((*request)(j))
+}
+
 var errBatchJobTooLarge = errors.New("batch job definition is too large")
 
 // validateDefinition checks the submitted job before adding defaults and server metadata.
@@ -2399,7 +2448,12 @@ func (a adminAPIHandlers) StartBatchJob(w http.ResponseWriter, r *http.Request) 
 
 	job := &BatchJobRequest{}
 	if err = yaml.Unmarshal(buf, job); err != nil {
-		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
+		var yamlErr BatchJobYamlErr
+		if errors.As(err, &yamlErr) {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrInvalidRequest, yamlErr), r.URL)
+		} else {
+			writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
+		}
 		return
 	}
 	if err := job.validateDefinition(maxBatchJobEncodedSize); err != nil {
