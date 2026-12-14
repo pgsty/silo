@@ -119,14 +119,16 @@ type Decoder struct {
 	*scanner
 	emitDepth     int
 	maxDepth      int
+	maxValues     int
 	emitKV        bool
 	emitRecursive bool
 	objectAsKVS   bool
 
-	depth   int
-	scratch *scratch
-	metaCh  chan *MetaValue
-	err     error
+	depth      int
+	valueCount int
+	scratch    *scratch
+	metaCh     chan *MetaValue
+	err        error
 
 	// follow line position to add context to errors
 	lineNo    int
@@ -197,15 +199,41 @@ func (d *Decoder) MaxDepth(n int) *Decoder {
 	return d
 }
 
+// MaxValues stops decoding with ErrMaxValues if more than n JSON values
+// occur in a window of cap(metaCh)+2 consecutive top-level values.
+// Containers and their elements count. Object keys do not count.
+// A non-positive limit disables the check (the default).
+func (d *Decoder) MaxValues(n int) *Decoder {
+	d.maxValues = n
+	return d
+}
+
 // Decode parses the JSON-encoded data and returns an interface value
 func (d *Decoder) decode() {
 	defer close(d.metaCh)
+	defer close(d.fillReq)
+
+	// While decoding a new value, allow for a full channel plus one value
+	// being consumed. Use a fixed window so reader timing cannot affect
+	// which documents pass.
+	var recent []int
+	var oldest int
+	if d.maxValues > 0 {
+		recent = make([]int, cap(d.metaCh)+1)
+	}
 	d.skipSpaces()
 	for d.remaining() > 0 {
+		before := d.valueCount
 		_, err := d.emitAny()
 		if err != nil {
 			d.err = err
 			break
+		}
+		if recent != nil {
+			count := d.valueCount - before
+			d.valueCount -= recent[oldest]
+			recent[oldest] = count
+			oldest = (oldest + 1) % len(recent)
 		}
 		d.skipSpaces()
 	}
@@ -217,7 +245,8 @@ func (d *Decoder) emitAny() (any, error) {
 	}
 	offset := d.pos - 1
 	i, t, err := d.any()
-	if d.willEmit() {
+	// Never publish a partial record when the value limit stops decoding.
+	if d.willEmit() && err != ErrMaxValues {
 		d.metaCh <- &MetaValue{
 			Offset:    int(offset),
 			Length:    int(d.pos - offset),
@@ -241,6 +270,12 @@ func (d *Decoder) willEmit() bool {
 // any used to decode any valid JSON value, and returns an
 // interface{} that holds the actual data
 func (d *Decoder) any() (any, ValueType, error) {
+	if d.maxValues > 0 {
+		if d.valueCount >= d.maxValues {
+			return nil, Unknown, ErrMaxValues
+		}
+		d.valueCount++
+	}
 	c := d.cur()
 
 	switch c {

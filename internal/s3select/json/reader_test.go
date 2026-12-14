@@ -22,8 +22,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/minio/minio/internal/s3select/jstream"
 	"github.com/minio/minio/internal/s3select/sql"
 )
 
@@ -70,6 +72,31 @@ func TestNewReader(t *testing.T) {
 				t.Fatalf("Reading failed with %s, %s", err, file.Name())
 			}
 		})
+	}
+}
+
+func TestReaderMaxDocumentValues(t *testing.T) {
+	// The array and its elements exactly fill the window. The next
+	// record should fail without changing the completed record.
+	const elements = maxDocumentValues - 1
+	input := "[" + strings.Repeat("null,", elements-1) + "null]\ntrue"
+	r := NewReader(io.NopCloser(strings.NewReader(input)), &ReaderArgs{})
+	defer r.Close()
+
+	dst := &Record{}
+	if _, err := r.Read(dst); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := r.Read(dst)
+	parseErr, ok := err.(*s3Error)
+	if rec != nil || !ok || parseErr.ErrorCode() != "JSONParsingError" || parseErr.Cause() != jstream.ErrMaxValues {
+		t.Fatalf("expected no record and a JSON value limit error, got %T, %v", rec, err)
+	}
+	if len(dst.KVS) != 1 || dst.KVS[0].Key != "_1" {
+		t.Fatal("expected a single array column")
+	}
+	if values, ok := dst.KVS[0].Value.([]any); !ok || len(values) != elements {
+		t.Fatalf("got %d elements, want %d", len(values), elements)
 	}
 }
 

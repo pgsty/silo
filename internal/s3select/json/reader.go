@@ -29,6 +29,10 @@ import (
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/selecting-content-from-objects.html
 const maxDocumentSize = 10 << 20
 
+// A compact array can fit one value per two bytes of a record. Use that
+// count to bound decoded values while still allowing larger sparse documents.
+const maxDocumentValues = maxCharsPerRecord / 2
+
 // Reader - JSON record reader for S3Select.
 type Reader struct {
 	args       *ReaderArgs
@@ -83,7 +87,8 @@ func (r *Reader) Close() error {
 // NewReader - creates new JSON reader using readCloser.
 func NewReader(readCloser io.ReadCloser, args *ReaderArgs) *Reader {
 	readCloser = &syncReadCloser{rc: readCloser}
-	d := jstream.NewDecoder(io.LimitReader(readCloser, maxDocumentSize), 0).ObjectAsKVS().MaxDepth(100)
+	d := jstream.NewDecoder(io.LimitReader(readCloser, maxDocumentSize), 0).
+		ObjectAsKVS().MaxDepth(100).MaxValues(maxDocumentValues)
 	return &Reader{
 		args:       args,
 		decoder:    d,

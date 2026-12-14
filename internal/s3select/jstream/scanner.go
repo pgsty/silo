@@ -26,9 +26,11 @@ type scanner struct {
 
 func newScanner(r io.Reader) *scanner {
 	sr := &scanner{
-		end:       maxInt,
-		fillReq:   make(chan struct{}),
-		fillReady: make(chan int64),
+		end:     maxInt,
+		fillReq: make(chan struct{}),
+		// Let the single outstanding read finish even if the decoder
+		// closes fillReq before consuming the prefetched chunk.
+		fillReady: make(chan int64, 1),
 	}
 
 	go func() {

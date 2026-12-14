@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func mkReader(s string) *bytes.Reader { return bytes.NewReader([]byte(s)) }
@@ -275,6 +277,58 @@ func TestDecoderMaxDepth(t *testing.T) {
 			t.Fatalf("unexpected error: %q", err)
 		}
 	}
+}
+
+func TestDecoderMaxValues(t *testing.T) {
+	// The object, array, two elements and empty object count as five values.
+	const input = `{"items":[null,2],"meta":{}}`
+	for _, test := range []struct {
+		limit   int
+		records int
+		err     error
+	}{
+		{-1, 1, nil},
+		{0, 1, nil},
+		{5, 1, nil},
+		{4, 0, ErrMaxValues},
+	} {
+		d := NewDecoder(mkReader(input), 0).ObjectAsKVS().MaxValues(test.limit)
+		var records int
+		for range d.Stream() {
+			records++
+		}
+		if records != test.records || d.Err() != test.err {
+			t.Errorf("limit %d: got %d records, %v, want %d records, %v", test.limit, records, d.Err(), test.records, test.err)
+		}
+	}
+}
+
+func TestDecoderMaxValuesWindow(t *testing.T) {
+	// With one buffered record, count three consecutive records at a time.
+	// The first two windows contain six values each, the last contains seven.
+	d := NewDecoder(mkReader(`[1,2] true [3] [4,5] [6]`), 0).MaxValues(6)
+	d.metaCh = make(chan *MetaValue, 1)
+	var records int
+	for range d.Stream() {
+		records++
+	}
+	if records != 4 || d.Err() != ErrMaxValues {
+		t.Fatalf("got %d records, %v, want four complete records and ErrMaxValues", records, d.Err())
+	}
+}
+
+func TestDecoderMaxValuesStopsScanner(t *testing.T) {
+	// The scanner must finish even with another chunk ready to deliver.
+	synctest.Test(t, func(t *testing.T) {
+		input := `{"id":1}` + strings.Repeat(" ", chunk)
+		d := NewDecoder(mkReader(input), 0).MaxValues(1)
+		for range d.Stream() {
+			t.Error("unexpected partial object")
+		}
+		if err := d.Err(); err != ErrMaxValues {
+			t.Fatalf("got %v, want ErrMaxValues", err)
+		}
+	})
 }
 
 func TestKVSMarshalJSON(t *testing.T) {
