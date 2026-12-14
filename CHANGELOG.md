@@ -18,9 +18,12 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - The read quorum policy is unchanged. When different drives go offline
   in succession, an older version can appear current. Restore availability
   and verify the intended versions before copying disputed objects.
-- Each tier check uses a unique `probeobject-<UUID>` key. If the backend
-  policy allows only the exact key `probeobject`, allow writes, reads and
-  deletes on the new keys under the configured tier prefix.
+- If the backend policy restricts probes to the exact key `probeobject`,
+  allow writes, reads and deletes on `probeobject-*` under the configured
+  tier prefix. Unversioned buckets need no additional API permissions.
+  For S3 and MinIO, each SILO deployment reuses a small set of probe keys.
+  If bucket versioning is suspended, deleting a probe by key can leave a
+  delete marker with version ID `null`.
 
 ### Storage, listings and replication
 
