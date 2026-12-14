@@ -18,7 +18,6 @@
 package openid
 
 import (
-	"crypto"
 	"crypto/sha1"
 	"encoding/base64"
 	"errors"
@@ -29,7 +28,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
@@ -205,13 +203,10 @@ func LookupConfig(s config.Config, transport http.RoundTripper, closeRespFn func
 		Enabled:            false,
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{},
 		ProviderCfgs:       map[string]*providerCfg{},
-		pubKeys: publicKeys{
-			RWMutex: &sync.RWMutex{},
-			pkMap:   map[string]crypto.PublicKey{},
-		},
-		roleArnPolicyMap: map[arn.ARN]string{},
-		transport:        openIDClientTransport,
-		closeRespFn:      closeRespFn,
+		pubKeys:            newPublicKeys(),
+		roleArnPolicyMap:   map[arn.ARN]string{},
+		transport:          openIDClientTransport,
+		closeRespFn:        closeRespFn,
 	}
 
 	seenClientIDs := set.NewStringSet()

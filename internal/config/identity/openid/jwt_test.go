@@ -19,7 +19,6 @@ package openid
 
 import (
 	"bytes"
-	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -30,7 +29,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,10 +151,7 @@ func newTestOpenIDConfig(t *testing.T, serverURL, clientID, clientSecret string)
 
 	return Config{
 		Enabled: true,
-		pubKeys: publicKeys{
-			RWMutex: &sync.RWMutex{},
-			pkMap:   map[string]crypto.PublicKey{},
-		},
+		pubKeys: newPublicKeys(),
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{
 			DummyRoleARN: &provider,
 		},
@@ -214,11 +209,6 @@ func TestJWTRejectsHMACType(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pubKeys := publicKeys{
-		RWMutex: &sync.RWMutex{},
-		pkMap:   map[string]crypto.PublicKey{},
-	}
-
 	provider := providerCfg{
 		ClientID:     "76b95ae5-33ef-4283-97b7-d2a85dc2d8f4",
 		ClientSecret: "WNGvKVyyNmXq0TraSvjaDN9CtpFgx35IXtGEffMCPR0",
@@ -226,7 +216,7 @@ func TestJWTRejectsHMACType(t *testing.T) {
 	provider.JWKS.URL = u1
 	cfg := Config{
 		Enabled: true,
-		pubKeys: pubKeys,
+		pubKeys: newPublicKeys(),
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{
 			DummyRoleARN: &provider,
 		},
@@ -241,7 +231,7 @@ func TestJWTRejectsHMACType(t *testing.T) {
 	if err = cfg.PopulatePublicKey(DummyRoleARN); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.pubKeys.get(provider.ClientID) != nil {
+	if cfg.pubKeys.get(DummyRoleARN, provider.ClientID) != nil {
 		t.Fatal("client secret must not be used as a JWT verification key")
 	}
 
@@ -306,6 +296,53 @@ func TestJWTRetryRefreshesPublicKey(t *testing.T) {
 	}
 }
 
+func TestJWTProviderKeyIsolation(t *testing.T) {
+	const kid = "current"
+	claimKey := mustGenerateRSAKey(t)
+	claimServer, claimHits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &claimKey.PublicKey))
+	defer claimServer.Close()
+	roleKey := mustGenerateRSAKey(t)
+	roleServer, roleHits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &roleKey.PublicKey))
+	defer roleServer.Close()
+
+	cfg := newTestOpenIDConfig(t, claimServer.URL, "claim-client", "")
+	roleARN, err := arn.NewIAMRoleARN("test-role", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &providerCfg{ClientID: "role-client", RolePolicy: "readonly", roleArn: roleARN}
+	provider.JWKS.URL, err = xnet.ParseHTTPURL(roleServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.arnProviderCfgsMap[roleARN] = provider
+	cfg.ProviderCfgs["2"] = provider
+
+	if err := cfg.PopulatePublicKey(DummyRoleARN); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.pubKeys.get(roleARN, kid) != nil {
+		t.Fatal("expected a cache miss before loading the role provider's keys")
+	}
+
+	// Refresh the role provider through a clone, then use both cached keys.
+	roleToken := mustSignRS256Token(t, roleKey, kid, provider.ClientID, "role-user")
+	clone := cfg.Clone()
+	if err := clone.Validate(t.Context(), roleARN, roleToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("refreshing role provider: %v", err)
+	}
+	claimToken := mustSignRS256Token(t, claimKey, kid, "claim-client", "claim-user")
+	if err := cfg.Validate(t.Context(), DummyRoleARN, claimToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("validating with cached claim provider key: %v", err)
+	}
+	if err := cfg.Validate(t.Context(), roleARN, roleToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("validating with cached role provider key: %v", err)
+	}
+	if a, b := claimHits.Load(), roleHits.Load(); a != 1 || b != 1 {
+		t.Fatalf("expected one JWKS fetch per provider, got claim=%d role=%d", a, b)
+	}
+}
+
 func TestJWTRetryStillRejectsHMACType(t *testing.T) {
 	const (
 		clientID = "76b95ae5-33ef-4283-97b7-d2a85dc2d8f4"
@@ -321,7 +358,7 @@ func TestJWTRetryStillRejectsHMACType(t *testing.T) {
 
 	// Seed the old HMAC material explicitly to prove the retry parser still
 	// rejects HS256 before consulting the keyring.
-	cfg.pubKeys.add(clientID, []byte(secret))
+	cfg.pubKeys.add(DummyRoleARN, clientID, []byte(secret))
 
 	jwt := &jwtgo.Token{
 		Method: jwtgo.SigningMethodHS256,
@@ -365,11 +402,8 @@ func TestJWT(t *testing.T) {
        ]
      }`
 
-	pubKeys := publicKeys{
-		RWMutex: &sync.RWMutex{},
-		pkMap:   map[string]crypto.PublicKey{},
-	}
-	err := pubKeys.parseAndAdd(bytes.NewBuffer([]byte(jsonkey)))
+	pubKeys := newPublicKeys()
+	err := pubKeys.parseAndAdd(DummyRoleARN, bytes.NewBuffer([]byte(jsonkey)))
 	if err != nil {
 		t.Fatal("Error loading pubkeys:", err)
 	}
