@@ -216,9 +216,63 @@ func TestDoesPresignedV2SignatureMatch(t *testing.T) {
 	}
 }
 
+func signAndAuthenticateV2(t *testing.T, r *http.Request, presigned bool) APIErrorCode {
+	t.Helper()
+	cred := globalActiveCred
+	var err error
+	if presigned {
+		err = preSignV2(r, cred.AccessKey, cred.SecretKey, 600)
+	} else {
+		err = signRequestV2(r, cred.AccessKey, cred.SecretKey)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.RequestURI = r.URL.RequestURI()
+	r.Form = r.URL.Query()
+	return isReqAuthenticatedV2(r)
+}
+
+func TestV2QueryMetadata(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	for _, presigned := range []bool{false, true} {
+		for _, tc := range []struct {
+			name   string
+			key    string
+			header []string
+			query  []string
+			want   APIErrorCode
+		}{
+			{"header only", xhttp.AmzMetaName, []string{"sample"}, nil, ErrNone},
+			{"unrelated query", "prefix", nil, []string{"sample"}, ErrNone},
+			{"matching content type", "content-type", []string{"text/plain"}, []string{"text/plain"}, ErrNone},
+			{"matching metadata", "x-AmZ-MeTa-Name", []string{"one", "two"}, []string{"one", "two"}, ErrNone},
+			{"matching storage class", xhttp.AmzStorageClass, []string{"STANDARD"}, []string{"STANDARD"}, ErrNone},
+			{"matching tags", xhttp.AmzObjectTagging, []string{"team=docs"}, []string{"team=docs"}, ErrNone},
+			{"metadata only in query", "X-Amz-Meta-Color", nil, []string{"blue"}, ErrSignatureDoesNotMatch},
+			{"content type only in query", xhttp.ContentType, nil, []string{"text/plain"}, ErrSignatureDoesNotMatch},
+			{"storage class only in query", xhttp.AmzStorageClass, nil, []string{"STANDARD"}, ErrSignatureDoesNotMatch},
+			{"empty tags only in query", "x-amz-tagging", nil, []string{""}, ErrSignatureDoesNotMatch},
+			{"different value", "x-AmZ-MeTa-Name", []string{"one"}, []string{"two"}, ErrSignatureDoesNotMatch},
+			{"extra value", xhttp.AmzMetaName, []string{"one"}, []string{"one", "two"}, ErrSignatureDoesNotMatch},
+			{"different order", xhttp.AmzMetaName, []string{"one", "two"}, []string{"two", "one"}, ErrSignatureDoesNotMatch},
+		} {
+			t.Run(fmt.Sprintf("presigned=%t/%s", presigned, tc.name), func(t *testing.T) {
+				query := url.Values{tc.key: tc.query}
+				r := httptest.NewRequest(http.MethodPut, "/bucket/object?"+query.Encode(), nil)
+				for _, value := range tc.header {
+					r.Header.Add(tc.key, value)
+				}
+				if got := signAndAuthenticateV2(t, r, presigned); got != tc.want {
+					t.Fatalf("got %s, want %s", niceError(got), niceError(tc.want))
+				}
+			})
+		}
+	}
+}
+
 func TestV2ForceDeleteHeader(t *testing.T) {
 	setupSignatureBoundaryTest(t)
-	cred := globalActiveCred
 	for _, presigned := range []bool{false, true} {
 		for _, tc := range []struct {
 			name    string
@@ -236,18 +290,7 @@ func TestV2ForceDeleteHeader(t *testing.T) {
 				if tc.present {
 					r.Header.Set(xhttp.MinIOForceDelete, tc.value)
 				}
-				var err error
-				if presigned {
-					err = preSignV2(r, cred.AccessKey, cred.SecretKey, 600)
-				} else {
-					err = signRequestV2(r, cred.AccessKey, cred.SecretKey)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				r.RequestURI = r.URL.RequestURI()
-				r.Form = r.URL.Query()
-				if got := isReqAuthenticatedV2(r); got != tc.want {
+				if got := signAndAuthenticateV2(t, r, presigned); got != tc.want {
 					t.Fatalf("got %s, want %s", niceError(got), niceError(tc.want))
 				}
 			})

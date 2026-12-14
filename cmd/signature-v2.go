@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,7 +156,7 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	if !compareSignatureV2(gotSignature, expectedSignature) {
 		return ErrSignatureDoesNotMatch
 	}
-	if code := checkUnsignedHeadersV2(r.Header); code != ErrNone {
+	if code := checkUnsignedFieldsV2(r.Header, query); code != ErrNone {
 		return code
 	}
 
@@ -252,14 +253,26 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 	if !compareSignatureV2(v2Auth, expectedAuth) {
 		return ErrSignatureDoesNotMatch
 	}
-	return checkUnsignedHeadersV2(r.Header)
+	return checkUnsignedFieldsV2(r.Header, query)
 }
 
-// SigV2 cannot sign the force-delete header. Clients using it must include
-// it in the signed headers of a SigV4 request.
-func checkUnsignedHeadersV2(headers http.Header) APIErrorCode {
+func checkUnsignedFieldsV2(headers http.Header, query url.Values) APIErrorCode {
+	// SigV2 cannot sign the force-delete header. Clients using it must include
+	// it in the signed headers of a SigV4 request.
 	if _, present := headers[http.CanonicalHeaderKey(xhttp.MinIOForceDelete)]; present {
 		return ErrUnsignedHeaders
+	}
+
+	// extractMetadataFromReq also reads these fields from the query, but
+	// SigV2 signs them only as headers. Allow exact repeats of those headers.
+	for key, values := range query {
+		if !stringsHasPrefixFold(key, "x-amz-meta-") &&
+			!equals(key, xhttp.ContentType, xhttp.AmzStorageClass, xhttp.AmzObjectTagging) {
+			continue
+		}
+		if !slices.Equal(values, headers.Values(key)) {
+			return ErrSignatureDoesNotMatch
+		}
 	}
 	return ErrNone
 }
