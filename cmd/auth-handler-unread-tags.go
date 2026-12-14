@@ -169,11 +169,23 @@ func authorizeVersionedRequestWithPotentialTags(ctx context.Context, r *http.Req
 }
 
 func authorizeVersionedRequestWithTagCandidates(ctx context.Context, r *http.Request, baseAction policy.Action, versionID string, s3Err APIErrorCode) APIErrorCode {
-	candidates := policyExistingObjectTags(ctx, r, baseAction)
-	if verAction, ok := objectVersionAction(baseAction, versionID); ok {
-		candidates = append(candidates, policyExistingObjectTags(ctx, r, verAction)...)
+	var search tagCandidateSearch
+	verAction, versioned := objectVersionAction(baseAction, versionID)
+	candidates := search.policyExistingObjectTags(ctx, r, baseAction, verAction)
+	if versioned && len(candidates) < maxExistingTagAuthorizations {
+		candidates = append(candidates, search.policyExistingObjectTags(ctx, r, verAction, baseAction)...)
 	}
-	for _, existingTags := range slices.Compact(candidates) {
+	// Each check already considers both actions, even when their candidates
+	// occur in different orders.
+	tried := set.NewStringSet()
+	for _, existingTags := range candidates {
+		if len(tried) == maxExistingTagAuthorizations || contextCanceled(ctx) {
+			break
+		}
+		if tried.Contains(existingTags) {
+			continue
+		}
+		tried.Add(existingTags)
 		if authorizeVersionedRequestWithExistingTags(ctx, r, baseAction, versionID, existingTags) == ErrNone {
 			return ErrNone
 		}
@@ -282,8 +294,26 @@ func canReturnObjectTagsHeader(ctx context.Context, r *http.Request, versionID, 
 		authorizeTargetWithTags(ctx, r, policy.ReplicateTagsAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, nil) == ErrNone
 }
 
-// maxExistingTagCandidates bounds the tag sets tried for one request.
-const maxExistingTagCandidates = 64
+const (
+	maxExistingTagCandidates = 64 // distinct results retained per merge
+	// Allow up to one full 64 by 64 product each for condition value
+	// comparisons and for attempted merges, across all statements.
+	maxExistingTagSearchSteps = maxExistingTagCandidates * maxExistingTagCandidates
+	// Each candidate needs a full policy check. If none of the first
+	// distinct candidates qualifies, keep the original authorization error.
+	maxExistingTagAuthorizations = 8
+)
+
+// Both actions share the work of a single search. Count attempts even when
+// they produce no candidate or duplicate a previous result.
+type tagCandidateSearch struct {
+	comparisons int
+	merges      int
+}
+
+func (search *tagCandidateSearch) exhausted() bool {
+	return search.comparisons >= maxExistingTagSearchSteps || search.merges >= maxExistingTagSearchSteps
+}
 
 func (sys *IAMSys) unreadTagPolicySets(cred auth.Credentials) [][]policy.Policy {
 	sets, _ := sys.resolveCredentialPolicySets(cred, true)
@@ -292,23 +322,25 @@ func (sys *IAMSys) unreadTagPolicySets(cred auth.Credentials) [][]policy.Policy 
 
 // policyExistingObjectTags returns tag sets under which the caller's policies
 // may allow action on the request's object: one Allow from each policy set,
-// combined with alternatives keeping tag-dependent Deny statements from matching.
-func policyExistingObjectTags(ctx context.Context, r *http.Request, action policy.Action) []string {
+// combined with alternatives for tag-dependent Deny statements on either action.
+func (search *tagCandidateSearch) policyExistingObjectTags(ctx context.Context, r *http.Request, action, otherAction policy.Action) []string {
 	reqInfo := logger.GetReqInfo(ctx)
-	if reqInfo == nil {
+	if reqInfo == nil || contextCanceled(ctx) || search.exhausted() {
 		return nil
 	}
 	bucket, object := reqInfo.BucketName, reqInfo.ObjectName
+	// Collect matching conditions before spending the search budget. A
+	// matching Allow with no conditions still counts as a possible grant.
 	var (
-		allows [][]map[string]string
-		denies [][]map[string]string
+		allows [][]condition.Functions
+		denies []condition.Functions
+		values map[string][]string
 	)
-	add := func(effect policy.Effect, conditions condition.Functions, values map[string][]string, fromSet *[]map[string]string) {
-		candidates := existingObjectTagsCandidatesFor(effect, conditions, values)
+	add := func(effect policy.Effect, conditions condition.Functions, fromSet *[]condition.Functions) {
 		if effect == policy.Allow {
-			*fromSet = append(*fromSet, candidates...)
-		} else if len(candidates) > 0 {
-			denies = append(denies, candidates)
+			*fromSet = append(*fromSet, conditions)
+		} else if len(conditions) > 0 {
+			denies = append(denies, conditions)
 		}
 	}
 	switch {
@@ -317,35 +349,71 @@ func policyExistingObjectTags(ctx context.Context, r *http.Request, action polic
 		if err != nil {
 			return nil
 		}
-		values := getConditionValues(r, reqInfo.Region, auth.AnonymousCredentials)
-		var fromSet []map[string]string
+		values = getConditionValues(r, reqInfo.Region, auth.AnonymousCredentials)
+		args := policy.BucketPolicyArgs{Action: action, BucketName: bucket, ObjectName: object, ConditionValues: values}
+		other := args
+		other.Action = otherAction
+		var fromSet []condition.Functions
 		for _, st := range p.Statements {
 			match := st
 			match.Effect, match.Conditions = policy.Allow, nil
-			if match.IsAllowed(policy.BucketPolicyArgs{Action: action, BucketName: bucket, ObjectName: object, ConditionValues: values}) {
-				add(st.Effect, st.Conditions, values, &fromSet)
+			if match.IsAllowed(args) || (st.Effect == policy.Deny && otherAction != action && match.IsAllowed(other)) {
+				add(st.Effect, st.Conditions, &fromSet)
 			}
+		}
+		if len(fromSet) == 0 {
+			return nil
 		}
 		allows = append(allows, fromSet)
 	case newGlobalAuthZPluginFn() == nil && globalIAMSys.Initialized():
-		values := getConditionValues(r, "", reqInfo.Cred)
+		values = getConditionValues(r, "", reqInfo.Cred)
+		args := policy.Args{Action: action, BucketName: bucket, ObjectName: object, ConditionValues: values}
+		other := args
+		other.Action = otherAction
 		for _, policies := range globalIAMSys.unreadTagPolicySets(reqInfo.Cred) {
-			var fromSet []map[string]string
+			if len(policies) == 0 {
+				continue // Credentials derived from root have an empty base set.
+			}
+			var fromSet []condition.Functions
 			for _, p := range policies {
 				for _, st := range p.Statements {
 					match := st
 					match.Effect, match.Conditions = policy.Allow, nil
-					if match.IsAllowed(policy.Args{Action: action, BucketName: bucket, ObjectName: object, ConditionValues: values}) {
-						add(st.Effect, st.Conditions, values, &fromSet)
+					if match.IsAllowed(args) || (st.Effect == policy.Deny && otherAction != action && match.IsAllowed(other)) {
+						add(st.Effect, st.Conditions, &fromSet)
 					}
 				}
+			}
+			if len(fromSet) == 0 {
+				return nil
 			}
 			allows = append(allows, fromSet)
 		}
 	}
 	combos := []map[string]string{{}}
-	for _, fromSet := range append(allows, denies...) {
-		combos = mergeTagCandidates(combos, append(uniqueExistingObjectTagMaps(fromSet), nil), false)
+	for _, fromSet := range allows {
+		var choices []map[string]string
+		for _, conditions := range fromSet {
+			if contextCanceled(ctx) {
+				return nil
+			}
+			if search.exhausted() {
+				break
+			}
+			choices = append(choices, search.existingObjectTagsCandidatesFor(policy.Allow, conditions, values)...)
+		}
+		combos = search.mergeTagCandidates(combos, append(uniqueExistingObjectTagMaps(choices), nil), false)
+	}
+	for _, conditions := range denies {
+		if len(combos) == 0 || contextCanceled(ctx) {
+			return nil
+		}
+		if search.exhausted() {
+			break
+		}
+		if choices := search.existingObjectTagsCandidatesFor(policy.Deny, conditions, values); len(choices) != 0 {
+			combos = search.mergeTagCandidates(combos, append(choices, nil), false)
+		}
 	}
 	var candidates []string
 	for _, combo := range combos {
@@ -360,11 +428,15 @@ func policyExistingObjectTags(ctx context.Context, r *http.Request, action polic
 // mergeTagCandidates computes a bounded, deduplicated Cartesian merge of combos
 // and additions (capped at maxExistingTagCandidates). When overwrite is false,
 // existing keys in combo win conflicts.
-func mergeTagCandidates(combos, additions []map[string]string, overwrite bool) []map[string]string {
+func (search *tagCandidateSearch) mergeTagCandidates(combos, additions []map[string]string, overwrite bool) []map[string]string {
 	var next []map[string]string
 	seen := set.NewStringSet()
 	for _, combo := range combos {
 		for _, add := range additions {
+			if search.merges == maxExistingTagSearchSteps {
+				return next
+			}
+			search.merges++
 			merged := maps.Clone(combo)
 			for k, v := range add {
 				if overwrite {
@@ -387,7 +459,7 @@ func mergeTagCandidates(combos, additions []map[string]string, overwrite bool) [
 	return next
 }
 
-func existingObjectTagsCandidatesFor(effect policy.Effect, conditions condition.Functions, values map[string][]string) []map[string]string {
+func (search *tagCandidateSearch) existingObjectTagsCandidatesFor(effect policy.Effect, conditions condition.Functions, values map[string][]string) []map[string]string {
 	byKey := make(map[string]condition.Functions)
 	for _, f := range conditions {
 		for key := range condition.NewFunctions(f).Keys() {
@@ -404,18 +476,18 @@ func existingObjectTagsCandidatesFor(effect policy.Effect, conditions condition.
 	if effect == policy.Deny {
 		var candidates []map[string]string
 		for _, key := range keys {
-			candidates = append(candidates, existingObjectTagValues(key, strings.TrimPrefix(key, condition.ExistingObjectTag.Name()+"/"), byKey[key], values, false)...)
+			candidates = append(candidates, search.existingObjectTagValues(key, strings.TrimPrefix(key, condition.ExistingObjectTag.Name()+"/"), byKey[key], values, false)...)
 		}
 		return uniqueExistingObjectTagMaps(candidates)
 	}
 
 	candidates := []map[string]string{{}}
 	for _, key := range keys {
-		keyCandidates := existingObjectTagValues(key, strings.TrimPrefix(key, condition.ExistingObjectTag.Name()+"/"), byKey[key], values, true)
+		keyCandidates := search.existingObjectTagValues(key, strings.TrimPrefix(key, condition.ExistingObjectTag.Name()+"/"), byKey[key], values, true)
 		if len(keyCandidates) == 0 {
 			return nil
 		}
-		candidates = mergeTagCandidates(candidates, keyCandidates, true)
+		candidates = search.mergeTagCandidates(candidates, keyCandidates, true)
 	}
 	return uniqueExistingObjectTagMaps(candidates)
 }
@@ -436,20 +508,40 @@ func uniqueExistingObjectTagMaps(candidates []map[string]string) []map[string]st
 
 // existingObjectTagValues looks for values of tag tagKey, or its absence,
 // under which the functions that test the condition key key evaluate to want.
-func existingObjectTagValues(key, tagKey string, tests condition.Functions, values map[string][]string, want bool) []map[string]string {
+func (search *tagCandidateSearch) existingObjectTagValues(key, tagKey string, tests condition.Functions, values map[string][]string, want bool) []map[string]string {
+	if search.exhausted() {
+		return nil
+	}
 	defer delete(values, key)
 	delete(values, key)
-	var candidates []map[string]string
-	if tests.Evaluate(values) == want {
-		candidates = append(candidates, map[string]string{})
-	}
 	// The functions keep their values unexported; JSON exposes them.
 	buf, err := json.Marshal(tests)
 	if err != nil {
-		return candidates
+		return nil
 	}
 	var byName map[string]map[string]condition.ValueSet
 	if err = json.Unmarshal(buf, &byName); err != nil {
+		return nil
+	}
+	// One evaluation can compare against every policy value, even when
+	// substitution or wildcard expansion yields fewer distinct candidates.
+	cost := 0
+	for _, byKey := range byName {
+		for _, valueSet := range byKey {
+			cost += len(valueSet)
+		}
+	}
+	cost = max(cost, len(tests))
+	if cost > maxExistingTagSearchSteps-search.comparisons {
+		search.comparisons = maxExistingTagSearchSteps
+		return nil
+	}
+	var candidates []map[string]string
+	search.comparisons += cost
+	if tests.Evaluate(values) == want {
+		candidates = append(candidates, map[string]string{})
+	}
+	if cost > maxExistingTagSearchSteps-search.comparisons {
 		return candidates
 	}
 	var tried []string
@@ -458,7 +550,7 @@ func existingObjectTagValues(key, tagKey string, tests condition.Functions, valu
 			continue
 		}
 		for _, valueSet := range byKey {
-			for _, v := range valueSet.ToSlice() {
+			for v := range valueSet {
 				s := substituteConditionVariables(v.String(), values)
 				tried = append(tried, s, strings.NewReplacer("*", "", "?", "_").Replace(s))
 			}
@@ -466,6 +558,10 @@ func existingObjectTagValues(key, tagKey string, tests condition.Functions, valu
 	}
 	slices.Sort(tried)
 	for _, v := range append(slices.Compact(tried), "", "_") {
+		if cost > maxExistingTagSearchSteps-search.comparisons {
+			break
+		}
+		search.comparisons += cost
 		if _, err := tags.MapToObjectTags(map[string]string{tagKey: v}); err != nil {
 			continue
 		}

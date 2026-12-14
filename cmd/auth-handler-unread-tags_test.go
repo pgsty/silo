@@ -406,7 +406,8 @@ func TestExistingObjectTagsFor(t *testing.T) {
 				t.Fatalf("%s: %v", tc.conditions, err)
 			}
 		}
-		candidates := existingObjectTagsCandidatesFor(tc.effect, conditions, values)
+		var search tagCandidateSearch
+		candidates := search.existingObjectTagsCandidatesFor(tc.effect, conditions, values)
 		ok := len(candidates) > 0
 		got := ""
 		if ok {
@@ -419,6 +420,91 @@ func TestExistingObjectTagsFor(t *testing.T) {
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("%s %s: got %q %v, want %q %v", tc.effect, tc.conditions, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+func TestExistingObjectTagSearchBudget(t *testing.T) {
+	var conditions condition.Functions
+	if err := json.Unmarshal([]byte(`{"StringEquals":{"s3:ExistingObjectTag/team":["blue","green"]}}`), &conditions); err != nil {
+		t.Fatal(err)
+	}
+	// Four comparisons cover absence and the first value, at two per test.
+	search := tagCandidateSearch{comparisons: maxExistingTagSearchSteps - 4}
+	values := map[string][]string{}
+	got := search.existingObjectTagsCandidatesFor(policy.Allow, conditions, values)
+	if len(got) != 1 || got[0]["team"] != "blue" || len(values) != 0 {
+		t.Fatalf("got candidates %v and request values %v, want only team=blue and no residual values", got, values)
+	}
+	if got := search.existingObjectTagsCandidatesFor(policy.Deny, conditions, values); len(got) != 0 {
+		t.Errorf("comparison budget was reset between statements: %v", got)
+	}
+
+	// Both additions keep the first team's value. The duplicate still
+	// consumes the second merge, leaving none for the next team.
+	search.merges = maxExistingTagSearchSteps - 2
+	teams := []map[string]string{{"team": "blue"}, {"team": "green"}}
+	got = search.mergeTagCandidates(teams, teams, false)
+	if len(got) != 1 || got[0]["team"] != "blue" {
+		t.Errorf("got %v, want one merge result for team=blue", got)
+	}
+	if got := search.mergeTagCandidates(teams, teams, true); len(got) != 0 {
+		t.Errorf("merge budget was reset between calls: %v", got)
+	}
+}
+
+func TestExistingObjectTagCandidateAuthorizations(t *testing.T) {
+	ctx, _, _ := prepareIAMRevisionFixture(t)
+	// Both actions supply c and d. Counting distinct tags across the two
+	// actions puts h at the last check and i just beyond it.
+	cred := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:GetObjectTagging","Resource":"arn:aws:s3:::bucket/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":["a","b","c","d"],"s3:versionid":"v1"}}},
+		{"Effect":"Allow","Action":"s3:GetObjectVersionTagging","Resource":"arn:aws:s3:::bucket/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":["c","d","e","f","g"],"s3:versionid":"v1"}}},
+		{"Effect":"Allow","Action":"s3:GetObjectVersionTagging","Resource":"arn:aws:s3:::bucket/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"h","s3:versionid":"v2"}}},
+		{"Effect":"Allow","Action":"s3:GetObjectVersionTagging","Resource":"arn:aws:s3:::bucket/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"i","s3:versionid":"v3"}}}
+	]}`)
+	ctx = logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: "bucket", ObjectName: "item"})
+	req := httptest.NewRequest(http.MethodGet, "/bucket/item", nil)
+	for _, tc := range []struct {
+		version, tags string
+		want          APIErrorCode
+	}{
+		{"v2", "team=h", ErrNone},
+		{"v3", "team=i", ErrAccessDenied},
+	} {
+		if got := authorizeVersionedRequestWithPotentialTags(ctx, req, policy.GetObjectTaggingAction, tc.version); got != tc.want {
+			t.Errorf("potential tags for %s: got %v, want %v", tc.version, got, tc.want)
+		}
+		if got := authorizeVersionedRequestWithExistingTags(ctx, req, policy.GetObjectTaggingAction, tc.version, tc.tags); got != ErrNone {
+			t.Errorf("known tags for %s: got %v, want success", tc.version, got)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := authorizeVersionedRequestWithTagCandidates(canceled, req, policy.GetObjectTaggingAction, "v2", ErrAccessDenied); got != ErrAccessDenied {
+		t.Errorf("canceled search: got %v, want original error", got)
+	}
+}
+
+func TestExistingObjectTagActionGrants(t *testing.T) {
+	ctx, _, _ := prepareIAMRevisionFixture(t)
+	cred := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:GetObjectVersionTagging","Resource":"arn:aws:s3:::bucket/*"},
+		{"Effect":"Deny","Action":"s3:GetObjectTagging","Resource":"arn:aws:s3:::bucket/*",
+		 "Condition":{"StringNotEquals":{"s3:ExistingObjectTag/state":"open"}}}
+	]}`)
+	ctx = logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: "bucket", ObjectName: "item"})
+	req := httptest.NewRequest(http.MethodGet, "/bucket/item", nil)
+	var search tagCandidateSearch
+	if got := search.policyExistingObjectTags(ctx, req, policy.GetObjectTaggingAction, policy.GetObjectTaggingAction); len(got) != 0 || search.comparisons != 0 {
+		t.Errorf("action without a grant used %d comparisons and returned %v", search.comparisons, got)
+	}
+	// A version grant can depend on satisfying a restriction on the base action.
+	if got := authorizeVersionedRequestWithPotentialTags(ctx, req, policy.GetObjectTaggingAction, "v1"); got != ErrNone {
+		t.Errorf("version grant with state=open: got %v, want success", got)
 	}
 }
 
