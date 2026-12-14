@@ -146,3 +146,33 @@ func TestBatchJobSizeValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchJobSnowballBatchSize(t *testing.T) {
+	invalid := BatchJobYamlErr{
+		line: 4, col: 5,
+		msg: "snowball batch size must be between 1 and 10000",
+	}
+	for _, tt := range []struct {
+		batch    int
+		wantSize int
+		wantErr  error
+	}{
+		{-1, 1, invalid},
+		{0, 1, invalid},
+		{1, 1, nil},
+		{100, 100, nil},
+		{10_000, 10_000, nil},
+		{10_001, 10_000, invalid},
+	} {
+		b := BatchJobSnowball{
+			line: 4, col: 5,
+			Batch: ptr(tt.batch), SmallerThan: ptr("5MiB"),
+		}
+		if err := b.Validate(); err != tt.wantErr {
+			t.Errorf("batch %d: Validate() = %v, want %v", tt.batch, err, tt.wantErr)
+		}
+		if got := b.boundedBatchSize(); got != tt.wantSize {
+			t.Errorf("batch %d: boundedBatchSize() = %d, want %d", tt.batch, got, tt.wantSize)
+		}
+	}
+}

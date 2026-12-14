@@ -203,13 +203,21 @@ func (b *BatchJobSnowball) UnmarshalYAML(val *yaml.Node) error {
 	return nil
 }
 
+const maxSnowballBatchSize = 10_000
+
+// boundedBatchSize keeps resumed jobs within the current limits without
+// changing the batch size recorded in their manifests.
+func (b BatchJobSnowball) boundedBatchSize() int {
+	return max(1, min(*b.Batch, maxSnowballBatchSize))
+}
+
 // Validate the snowball parameters in the job description
 func (b BatchJobSnowball) Validate() error {
-	if *b.Batch <= 0 {
+	if *b.Batch != b.boundedBatchSize() {
 		return BatchJobYamlErr{
 			line: b.line,
 			col:  b.col,
-			msg:  "batch number should be non positive zero",
+			msg:  fmt.Sprintf("snowball batch size must be between 1 and %d", maxSnowballBatchSize),
 		}
 	}
 	_, err := humanize.ParseBytes(*b.SmallerThan)

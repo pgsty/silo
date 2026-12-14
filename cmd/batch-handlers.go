@@ -1610,7 +1610,8 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 				// Already validated before arriving here
 				smallerThan, _ := humanize.ParseBytes(*r.Source.Snowball.SmallerThan)
 
-				batch := make([]ObjectInfo, 0, *r.Source.Snowball.Batch)
+				batchSize := r.Source.Snowball.boundedBatchSize()
+				batch := make([]ObjectInfo, 0, batchSize)
 				writeFn := func(batch []ObjectInfo) {
 					if len(batch) > 0 {
 						if err := r.writeAsArchive(ctx, api, c.Client, batch, r.Target.Prefix, job.Submitter); err != nil {
@@ -1646,7 +1647,7 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 					batch = append(batch, obj.Item)
 
-					if len(batch) < *r.Source.Snowball.Batch {
+					if len(batch) < batchSize {
 						continue
 					}
 					writeFn(batch)
