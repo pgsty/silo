@@ -1015,10 +1015,12 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		}
 
 		apiErr := toAPIError(ctx, err)
-		if apiErr.Code == "NoSuchKey" && opts.VersionID == "" {
-			// Older peers silently ignore destination conditions on CopyObject.
-			// Advertise the atomic create-only operation on the existing HEAD
-			// miss so clients can safely choose COPY instead of a streamed PUT.
+		// Bucket federation routes HEAD to the destination but COPY to the
+		// source. An older source may drop the condition, so the destination
+		// cannot advertise safe COPY on its behalf. Clients can use a
+		// conditional PUT instead.
+		federated := globalDNSConfig != nil && globalBucketFederation
+		if apiErr.Code == "NoSuchKey" && opts.VersionID == "" && !federated {
 			w.Header().Set("X-Silo-Copy-If-None-Match", "*")
 		}
 		writeErrorResponseHeadersOnly(w, apiErr)
@@ -2257,10 +2259,34 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// A destination PUT compares one strong ETag or wildcard per condition.
+// Reject repeated fields, lists and weak or malformed tags before Header.Get
+// can drop a value or the SDK can repair a missing quote. As on local writes,
+// a single bare ETag is also accepted.
+func validFederatedCopyCondition(values []string) bool {
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) != 1 {
+		return false
+	}
+	v := values[0]
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return !strings.ContainsAny(v[1:len(v)-1], "\" \t")
+	}
+	return v != "" && !strings.ContainsAny(v, "\",/ \t")
+}
+
 // executeFederatedCopy forwards a CopyObject write to a remote federated
 // deployment, stripping reserved internal headers and binding the checksum and
 // metadata returned by the remote instance.
 func executeFederatedCopy(ctx, lockCtx context.Context, r *http.Request, dstBucket, dstObject string, srcInfo ObjectInfo, dstOpts ObjectOptions, objTags string, actualSize int64, afterPut func()) (ObjectInfo, *APIError) {
+	if !validFederatedCopyCondition(r.Header.Values(xhttp.IfMatch)) ||
+		!validFederatedCopyCondition(r.Header.Values(xhttp.IfNoneMatch)) {
+		apiErr := errorCodes.ToAPIErr(ErrInvalidArgument)
+		apiErr.Description = "Federated CopyObject accepts only one strong ETag or * per destination condition"
+		return ObjectInfo{}, &apiErr
+	}
 	dstRecords, err := globalDNSConfig.Get(dstBucket)
 	if err != nil {
 		apiErr := toAPIError(ctx, err)
@@ -2290,6 +2316,14 @@ func executeFederatedCopy(ctx, lockCtx context.Context, r *http.Request, dstBuck
 		ServerSideEncryption: dstOpts.ServerSideEncryption,
 		UserTags:             tag.ToMap(),
 		LegalHold:            miniogo.LegalHoldStatus(forwardedLegalHold),
+	}
+	// Only the destination can check these conditions under its write lock.
+	// The x-amz-copy-source-if-* conditions have already been checked here.
+	if match := r.Header.Get(xhttp.IfMatch); match != "" {
+		opts.SetMatchETag(match)
+	}
+	if noneMatch := r.Header.Get(xhttp.IfNoneMatch); noneMatch != "" {
+		opts.SetMatchETagExcept(noneMatch)
 	}
 	wantChecksumType := dstOpts.WantServerSideChecksumType
 	var checksumHeaderValue string

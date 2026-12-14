@@ -210,6 +210,154 @@ func federatedCopyRequest(t *testing.T, apiRouter http.Handler, credentials auth
 	return rec
 }
 
+func TestAPIFederatedCopyObjectDestinationConditions(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject", "PutObject", "GetObject"},
+		objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			putCopyChecksumSource(t, router, cred, bucket, "source", []byte("incoming"), nil)
+			current := `"` + getMD5Hash([]byte("original")) + `"`
+			for _, tc := range []struct {
+				name       string
+				exists     bool
+				concurrent bool
+				headers    map[string]string
+				status     int
+				want       string
+			}{
+				{"create", false, false, map[string]string{xhttp.IfNoneMatch: "*"}, http.StatusOK, "incoming"},
+				{"concurrent-create", false, true, map[string]string{xhttp.IfNoneMatch: "*"}, http.StatusPreconditionFailed, "other-writer"},
+				{"replace", true, false, map[string]string{xhttp.IfMatch: current}, http.StatusOK, "incoming"},
+				{"concurrent-replace", true, true, map[string]string{xhttp.IfMatch: current}, http.StatusPreconditionFailed, "other-writer"},
+				{"missing", false, false, map[string]string{xhttp.IfMatch: "*"}, http.StatusNotFound, ""},
+				{"both", true, false, map[string]string{xhttp.IfMatch: current, xhttp.IfNoneMatch: current}, http.StatusPreconditionFailed, "original"},
+				{"unconditional", true, false, nil, http.StatusOK, "incoming"},
+			} {
+				t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
+					const other = "other-writer"
+					competitor := mustGetPutObjReader(t, strings.NewReader(other), int64(len(other)), "", "")
+					remote := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodPut {
+							for _, key := range []string{xhttp.IfMatch, xhttp.IfNoneMatch} {
+								if got := r.Header.Get(key); got != tc.headers[key] {
+									t.Errorf("remote PUT %s = %q, want %q", key, got, tc.headers[key])
+								}
+							}
+							// Interleave a write after any checks at the source, just
+							// before the destination processes the forwarded PUT.
+							if tc.concurrent {
+								dst, key := request2BucketObjectName(r)
+								if _, err := obj.PutObject(r.Context(), dst, key, competitor, ObjectOptions{}); err != nil {
+									t.Errorf("competing PUT failed: %v", err)
+								}
+							}
+						}
+						router.ServeHTTP(w, r)
+					})
+					dst, _, cleanup := setupCopyObjectFederation(t, obj, remote, instanceType, bucket)
+					defer cleanup()
+					if tc.exists {
+						putCopyChecksumSource(t, router, cred, dst, "target", []byte("original"), nil)
+					}
+					rec := federatedCopyRequest(t, router, cred, bucket, "source", dst, "target", tc.headers)
+					if rec.Code != tc.status {
+						t.Errorf("COPY status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+					} else if rec.Code == http.StatusPreconditionFailed {
+						multipartConditionError(t, rec, "PreconditionFailed")
+					} else if rec.Code == http.StatusNotFound {
+						multipartConditionError(t, rec, "NoSuchKey")
+					}
+					got := federationGetObject(t, router, cred, dst, "target", nil)
+					if tc.want == "" {
+						if got.Code != http.StatusNotFound {
+							t.Fatalf("destination created: GET = %d %s", got.Code, got.Body.String())
+						}
+					} else if got.Code != http.StatusOK || got.Body.String() != tc.want {
+						t.Fatalf("destination GET = %d %q, want %q", got.Code, got.Body.String(), tc.want)
+					}
+				})
+			}
+		},
+	})
+}
+
+func TestAPIFederatedCopyObjectUnsupportedConditions(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject", "PutObject", "GetObject"},
+		objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			dst, capture, cleanup := setupCopyObjectFederation(t, obj, router, instanceType, bucket)
+			defer cleanup()
+			putCopyChecksumSource(t, router, cred, bucket, "source", []byte("incoming"), nil)
+			putCopyChecksumSource(t, router, cred, dst, "target", []byte("original"), nil)
+			current := `"` + getMD5Hash([]byte("original")) + `"`
+			for _, tc := range []struct {
+				key    string
+				values []string
+			}{
+				{xhttp.IfNoneMatch, []string{`"other"`, current}},
+				{xhttp.IfNoneMatch, []string{`"other", ` + current}},
+				{xhttp.IfNoneMatch, []string{"W/" + current}},
+				{xhttp.IfNoneMatch, []string{""}},
+				{xhttp.IfMatch, []string{strings.TrimSuffix(current, `"`)}},
+			} {
+				req, err := newTestRequest(http.MethodPut, getCopyObjectURL("", dst, "target"), 0, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set(xhttp.AmzCopySource, "/"+bucket+"/source")
+				req.Header[tc.key] = tc.values
+				if err := signRequestV4(req, cred.AccessKey, cred.SecretKey); err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("%s: COPY with %s %q = %d, want 400", instanceType, tc.key, tc.values, rec.Code)
+					continue
+				}
+				multipartConditionError(t, rec, "InvalidArgument")
+			}
+			if got := federationGetObject(t, router, cred, dst, "target", nil); got.Code != http.StatusOK || got.Body.String() != "original" {
+				t.Errorf("%s: destination GET = %d %q", instanceType, got.Code, got.Body.String())
+			}
+			capture.mu.Lock()
+			defer capture.mu.Unlock()
+			if len(capture.headers) != 0 {
+				t.Errorf("%s: unsupported conditions sent %d remote requests", instanceType, len(capture.headers))
+			}
+		},
+	})
+}
+
+func TestAPIFederatedCopyObjectHeadHint(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"HeadObject"},
+		objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			dst, _, cleanup := setupCopyObjectFederation(t, obj, router, instanceType, bucket)
+			defer cleanup()
+			dnsConfig := globalDNSConfig
+			for _, tc := range []struct {
+				name       string
+				dns        dns.Store
+				federation bool
+				hint       string
+			}{
+				{"federated", dnsConfig, true, ""},
+				{"namespaced", dnsConfig, false, "*"},
+				{"no-dns", nil, true, "*"},
+			} {
+				globalDNSConfig, globalBucketFederation = tc.dns, tc.federation
+				rec := multipartConditionRequest(t, router, http.MethodHead, getHeadObjectURL("", dst, "absent"), "", nil)
+				if hint := rec.Header().Get("X-Silo-Copy-If-None-Match"); rec.Code != http.StatusNotFound || hint != tc.hint {
+					t.Errorf("%s/%s: HEAD = %d, hint %q, want 404 and %q", instanceType, tc.name, rec.Code, hint, tc.hint)
+				}
+			}
+		},
+	})
+}
+
 func TestAPIFederatedCopyObjectRejectsRawSSECReplica(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
