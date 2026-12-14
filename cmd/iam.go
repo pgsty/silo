@@ -256,6 +256,31 @@ func (sys *IAMSys) Load(ctx context.Context, firstTime bool) error {
 	return nil
 }
 
+// lookupAuthZPluginConfig returns false when IAM must retry initialization.
+// Only a successful lookup with no plugin URL selects the legacy OPA config.
+func lookupAuthZPluginConfig(ctx context.Context, s config.Config) (polplugin.Args, bool) {
+	cfg, err := polplugin.LookupConfig(s, GetDefaultConnSettings(), xhttp.DrainBody)
+	if err != nil {
+		iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin: %w", err), logger.WarningKind)
+		return polplugin.Args{}, false
+	}
+	if cfg.URL != nil {
+		return cfg, true
+	}
+
+	opaCfg, err := opa.LookupConfig(s[config.PolicyOPASubSys][config.Default], NewHTTPTransport(), xhttp.DrainBody)
+	if err != nil {
+		iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin from legacy OPA config: %w", err))
+		return polplugin.Args{}, false
+	}
+	return polplugin.Args{
+		URL:         opaCfg.URL,
+		AuthToken:   opaCfg.AuthToken,
+		Transport:   opaCfg.Transport,
+		CloseRespFn: opaCfg.CloseRespFn,
+	}, true
+}
+
 // Init - initializes config system by reading entries from config/iam
 func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etcd.Client, iamRefreshInterval time.Duration) {
 	bootstrapTraceMsg("IAM initialization started")
@@ -329,27 +354,9 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 		}
 
 		if !authZInit {
-			authZPluginCfg, err := polplugin.LookupConfig(s, GetDefaultConnSettings(), xhttp.DrainBody)
-			if err != nil {
-				iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin: %w", err), logger.WarningKind)
-			} else {
-				authZInit = true
-			}
-			if authZPluginCfg.URL == nil {
-				opaCfg, err := opa.LookupConfig(s[config.PolicyOPASubSys][config.Default],
-					NewHTTPTransport(), xhttp.DrainBody)
-				if err != nil {
-					iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin from legacy OPA config: %w", err))
-				} else {
-					authZPluginCfg.URL = opaCfg.URL
-					authZPluginCfg.AuthToken = opaCfg.AuthToken
-					authZPluginCfg.Transport = opaCfg.Transport
-					authZPluginCfg.CloseRespFn = opaCfg.CloseRespFn
-					authZInit = true
-				}
-			}
-			if authZInit {
+			if authZPluginCfg, ok := lookupAuthZPluginConfig(ctx, s); ok {
 				setGlobalAuthZPlugin(polplugin.New(authZPluginCfg))
+				authZInit = true
 			}
 		}
 
