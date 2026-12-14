@@ -26,6 +26,18 @@ import (
 	"github.com/minio/minio/internal/pubsub"
 )
 
+func TestListenNotificationBuffers(t *testing.T) {
+	const perHost = 256
+	if got := cap(newListenEventChannel()); got != perHost {
+		t.Errorf("event buffer capacity = %d, want %d", got, perHost)
+	}
+	for _, hosts := range []int{1, 4} {
+		if got, want := cap(newListenMergeChannel(hosts)), perHost*hosts; got != want {
+			t.Errorf("merge buffer capacity for %d hosts = %d, want %d", hosts, got, want)
+		}
+	}
+}
+
 func TestListenNotificationBucketPolicy(t *testing.T) {
 	ctx, iam, _ := prepareIAMRevisionFixture(t)
 	cred := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
@@ -162,6 +174,33 @@ func TestMirrorListenPeerAck(t *testing.T) {
 		t.Fatalf("peer stopped before ready: %v", err)
 	case <-ctx.Done():
 		t.Fatal("peer did not acknowledge")
+	}
+
+	// Publish a short burst before reading either frame.
+	keys := []string{"first.jpg", "second.jpg"}
+	for _, key := range keys {
+		ev := event.Event{EventName: event.ObjectCreatedPut}
+		ev.S3.Bucket.Name = "photos"
+		ev.S3.Object.Key = key
+		globalHTTPListen.Publish(ev)
+	}
+	for _, key := range keys {
+		select {
+		case frame := <-out:
+			var msg struct{ Records []event.Event }
+			err := json.Unmarshal(*frame, &msg)
+			frame.Recycle()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(msg.Records) != 1 || msg.Records[0].S3.Object.Key != key {
+				t.Fatalf("expected one event for %q, got %+v", key, msg.Records)
+			}
+		case err := <-done:
+			t.Fatalf("peer stopped before forwarding %q: %v", key, err)
+		case <-ctx.Done():
+			t.Fatalf("peer did not forward %q", key)
+		}
 	}
 	cancel()
 	select {

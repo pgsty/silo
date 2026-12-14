@@ -805,7 +805,6 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 	if len(values[peerRESTListenPrefix]) > 1 {
 		return grid.NewRemoteErrString("invalid request (peerRESTListenPrefix)")
 	}
-	globalAPIConfig.getRequestsPoolCapacity()
 	if len(values[peerRESTListenPrefix]) == 1 {
 		if err := event.ValidateFilterRuleValue(values[peerRESTListenPrefix][0]); err != nil {
 			return grid.NewRemoteErr(err)
@@ -842,9 +841,7 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 
 	rulesMap := event.NewRulesMap(eventNames, pattern, event.TargetID{ID: mustGetUUID()})
 
-	// Listen Publisher uses nonblocking publish and hence does not wait for slow subscribers.
-	// Use buffered channel to take care of burst sends or slow w.Write()
-	ch := make(chan event.Event, globalAPIConfig.getRequestsPoolCapacity())
+	ch := newListenEventChannel()
 	err := globalHTTPListen.Subscribe(mask, ch, ctx.Done(), newPeerListenFilter(values, rulesMap))
 	if err != nil {
 		return grid.NewRemoteErr(err)
@@ -865,8 +862,6 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 	}
 
 	// Process until remote disconnects.
-	// Blocks on upstream (out) congestion.
-	// We have however a dynamic downstream buffer (ch).
 	buf := bytes.NewBuffer(grid.GetByteBuffer())
 	enc := json.NewEncoder(buf)
 	tmpEvt := struct{ Records []event.Event }{[]event.Event{{}}}

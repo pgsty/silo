@@ -35,6 +35,18 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
+// Publishers send without blocking. Allow a short burst per host for each
+// listener, independent of the server's request concurrency.
+const listenEventsPerHost = 256
+
+func newListenEventChannel() chan event.Event {
+	return make(chan event.Event, listenEventsPerHost)
+}
+
+func newListenMergeChannel(hosts int) chan []byte {
+	return make(chan []byte, listenEventsPerHost*hosts)
+}
+
 // The SDK starts its listener asynchronously. A mirror must know when the
 // source is subscribed before it inventories either side. Keep this opt-in:
 // ordinary watchers can still observe the available nodes during an outage.
@@ -170,10 +182,8 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 
 	setEventStreamHeaders(w)
 
-	// Listen Publisher and peer-listen-client uses nonblocking send and hence does not wait for slow receivers.
-	// Use buffered channel to take care of burst sends or slow w.Write()
-	mergeCh := make(chan []byte, globalAPIConfig.getRequestsPoolCapacity()*len(globalEndpoints.Hostnames()))
-	localCh := make(chan event.Event, globalAPIConfig.getRequestsPoolCapacity())
+	mergeCh := newListenMergeChannel(len(globalEndpoints.Hostnames()))
+	localCh := newListenEventChannel()
 
 	// Convert local messages to JSON and send to mergeCh
 	go func() {
