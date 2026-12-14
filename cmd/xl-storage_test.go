@@ -112,6 +112,78 @@ func TestRenameDataPreservesRollbackManifest(t *testing.T) {
 	}
 }
 
+func TestXLStorageInlineVersionLifecycle(t *testing.T) {
+	disk, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	ctx := t.Context()
+	const bucket = "test-bucket"
+	if err := disk.MakeVol(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range []string{"private", "shared"} {
+		t.Run(object, func(t *testing.T) {
+			// Older inline versions can lack the inline flag.
+			old := newFileInfo(object, 2, 2)
+			old.VersionID, old.DataDir, old.ModTime = mustGetUUID(), mustGetUUID(), UTCNow()
+			old.Erasure.Index, old.Data, old.Size = 1, []byte("first"), 5
+			old.AddObjectPart(1, "", old.Size, old.Size, old.ModTime, nil, nil)
+			other := old
+			other.VersionID, other.Data = mustGetUUID(), []byte("other")
+			if object != "shared" {
+				other.DataDir = mustGetUUID()
+			}
+			for _, fi := range []FileInfo{old, other} {
+				if err := disk.WriteMetadata(ctx, "", bucket, object, fi); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkOtherOnly := func() {
+				t.Helper()
+				raw, err := disk.ReadXL(ctx, bucket, object, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var xl xlMetaV2
+				if err := xl.Load(raw.Buf); err != nil {
+					t.Fatal(err)
+				}
+				if xl.data.entries() != 1 || !bytes.Equal(xl.data.find(other.VersionID), other.Data) {
+					t.Fatal("expected only the other version's inline value")
+				}
+			}
+
+			// Move the version to external storage, then undo that write.
+			next := old
+			next.VersionID = strings.ReplaceAll(old.VersionID, "-", "")
+			next.DataDir, next.Data = mustGetUUID(), nil
+			stage, tx := mustGetUUID(), mustGetUUID()
+			if err := disk.WriteAll(ctx, minioMetaTmpBucket, pathJoin(stage, next.DataDir, "part.1"), []byte("later")); err != nil {
+				t.Fatal(err)
+			}
+			res, err := disk.RenameData(ctx, minioMetaTmpBucket, stage, next, bucket, object, RenameOptions{RetireID: tx})
+			if err != nil || res.OldDataDir != old.DataDir || res.RetireMode != retireBackupOnly {
+				t.Fatalf("retiring inline version: %+v, %v", res, err)
+			}
+			checkOtherOnly()
+			undo := DeleteOptions{UndoWrite: true, OldDataDir: res.OldDataDir, RetireID: tx}
+			if err := disk.DeleteVersion(ctx, bucket, object, next, false, undo); err != nil {
+				t.Fatal(err)
+			}
+			got, err := disk.ReadVersion(ctx, "", bucket, object, old.VersionID, ReadOptions{ReadData: true})
+			if err != nil || got.DataDir != old.DataDir || !bytes.Equal(got.Data, old.Data) {
+				t.Fatalf("restored version: directory %q, data %q, error %v", got.DataDir, got.Data, err)
+			}
+			if err := disk.DeleteVersion(ctx, bucket, object, FileInfo{VersionID: next.VersionID}, false, DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			checkOtherOnly()
+		})
+	}
+}
+
 func TestRemoteRetirementUsesManifestParts(t *testing.T) {
 	disk := newStorageRESTHTTPServerClient(t)
 	ctx := t.Context()

@@ -32,6 +32,7 @@ import (
 	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/iotest"
@@ -229,6 +230,45 @@ func TestXLV2FormatData(t *testing.T) {
 	trimmed[len(trimmed)-10] += 10
 	if err := xl2.Load(trimmed); err == nil {
 		t.Fatal("metadata corruption not detected")
+	}
+}
+
+func TestXLV2InlineVersionKey(t *testing.T) {
+	const id = "756100c6-b393-4981-928a-d49bbc164741"
+	for _, tc := range []struct{ name, input, key string }{
+		{"canonical", id, id},
+		{"uppercase", strings.ToUpper(id), id},
+		{"compact", strings.ReplaceAll(id, "-", ""), id},
+		{"unversioned", "", nullVersionID},
+		{"null", nullVersionID, nullVersionID},
+		{"zero", emptyUUID, nullVersionID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var xl xlMetaV2
+			fi := newFileInfo("object", 2, 2)
+			fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
+			fi.VersionID, fi.Data, fi.Size = tc.key, []byte("first"), 5
+			fi.SetInlineData()
+			fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+			if err := xl.AddVersion(fi); err != nil {
+				t.Fatal(err)
+			}
+			fi.VersionID, fi.Data = tc.input, []byte("later")
+			if err := xl.AddVersion(fi); err != nil {
+				t.Fatal(err)
+			}
+			if len(xl.versions) != 1 || xl.data.entries() != 1 {
+				t.Fatalf("got %d versions and %d inline entries, want one of each", len(xl.versions), xl.data.entries())
+			}
+			buf, err := xl.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := getFileInfo(buf, "bucket", "object", tc.key, fileInfoOpts{Data: true})
+			if err != nil || normalizeVersionID(got.VersionID) != tc.key || !bytes.Equal(got.Data, fi.Data) {
+				t.Fatalf("read version %q: got %q, %q, %v", tc.key, got.VersionID, got.Data, err)
+			}
+		})
 	}
 }
 

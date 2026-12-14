@@ -458,6 +458,15 @@ func (j xlMetaV2Version) getVersionID() [16]byte {
 	return [16]byte{}
 }
 
+// inlineVersionKey uses the same parsed ID as the version index, so all
+// accepted UUID spellings address the same inline value.
+func inlineVersionKey(id uuid.UUID) string {
+	if id == uuid.Nil {
+		return nullVersionID
+	}
+	return id.String()
+}
+
 // ToFileInfo returns FileInfo of the underlying type.
 func (j *xlMetaV2Version) ToFileInfo(volume, path string, allParts bool) (fi FileInfo, err error) {
 	if j == nil {
@@ -1343,11 +1352,7 @@ func (x *xlMetaV2) getDataDirs() ([]string, error) {
 				return nil, errors.New("obj.ObjectV2 unexpectedly nil")
 			}
 			dds = append(dds, uuid.UUID(obj.ObjectV2.DataDir).String())
-			if obj.ObjectV2.VersionID == [16]byte{} {
-				dds = append(dds, nullVersionID)
-			} else {
-				dds = append(dds, uuid.UUID(obj.ObjectV2.VersionID).String())
-			}
+			dds = append(dds, inlineVersionKey(obj.ObjectV2.VersionID))
 		case LegacyType:
 			if obj.ObjectV1 == nil {
 				return nil, errors.New("obj.ObjectV1 unexpectedly nil")
@@ -1414,7 +1419,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 			return nil, err
 		}
 		if x.SharedDataDirCount(ver.ObjectV2.VersionID, ver.ObjectV2.DataDir) > 0 {
-			x.data.remove(normalizeVersionID(fi.VersionID))
+			x.data.remove(inlineVersionKey(uv))
 			return nil, nil
 		}
 		return ver, nil
@@ -1617,12 +1622,7 @@ func retiredInlineOnly(buf []byte, dir string) (bool, error) {
 	}
 	inline, external := false, false
 	err = walkRetiredParts(buf, dir, func(v *xlMetaV2Version) error {
-		id := v.getVersionID()
-		key := nullVersionID
-		if id != [16]byte{} {
-			key = uuid.UUID(id).String()
-		}
-		if v.hasInlineData(data, key, dir) {
+		if v.hasInlineData(data, inlineVersionKey(v.getVersionID()), dir) {
 			inline = true
 		} else {
 			external = true
@@ -1777,13 +1777,6 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 		return errFileCorrupt
 	}
 
-	if fi.VersionID == "" {
-		// this means versioning is not yet
-		// enabled or suspend i.e all versions
-		// are basically default value i.e "null"
-		fi.VersionID = nullVersionID
-	}
-
 	var uv uuid.UUID
 	var err error
 	if fi.VersionID != "" && fi.VersionID != nullVersionID {
@@ -1881,9 +1874,8 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 			}
 		}
 
-		// If asked to save data.
 		if len(fi.Data) > 0 || fi.Size == 0 {
-			x.data.replace(fi.VersionID, fi.Data)
+			x.data.replace(inlineVersionKey(uv), fi.Data)
 		}
 
 		if fi.TransitionStatus != "" {
@@ -1959,10 +1951,7 @@ func (x *xlMetaV2) splitInlineDataDir(dir, versionID string) error {
 		if v.getDataDir() != dir {
 			continue
 		}
-		key := nullVersionID
-		if id != [16]byte{} {
-			key = uuid.UUID(id).String()
-		}
+		key := inlineVersionKey(id)
 		if x.data.find(key) == nil {
 			x.data.replace(key, data)
 		}

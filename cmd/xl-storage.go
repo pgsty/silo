@@ -1248,9 +1248,9 @@ func (s *xlStorage) deleteVersionParts(ctx context.Context, volumeDir, object st
 	if !validRetiredDataDir(removed.rollbackDir()) {
 		return false, errFileCorrupt
 	}
-	versionID := normalizeVersionID(fi.VersionID)
-	inline := removed.hasInlineData(xl.data, versionID, dir)
-	xl.data.remove(versionID, dir)
+	key := inlineVersionKey(removed.getVersionID())
+	inline := removed.hasInlineData(xl.data, key, dir)
+	xl.data.remove(key, dir)
 	if inline && !fi.ExpireRestored {
 		return false, nil
 	}
@@ -1901,12 +1901,13 @@ func (s *xlStorage) undoRenameData(ctx context.Context, volume, volumeDir, objec
 	if len(xl.versions) == 0 && len(previous.versions) == 1 {
 		return s.RenameFile(ctx, backupVolume, backup, volume, pathJoin(object, xlStorageFormatFile))
 	}
-	xl.data.remove(normalizeVersionID(fi.VersionID))
+	key := inlineVersionKey(old.getVersionID())
+	xl.data.remove(key)
 	if err := xl.addVersion(*old); err != nil {
 		return err
 	}
 	if old.Type != DeleteType {
-		for _, k := range []string{normalizeVersionID(fi.VersionID), opts.OldDataDir} {
+		for _, k := range []string{key, opts.OldDataDir} {
 			if data := previous.data.find(k); data != nil {
 				xl.data.replace(k, data)
 			}
@@ -3294,18 +3295,19 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 				res.OldDataDir, res.RetireMode = dataDir, retireBackupOnly
 			}
 		} else if dataDir != "" && (replacingDir || len(xlMeta.data) != 0) {
+			key := inlineVersionKey(ver.getVersionID())
 			shared := xlMeta.SharedDataDirCountStr(reqVID, dataDir) > 0
 			if replacingDir && (needsUndo || (!shared && (!healing || opts.RetireID != ""))) {
 				res.OldDataDir = dataDir
 				res.RetireMode = retireManifestParts
-				if shared || ver.hasInlineData(xlMeta.data, reqVID, dataDir) {
+				if shared || ver.hasInlineData(xlMeta.data, key, dataDir) {
 					res.RetireMode = retireBackupOnly
 				}
 			}
 			if shared {
-				xlMeta.data.remove(reqVID)
+				xlMeta.data.remove(key)
 			} else {
-				xlMeta.data.remove(reqVID, dataDir)
+				xlMeta.data.remove(key, dataDir)
 			}
 		}
 	}
