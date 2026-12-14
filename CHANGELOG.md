@@ -37,9 +37,11 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - Compare listing bounds in byte order, keep long prefixes visible,
   avoid duplicate directory entries on macOS and retire idle listing
   caches.
-- Preserve literal keys and version tags in batch replication. Push and
-  pull agree on matching versions. Missing filter data triggers an error
-  or retry. Job discovery after restart starts within 15–45 seconds.
+- Preserve literal keys and version tags in batch replication. In both
+  push and pull jobs, `x-amz-storage-class: STANDARD` matches objects using
+  the default class and excludes delete markers. Pulls report or retry
+  unavailable filter data. Job discovery after restart starts within
+  15–45 seconds.
 - Clean up unselected parts and failed overwrite shards without removing
   independent children. A missing staging directory after part validation
   remains retryable. Check quota against the selected multipart size or
@@ -53,9 +55,11 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 ### Coordinated mcli behavior
 
 - Check `CopyObject` destination conditions under lock and honor source
-  ETag precedence on COPY and part copy. A missing current-key HEAD
-  advertises `X-Silo-Copy-If-None-Match: *` so mcli can select a conditional
-  COPY or fall back to a conditional PUT.
+  ETag precedence on COPY and part copy. A HEAD for a missing current key
+  advertises `X-Silo-Copy-If-None-Match: *` unless legacy bucket federation
+  is enabled. Federated COPY forwards destination conditions across
+  deployments. Without the header, `mcli mirror` uses a conditional PUT
+  for single-part create-only transfers.
 - Identify signed replays of writes, deletes and bucket changes on live
   mirrors. In addition to ordinary permissions, reciprocal jobs require
   `s3:ReplicateObject` and `s3:ReplicateDelete` on destination keys. For
@@ -74,8 +78,8 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 
 - Keep explicit `identity_ldap sts_trusted_proxies` readable on rollback
   to SILO 20261207. Preserve stored IAM policy overrides in replication.
-  Redact Azure tier secrets in listings and keep rejected tier edits out
-  of the active configuration.
+  Redact Azure tier secrets in listings and save tier additions, edits
+  and removals before applying them.
 - Return `<Days>0</Days>` for immediate lifecycle transitions and keep
   date schedules unchanged. Update to Go 1.27.5, x/crypto v0.60.0 and
   x/net v0.64.0.
