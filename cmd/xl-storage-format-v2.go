@@ -1502,6 +1502,11 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 			if err != nil {
 				return nil, err
 			}
+			// The index and version body are decoded separately. Check the
+			// stored legacy version before removing or replacing its entry.
+			if ver.Type != LegacyType || !ver.Valid() {
+				return nil, errFileCorrupt
+			}
 			x.versions = append(x.versions[:i], x.versions[i+1:]...)
 			if fi.Deleted {
 				err = x.addVersion(ventry)

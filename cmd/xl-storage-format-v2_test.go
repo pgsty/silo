@@ -342,6 +342,68 @@ func TestUsesDataDir(t *testing.T) {
 	}
 }
 
+func TestXLMetaLegacyDataDir(t *testing.T) {
+	for _, dir := range []string{"", legacyDataDir, mustGetUUID()} {
+		m := newTestXLMetaV1()
+		m.DataDir = dir
+		var xl xlMetaV2
+		if err := xl.AddLegacy(&m); err != nil {
+			t.Fatalf("add directory %q: %v", dir, err)
+		}
+		fi, err := m.ToFileInfo("bucket", "object")
+		if err != nil || !fi.XLV1 || fi.DataDir != dir {
+			t.Fatalf("read directory %q: got %q, XLV1=%v, err=%v", dir, fi.DataDir, fi.XLV1, err)
+		}
+		removed, err := xl.DeleteVersion(fi)
+		if err != nil || removed == nil || removed.Type != LegacyType || removed.getDataDir() != dir || len(xl.versions) != 0 {
+			t.Fatalf("delete directory %q: removed=%+v, remaining=%d, err=%v", dir, removed, len(xl.versions), err)
+		}
+	}
+
+	for _, dir := range []string{".", ".."} {
+		m := newTestXLMetaV1()
+		m.DataDir = dir
+		if _, err := m.ToFileInfo("bucket", "object"); !errors.Is(err, errFileCorrupt) {
+			t.Errorf("read directory %q: got %v, want errFileCorrupt", dir, err)
+		}
+		var xl xlMetaV2
+		if err := xl.AddLegacy(&m); !errors.Is(err, errFileCorrupt) || len(xl.versions) != 0 {
+			t.Errorf("add directory %q: versions=%d, err=%v", dir, len(xl.versions), err)
+		}
+	}
+}
+
+func TestDeleteVersionValidatesLegacyEntry(t *testing.T) {
+	m := newTestXLMetaV1()
+	m.DataDir = "."
+	for _, tc := range []struct {
+		name string
+		body xlMetaV2Version
+	}{
+		{"invalid legacy", xlMetaV2Version{Type: LegacyType, ObjectV1: &m}},
+		{"different type", xlMetaV2Version{Type: DeleteType, DeleteMarker: &xlMetaV2DeleteMarker{ModTime: 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := tc.body.MarshalMsg(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			header := xlMetaV2VersionHeader{Type: LegacyType}
+			xl := xlMetaV2{
+				metaV:    xlMetaVersion,
+				versions: []xlMetaV2ShallowVersion{{header: header, meta: bytes.Clone(raw)}},
+			}
+			removed, err := xl.DeleteVersion(FileInfo{VersionID: nullVersionID, Deleted: true, ModTime: UTCNow()})
+			if !errors.Is(err, errFileCorrupt) || removed != nil {
+				t.Fatalf("got (%+v, %v), want (nil, errFileCorrupt)", removed, err)
+			}
+			if len(xl.versions) != 1 || xl.versions[0].header != header || !bytes.Equal(xl.versions[0].meta, raw) {
+				t.Fatal("legacy entry changed on error")
+			}
+		})
+	}
+}
+
 func TestDeleteVersionWithSharedDataDir(t *testing.T) {
 	failOnErr := func(i int, err error) {
 		t.Helper()

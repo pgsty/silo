@@ -34,11 +34,12 @@ const (
 	xlStorageFormatFileV1 = "xl.json"
 )
 
-// Valid - tells us if the format is sane by validating
-// format version and erasure coding information.
+// XLv1 stores the data directory as text. An empty name means the
+// parts are at the object root.
 func (m *xlMetaV1Object) valid() bool {
 	return isXLMetaFormatValid(m.Version, m.Format) &&
-		isXLMetaErasureInfoValid(m.Erasure.DataBlocks, m.Erasure.ParityBlocks)
+		isXLMetaErasureInfoValid(m.Erasure.DataBlocks, m.Erasure.ParityBlocks) &&
+		!hasBadPathComponent(m.DataDir)
 }
 
 // Verifies if the backend format metadata is sane by validating
