@@ -1587,6 +1587,11 @@ func (sys *IAMSys) purgeExpiredCredentialsForExternalSSO(ctx context.Context) {
 	parentUsersMap := sys.store.GetAllParentUsers()
 	var expiredUsers []string
 	for parentUser, puInfo := range parentUsersMap {
+		// The LDAP purge checks directory users against their own provider.
+		if sys.LDAPConfig.IsLDAPUserDN(parentUser) {
+			continue
+		}
+
 		// There are multiple role ARNs for parent user only when there
 		// are multiple openid provider configurations with the same ID
 		// provider. We lookup the provider associated with some one of

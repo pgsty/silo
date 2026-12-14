@@ -550,8 +550,7 @@ func (r Config) LookupUser(roleArn, userid string) (provider.User, error) {
 	// Can safely ignore error here as empty or invalid ARNs will not be
 	// mapped.
 	arnVal, _ := arn.Parse(roleArn)
-	pCfg, ok := r.arnProviderCfgsMap[arnVal]
-	if ok {
+	if pCfg := r.arnProviderCfgsMap[arnVal]; pCfg != nil && pCfg.provider != nil {
 		user, err := pCfg.provider.LookupUser(userid)
 		if err != nil && err != provider.ErrAccessTokenExpired {
 			return user, err

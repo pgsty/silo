@@ -535,3 +535,13 @@ func TestKeycloakProviderInitialization(t *testing.T) {
 		t.Errorf("keycloak provider must be initialized!")
 	}
 }
+
+func TestLookupUserWithoutVendor(t *testing.T) {
+	cfg := newTestOpenIDConfig(t, "https://idp.example/keys", "client", "")
+	for _, role := range []string{DummyRoleARN.String(), ""} {
+		user, err := cfg.LookupUser(role, "member")
+		if err != nil || user.ID != "member" || !user.Enabled {
+			t.Errorf("role %q: got user %+v, err %v, want enabled member", role, user, err)
+		}
+	}
+}

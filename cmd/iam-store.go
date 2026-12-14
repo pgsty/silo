@@ -2360,11 +2360,9 @@ type ParentUserInfo struct {
 	roleArns      set.StringSet
 }
 
-// GetAllParentUsers - returns all distinct "parent-users" associated with STS
-// or service credentials, mapped to all distinct roleARNs associated with the
-// parent user. The dummy role ARN is associated with parent users from
-// policy-claim based OpenID providers. The root credential as a parent
-// user is not included in the result.
+// GetAllParentUsers returns the non-root parents of service accounts and
+// LDAP or OpenID STS credentials, with all their distinct role ARNs.
+// Claim-based OpenID providers use the dummy role ARN.
 func (store *IAMStoreSys) GetAllParentUsers() map[string]ParentUserInfo {
 	cache := store.rlock()
 	defer store.runlock()
@@ -2375,35 +2373,30 @@ func (store *IAMStoreSys) GetAllParentUsers() map[string]ParentUserInfo {
 // assumes store is locked by caller.
 func (store *IAMStoreSys) getParentUsers(cache *iamCache) map[string]ParentUserInfo {
 	res := map[string]ParentUserInfo{}
-	for _, ui := range cache.iamUsersMap {
-		cred := ui.Credentials
-		// Only consider service account or STS credentials with
-		// non-empty session tokens.
-		if (!cred.IsServiceAccount() && !cred.IsTemp()) ||
-			cred.SessionToken == "" {
+	for _, cred := range store.getSTSAndServiceAccounts(cache) {
+		if cred.SessionToken == "" || cred.ParentUser == "" || cred.ParentUser == globalActiveCred.AccessKey {
 			continue
 		}
 
-		var (
-			err    error
-			claims *jwt.MapClaims
-		)
-
-		if cred.IsServiceAccount() {
-			claims, err = getClaimsFromTokenWithSecret(cred.SessionToken, cred.SecretKey)
-		} else if cred.IsTemp() {
-			var secretKey string
+		serviceAccount := cred.IsServiceAccount()
+		secretKey := cred.SecretKey
+		if !serviceAccount {
+			if !cred.IsTemp() {
+				continue
+			}
+			var err error
 			secretKey, err = getTokenSigningKey()
 			if err != nil {
 				continue
 			}
-			claims, err = getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 		}
-
+		claims, err := getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 		if err != nil {
 			continue
 		}
-		if cred.ParentUser == "" || cred.ParentUser == globalActiveCred.AccessKey {
+		// AssumeRole, certificate and custom-token sessions name their own
+		// parent. Service accounts carry this claim even for external users.
+		if parent, ok := claims.Lookup(parentClaim); !serviceAccount && ok && parent == cred.ParentUser {
 			continue
 		}
 
