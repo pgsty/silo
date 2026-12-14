@@ -49,19 +49,30 @@ func (c credentialHeader) getScope() string {
 	}, SlashSeparator)
 }
 
+// parseRequestCredentialV4 follows the signature verifier's choice of credential.
+// Signed streams require the header even when it is missing or malformed.
+// Unsigned trailers can also be anonymous, with no Authorization header.
+func parseRequestCredentialV4(r *http.Request, region string, stype serviceType) (credentialHeader, APIErrorCode) {
+	headerSigned := isRequestSignatureV4(r) || isRequestSignStreamingV4(r) || isRequestSignStreamingTrailerV4(r) ||
+		(isRequestUnsignedTrailerV4(r) && r.Header.Get(xhttp.Authorization) != "")
+	if !headerSigned && isRequestPresignedSignatureV4(r) {
+		if ch, code := parseCredentialHeader("Credential="+r.Form.Get(xhttp.AmzCredential), region, stype); code == ErrNone {
+			return ch, ErrNone
+		}
+	}
+
+	v4Auth := strings.TrimPrefix(r.Header.Get(xhttp.Authorization), signV4Algorithm)
+	authFields := strings.Split(strings.TrimSpace(v4Auth), ",")
+	if len(authFields) != 3 {
+		return credentialHeader{}, ErrMissingFields
+	}
+	return parseCredentialHeader(authFields[0], region, stype)
+}
+
 func getReqAccessKeyV4(r *http.Request, region string, stype serviceType) (auth.Credentials, bool, APIErrorCode) {
-	ch, s3Err := parseCredentialHeader("Credential="+r.Form.Get(xhttp.AmzCredential), region, stype)
+	ch, s3Err := parseRequestCredentialV4(r, region, stype)
 	if s3Err != ErrNone {
-		// Strip off the Algorithm prefix.
-		v4Auth := strings.TrimPrefix(r.Header.Get("Authorization"), signV4Algorithm)
-		authFields := strings.Split(strings.TrimSpace(v4Auth), ",")
-		if len(authFields) != 3 {
-			return auth.Credentials{}, false, ErrMissingFields
-		}
-		ch, s3Err = parseCredentialHeader(authFields[0], region, stype)
-		if s3Err != ErrNone {
-			return auth.Credentials{}, false, s3Err
-		}
+		return auth.Credentials{}, false, s3Err
 	}
 	return checkKeyValid(r, ch.accessKey)
 }

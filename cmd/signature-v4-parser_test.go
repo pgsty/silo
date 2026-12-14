@@ -18,11 +18,14 @@
 package cmd
 
 import (
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 // generates credential string from its fields.
@@ -75,6 +78,46 @@ func validateCredentialfields(t *testing.T, testNum int, expectedCredentials cre
 
 	if expectedCredentials.scope.request != actualCredential.scope.request {
 		t.Errorf("Test %d: scope request mismatch:Expected \"%s\", got \"%s\"", testNum, expectedCredentials.scope.request, actualCredential.scope.request)
+	}
+}
+
+func TestParseRequestCredentialV4(t *testing.T) {
+	const scope = "/20260101/us-east-1/s3/aws4_request"
+	const header = signV4Algorithm + " Credential=header-key" + scope + ", SignedHeaders=host, Signature=test"
+	const query = "query-key" + scope
+
+	for _, tc := range []struct {
+		name, payload, authorization, query string
+		wantKey                             string
+		wantErr                             APIErrorCode
+	}{
+		{name: "header only", authorization: header, wantKey: "header-key"},
+		{name: "presigned", query: query, wantKey: "query-key"},
+		{name: "header takes precedence", authorization: header, query: query, wantKey: "header-key"},
+		{name: "signed stream", payload: streamingContentSHA256, authorization: header, query: query, wantKey: "header-key"},
+		{name: "signed trailer", payload: streamingContentSHA256Trailer, authorization: header, query: query, wantKey: "header-key"},
+		{name: "stream requires header", payload: streamingContentSHA256, query: query, wantErr: ErrMissingFields},
+		{name: "signed trailer requires header", payload: streamingContentSHA256Trailer, query: query, wantErr: ErrMissingFields},
+		{name: "unsigned trailer with header", payload: unsignedPayloadTrailer, authorization: header, query: query, wantKey: "header-key"},
+		{name: "unsigned trailer with incomplete header", payload: unsignedPayloadTrailer, authorization: "incomplete", query: query, wantErr: ErrMissingFields},
+		{name: "anonymous unsigned trailer", payload: unsignedPayloadTrailer, wantErr: ErrMissingFields},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &http.Request{Method: http.MethodPut, Header: make(http.Header), Form: make(url.Values)}
+			if tc.payload != "" {
+				r.Header.Set(xhttp.AmzContentSha256, tc.payload)
+			}
+			if tc.authorization != "" {
+				r.Header.Set(xhttp.Authorization, tc.authorization)
+			}
+			if tc.query != "" {
+				r.Form.Set(xhttp.AmzCredential, tc.query)
+			}
+			got, code := parseRequestCredentialV4(r, "us-east-1", serviceS3)
+			if code != tc.wantErr || got.accessKey != tc.wantKey {
+				t.Fatalf("got (%q, %v), want (%q, %v)", got.accessKey, code, tc.wantKey, tc.wantErr)
+			}
+		})
 	}
 }
 
