@@ -25,10 +25,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
@@ -232,4 +236,310 @@ func testRemoteTargetClientLazyRefresh(_ ObjectLayer, _ string, bucket string, _
 	if got, err := sys.ListBucketTargets(ctx, bucket); err != nil || !got.Empty() {
 		t.Fatalf("expected an empty target list after the last removal, err = %v", err)
 	}
+}
+
+func TestBucketTargetUpdates(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, objAPITest: testBucketTargetUpdates,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+	})
+}
+
+func testBucketTargetUpdates(_ ObjectLayer, instanceType, bucket string, _ http.Handler, cred auth.Credentials, t *testing.T) {
+	sys := globalBucketTargetSys
+	newTarget := func() madmin.BucketTarget {
+		target := madmin.BucketTarget{
+			SourceBucket: bucket, TargetBucket: "archive", Type: madmin.ReplicationService,
+			Credentials: &madmin.Credentials{AccessKey: "original", SecretKey: "test-secret"},
+			Region:      "us-east-1",
+		}
+		target.Arn = generateARN(&target, "")
+		return target
+	}
+
+	// The first HEAD runs an intervening edit before completing verification.
+	// Liveness and versioning still use the normal client code.
+	remote := func(t *testing.T, onHead func()) string {
+		t.Helper()
+		server := httptest.NewServer(replicationTestPeerHandler(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodHead:
+				onHead()
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
+				fmt.Fprint(w, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server.Listener.Addr().String()
+	}
+	t.Run(instanceType+"/merge", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		defer sys.Delete(bucket)
+		target := newTarget()
+		var checks atomic.Int32
+		updated := remote(t, func() { checks.Add(1) })
+		other := newTarget()
+		target.Endpoint = remote(t, sync.OnceFunc(func() {
+			other.Endpoint = sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn).Endpoint
+			err := sys.UpdateTarget(ctx, bucket, target.Arn, func(current *madmin.BucketTarget) error {
+				current.Endpoint = updated
+				current.Credentials.AccessKey = "updated"
+				current.BandwidthLimit = 100_000_000
+				current.ReplicationSync = true
+				current.ResetID = "daily"
+				return nil
+			})
+			if err != nil {
+				t.Errorf("changing endpoint: %v", err)
+				return
+			}
+			// The old endpoint is now in use by an earlier entry. The edit
+			// should follow the original ARN to its new endpoint.
+			moved := sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn)
+			sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{other, moved}})
+		}))
+		sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{target}})
+		defer globalBucketMonitor.DeleteBucketThrottle(bucket, target.Arn)
+		// Only selected operations apply. A rejected bandwidth update must
+		// not prevent a proxy-only edit using the same request fields.
+		edit := target
+		edit.DisableProxy = true
+		edit.BandwidthLimit = 1
+		request := func(op string) *httptest.ResponseRecorder {
+			path := adminPathPrefix + adminAPIVersionPrefix + "/set-remote-target?bucket=" + bucket + "&update=true&" + op + "=true"
+			return iamAdminCall(t, cred, http.MethodPut, path, edit, map[string]string{"bucket": bucket}, adminAPIHandlers{}.SetRemoteTargetHandler)
+		}
+		rec := request("bandwidth")
+		var apiErr APIErrorResponse
+		if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &apiErr) != nil || apiErr.Code != errorCodes.ToAPIErr(ErrReplicationBandwidthLimitError).Code {
+			t.Fatalf("unexpected bandwidth response: %d %s", rec.Code, rec.Body)
+		}
+		rec = request("proxy")
+		var arn string
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &arn) != nil || arn != target.Arn {
+			t.Fatalf("unexpected edit response: %d %s", rec.Code, rec.Body)
+		}
+		if target.Credentials.AccessKey != "original" || checks.Load() < 2 {
+			t.Fatal("expected an immutable original and verification of the merged settings")
+		}
+		current := sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn)
+		if current.Endpoint != updated || current.Credentials.AccessKey != "updated" || current.ResetID != "daily" || !current.ReplicationSync || !current.DisableProxy {
+			t.Fatal("expected both endpoint and proxy edits")
+		}
+		client := sys.GetRemoteTargetClient(bucket, target.Arn)
+		if client == nil || client.Endpoint != updated || client.ResetID != current.ResetID || !client.replicateSync || !client.disableProxy || !globalBucketMonitor.IsThrottled(bucket, target.Arn) {
+			t.Fatal("cached client and throttle must reflect the merged target")
+		}
+		meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+		if err != nil || meta.bucketTargetConfig == nil || len(meta.bucketTargetConfig.Targets) != 2 || meta.bucketTargetConfig.Targets[0].Arn != other.Arn {
+			t.Fatalf("expected both stored targets: %v", err)
+		}
+		saved := meta.bucketTargetConfig.Targets[1]
+		if !saved.DisableProxy || saved.Endpoint != updated || saved.Credentials.AccessKey != "updated" || saved.ResetID != current.ResetID || saved.BandwidthLimit != 100_000_000 {
+			t.Fatal("stored target differs from the merged target")
+		}
+	})
+
+	t.Run(instanceType+"/remove", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		defer sys.Delete(bucket)
+		target, other := newTarget(), newTarget()
+		target.Endpoint = remote(t, sync.OnceFunc(func() {
+			other.Endpoint = sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn).Endpoint
+			if err := sys.RemoveTarget(ctx, bucket, target.Arn); err != nil {
+				t.Errorf("removing target: %v", err)
+				return
+			}
+			sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{other}})
+		}))
+		sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{target}})
+		err := sys.UpdateTarget(ctx, bucket, target.Arn, func(current *madmin.BucketTarget) error {
+			current.ResetID = "daily"
+			current.BandwidthLimit = 100_000_000
+			return nil
+		})
+		if !errors.Is(err, BucketRemoteTargetNotFound{Bucket: bucket}) {
+			t.Fatalf("expected missing target, got %v", err)
+		}
+		sys.RLock()
+		defer sys.RUnlock()
+		if _, ok := sys.arnRemotesMap[target.Arn]; ok || len(sys.targetsMap[bucket]) != 1 || sys.targetsMap[bucket][0].Arn != other.Arn || globalBucketMonitor.IsThrottled(bucket, target.Arn) {
+			t.Fatal("a removed target must stay removed")
+		}
+	})
+
+	t.Run(instanceType+"/repair credentials", func(t *testing.T) {
+		ctx := t.Context()
+		defer sys.Delete(bucket)
+		target := newTarget()
+		target.Endpoint = remote(t, func() {})
+		target.Credentials = nil
+		// BucketTargets.Empty discards an entirely unconfigured list.
+		// A mixed list retains the record that needs an account.
+		other := newTarget()
+		other.Endpoint = remote(t, func() { t.Error("unexpected edit of the other target") })
+		sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{other, target}})
+		listed := sys.ListTargets(ctx, bucket, "")
+		if len(listed) != 2 || listed[0].Credentials == nil || listed[0].Credentials.SecretKey != "" || listed[1].Credentials != nil || listed[1].Arn != target.Arn {
+			t.Fatal("expected a redacted listing including the incomplete target")
+		}
+		replacement := &madmin.Credentials{AccessKey: "replacement", SecretKey: "test-secret"}
+		candidate := target
+		candidate.Credentials = replacement
+		arn, exists := sys.getRemoteARN(bucket, &candidate, "")
+		if exists || arn == "" || arn == target.Arn {
+			t.Fatal("an incomplete target must not match an account")
+		}
+		candidate.Arn = arn
+		if err := sys.SetTarget(ctx, bucket, &candidate); !errors.Is(err, BucketRemoteAlreadyExists{Bucket: target.TargetBucket}) {
+			t.Fatalf("expected an endpoint conflict, got %v", err)
+		}
+		err := sys.UpdateTarget(ctx, bucket, target.Arn, func(current *madmin.BucketTarget) error {
+			current.Credentials = replacement
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if arn, ok := sys.getRemoteARN(bucket, &candidate, ""); !ok || arn != target.Arn {
+			t.Fatal("expected the repaired target to match its account")
+		}
+		if _, ok := sys.getRemoteARN(bucket, &target, ""); ok {
+			t.Fatal("a request without credentials must not match an account")
+		}
+		replacement.AccessKey = "changed"
+		current := sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn)
+		if current.Credentials == nil || current.Credentials.AccessKey != "replacement" || sys.GetRemoteTargetClient(bucket, target.Arn) == nil {
+			t.Fatal("expected a repaired target with private credentials")
+		}
+	})
+
+	t.Run(instanceType+"/superseded cancellation", func(t *testing.T) {
+		ctx := t.Context()
+		defer sys.Delete(bucket)
+		target := newTarget()
+		target.ResetID = "current"
+		target.Endpoint = remote(t, func() { t.Error("unexpected verification") })
+		sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{target}})
+		client := sys.GetRemoteTargetClient(bucket, target.Arn)
+		hook := func(name string) {
+			if name == bucket {
+				t.Error("unexpected metadata write")
+			}
+		}
+		lockBucketMetadataAcquireHook.Store(&hook)
+		defer lockBucketMetadataAcquireHook.Store(nil)
+		if err := clearTargetReset(ctx, bucket, target.Arn, "previous"); err != nil {
+			t.Fatal(err)
+		}
+		if sys.GetRemoteTargetClient(bucket, target.Arn) != client || sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn).ResetID != "current" {
+			t.Fatal("cancellation changed a later resync")
+		}
+	})
+
+	t.Run(instanceType+"/site bandwidth", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		defer sys.Delete(bucket)
+		target := newTarget()
+		target.TargetBucket = bucket
+		target.Arn = generateARN(&target, "")
+		target.Endpoint = remote(t, func() {})
+		sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{target}})
+		defer globalBucketMonitor.DeleteBucketThrottle(bucket, target.Arn)
+		moved := remote(t, sync.OnceFunc(func() {
+			err := sys.UpdateTarget(ctx, bucket, target.Arn, func(current *madmin.BucketTarget) error {
+				current.BandwidthLimit = 200_000_000
+				return nil
+			})
+			if err != nil {
+				t.Errorf("setting explicit bandwidth: %v", err)
+			}
+		}))
+		before := madmin.PeerInfo{Endpoint: target.URL().String()}
+		after := madmin.PeerInfo{
+			Endpoint:         "http://" + moved,
+			DefaultBandwidth: madmin.BucketBandwidth{IsSet: true, Limit: 100_000_000},
+		}
+		if err := globalSiteReplicationSys.updateTargetEndpoints(ctx, before, after); err != nil {
+			t.Fatal(err)
+		}
+		current := sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn)
+		if current.Endpoint != moved || current.BandwidthLimit != 200_000_000 {
+			t.Fatal("expected the new site address with the explicit bandwidth")
+		}
+	})
+
+	t.Run(instanceType+"/superseded site address", func(t *testing.T) {
+		ctx := t.Context()
+		defer sys.Delete(bucket)
+		target := newTarget()
+		target.TargetBucket = bucket
+		target.Arn = generateARN(&target, "")
+		target.Endpoint = remote(t, func() {})
+		sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{target}})
+		newer := target
+		newer.Endpoint = remote(t, func() { t.Error("unexpected verification of a newer address") })
+		proposed := remote(t, sync.OnceFunc(func() {
+			sys.UpdateAllTargets(bucket, &madmin.BucketTargets{Targets: []madmin.BucketTarget{newer}})
+		}))
+		hook := func(name string) {
+			if name == bucket {
+				t.Error("unexpected save of a superseded address")
+			}
+		}
+		lockBucketMetadataAcquireHook.Store(&hook)
+		defer lockBucketMetadataAcquireHook.Store(nil)
+		before := madmin.PeerInfo{Endpoint: target.URL().String()}
+		after := madmin.PeerInfo{Endpoint: "http://" + proposed}
+		if err := globalSiteReplicationSys.updateTargetEndpoints(ctx, before, after); err != nil {
+			t.Fatal(err)
+		}
+		if sys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn).Endpoint != newer.Endpoint {
+			t.Fatal("expected the latest address to remain configured")
+		}
+	})
+
+	t.Run(instanceType+"/queued save", func(t *testing.T) {
+		ctx := t.Context()
+		defer sys.Delete(bucket)
+		target := newTarget()
+		target.Endpoint = remote(t, func() {})
+		if err := sys.SetTarget(ctx, bucket, &target); err != nil {
+			t.Fatal(err)
+		}
+		if err := sys.SetTarget(ctx, bucket, &target); !errors.Is(err, BucketRemoteAlreadyExists{Bucket: target.TargetBucket}) {
+			t.Fatalf("expected duplicate target, got %v", err)
+		}
+		// Complete a removal and its save immediately before the first
+		// writer acquires metadata.lock. Its save must also see the removal.
+		hook := func(name string) {
+			if name != bucket || lockBucketMetadataAcquireHook.Swap(nil) == nil {
+				return
+			}
+			if err := sys.RemoveTarget(ctx, bucket, target.Arn); err != nil {
+				t.Fatal(err)
+			}
+			if err := globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lockBucketMetadataAcquireHook.Store(&hook)
+		defer lockBucketMetadataAcquireHook.Store(nil)
+		if err := globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+		if err != nil || meta.bucketTargetConfig == nil || !meta.bucketTargetConfig.Empty() || len(meta.BucketTargetsConfigJSON) == 0 {
+			t.Fatalf("expected an explicitly empty list after both saves: %v", err)
+		}
+		if lockBucketMetadataAcquireHook.Load() != nil || meta.BucketTargetsConfigUpdatedAt.IsZero() || !meta.BucketTargetsConfigUpdatedAt.Equal(meta.BucketTargetsConfigMetaUpdatedAt) {
+			t.Fatal("expected a locked save with matching timestamps")
+		}
+	})
 }

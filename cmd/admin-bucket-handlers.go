@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -132,6 +133,28 @@ func (a adminAPIHandlers) GetBucketQuotaConfigHandler(w http.ResponseWriter, r *
 	writeSuccessResponseJSON(w, configData)
 }
 
+var errTargetBandwidthLimit = errors.New("target bandwidth limit is below 100 MB/s")
+
+func validateTargetBandwidth(limit int64) error {
+	if limit > 0 && limit < 100*1000*1000 {
+		return errTargetBandwidthLimit
+	}
+	return nil
+}
+
+// Target encoding errors have always used the admin JSON response, even
+// where other metadata errors are returned as XML.
+func writeBucketTargetsError(ctx context.Context, w http.ResponseWriter, r *http.Request, err error, asJSON bool) {
+	var marshalErr *json.MarshalerError
+	if errors.As(err, &marshalErr) {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrAdminConfigBadJSON, err), r.URL)
+	} else if asJSON {
+		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
+	} else {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+	}
+}
+
 // SetRemoteTargetHandler - sets a remote target for bucket
 func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -172,10 +195,7 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 	}
 
 	target.SourceBucket = bucket
-	var ops []madmin.TargetUpdateType
-	if update {
-		ops = madmin.GetTargetUpdateOps(r.Form)
-	} else {
+	if !update {
 		var exists bool // true if arn exists
 		target.Arn, exists = globalBucketTargetSys.getRemoteARN(bucket, &target, "")
 		if exists && target.Arn != "" { // return pre-existing ARN
@@ -199,44 +219,41 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 	}
 
 	if update {
-		// overlay the updates on existing target
-		tgt := globalBucketTargetSys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn)
-		if tgt.Empty() {
-			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrRemoteTargetNotFoundError, err), r.URL)
-			return
-		}
-		for _, op := range ops {
-			switch op {
-			case madmin.CredentialsUpdateType:
-				if !globalSiteReplicationSys.isEnabled() {
-					// credentials update is possible only in bucket replication. User will never
-					// know the site replicator creds.
-					tgt.Credentials = target.Credentials
-					tgt.TargetBucket = target.TargetBucket
-					tgt.Secure = target.Secure
-					tgt.Endpoint = target.Endpoint
+		ops := madmin.GetTargetUpdateOps(r.Form)
+		err = globalBucketTargetSys.UpdateTarget(ctx, bucket, target.Arn, func(tgt *madmin.BucketTarget) error {
+			for _, op := range ops {
+				switch op {
+				case madmin.CredentialsUpdateType:
+					if !globalSiteReplicationSys.isEnabled() {
+						// credentials update is possible only in bucket replication. User will never
+						// know the site replicator creds.
+						tgt.Credentials = target.Credentials
+						tgt.TargetBucket = target.TargetBucket
+						tgt.Secure = target.Secure
+						tgt.Endpoint = target.Endpoint
+					}
+				case madmin.SyncUpdateType:
+					tgt.ReplicationSync = target.ReplicationSync
+				case madmin.ProxyUpdateType:
+					tgt.DisableProxy = target.DisableProxy
+				case madmin.PathUpdateType:
+					tgt.Path = target.Path
+				case madmin.BandwidthLimitUpdateType:
+					tgt.BandwidthLimit = target.BandwidthLimit
+				case madmin.HealthCheckDurationUpdateType:
+					tgt.HealthCheckDuration = target.HealthCheckDuration
 				}
-			case madmin.SyncUpdateType:
-				tgt.ReplicationSync = target.ReplicationSync
-			case madmin.ProxyUpdateType:
-				tgt.DisableProxy = target.DisableProxy
-			case madmin.PathUpdateType:
-				tgt.Path = target.Path
-			case madmin.BandwidthLimitUpdateType:
-				tgt.BandwidthLimit = target.BandwidthLimit
-			case madmin.HealthCheckDurationUpdateType:
-				tgt.HealthCheckDuration = target.HealthCheckDuration
 			}
-		}
-		target = tgt
+			return validateTargetBandwidth(tgt.BandwidthLimit)
+		})
+	} else if err = validateTargetBandwidth(target.BandwidthLimit); err == nil {
+		err = globalBucketTargetSys.SetTarget(ctx, bucket, &target)
 	}
-
-	// enforce minimum bandwidth limit as 100MBps
-	if target.BandwidthLimit > 0 && target.BandwidthLimit < 100*1000*1000 {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrReplicationBandwidthLimitError, err), r.URL)
+	if err == errTargetBandwidthLimit {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrReplicationBandwidthLimitError), r.URL)
 		return
 	}
-	if err = globalBucketTargetSys.SetTarget(ctx, bucket, &target, update); err != nil {
+	if err != nil {
 		switch err.(type) {
 		case RemoteTargetConnectionErr:
 			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrReplicationRemoteConnectionError, err), r.URL)
@@ -245,18 +262,8 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 		}
 		return
 	}
-	targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	tgtBytes, err := json.Marshal(&targets)
-	if err != nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrAdminConfigBadJSON, err), r.URL)
-		return
-	}
-	if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+	if err := globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
+		writeBucketTargetsError(ctx, w, r, err, false)
 		return
 	}
 
@@ -336,18 +343,8 @@ func (a adminAPIHandlers) RemoveRemoteTargetHandler(w http.ResponseWriter, r *ht
 		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	tgtBytes, err := json.Marshal(&targets)
-	if err != nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrAdminConfigBadJSON, err), r.URL)
-		return
-	}
-	if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+	if err := globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
+		writeBucketTargetsError(ctx, w, r, err, false)
 		return
 	}
 

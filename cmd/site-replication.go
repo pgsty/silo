@@ -1139,51 +1139,34 @@ func (c *SiteReplicationSys) PeerBucketConfigureReplHandler(ctx context.Context,
 		}
 
 		ep, _ := url.Parse(peer.Endpoint)
-		var targets []madmin.BucketTarget
-		if targetsPtr, _ := globalBucketTargetSys.ListBucketTargets(ctx, bucket); targetsPtr != nil {
-			targets = targetsPtr.Targets
-		}
-		targetARN := ""
-		var updateTgt, updateBW bool
-		var targetToUpdate madmin.BucketTarget
-		for _, target := range targets {
-			if target.Arn == ruleARN {
-				targetARN = ruleARN
-				updateBW = peer.DefaultBandwidth.Limit != 0 && target.BandwidthLimit == 0
-				if (target.URL().String() != peer.Endpoint) || updateBW {
-					updateTgt = true
-					targetToUpdate = target
+		original := globalBucketTargetSys.GetRemoteBucketTargetByArn(ctx, bucket, ruleARN)
+		targetARN := original.Arn
+		updateBW := peer.DefaultBandwidth.Limit != 0 && original.BandwidthLimit == 0
+		if targetARN != "" && (original.URL().String() != peer.Endpoint || original.Credentials == nil || updateBW) {
+			err := globalBucketTargetSys.UpdateTarget(ctx, bucket, targetARN, func(target *madmin.BucketTarget) error {
+				// Keep a newer peer address or account installed during verification.
+				if target.Endpoint == original.Endpoint && target.Secure == original.Secure {
+					target.Endpoint = ep.Host
+					target.Secure = ep.Scheme == "https"
+					if target.Credentials == nil || (original.Credentials != nil && *target.Credentials == *original.Credentials) {
+						target.Credentials = &madmin.Credentials{
+							AccessKey: creds.AccessKey,
+							SecretKey: creds.SecretKey,
+						}
+					}
 				}
-				break
-			}
-		}
-		// replication config had a stale target ARN - update the endpoint
-		if updateTgt {
-			targetToUpdate.Endpoint = ep.Host
-			targetToUpdate.Secure = ep.Scheme == "https"
-			targetToUpdate.Credentials = &madmin.Credentials{
-				AccessKey: creds.AccessKey,
-				SecretKey: creds.SecretKey,
-			}
-			if !peer.SyncState.Empty() {
-				targetToUpdate.ReplicationSync = (peer.SyncState == madmin.SyncEnabled)
-			}
-			if updateBW {
-				targetToUpdate.BandwidthLimit = int64(peer.DefaultBandwidth.Limit)
-			}
-			err := globalBucketTargetSys.SetTarget(ctx, bucket, &targetToUpdate, true)
+				if !peer.SyncState.Empty() {
+					target.ReplicationSync = peer.SyncState == madmin.SyncEnabled
+				}
+				if updateBW && target.BandwidthLimit == 0 {
+					target.BandwidthLimit = int64(peer.DefaultBandwidth.Limit)
+				}
+				return nil
+			})
 			if err != nil {
 				return state.annotatePeerErr(peer.Name, "Bucket target update error", err)
 			}
-			targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
-			if err != nil {
-				return wrapSRErr(err)
-			}
-			tgtBytes, err := json.Marshal(&targets)
-			if err != nil {
-				return wrapSRErr(err)
-			}
-			if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
+			if err = globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
 				return wrapSRErr(err)
 			}
 		}
@@ -1208,19 +1191,11 @@ func (c *SiteReplicationSys) PeerBucketConfigureReplHandler(ctx context.Context,
 			var exists bool // true if ARN already exists
 			bucketTarget.Arn, exists = globalBucketTargetSys.getRemoteARN(bucket, &bucketTarget, peer.DeploymentID)
 			if !exists { // persist newly generated ARN to targets and metadata on disk
-				err := globalBucketTargetSys.SetTarget(ctx, bucket, &bucketTarget, false)
+				err := globalBucketTargetSys.SetTarget(ctx, bucket, &bucketTarget)
 				if err != nil {
 					return state.annotatePeerErr(peer.Name, "Bucket target creation error", err)
 				}
-				targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
-				if err != nil {
-					return err
-				}
-				tgtBytes, err := json.Marshal(&targets)
-				if err != nil {
-					return err
-				}
-				if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
+				if err = globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
 					return err
 				}
 			}
@@ -2782,15 +2757,7 @@ func (c *SiteReplicationSys) RemoveRemoteTargetsForEndpoint(ctx context.Context,
 			}
 			return err
 		}
-		targets, terr := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
-		if terr != nil {
-			return terr
-		}
-		tgtBytes, terr := json.Marshal(&targets)
-		if terr != nil {
-			return terr
-		}
-		if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
+		if err = globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
 			return err
 		}
 	}
@@ -4427,31 +4394,28 @@ func (c *SiteReplicationSys) updateTargetEndpoints(ctx context.Context, prevInfo
 				target.Endpoint == prevEp.Host &&
 				target.Secure == (prevEp.Scheme == "https") &&
 				target.Type == madmin.ReplicationService {
-				bucketTarget := target
-				bucketTarget.Secure = ep.Scheme == "https"
-				bucketTarget.Endpoint = ep.Host
-				if peer.DefaultBandwidth.IsSet && target.BandwidthLimit == 0 {
-					bucketTarget.BandwidthLimit = int64(peer.DefaultBandwidth.Limit)
-				}
-				if !peer.SyncState.Empty() {
-					bucketTarget.ReplicationSync = (peer.SyncState == madmin.SyncEnabled)
-				}
-				err := globalBucketTargetSys.SetTarget(ctx, bucket, &bucketTarget, true)
-				if err != nil {
-					replLogIf(ctx, c.annotatePeerErr(peer.Name, "Bucket target creation error", err))
+				err := globalBucketTargetSys.UpdateTarget(ctx, bucket, target.Arn, func(current *madmin.BucketTarget) error {
+					if current.Endpoint != prevEp.Host || current.Secure != (prevEp.Scheme == "https") {
+						return errTargetUnchanged
+					}
+					current.Secure = ep.Scheme == "https"
+					current.Endpoint = ep.Host
+					if peer.DefaultBandwidth.IsSet && current.BandwidthLimit == 0 {
+						current.BandwidthLimit = int64(peer.DefaultBandwidth.Limit)
+					}
+					if !peer.SyncState.Empty() {
+						current.ReplicationSync = peer.SyncState == madmin.SyncEnabled
+					}
+					return nil
+				})
+				if err == errTargetUnchanged {
 					continue
 				}
-				targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
 				if err != nil {
-					replLogIf(ctx, err)
+					replLogIf(ctx, c.annotatePeerErr(peer.Name, "Bucket target update error", err))
 					continue
 				}
-				tgtBytes, err := json.Marshal(&targets)
-				if err != nil {
-					bugLogIf(ctx, err)
-					continue
-				}
-				if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
+				if err = globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket); err != nil {
 					replLogIf(ctx, err)
 					continue
 				}
@@ -5443,33 +5407,16 @@ func (c *SiteReplicationSys) startResync(ctx context.Context, objAPI ObjectLayer
 			})
 			continue
 		}
-		target := globalBucketTargetSys.GetRemoteBucketTargetByArn(ctx, bucket, tgtArn)
-		target.ResetBeforeDate = UTCNow()
-		target.ResetID = rs.ResyncID
-		if err = globalBucketTargetSys.SetTarget(ctx, bucket, &target, true); err != nil {
-			res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
-				ErrDetail: err.Error(),
-				Bucket:    bucket,
-			})
-			continue
+		resetBefore := UTCNow()
+		err := globalBucketTargetSys.UpdateTarget(ctx, bucket, tgtArn, func(target *madmin.BucketTarget) error {
+			target.ResetBeforeDate = resetBefore
+			target.ResetID = rs.ResyncID
+			return nil
+		})
+		if err == nil {
+			err = globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket)
 		}
-		targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
 		if err != nil {
-			res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
-				ErrDetail: err.Error(),
-				Bucket:    bucket,
-			})
-			continue
-		}
-		tgtBytes, err := json.Marshal(&targets)
-		if err != nil {
-			res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
-				ErrDetail: err.Error(),
-				Bucket:    bucket,
-			})
-			continue
-		}
-		if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
 			res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
 				ErrDetail: err.Error(),
 				Bucket:    bucket,
@@ -5501,6 +5448,24 @@ func (c *SiteReplicationSys) startResync(ctx context.Context, objAPI ObjectLayer
 		return res, fmt.Errorf("all buckets resync failed")
 	}
 	return res, nil
+}
+
+// clearTargetReset skips a target whose resync has already been superseded.
+func clearTargetReset(ctx context.Context, bucket, arn, resetID string) error {
+	err := globalBucketTargetSys.UpdateTarget(ctx, bucket, arn, func(target *madmin.BucketTarget) error {
+		if target.ResetID != resetID {
+			return errTargetUnchanged
+		}
+		target.ResetID = ""
+		return nil
+	})
+	if err == errTargetUnchanged {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return globalBucketMetadataSys.UpdateBucketTargets(ctx, bucket)
 }
 
 // cancelResync stops an ongoing site level resync for the peer specified.
@@ -5539,39 +5504,11 @@ func (c *SiteReplicationSys) cancelResync(ctx context.Context, objAPI ObjectLaye
 	// clear the remote target resetID set while initiating resync to stop replication
 	for _, t := range targets {
 		if t.ResetID == rs.ResyncID {
-			// get tgt with credentials
-			tgt := globalBucketTargetSys.GetRemoteBucketTargetByArn(ctx, t.SourceBucket, t.Arn)
-			tgt.ResetID = ""
-			bucket := t.SourceBucket
-			if err = globalBucketTargetSys.SetTarget(ctx, bucket, &tgt, true); err != nil {
+			if err := clearTargetReset(ctx, t.SourceBucket, t.Arn, rs.ResyncID); err != nil {
 				res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
 					ErrDetail: err.Error(),
-					Bucket:    bucket,
+					Bucket:    t.SourceBucket,
 				})
-				continue
-			}
-			targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
-			if err != nil {
-				res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
-					ErrDetail: err.Error(),
-					Bucket:    bucket,
-				})
-				continue
-			}
-			tgtBytes, err := json.Marshal(&targets)
-			if err != nil {
-				res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
-					ErrDetail: err.Error(),
-					Bucket:    bucket,
-				})
-				continue
-			}
-			if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
-				res.Buckets = append(res.Buckets, madmin.ResyncBucketStatus{
-					ErrDetail: err.Error(),
-					Bucket:    bucket,
-				})
-				continue
 			}
 		}
 	}

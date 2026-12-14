@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -390,6 +391,25 @@ func lifecycleDeleteConfig(current []byte) ([]byte, error) {
 // The configData data should not be modified after being sent here.
 func (sys *BucketMetadataSys) Update(ctx context.Context, bucket string, configFile string, configData []byte) (updatedAt time.Time, err error) {
 	return sys.updateAndParse(ctx, bucket, configFile, configData, true, false)
+}
+
+// UpdateBucketTargets snapshots the current target list under metadata.lock.
+// A writer waiting for the lock must include changes published while it waited.
+func (sys *BucketMetadataSys) UpdateBucketTargets(ctx context.Context, bucket string) error {
+	return sys.mutateLocked(ctx, bucket, true, func(ctx context.Context, _ ObjectLayer, meta *BucketMetadata) (bool, error) {
+		targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
+		if err != nil {
+			return false, err
+		}
+		data, err := json.Marshal(targets)
+		if err != nil {
+			return false, err
+		}
+		if err := meta.setBucketTargets(ctx, data, UTCNow()); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
 }
 
 // UpdateExpiryLCConfig merges a replicated ILM expiry configuration with the
