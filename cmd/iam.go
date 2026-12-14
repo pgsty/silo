@@ -1675,6 +1675,10 @@ func (sys *IAMSys) purgeExpiredCredentialsForLDAP(ctx context.Context) {
 
 // updateGroupMembershipsForLDAP - updates the list of groups associated with the credential.
 func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
+	sys.refreshLDAPGroups(ctx, sys.LDAPConfig.LookupGroupMemberships)
+}
+
+func (sys *IAMSys) refreshLDAPGroups(ctx context.Context, lookup func([]string, map[string]string) (map[string]set.StringSet, error)) {
 	// 1. Collect all LDAP users with active creds.
 	allCreds := sys.store.GetSTSAndServiceAccounts()
 	// List of unique LDAP (parent) user DNs that have active creds
@@ -1720,7 +1724,9 @@ func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
 				if err != nil {
 					continue
 				}
-				jwtClaims, err = auth.ExtractClaims(cred.SessionToken, secretKey)
+				// Match authentication for STS sessions issued before
+				// site replication changed the signing key.
+				jwtClaims, err = getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 			}
 			if err != nil {
 				// skip this cred - session token seems invalid
@@ -1748,7 +1754,7 @@ func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
 	}
 
 	// 2. Query LDAP server for groups of the LDAP users collected.
-	updatedGroups, err := sys.LDAPConfig.LookupGroupMemberships(parentUserActualDNList, actualDNToLDAPUsernameMap)
+	updatedGroups, err := lookup(parentUserActualDNList, actualDNToLDAPUsernameMap)
 	if err != nil {
 		// Log and return on error - perhaps it'll work the next time.
 		iamLogIf(GlobalContext, err)

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/auth"
 )
 
@@ -222,5 +223,66 @@ func TestIAMGroupRefreshUnchanged(t *testing.T) {
 	after, _ := f.stored(t, snapshot.AccessKey)
 	if wrote || !after.UpdatedAt.Equal(before.UpdatedAt) {
 		t.Errorf("wrote=%v, revision %s -> %s: unchanged groups must not be written", wrote, before.UpdatedAt, after.UpdatedAt)
+	}
+}
+
+// Sessions issued on either side of a change to site replication must
+// follow directory membership changes for the rest of their lifetime.
+func TestIAMGroupRefreshSTSSigningKeyChange(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	const base = "ou=people,dc=example,dc=org"
+	directory := &sys.LDAPConfig.LDAP
+	directory.Enabled = true
+	directory.ServerAddr = "ldap.example:636"
+	directory.LookupBindDN = "cn=lookup,dc=example,dc=org"
+	directory.UserDNSearchBaseDistName = base
+	directory.UserDNSearchFilter = "(uid=%s)"
+	if result := directory.ValidateOffline(); !result.IsOk() {
+		t.Fatal(result)
+	}
+
+	previousEnabled := globalSiteReplicationSys.isEnabled()
+	globalSiteReplicatorCred.RLock()
+	previousKey := globalSiteReplicatorCred.secretKey
+	globalSiteReplicatorCred.RUnlock()
+	setReplication := func(enabled bool, key string) {
+		globalSiteReplicatorCred.Set(key)
+		globalSiteReplicationSys.Lock()
+		globalSiteReplicationSys.enabled = enabled
+		globalSiteReplicationSys.Unlock()
+	}
+	t.Cleanup(func() { setReplication(previousEnabled, previousKey) })
+
+	// Use distinct parents so each session supplies its own LDAP identity.
+	issue := func(name string) string {
+		t.Helper()
+		dn := "uid=" + name + "," + base
+		return addPurgeSession(ctx, t, sys, dn, map[string]any{
+			ldapUser: dn, ldapActualUser: "UID=" + name + "," + base, ldapUserN: name,
+		})
+	}
+	setReplication(false, "")
+	before := issue("before")
+	setReplication(true, "group-refresh-site-key")
+	after := issue("after")
+	// A session without the actual DN must still be skipped.
+	const incomplete = "uid=incomplete," + base
+	addPurgeSession(ctx, t, sys, incomplete, map[string]any{ldapUser: incomplete, ldapUserN: "incomplete"})
+
+	const beforeDN, afterDN = "UID=before," + base, "UID=after," + base
+	for _, groups := range []set.StringSet{set.CreateStringSet("cn=team,ou=groups,dc=example,dc=org"), set.CreateStringSet()} {
+		sys.refreshLDAPGroups(ctx, func(dns []string, names map[string]string) (map[string]set.StringSet, error) {
+			if len(dns) != 2 || !slices.Contains(dns, beforeDN) || !slices.Contains(dns, afterDN) ||
+				len(names) != 2 || names[beforeDN] != "before" || names[afterDN] != "after" {
+				t.Fatalf("unexpected LDAP lookup for %v with names %v", dns, names)
+			}
+			return map[string]set.StringSet{beforeDN: groups, afterDN: groups}, nil
+		})
+		for name, key := range map[string]string{"before": before, "after": after} {
+			user, ok := sys.store.GetUser(key)
+			if !ok || !groups.Equals(set.CreateStringSet(user.Credentials.Groups...)) {
+				t.Errorf("%s: present=%v groups=%v, want %v", name, ok, user.Credentials.Groups, groups)
+			}
+		}
 	}
 }
