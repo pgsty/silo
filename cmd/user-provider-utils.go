@@ -51,6 +51,8 @@ func getUserWithProvider(ctx context.Context, userProvider, user string, validat
 			if !globalIAMSys.LDAPConfig.ParsesAsDN(user) {
 				return "", errNoSuchUser
 			}
+			// Cleanup by full DN remains possible after a user leaves the directory.
+			return globalIAMSys.LDAPConfig.QuickNormalizeDN(user), nil
 		}
 		return res.NormDN, nil
 	default:

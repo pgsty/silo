@@ -429,8 +429,63 @@ func TestIAMAdminPolicylessSelf(t *testing.T) {
 	assertIAMAdminStatus(t, "info access key", iamAdminCall(t, caller, "GET", "/minio/admin/v3/info-access-key?accessKey="+svc.AccessKey, nil, map[string]string{"accessKey": svc.AccessKey}, api.InfoAccessKey), 200)
 	assertIAMAdminStatus(t, "delete", iamAdminCall(t, caller, "DELETE", "/minio/admin/v3/delete-service-account?accessKey="+svc.AccessKey, nil, map[string]string{"accessKey": svc.AccessKey}, api.DeleteServiceAccount), 204)
 	assertIAMAdminStatus(t, "revoke", iamAdminCall(t, caller, "POST", "/minio/admin/v3/revoke-tokens/builtin?fullRevoke=true", nil, map[string]string{"userProvider": madmin.BuiltinProvider}, api.RevokeTokens), 204)
+	assertIAMAdminStatus(t, "revoke explicit self", iamAdminCall(t, caller, http.MethodPost,
+		adminPathPrefix+adminAPIVersionPrefix+"/revoke-tokens/builtin?fullRevoke=true&user="+caller.AccessKey,
+		nil, map[string]string{"userProvider": madmin.BuiltinProvider}, api.RevokeTokens), http.StatusNoContent)
 	assertIAMAdminStatus(t, "list another user", iamAdminCall(t, caller, "GET", "/minio/admin/v3/list-service-accounts?user="+globalActiveCred.AccessKey, nil, nil, api.ListServiceAccounts), 403)
 	assertIAMAdminStatus(t, "revoke another user", iamAdminCall(t, caller, "POST", "/minio/admin/v3/revoke-tokens/builtin?fullRevoke=true&user="+globalActiveCred.AccessKey, nil, map[string]string{"userProvider": madmin.BuiltinProvider}, api.RevokeTokens), 403)
+}
+
+func TestIAMAdminRevokeTokensLDAP(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	member := iamAdminUser(ctx, t, sys, "revoke-member", "")
+	sys.SetUsersSysType(LDAPUsersSysType)
+	// Keep the directory offline without making a network connection.
+	sys.LDAPConfig.LDAP.ServerAddr = "127.0.0.1:65536"
+
+	const dn = "UID=former,OU=people,DC=example,DC=org"
+	const parent = "uid=former,ou=people,dc=example,dc=org"
+	key := addPurgeSession(ctx, t, sys, parent, map[string]any{ldapUser: parent, ldapActualUser: dn})
+	if got, err := getUserWithProvider(ctx, madmin.LDAPProvider, dn, true); err == nil || got != "" {
+		t.Fatalf("strict lookup accepted an unresolved DN: %q, %v", got, err)
+	}
+
+	revoke := func(t *testing.T, caller auth.Credentials, user, options string) *httptest.ResponseRecorder {
+		t.Helper()
+		target := adminPathPrefix + adminAPIVersionPrefix + "/revoke-tokens/" + madmin.LDAPProvider + "?user=" + url.QueryEscape(user) + options
+		return iamAdminCall(t, caller, http.MethodPost, target, nil, map[string]string{"userProvider": madmin.LDAPProvider}, adminAPIHandlers{}.RevokeTokens)
+	}
+	const full = "&fullRevoke=true"
+	for _, tc := range []struct {
+		name    string
+		caller  auth.Credentials
+		user    string
+		options string
+		want    APIErrorCode
+	}{
+		{"missing selection", member, "former", "", ErrInvalidRequest},
+		{"conflicting selections", member, "former", full + "&tokenRevokeType=selected", ErrInvalidRequest},
+		{"login requires permission", member, "former", full, ErrAccessDenied},
+		{"DN requires permission", member, dn, full, ErrAccessDenied},
+		{"admin needs a full DN", globalActiveCred, "former", full, ErrAdminNoSuchUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := revoke(t, tc.caller, tc.user, tc.options)
+			want := errorCodes.ToAPIErr(tc.want)
+			var response APIErrorResponse
+			mustIAM(t, json.Unmarshal(rec.Body.Bytes(), &response))
+			if rec.Code != want.HTTPStatusCode || response.Code != want.Code {
+				t.Errorf("got %d %s, want %d %s", rec.Code, response.Code, want.HTTPStatusCode, want.Code)
+			}
+		})
+	}
+	if _, ok := sys.store.GetUser(key); !ok {
+		t.Fatal("unsuccessful requests removed the session")
+	}
+	assertIAMAdminStatus(t, "admin cleanup by DN", revoke(t, globalActiveCred, dn, full), http.StatusNoContent)
+	if _, ok := sys.store.GetUser(key); ok {
+		t.Fatal("session for the normalized DN is still present")
+	}
 }
 
 func TestIAMAdminExpiringInheritedPolicy(t *testing.T) {

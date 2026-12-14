@@ -2050,25 +2050,23 @@ func (a adminAPIHandlers) RevokeTokens(w http.ResponseWriter, r *http.Request) {
 	tokenRevokeType := r.Form.Get("tokenRevokeType")
 	fullRevoke := r.Form.Get("fullRevoke") == "true"
 	isTokenSelfRevoke := user == ""
-	if !isTokenSelfRevoke {
-		var err error
-		user, err = getUserWithProvider(ctx, userProvider, user, false)
-		if err != nil {
-			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-			return
-		}
-	}
-
-	if (user != "" && tokenRevokeType == "" && !fullRevoke) || (tokenRevokeType != "" && fullRevoke) {
+	if (!isTokenSelfRevoke && tokenRevokeType == "" && !fullRevoke) || (tokenRevokeType != "" && fullRevoke) {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
 		return
+	}
+
+	// Resolve aliases to recognize an explicit self-revoke. Only callers
+	// allowed to revoke for other users may see a lookup error.
+	var lookupErr error
+	if !isTokenSelfRevoke {
+		user, lookupErr = getUserWithProvider(ctx, userProvider, user, false)
 	}
 
 	parentUser := cred.AccessKey
 	if cred.ParentUser != "" {
 		parentUser = cred.ParentUser
 	}
-	isSelfTarget := isTokenSelfRevoke || user == parentUser
+	isSelfTarget := isTokenSelfRevoke || (lookupErr == nil && user == parentUser)
 	if !isAllowedServiceAccountAction(cred, policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
@@ -2079,6 +2077,10 @@ func (a adminAPIHandlers) RevokeTokens(w http.ResponseWriter, r *http.Request) {
 		DenyOnly:        isSelfTarget,
 	}) {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+	if lookupErr != nil {
+		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, lookupErr), r.URL)
 		return
 	}
 	if isSelfTarget {
