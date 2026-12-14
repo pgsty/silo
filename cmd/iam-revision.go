@@ -40,6 +40,10 @@ type iamGroupRevocation struct {
 	requireEmpty bool
 }
 
+// iamImportParentKey carries the authorized parent for a service account
+// deletion during import. Check it under the same lock as the deletion.
+type iamImportParentKey struct{}
+
 type iamExpireIdentity struct{}
 
 type iamIdentityEdit struct {
@@ -590,6 +594,9 @@ func commitIAMRevisionLocked(ctx context.Context, store IAMStorageAPI, path stri
 	switch v := item.(type) {
 	case *UserIdentity:
 		if deleted {
+			if parent, ok := ctx.Value(iamImportParentKey{}).(string); ok && parent != previous.Credentials.ParentUser {
+				return errIAMActionNotAllowed
+			}
 			v.Credentials = auth.Credentials{ParentUser: previous.Credentials.ParentUser}
 			v.RevokedBefore = *at
 			if isSTS {

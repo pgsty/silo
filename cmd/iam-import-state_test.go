@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +48,12 @@ func iamImportArchive(t *testing.T, assets map[string]any) []byte {
 
 func iamImportCall(t *testing.T, data []byte) *httptest.ResponseRecorder {
 	t.Helper()
-	req, err := newTestSignedRequestV4(http.MethodPut, "http://localhost/minio/admin/v3/import-iam-v2", int64(len(data)), bytes.NewReader(data), globalActiveCred.AccessKey, globalActiveCred.SecretKey, nil)
+	return iamImportAs(t, globalActiveCred, data)
+}
+
+func iamImportAs(t *testing.T, caller auth.Credentials, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req, err := newTestSignedRequestV4(http.MethodPut, "http://localhost/minio/admin/v3/import-iam-v2", int64(len(data)), bytes.NewReader(data), caller.AccessKey, caller.SecretKey, nil)
 	mustIAM(t, err)
 	mustIAM(t, req.ParseForm())
 	rec := httptest.NewRecorder()
@@ -151,6 +157,89 @@ func TestIAMImportExportState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIAMImportServiceAccounts(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	admin := iamAdminUser(ctx, t, sys, "import-admin", "consoleAdmin")
+	parent := iamAdminUser(ctx, t, sys, "import-parent", "")
+	root := globalActiveCred.AccessKey
+	owned := iamAdminServiceAccount(ctx, t, sys, root, "import-owned", "")
+	ordinary := iamAdminServiceAccount(ctx, t, sys, parent.AccessKey, "import-ordinary", "")
+	replicator, _, err := sys.NewServiceAccount(ctx, root, nil, newServiceAccountOpts{
+		accessKey: siteReplicatorSvcAcc, secretKey: "replicator-valid-secret", allowSiteReplicatorAccount: true,
+	})
+	mustIAM(t, err)
+
+	checkImport := func(caller auth.Credentials, accounts map[string]madmin.SRSvcAccCreate, added, failed []string) {
+		t.Helper()
+		rec := iamImportAs(t, caller, iamImportArchive(t, map[string]any{allSvcAcctsFile: accounts}))
+		var result struct {
+			Added  madmin.IAMEntities
+			Failed struct {
+				ServiceAccounts []struct{ Name string }
+			}
+		}
+		mustIAM(t, json.Unmarshal(rec.Body.Bytes(), &result))
+		var names []string
+		for _, account := range result.Failed.ServiceAccounts {
+			names = append(names, account.Name)
+		}
+		slices.Sort(names)
+		slices.Sort(failed)
+		if !slices.Equal(result.Added.ServiceAccounts, added) || !slices.Equal(names, failed) {
+			t.Fatalf("expected added %v, failed %v, got %s", added, failed, rec.Body.String())
+		}
+		mustIAM(t, sys.store.LoadIAMCache(ctx, false))
+	}
+	checkAccount := func(key, owner, secret string) {
+		t.Helper()
+		u, ok := sys.store.GetUser(key)
+		if !ok || u.Credentials.ParentUser != owner || u.Credentials.SecretKey != secret {
+			t.Errorf("account %q did not retain the expected parent and key", key)
+		}
+	}
+
+	// A regular administrator can restore ordinary accounts, including
+	// earlier snapshots without a second copy of the access key.
+	const restored = "restored-service-secret"
+	newRoot := madmin.SRSvcAccCreate{AccessKey: "import-new", Parent: root, SecretKey: restored}
+	checkImport(admin, map[string]madmin.SRSvcAccCreate{
+		ordinary.AccessKey: {Parent: parent.AccessKey, SecretKey: restored},
+		newRoot.AccessKey:  newRoot,
+		owned.AccessKey:    {AccessKey: owned.AccessKey, Parent: parent.AccessKey, SecretKey: restored},
+	}, []string{ordinary.AccessKey}, []string{newRoot.AccessKey, owned.AccessKey})
+	checkAccount(ordinary.AccessKey, parent.AccessKey, restored)
+	checkAccount(owned.AccessKey, root, owned.SecretKey)
+	if _, ok := sys.store.GetUser(newRoot.AccessKey); ok {
+		t.Error("unexpected new root-owned account")
+	}
+
+	// Root can restore its own accounts. All importers must respect the
+	// archive key and leave replication credentials to site management.
+	checkImport(globalActiveCred, map[string]madmin.SRSvcAccCreate{
+		owned.AccessKey:      {AccessKey: owned.AccessKey, Parent: root, SecretKey: restored},
+		"import-other":       {AccessKey: ordinary.AccessKey, Parent: parent.AccessKey, SecretKey: restored},
+		replicator.AccessKey: {AccessKey: replicator.AccessKey, Parent: root, SecretKey: restored},
+	}, []string{owned.AccessKey}, []string{"import-other", replicator.AccessKey})
+	checkAccount(owned.AccessKey, root, restored)
+	checkAccount(ordinary.AccessKey, parent.AccessKey, restored)
+	checkAccount(replicator.AccessKey, root, replicator.SecretKey)
+
+	// A sibling may have reassigned an account since our last refresh.
+	other := &IAMSys{store: &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(newObjectLayerFn(), sys.usersSysType)}}
+	mustIAM(t, other.store.LoadIAMCache(ctx, false))
+	mustIAM(t, other.DeleteServiceAccount(ctx, ordinary.AccessKey, false))
+	reassigned := iamAdminServiceAccount(ctx, t, other, root, ordinary.AccessKey, "")
+	checkAccount(ordinary.AccessKey, parent.AccessKey, restored)
+	checkImport(admin, map[string]madmin.SRSvcAccCreate{
+		ordinary.AccessKey: {AccessKey: ordinary.AccessKey, Parent: parent.AccessKey, SecretKey: restored},
+	}, nil, []string{ordinary.AccessKey})
+	checkAccount(reassigned.AccessKey, root, reassigned.SecretKey)
+
+	iamAdminPlugin(t, true)
+	checkImport(admin, map[string]madmin.SRSvcAccCreate{newRoot.AccessKey: newRoot}, []string{newRoot.AccessKey}, nil)
+	checkAccount(newRoot.AccessKey, root, restored)
 }
 
 type iamImportGroupFailureStore struct {

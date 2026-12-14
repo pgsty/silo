@@ -2466,7 +2466,7 @@ func (a adminAPIHandlers) importIAM(w http.ResponseWriter, r *http.Request, apiV
 	ctx := r.Context()
 
 	// Validate signature, permissions and get current object layer instance.
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ImportIAMAction)
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.ImportIAMAction)
 	if objectAPI == nil || globalNotificationSys == nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
 		return
@@ -2681,27 +2681,38 @@ func (a adminAPIHandlers) importIAM(w http.ResponseWriter, r *http.Request, apiV
 						}
 					}
 				}
-				// service account access key cannot have space characters
-				// beginning and end of the string.
-				if hasSpaceBE(svcAcctReq.AccessKey) {
+				if hasSpaceBE(svcAcctReq.AccessKey) || hasSpaceBE(user) {
 					writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAdminResourceInvalidArgument), r.URL)
 					return
 				}
-				updateReq := true
-				_, _, err = globalIAMSys.GetServiceAccount(ctx, svcAcctReq.AccessKey)
-				if err != nil {
-					if !errors.Is(err, errNoSuchServiceAccount) {
-						writeErrorResponseJSON(ctx, w, importError(ctx, err, allSvcAcctsFile, user), r.URL)
-						return
-					}
-					updateReq = false
+				// The archive key identifies the account throughout import.
+				// Older entries may omit the redundant access key.
+				if !isCanonicalIAMAccessKey(user) || user == siteReplicatorSvcAcc ||
+					(svcAcctReq.AccessKey != "" && svcAcctReq.AccessKey != user) {
+					failed.ServiceAccounts = append(failed.ServiceAccounts, madmin.IAMErrEntity{Name: user, Error: errIAMActionNotAllowed})
+					continue
 				}
-				if updateReq {
-					// If the service account exists, we remove it to ensure a
-					// clean import.
-					err := globalIAMSys.DeleteServiceAccount(ctx, svcAcctReq.AccessKey, true)
-					if err != nil {
-						delErr := fmt.Errorf("failed to delete existing service account (%s) before importing it: %w", svcAcctReq.AccessKey, err)
+
+				existing, _, err := globalIAMSys.GetServiceAccount(ctx, user)
+				if err != nil && !errors.Is(err, errNoSuchServiceAccount) {
+					writeErrorResponseJSON(ctx, w, importError(ctx, err, allSvcAcctsFile, user), r.URL)
+					return
+				}
+				// A replacement must be authorized for both the old and new parent.
+				if (svcAcctReq.Parent == globalActiveCred.AccessKey || existing.ParentUser == globalActiveCred.AccessKey) &&
+					newGlobalAuthZPluginFn() == nil && !canManageRootCredentials(cred) {
+					failed.ServiceAccounts = append(failed.ServiceAccounts, madmin.IAMErrEntity{Name: user, Error: errIAMActionNotAllowed})
+					continue
+				}
+				if err == nil {
+					// Bind removal to the parent we just authorized.
+					deleteCtx := context.WithValue(ctx, iamImportParentKey{}, existing.ParentUser)
+					if err := globalIAMSys.DeleteServiceAccount(deleteCtx, user, true); err != nil {
+						if errors.Is(err, errIAMActionNotAllowed) {
+							failed.ServiceAccounts = append(failed.ServiceAccounts, madmin.IAMErrEntity{Name: user, Error: errIAMActionNotAllowed})
+							continue
+						}
+						delErr := fmt.Errorf("failed to delete existing service account (%s) before importing it: %w", user, err)
 						writeErrorResponseJSON(ctx, w, importError(ctx, delErr, allSvcAcctsFile, user), r.URL)
 						return
 					}
