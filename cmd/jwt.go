@@ -58,16 +58,15 @@ func authenticateNode(accessKey, secretKey string) (string, error) {
 	return jwt.SignedString([]byte(secretKey))
 }
 
-// Check if the request is authenticated.
-// Returns nil if the request is authenticated. errNoAuthToken if token missing.
-// Returns errAuthentication for all other errors.
-func metricsRequestAuthenticate(req *http.Request) (*xjwt.MapClaims, []string, bool, error) {
+// metricsRequestAuthenticate returns token claims for the issuer check and
+// the authenticated credential for IAM policy evaluation.
+func metricsRequestAuthenticate(req *http.Request) (*xjwt.MapClaims, auth.Credentials, bool, error) {
 	token, err := jwtreq.AuthorizationHeaderExtractor.ExtractToken(req)
 	if err != nil {
 		if err == jwtreq.ErrNoTokenInRequest {
-			return nil, nil, false, errNoAuthToken
+			return nil, auth.Credentials{}, false, errNoAuthToken
 		}
-		return nil, nil, false, err
+		return nil, auth.Credentials{}, false, err
 	}
 	claims := xjwt.NewMapClaims()
 	if err := xjwt.ParseWithClaims(token, claims, func(claims *xjwt.MapClaims) ([]byte, error) {
@@ -94,41 +93,35 @@ func metricsRequestAuthenticate(req *http.Request) (*xjwt.MapClaims, []string, b
 		}
 		return []byte(globalActiveCred.SecretKey), nil
 	}); err != nil {
-		return claims, nil, false, errAuthentication
+		return claims, auth.Credentials{}, false, errAuthentication
 	}
-	owner := true
-	var groups []string
-	if globalActiveCred.AccessKey != claims.AccessKey {
-		// Check if the access key is part of users credentials.
-		u, ok := globalIAMSys.GetUser(req.Context(), claims.AccessKey)
-		if !ok {
-			return nil, nil, false, errInvalidAccessKeyID
-		}
-		ucred := u.Credentials
-		// get embedded claims
-		eclaims, s3Err := checkClaimsFromToken(req, ucred)
-		if s3Err != ErrNone {
-			return nil, nil, false, errAuthentication
-		}
-
-		maps.Copy(claims.MapClaims, eclaims)
-
-		// if root access is disabled, disable all its service accounts and temporary credentials.
-		if ucred.ParentUser == globalActiveCred.AccessKey && !globalAPIConfig.permitRootAccess() {
-			return nil, nil, false, errAccessKeyDisabled
-		}
-
-		// Now check if we have a sessionPolicy.
-		if _, ok = eclaims[policy.SessionPolicyName]; ok {
-			owner = false
-		} else {
-			owner = globalActiveCred.AccessKey == ucred.ParentUser
-		}
-
-		groups = ucred.Groups
+	if claims.AccessKey == globalActiveCred.AccessKey {
+		return claims, globalActiveCred, true, nil
 	}
 
-	return claims, groups, owner, nil
+	u, ok := globalIAMSys.GetUser(req.Context(), claims.AccessKey)
+	if !ok {
+		return nil, auth.Credentials{}, false, errInvalidAccessKeyID
+	}
+	cred := u.Credentials
+	sessionClaims, s3Err := checkClaimsFromToken(req, cred)
+	if s3Err != ErrNone {
+		return nil, auth.Credentials{}, false, errAuthentication
+	}
+
+	// Preserve the issuer check on the merged claims. As in checkKeyValid,
+	// IAM uses the stored identity and only its validated session claims.
+	maps.Copy(claims.MapClaims, sessionClaims)
+	cred.Claims = sessionClaims
+
+	owner := cred.ParentUser == globalActiveCred.AccessKey
+	if owner && !globalAPIConfig.permitRootAccess() {
+		return nil, auth.Credentials{}, false, errAccessKeyDisabled
+	}
+	if _, ok := sessionClaims[policy.SessionPolicyName]; ok {
+		owner = false
+	}
+	return claims, cred, owner, nil
 }
 
 // newCachedAuthToken returns the cached token.

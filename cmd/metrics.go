@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/minio/internal/mcontext"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -534,7 +533,7 @@ func AuthMiddleware(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
 
-		claims, groups, owner, authErr := metricsRequestAuthenticate(r)
+		claims, cred, owner, authErr := metricsRequestAuthenticate(r)
 		if authErr != nil || (claims != nil && !claims.VerifyIssuer("prometheus", true)) {
 			if ok {
 				tc.FuncName = "handler.MetricsAuth"
@@ -543,12 +542,6 @@ func AuthMiddleware(h http.Handler) http.Handler {
 
 			writeErrorResponseJSON(r.Context(), w, toAdminAPIErr(r.Context(), errAuthentication), r.URL)
 			return
-		}
-
-		cred := auth.Credentials{
-			AccessKey: claims.AccessKey,
-			Claims:    claims.Map(),
-			Groups:    groups,
 		}
 
 		// For authenticated users apply IAM policy.

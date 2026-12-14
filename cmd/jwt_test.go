@@ -20,11 +20,16 @@ package cmd
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 
 	jwtgo "github.com/golang-jwt/jwt/v4"
+	"github.com/minio/minio/internal/auth"
 	xjwt "github.com/minio/minio/internal/jwt"
+	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
 func getTokenString(accessKey, secretKey string) (string, error) {
@@ -90,6 +95,77 @@ func TestWebRequestAuthenticate(t *testing.T) {
 		if testCase.expectedErr != gotErr {
 			t.Errorf("Test %d, expected err %s, got %s", i+1, testCase.expectedErr, gotErr)
 		}
+	}
+}
+
+func TestMetricsAuthorization(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	// The user and its derived credentials share the same policy identity.
+	p, err := policy.ParseConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[{
+		"Effect":"Allow","Action":["admin:Prometheus"],
+		"Condition":{"StringEquals":{"aws:username":"metrics-reader","aws:userid":"metrics-reader"}}
+	}]}`))
+	mustIAM(t, err)
+	_, err = sys.SetPolicy(ctx, "read-metrics", *p)
+	mustIAM(t, err)
+	user := iamAdminUser(ctx, t, sys, "metrics-reader", "read-metrics")
+	service, _, err := sys.NewServiceAccount(ctx, user.AccessKey, []string{"monitoring"}, newServiceAccountOpts{})
+	mustIAM(t, err)
+	temp, err := auth.GetNewCredentialsWithMetadata(map[string]any{
+		parentClaim: user.AccessKey, expClaim: UTCNow().Add(defaultJWTExpiry).Unix(),
+	}, globalActiveCred.SecretKey)
+	mustIAM(t, err)
+	temp.ParentUser = user.AccessKey
+	_, err = sys.SetTempUser(ctx, temp.AccessKey, temp, "")
+	mustIAM(t, err)
+	limited := iamAdminServiceAccount(ctx, t, sys, globalActiveCred.AccessKey, "metrics-limited",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ServerInfo"]}]}`)
+
+	handler := AuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, tc := range []struct {
+		name   string
+		cred   auth.Credentials
+		issuer string
+		want   int
+	}{
+		{"root", globalActiveCred, "prometheus", http.StatusNoContent},
+		{"user", user, "prometheus", http.StatusNoContent},
+		{"service account", service, "prometheus", http.StatusNoContent},
+		{"temporary credentials", temp, "prometheus", http.StatusNoContent},
+		{"restricted root service account", limited, "prometheus", http.StatusForbidden},
+		{"missing issuer", user, "", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bearer := jwtgo.NewWithClaims(jwtgo.SigningMethodHS512, jwtgo.RegisteredClaims{
+				Subject:   tc.cred.AccessKey,
+				Issuer:    tc.issuer,
+				ExpiresAt: jwtgo.NewNumericDate(UTCNow().Add(defaultJWTExpiry)),
+			})
+			token, err := bearer.SignedString([]byte(tc.cred.SecretKey))
+			mustIAM(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			if tc.cred.IsTemp() && !tc.cred.IsServiceAccount() {
+				req.Header.Set("X-Amz-Security-Token", tc.cred.SessionToken)
+			}
+
+			_, cred, _, err := metricsRequestAuthenticate(req)
+			mustIAM(t, err)
+			if cred.AccessKey != tc.cred.AccessKey || !slices.Equal(cred.Groups, tc.cred.Groups) {
+				t.Error("metrics authentication changed the account or its groups")
+			}
+			if _, ok := cred.Claims[issClaim]; ok {
+				t.Error("bearer issuer included in IAM claims")
+			}
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("metrics status = %d, want %d", rec.Code, tc.want)
+			}
+		})
 	}
 }
 
