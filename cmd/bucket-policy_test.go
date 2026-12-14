@@ -695,6 +695,42 @@ func TestGetConditionValuesSeparatesRequestAndExistingTags(t *testing.T) {
 	}
 }
 
+func TestObjectTagConditionKeysAreLiteral(t *testing.T) {
+	p := batchJobPrincipal{accessKey: "lowpriv"}
+	for _, key := range []string{"team//stage", "team/./stage", "team/../stage", "team/stage/"} {
+		header := map[string]string{xhttp.AmzObjectTagging: url.QueryEscape(key) + "=new"}
+		stored := url.QueryEscape(key) + "=old"
+		check := func(source string, values map[string][]string, prefix, want string) {
+			t.Helper()
+			name := prefix + "/" + key
+			if got := values[name]; !slices.Equal(got, []string{want}) {
+				t.Errorf("%s: %q = %v, want %q", source, name, got, want)
+			}
+			for k := range values {
+				if strings.HasPrefix(k, prefix+"/") && k != name {
+					t.Errorf("%s: unexpected condition %q for tag %q", source, k, key)
+				}
+			}
+			if prefix == "RequestObjectTag" && !slices.Equal(values["RequestObjectTagKeys"], []string{key}) {
+				t.Errorf("%s: RequestObjectTagKeys = %v, want %q", source, values["RequestObjectTagKeys"], key)
+			}
+		}
+
+		values := condValuesForRequestWithExistingTags(t, "http://minio.local/bkt/obj", header, stored)
+		check("HTTP", values, "RequestObjectTag", "new")
+		check("HTTP", values, "ExistingObjectTag", "old")
+
+		check("batch", p.conditionValues(batchAuthzRequest{tags: stored}), "ExistingObjectTag", "old")
+		reqs := pullAuthzRequests("bkt", "obj", "", false, ObjectOptions{UserDefined: header}, false, false)
+		if len(reqs) == 0 {
+			t.Fatal("missing pull authorization requests")
+		}
+		for _, req := range reqs {
+			check("pull", p.conditionValues(req), "RequestObjectTag", "new")
+		}
+	}
+}
+
 // Keys the server did not populate for this request are as forgeable as ones it
 // did, so the reservation cannot depend on presence.
 func TestGetConditionValuesRejectsAbsentInternalKeys(t *testing.T) {

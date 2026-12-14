@@ -54,6 +54,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/console"
 	"github.com/pgsty/silo-pkg/v3/env"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"github.com/pgsty/silo-pkg/v3/policy/condition"
 	"github.com/pgsty/silo-pkg/v3/workers"
 	"go.yaml.in/yaml/v3"
 )
@@ -249,7 +250,7 @@ func pullAuthzRequests(bucket, object, versionID string, keepsVersion bool, opts
 			m := t.ToMap()
 			keys := make([]string, 0, len(m))
 			for k, v := range m {
-				values[pathJoin("RequestObjectTag", k)] = []string{v}
+				values[condition.NewKey(condition.RequestObjectTag, k).Name()] = []string{v}
 				keys = append(keys, k)
 			}
 			values["RequestObjectTagKeys"] = keys

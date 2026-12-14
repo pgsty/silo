@@ -298,6 +298,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		cloneHeader.Del(xhttp.AmzContentSha256)
 	}
 
+	// Tag keys are literal policy variables. Preserve dots and slashes in both tag sets.
 	userTags := cloneHeader.Get(xhttp.AmzObjectTagging)
 	if requestTags != nil {
 		userTags = *requestTags
@@ -308,7 +309,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 			tagMap := tag.ToMap()
 			keys := make([]string, 0, len(tagMap))
 			for k, v := range tagMap {
-				args[pathJoin("RequestObjectTag", k)] = []string{v}
+				args[condition.NewKey(condition.RequestObjectTag, k).Name()] = []string{v}
 				keys = append(keys, k)
 			}
 			args["RequestObjectTagKeys"] = keys
@@ -318,7 +319,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		tag, _ := tags.ParseObjectTags(existingTags)
 		if tag != nil {
 			for k, v := range tag.ToMap() {
-				args[pathJoin("ExistingObjectTag", k)] = []string{v}
+				args[condition.NewKey(condition.ExistingObjectTag, k).Name()] = []string{v}
 			}
 		}
 	}

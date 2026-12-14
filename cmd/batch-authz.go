@@ -420,7 +420,7 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 	if req.tags != "" {
 		if t, err := tags.ParseObjectTags(req.tags); err == nil {
 			for k, v := range t.ToMap() {
-				values[pathJoin("ExistingObjectTag", k)] = []string{v}
+				values[condition.NewKey(condition.ExistingObjectTag, k).Name()] = []string{v}
 			}
 		}
 	}
