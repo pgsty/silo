@@ -1,0 +1,166 @@
+// Copyright (c) 2026 PGSTY
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package cmd
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	xldap "github.com/pgsty/silo-pkg/v3/ldap"
+	ftp "goftp.io/server/v2"
+)
+
+type ftpTestDirectory struct {
+	username string
+	dn       string
+	binds    int
+}
+
+func (d *ftpTestDirectory) Enabled() bool { return true }
+
+func (d *ftpTestDirectory) Bind(username, password string) (*xldap.DNSearchResult, []string, error) {
+	d.binds++
+	if password != "directory-password" {
+		return nil, nil, errAuthentication
+	}
+	return d.LookupUserDN(username)
+}
+
+func (d *ftpTestDirectory) LookupUserDN(username string) (*xldap.DNSearchResult, []string, error) {
+	if username != d.username {
+		return nil, nil, errNoSuchUser
+	}
+	return &xldap.DNSearchResult{NormDN: d.dn, ActualDN: d.dn}, nil, nil
+}
+
+func (d *ftpTestDirectory) GetExpiryDuration(string) (time.Duration, error) {
+	return time.Hour, nil
+}
+
+func TestFTPPasswordIdentities(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	sa, _, err := sys.NewServiceAccount(ctx, "ftp-parent", nil, newServiceAccountOpts{})
+	mustIAM(t, err)
+	dir := &ftpTestDirectory{username: sa.AccessKey, dn: "uid=reader,dc=example,dc=org"}
+	_, err = sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
+	mustIAM(t, err)
+
+	checkDirectoryUser := func(t *testing.T, key, token string) {
+		t.Helper()
+		u, ok := sys.store.GetUser(key)
+		if !ok || !u.Credentials.IsTemp() || u.Credentials.ParentUser != dir.dn || token == "" || token != u.Credentials.SessionToken {
+			t.Fatal("expected temporary credentials for the directory user")
+		}
+	}
+
+	t.Run("FTP", func(t *testing.T) {
+		sess := &ftp.Session{Data: make(map[string]any)}
+		login := func(password string) ftpLogin {
+			t.Helper()
+			ok, err := checkFTPPasswd(sess, sa.AccessKey, password, dir)
+			if err != nil || !ok {
+				t.Fatalf("login failed: %v", err)
+			}
+			got, ok := sess.Data[ftpSessionLogin].(ftpLogin)
+			if !ok || got.username != sa.AccessKey {
+				t.Fatal("missing FTP login")
+			}
+			return got
+		}
+
+		ldapLogin := login("directory-password")
+		creds, err := ldapLogin.credentials(dir)
+		mustIAM(t, err)
+		value, err := creds.GetWithContext(nil)
+		mustIAM(t, err)
+		checkDirectoryUser(t, value.AccessKeyID, value.SessionToken)
+
+		if ok, err := checkFTPPasswd(sess, sa.AccessKey, "incorrect", dir); ok || err != nil || sess.Data[ftpSessionLogin] != ldapLogin {
+			t.Fatal("failed password check changed the active FTP login")
+		}
+		before := dir.binds
+		serviceLogin := login(sa.SecretKey)
+		creds, err = serviceLogin.credentials(dir)
+		mustIAM(t, err)
+		value, err = creds.GetWithContext(nil)
+		mustIAM(t, err)
+		if dir.binds != before || value.AccessKeyID != sa.AccessKey || value.SessionToken != "" {
+			t.Fatal("service account login must use its own access key without a bind")
+		}
+	})
+
+	t.Run("SFTP", func(t *testing.T) {
+		before := dir.binds
+		perms, err := processLDAPAuthentication(nil, []byte(sa.SecretKey), sa.AccessKey, dir)
+		mustIAM(t, err)
+		if dir.binds != before || perms.CriticalOptions["AccessKey"] != sa.AccessKey || perms.CriticalOptions["SessionToken"] != "" {
+			t.Fatal("expected service account permissions without a bind")
+		}
+		perms, err = processLDAPAuthentication(nil, []byte("directory-password"), sa.AccessKey, dir)
+		mustIAM(t, err)
+		checkDirectoryUser(t, perms.CriticalOptions["AccessKey"], perms.CriticalOptions["SessionToken"])
+		if perms, err = processLDAPAuthentication(nil, []byte("incorrect"), sa.AccessKey, dir); err == nil || perms != nil {
+			t.Fatal("invalid password returned permissions")
+		}
+	})
+}
+
+func TestFTPLoginConstraints(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	dir := &ftpTestDirectory{username: "reader", dn: "uid=reader,dc=example,dc=org"}
+	sess := &ftp.Session{Data: make(map[string]any)}
+	if ok, err := checkFTPPasswd(sess, dir.username, "directory-password", dir); err != nil || ok || sess.Data[ftpSessionLogin] != nil {
+		t.Fatal("directory login requires a policy")
+	}
+	if perms, err := processLDAPAuthentication(nil, []byte("directory-password"), dir.username, dir); !errors.Is(err, errSFTPUserHasNoPolicies) || perms != nil {
+		t.Fatal("SFTP directory login requires a policy")
+	}
+
+	_, err := sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
+	mustIAM(t, err)
+	ok, err := checkFTPPasswd(sess, dir.username, "directory-password", dir)
+	if err != nil || !ok {
+		t.Fatalf("directory login failed: %v", err)
+	}
+	login, ok := sess.Data[ftpSessionLogin].(ftpLogin)
+	if !ok || login.ldapDN != dir.dn {
+		t.Fatal("expected the authenticated directory identity")
+	}
+	dir.dn = "uid=other,dc=example,dc=org"
+	_, err = sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
+	mustIAM(t, err)
+	if _, err = login.credentials(dir); !errors.Is(err, errAuthentication) {
+		t.Fatal("a change of directory identity must require a new login")
+	}
+	dir.dn = login.ldapDN
+	_, err = sys.PolicyDBSet(ctx, dir.dn, "", stsUser, false)
+	mustIAM(t, err)
+	if _, err = login.credentials(dir); !errors.Is(err, errAuthentication) {
+		t.Fatal("FTP must recheck current directory policies")
+	}
+}
+
+func TestFTPAccessKeyLogin(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	sa, _, err := sys.NewServiceAccount(ctx, "ftp-parent", nil, newServiceAccountOpts{})
+	mustIAM(t, err)
+	driver := &ftpDriver{}
+	c := &ftp.Context{Sess: &ftp.Session{Data: make(map[string]any)}}
+	if _, err := driver.getMinIOClient(c); !errors.Is(err, errAuthentication) {
+		t.Fatal("client creation requires a successful login")
+	}
+	if ok, err := driver.CheckPasswd(c, sa.AccessKey, sa.SecretKey); err != nil || !ok {
+		t.Fatalf("access key login failed: %v", err)
+	}
+	login, ok := c.Sess.Data[ftpSessionLogin].(ftpLogin)
+	if !ok || login.username != sa.AccessKey || login.ldapDN != "" {
+		t.Fatal("expected an access key login with LDAP disabled")
+	}
+	mustIAM(t, sys.DeleteServiceAccount(ctx, sa.AccessKey, false))
+	dir := &ftpTestDirectory{username: sa.AccessKey, dn: "uid=reader,dc=example,dc=org"}
+	if _, err := login.credentials(dir); !errors.Is(err, errNoSuchUser) {
+		t.Fatal("an unavailable access key must not switch to a directory identity")
+	}
+}

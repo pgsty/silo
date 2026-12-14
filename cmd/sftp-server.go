@@ -140,7 +140,7 @@ func authenticateSSHConnection(c ssh.ConnMetadata, key ssh.PublicKey, pass []byt
 		if !globalIAMSys.LDAPConfig.Enabled() {
 			return nil, errSFTPLDAPNotEnabled
 		}
-		return processLDAPAuthentication(key, pass, user)
+		return processLDAPAuthentication(key, pass, user, &globalIAMSys.LDAPConfig)
 	}
 
 	user, found = strings.CutSuffix(c.User(), "=svc")
@@ -149,7 +149,7 @@ func authenticateSSHConnection(c ssh.ConnMetadata, key ssh.PublicKey, pass []byt
 	}
 
 	if globalIAMSys.LDAPConfig.Enabled() {
-		perms, _ := processLDAPAuthentication(key, pass, user)
+		perms, _ := processLDAPAuthentication(key, pass, user, &globalIAMSys.LDAPConfig)
 		if perms != nil {
 			return perms, nil
 		}
@@ -190,7 +190,7 @@ internalAuth:
 	}, nil
 }
 
-func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (perms *ssh.Permissions, err error) {
+func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, directory ftpDirectory) (perms *ssh.Permissions, err error) {
 	var lookupResult *xldap.DNSearchResult
 	var targetGroups []string
 
@@ -200,11 +200,11 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 
 	if pass != nil {
 		sa, _, err := globalIAMSys.getServiceAccount(context.Background(), user)
-		if err == nil {
-			if subtle.ConstantTimeCompare([]byte(sa.Credentials.SecretKey), pass) != 1 {
-				return nil, errAuthentication
-			}
+		if err != nil && !errors.Is(err, errNoSuchServiceAccount) {
+			return nil, err
+		}
 
+		if err == nil && subtle.ConstantTimeCompare([]byte(sa.Credentials.SecretKey), pass) == 1 {
 			return &ssh.Permissions{
 				CriticalOptions: map[string]string{
 					"AccessKey": sa.Credentials.AccessKey,
@@ -214,16 +214,13 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 			}, nil
 		}
 
-		if !errors.Is(err, errNoSuchServiceAccount) {
-			return nil, err
-		}
-
-		lookupResult, targetGroups, err = globalIAMSys.LDAPConfig.Bind(user, string(pass))
+		// A service account name alone does not identify the LDAP user.
+		lookupResult, targetGroups, err = directory.Bind(user, string(pass))
 		if err != nil {
 			return nil, err
 		}
 	} else if key != nil {
-		lookupResult, targetGroups, err = globalIAMSys.LDAPConfig.LookupUserDN(user)
+		lookupResult, targetGroups, err = directory.LookupUserDN(user)
 		if err != nil {
 			return nil, err
 		}
@@ -268,7 +265,7 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 		}
 	}
 
-	expiryDur, err := globalIAMSys.LDAPConfig.GetExpiryDuration("")
+	expiryDur, err := directory.GetExpiryDuration("")
 	if err != nil {
 		return nil, err
 	}
