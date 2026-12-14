@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,7 +33,6 @@ import (
 	"github.com/minio/minio/internal/arn"
 	"github.com/minio/minio/internal/auth"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
-	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
 type publicKeys struct {
@@ -186,6 +186,19 @@ func (p *providerCfg) matchesIssuer(issuer string) bool {
 	return issuer == expected || (expected == "https://accounts.google.com" && issuer == "accounts.google.com")
 }
 
+// matchesClientID reports an exact match and whether the claim has a supported
+// JSON type. Only an array separates IDs. Commas and spaces are part of the ID.
+func (p *providerCfg) matchesClientID(claim any) (matches, ok bool) {
+	switch v := claim.(type) {
+	case string:
+		return p.ClientID != "" && v == p.ClientID, true
+	case []any:
+		return p.ClientID != "" && slices.Contains(v, any(p.ClientID)), true
+	default:
+		return false, false
+	}
+}
+
 // Validate - validates the id_token.
 func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, dsecs string, claims map[string]any) error {
 	jp := new(jwtgo.Parser)
@@ -254,34 +267,14 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 		return err
 	}
 
-	// Validate that matching clientID appears in the aud or azp claims.
-
-	// REQUIRED. Audience(s) that this ID Token is intended for.
-	// It MUST contain the OAuth 2.0 client_id of the Relying Party
-	// as an audience value. It MAY also contain identifiers for
-	// other audiences. In the general case, the aud value is an
-	// array of case sensitive strings. In the common special case
-	// when there is one audience, the aud value MAY be a single
-	// case sensitive
-	audValues, ok := policy.GetValuesFromClaims(mclaims, audClaim)
+	// Require an audience claim. If it names a different client, allow
+	// the configured client to be the authorized party instead.
+	audMatches, ok := pCfg.matchesClientID(mclaims[audClaim])
 	if !ok {
 		return errors.New("STS JWT Token has `aud` claim invalid, `aud` must match configured OpenID Client ID")
 	}
-	if !audValues.Contains(pCfg.ClientID) {
-		// if audience claims is missing, look for "azp" claims.
-		// OPTIONAL. Authorized party - the party to which the ID
-		// Token was issued. If present, it MUST contain the OAuth
-		// 2.0 Client ID of this party. This Claim is only needed
-		// when the ID Token has a single audience value and that
-		// audience is different than the authorized party. It MAY
-		// be included even when the authorized party is the same
-		// as the sole audience. The azp value is a case sensitive
-		// string containing a StringOrURI value
-		azpValues, ok := policy.GetValuesFromClaims(mclaims, azpClaim)
-		if !ok {
-			return errors.New("STS JWT Token has `azp` claim invalid, `azp` must match configured OpenID Client ID")
-		}
-		if !azpValues.Contains(pCfg.ClientID) {
+	if !audMatches {
+		if azpMatches, _ := pCfg.matchesClientID(mclaims[azpClaim]); !azpMatches {
 			return errors.New("STS JWT Token has `azp` claim invalid, `azp` must match configured OpenID Client ID")
 		}
 	}

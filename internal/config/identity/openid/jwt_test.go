@@ -283,6 +283,65 @@ func TestJWTAcceptsRS256(t *testing.T) {
 	}
 }
 
+func TestJWTClientID(t *testing.T) {
+	const kid = "current"
+	key := mustGenerateRSAKey(t)
+	for _, tc := range []struct {
+		name     string
+		clientID string
+		aud      any
+		azp      any
+		wantErr  string
+	}{
+		{"single audience", "app", "app", nil, ""},
+		{"multiple audiences", "app", []string{"service", "app"}, nil, ""},
+		{"ignore non-string entries", "app", []any{nil, 1, "app"}, nil, ""},
+		{"literal comma", "app,east", "app,east", nil, ""},
+		{"audience case", "app", "App", nil, azpClaim},
+		{"audience comma", "app", "app,east", nil, azpClaim},
+		{"audience space", "app", "app ", nil, azpClaim},
+		{"array element", "app", []string{"service", "app,east"}, nil, azpClaim},
+		{"authorized party", "app", "service", "app", ""},
+		{"authorized party array", "app", "service", []string{"other", "app"}, ""},
+		{"authorized party comma", "app", "service", "app,east", azpClaim},
+		{"authorized party space", "app", "service", []string{" app"}, azpClaim},
+		{"missing audience", "app", nil, "app", audClaim},
+		{"invalid audience type", "app", true, "app", audClaim},
+		{"empty ID", "", "", nil, azpClaim},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newTestOpenIDConfig(t, "https://idp.example/keys", tc.clientID, "")
+			cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &key.PublicKey})
+			claims := jwtgo.MapClaims{
+				"iss": testIssuer,
+				"sub": "user",
+				"exp": time.Now().Add(time.Hour).Unix(),
+			}
+			if tc.aud != nil {
+				claims[audClaim] = tc.aud
+			}
+			if tc.azp != nil {
+				claims[azpClaim] = tc.azp
+			}
+			token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, claims)
+			token.Header["kid"] = kid
+			signed, err := token.SignedString(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = cfg.Validate(t.Context(), DummyRoleARN, signed, "", "", map[string]any{})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), "`"+tc.wantErr+"`") {
+					t.Fatalf("expected %s claim error, got %v", tc.wantErr, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestJWTSizeLimit(t *testing.T) {
 	const (
 		limit = 64 * 1024
