@@ -313,6 +313,34 @@ func TestPostPolicyMetadataSize(t *testing.T) {
 	})
 }
 
+func TestFanOutEntryRetention(t *testing.T) {
+	until := UTCNow().Add(24 * time.Hour)
+	for _, tc := range []struct {
+		key     string
+		mode    minio.RetentionMode
+		date    *time.Time
+		wantErr error
+	}{
+		{"plain.txt", "", nil, nil},
+		{"mode.txt", minio.Governance, nil, errFanOutRetentionUnsupported},
+		{"date.txt", "", &until, errFanOutRetentionUnsupported},
+		{"both.txt", minio.Governance, &until, errFanOutRetentionUnsupported},
+	} {
+		entry := minio.PutObjectFanOutEntry{
+			Key: tc.key, Retention: tc.mode, RetainUntilDate: tc.date,
+			UserTags:     map[string]string{"team": "ops"},
+			UserMetadata: map[string]string{xhttp.AmzStorageClass: "STANDARD"},
+		}
+		dst := prepareFanOutObjects(t.Context(), []minio.PutObjectFanOutEntry{entry})[0]
+		if !errors.Is(dst.Err, tc.wantErr) {
+			t.Errorf("%s: got %v, want %v", tc.key, dst.Err, tc.wantErr)
+		}
+		if dst.Metadata[xhttp.AmzObjectTagging] != "team=ops" || dst.Metadata[xhttp.AmzStorageClass] != "STANDARD" {
+			t.Errorf("%s: missing policy metadata: %v", tc.key, dst.Metadata)
+		}
+	}
+}
+
 func TestFanOutMetadataSize(t *testing.T) {
 	const tag = "team=ops"
 	padding := strings.Repeat("d", maxHeaderSize-len(xhttp.ContentDisposition)-len(xhttp.AmzObjectTagging)-len(tag))
@@ -478,11 +506,14 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 
 			daily := makePolicy(prefix + "/")
 			t.Run("events for successful entries", func(t *testing.T) {
+				until := now.Add(24 * time.Hour)
 				entries := []minio.PutObjectFanOutEntry{
 					{Key: prefix + "/start.txt"},
 					{Key: prefix + "/unsupported.txt", UserMetadata: map[string]string{xhttp.AmzObjectLockLegalHold: "OFF"}},
+					{Key: prefix + "/retained.txt", Retention: minio.Governance, RetainUntilDate: &until},
 					{Key: prefix + "/end.txt"},
 				}
+				wantErrs := []error{nil, errInvalidArgument, errFanOutRetentionUnsupported, nil}
 				var list strings.Builder
 				enc := json.NewEncoder(&list)
 				for _, entry := range entries {
@@ -517,9 +548,12 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					if resp.Key != entry.Key {
 						t.Fatalf("response %d key = %q, want %q", i, resp.Key, entry.Key)
 					}
-					if i == 1 {
-						if resp.Error != errInvalidArgument.Error() || resp.ETag != "" {
-							t.Fatalf("expected metadata error for %q, got %+v", entry.Key, resp)
+					if wantErr := wantErrs[i]; wantErr != nil {
+						if resp.Error != wantErr.Error() || resp.ETag != "" {
+							t.Fatalf("expected %v for %q, got %+v", wantErr, entry.Key, resp)
+						}
+						if _, err := obj.GetObjectInfo(t.Context(), bucket, entry.Key, ObjectOptions{}); !isErrObjectNotFound(err) {
+							t.Fatalf("expected rejected entry %q to be absent, got %v", entry.Key, err)
 						}
 						continue
 					}

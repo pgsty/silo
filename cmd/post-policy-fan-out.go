@@ -38,6 +38,8 @@ import (
 
 const maxFanOutEntries = 10000
 
+var errFanOutRetentionUnsupported = NotImplemented{Message: "Per-entry retention is not supported for fan-out uploads"}
+
 // Each list field is a separate stream of JSON objects in the same upload.
 func decodeFanOutEntries(lists []string) ([]minio.PutObjectFanOutEntry, error) {
 	var entries []minio.PutObjectFanOutEntry
@@ -106,6 +108,11 @@ func prepareFanOutObjects(ctx context.Context, entries []minio.PutObjectFanOutEn
 	for i, entry := range entries {
 		objects[i].Key = entry.Key
 		objects[i].Metadata, objects[i].Err = fanOutMetadata(ctx, entry)
+		// Retention comes from the signed form or bucket defaults. Keep the
+		// resolved metadata for policy checks even when rejecting an override.
+		if objects[i].Err == nil && (entry.Retention != "" || entry.RetainUntilDate != nil) {
+			objects[i].Err = errFanOutRetentionUnsupported
+		}
 	}
 	return objects
 }
