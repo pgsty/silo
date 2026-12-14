@@ -2,11 +2,12 @@ name: Publish Helm Chart to GHCR
 
 on:
   push:
-    tags:
-      - "chart-*"
+    branches: [main]
+    paths: ["helm/silo/Chart.yaml"]
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -14,23 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Install Helm
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
         with:
           version: v4.3.2
-
-      - name: Validate tag and package chart
-        run: |
-          set -euo pipefail
-          version="$(helm show chart helm/silo | sed -n 's/^version: //p')"
-          if [[ -z "$version" || "$GITHUB_REF_NAME" != "chart-$version" ]]; then
-            echo "Expected chart-$version for helm/silo, got $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
-          helm lint helm/silo
-          helm package helm/silo --destination "$RUNNER_TEMP"
 
       - name: Log in to GitHub Container Registry
         env:
@@ -39,7 +29,41 @@ jobs:
           printf '%s' "$GH_TOKEN" | helm registry login ghcr.io \
             --username "$GITHUB_ACTOR" --password-stdin
 
-      - name: Push chart
+      - name: Publish the chart when its version is new
+        id: publish
         run: |
-          helm push "$RUNNER_TEMP/silo-${GITHUB_REF_NAME#chart-}.tgz" \
-            "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          set -euo pipefail
+          version="$(helm show chart helm/silo | sed -n 's/^version: //p')"
+          if [[ -z "$version" ]]; then
+            echo "helm/silo has no version" >&2
+            exit 1
+          fi
+          repo="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          if out=$(helm show chart "$repo/silo" --version "$version" 2>&1); then
+            echo "silo chart $version is already published - nothing to publish"
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! grep -qiE 'not found|404|manifest unknown' <<<"$out"; then
+            echo "$out" >&2
+            exit 1
+          fi
+
+          helm lint helm/silo
+          helm package helm/silo --destination "$RUNNER_TEMP"
+          helm push "$RUNNER_TEMP/silo-$version.tgz" "$repo"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Anchor the published commit with a chart-<version> tag
+        env:
+          VERSION: ${{ steps.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/chart-$VERSION" >/dev/null 2>&1; then
+            echo "chart-$VERSION already exists - leaving it where it is"
+            exit 0
+          fi
+          git tag "chart-$VERSION"
+          git push origin "chart-$VERSION"
