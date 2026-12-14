@@ -5,12 +5,17 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/minio/minio-go/v7"
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	ftp "goftp.io/server/v2"
@@ -44,6 +49,89 @@ func TestFTPTraceRedactsPassword(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFTPDrainRemoveErrors(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		results := make(chan minio.RemoveObjectError)
+		close(results)
+		if err := drainFTPRemoveErrors(results, func() {
+			t.Error("unexpected listing cancellation")
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("multiple errors", func(t *testing.T) {
+		first := errors.New("first removal failed")
+		results := make(chan minio.RemoveObjectError, 3)
+		results <- minio.RemoveObjectError{}
+		results <- minio.RemoveObjectError{Err: first}
+		results <- minio.RemoveObjectError{Err: errors.New("second removal failed")}
+		close(results)
+
+		cancels := 0
+		err := drainFTPRemoveErrors(results, func() {
+			cancels++
+			if len(results) != 1 {
+				t.Error("listing should stop at the first error")
+			}
+		})
+		if err != first {
+			t.Errorf("got %v, want %v", err, first)
+		}
+		if cancels != 1 {
+			t.Errorf("canceled listing %d times, want once", cancels)
+		}
+		if n := len(results); n != 0 {
+			t.Errorf("%d unread results", n)
+		}
+	})
+}
+
+func TestFTPObjectsToRemove(t *testing.T) {
+	listing := []minio.ObjectInfo{
+		{Key: "dir/one"},
+		{Key: "dir/sub/two"},
+		{Err: io.ErrUnexpectedEOF},
+		{Key: "dir/three"},
+	}
+	var keys []string
+	for obj := range ftpObjectsToRemove(t.Context(), slices.Values(listing)) {
+		keys = append(keys, obj.Key)
+	}
+	if !slices.Equal(keys, []string{"dir/one", "dir/sub/two"}) {
+		t.Errorf("expected only objects listed before the error, got %q", keys)
+	}
+}
+
+func TestFTPRemovalCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		listing := []minio.ObjectInfo{{Key: "first"}, {Key: "pending"}}
+		objects := ftpObjectsToRemove(ctx, slices.Values(listing))
+		if obj, ok := <-objects; !ok || obj.Key != "first" {
+			t.Fatalf("expected first object, got %q (open=%v)", obj.Key, ok)
+		}
+		synctest.Wait() // The next send is blocked until removal accepts more objects.
+
+		first := errors.New("first removal failed")
+		results := make(chan minio.RemoveObjectError)
+		go func() {
+			defer close(results)
+			results <- minio.RemoveObjectError{Err: first}
+			<-ctx.Done()
+			results <- minio.RemoveObjectError{Err: errors.New("another removal failed")}
+		}()
+		if err := drainFTPRemoveErrors(results, cancel); err != first {
+			t.Errorf("got %v, want %v", err, first)
+		}
+		synctest.Wait()
+		if obj, ok := <-objects; ok {
+			t.Errorf("forwarded %q after listing was canceled", obj.Key)
+		}
+	})
 }
 
 type ftpTestDirectory struct {

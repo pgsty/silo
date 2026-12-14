@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"net/http"
 	"os"
@@ -36,7 +37,6 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio/internal/auth"
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
-	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/pgsty/silo-pkg/v3/mimedb"
 	ftp "goftp.io/server/v2"
 )
@@ -445,39 +445,54 @@ func (driver *ftpDriver) DeleteDir(ctx *ftp.Context, objPath string) (err error)
 		return err
 	}
 
-	cctx, cancel := context.WithCancel(context.Background())
+	return removeFTPDirectory(clnt, bucket, prefix)
+}
+
+func removeFTPDirectory(clnt *minio.Client, bucket, prefix string) error {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	if prefix == "" {
-		// if all objects are not deleted yet this call may fail.
-		return clnt.RemoveBucket(cctx, bucket)
+		return clnt.RemoveBucket(ctx, bucket)
 	}
 
-	objectsCh := make(chan minio.ObjectInfo)
+	opts := minio.ListObjectsOptions{Prefix: prefix, Recursive: true}
+	objects := ftpObjectsToRemove(ctx, clnt.ListObjectsIter(ctx, bucket, opts))
+	results := clnt.RemoveObjects(context.Background(), bucket, objects, minio.RemoveObjectsOptions{})
+	return drainFTPRemoveErrors(results, cancel)
+}
 
-	// Send object names that are needed to be removed to objectsCh
+// Iterate in the forwarding goroutine so cancellation can stop both the
+// listing and a pending send without leaving a separate list channel to drain.
+func ftpObjectsToRemove(ctx context.Context, listing iter.Seq[minio.ObjectInfo]) <-chan minio.ObjectInfo {
+	objects := make(chan minio.ObjectInfo)
 	go func() {
-		defer xioutil.SafeClose(objectsCh)
-		opts := minio.ListObjectsOptions{
-			Prefix:    prefix,
-			Recursive: true,
-		}
-		for object := range clnt.ListObjects(cctx, bucket, opts) {
-			if object.Err != nil {
+		defer close(objects)
+		for object := range listing {
+			if object.Err != nil || ctx.Err() != nil {
 				return
 			}
-			objectsCh <- object
+			select {
+			case objects <- object:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
+	return objects
+}
 
-	// Call RemoveObjects API
-	for err := range clnt.RemoveObjects(context.Background(), bucket, objectsCh, minio.RemoveObjectsOptions{}) {
-		if err.Err != nil {
-			return err.Err
+// Stop listing on the first failure, but drain the results so RemoveObjects
+// can finish reporting errors for the batch already in progress.
+func drainFTPRemoveErrors(results <-chan minio.RemoveObjectError, cancelList context.CancelFunc) error {
+	var firstErr error
+	for result := range results {
+		if result.Err != nil && firstErr == nil {
+			firstErr = result.Err
+			cancelList()
 		}
 	}
-
-	return nil
+	return firstErr
 }
 
 // DeleteFile implements ftpDriver

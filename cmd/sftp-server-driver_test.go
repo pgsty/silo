@@ -204,6 +204,16 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			dir := bucket + "/folder"
+			if err := client.Mkdir(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := readonly.RemoveDirectory(dir); err == nil {
+				t.Fatal("readonly directory removal succeeded")
+			}
+			if err := client.RemoveDirectory(dir); err != nil {
+				t.Fatal(err)
+			}
 			entries, err = client.ReadDir(bucket)
 			if err != nil || len(entries) != 0 {
 				t.Fatalf("list after deletion: %d entries, err=%v", len(entries), err)

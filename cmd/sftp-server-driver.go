@@ -33,7 +33,6 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/pgsty/silo-pkg/v3/mimedb"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -324,38 +323,7 @@ func (f *sftpDriver) Filecmd(r *sftp.Request) (err error) {
 			return errors.New("deleting all buckets not allowed")
 		}
 
-		cctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		if prefix == "" {
-			// if all objects are not deleted yet this call may fail.
-			return clnt.RemoveBucket(cctx, bucket)
-		}
-
-		objectsCh := make(chan minio.ObjectInfo)
-
-		// Send object names that are needed to be removed to objectsCh
-		go func() {
-			defer xioutil.SafeClose(objectsCh)
-			opts := minio.ListObjectsOptions{
-				Prefix:    prefix,
-				Recursive: true,
-			}
-			for object := range clnt.ListObjects(cctx, bucket, opts) {
-				if object.Err != nil {
-					return
-				}
-				objectsCh <- object
-			}
-		}()
-
-		// Call RemoveObjects API
-		for err := range clnt.RemoveObjects(context.Background(), bucket, objectsCh, minio.RemoveObjectsOptions{}) {
-			if err.Err != nil {
-				return err.Err
-			}
-		}
-		return err
+		return removeFTPDirectory(clnt, bucket, prefix)
 
 	case "Remove":
 		bucket, object := path2BucketObject(r.Filepath)
