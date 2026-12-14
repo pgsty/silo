@@ -19,8 +19,12 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/config"
+	"github.com/minio/minio/internal/config/identity/openid"
 	polplugin "github.com/minio/minio/internal/config/policy/plugin"
+	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/mux"
+	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
@@ -650,6 +654,152 @@ func TestIAMAdminListSelfAliases(t *testing.T) {
 				if bytes.Contains(data, []byte(serviceCaller.SecretKey)) || bytes.Contains(data, []byte(`"secretKey"`)) || bytes.Contains(data, []byte(`"sessionToken"`)) {
 					t.Fatal("bulk listing returned credential secrets")
 				}
+			}
+		})
+	}
+}
+
+func TestIAMAdminIDPBulkListing(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	cfg := newServerConfig()
+	_, err := cfg.SetKVS(config.IdentityOpenIDSubSys+" config_url=https://idp.example/discovery client_id=example client_secret=example"+
+		" claim_name=policy user_id_claim=preferred_username", config.DefaultKVS)
+	mustIAM(t, err)
+	sys.OpenIDConfig, err = openid.LookupConfig(cfg, &purgeProviderTransport{}, xhttp.DrainBody, "")
+	mustIAM(t, err)
+
+	// Local and OpenID accounts can share a username while having distinct parents.
+	local := iamAdminUser(ctx, t, sys, "member", "readonly")
+	const subject, issuer = "member-oidc", "https://idp.example"
+	parent := openIDParentUser(subject, issuer)
+	claims := map[string]any{
+		subClaim:                   subject,
+		issClaim:                   issuer,
+		"preferred_username":       local.AccessKey,
+		iamPolicyClaimNameOpenID(): "readonly",
+	}
+	openIDService, _, err := sys.NewServiceAccount(ctx, parent, nil, newServiceAccountOpts{claims: claims})
+	mustIAM(t, err)
+	key := addPurgeSession(ctx, t, sys, parent, claims)
+	session := func(accessKey string) auth.Credentials {
+		t.Helper()
+		user, ok := sys.GetUser(ctx, accessKey)
+		if !ok {
+			t.Fatal("missing test session")
+		}
+		return user.Credentials
+	}
+	member := session(key)
+	addPurgeSession(ctx, t, sys, openIDParentUser("other", issuer), map[string]any{
+		subClaim: "other", issClaim: issuer, iamPolicyClaimNameOpenID(): "readonly",
+	})
+
+	api := adminAPIHandlers{}
+	const openIDURL = "/minio/admin/v3/idp/openid/list-access-keys-bulk?listType=all"
+	const ldapURL = "/minio/admin/v3/idp/ldap/list-access-keys-bulk?listType=all"
+	emptyUser := iamAdminCall(t, local, http.MethodGet, openIDURL+"&users=", nil, nil, api.ListAccessKeysOpenIDBulk)
+	assertIAMAdminStatus(t, "empty OpenID selector", emptyUser, http.StatusForbidden)
+	emptyDN := iamAdminCall(t, local, http.MethodGet, ldapURL+"&userDNs=", nil, nil, api.ListAccessKeysLDAPBulk)
+	assertIAMAdminStatus(t, "empty LDAP selector", emptyDN, http.StatusForbidden)
+	byName := "&users=" + url.QueryEscape(local.AccessKey)
+	byParent := "&users=" + url.QueryEscape(parent)
+	byClaim := iamAdminCall(t, member, http.MethodGet, openIDURL+byName, nil, nil, api.ListAccessKeysOpenIDBulk)
+	assertIAMAdminStatus(t, "ID claim lookup requires admin permission", byClaim, http.StatusForbidden)
+
+	checkOpenID := func(name string, caller auth.Credentials, query string, wantMember bool) {
+		t.Run(name, func(t *testing.T) {
+			rec := iamAdminCall(t, caller, http.MethodGet, openIDURL+query, nil, nil, api.ListAccessKeysOpenIDBulk)
+			assertIAMAdminStatus(t, name, rec, http.StatusOK)
+			data, err := madmin.DecryptData(caller.SecretKey, rec.Body)
+			mustIAM(t, err)
+			var listed []madmin.ListAccessKeysOpenIDResp
+			mustIAM(t, json.Unmarshal(data, &listed))
+			if len(listed) != 1 || listed[0].ConfigName != madmin.Default {
+				t.Fatalf("unexpected provider listing: %+v", listed)
+			}
+			users := listed[0].Users
+			if !wantMember {
+				if len(users) != 0 {
+					t.Fatalf("expected no OpenID users, got %+v", users)
+				}
+				return
+			}
+			if len(users) != 1 || users[0].MinioAccessKey != parent || users[0].ID != local.AccessKey ||
+				len(users[0].STSKeys) != 1 || users[0].STSKeys[0].AccessKey != key {
+				t.Fatalf("expected the member's OpenID session, got %+v", users)
+			}
+		})
+	}
+	checkOpenID("OpenID self", member, "", true)
+	checkOpenID("OpenID explicit parent", member, byParent, true)
+	checkOpenID("OpenID service self", openIDService, byParent, true)
+	checkOpenID("admin by parent", globalActiveCred, byParent, true)
+	checkOpenID("admin by ID claim", globalActiveCred, byName, true)
+
+	service := iamAdminServiceAccount(ctx, t, sys, local.AccessKey, "member-service", "")
+	sts := session(addPurgeSession(ctx, t, sys, local.AccessKey, map[string]any{parentClaim: local.AccessKey}))
+	for kind, caller := range map[string]auth.Credentials{"user": local, "service": service, "STS": sts} {
+		checkOpenID("local self "+kind, caller, "", false)
+		explicit := iamAdminCall(t, caller, http.MethodGet, openIDURL+byName, nil, nil, api.ListAccessKeysOpenIDBulk)
+		assertIAMAdminStatus(t, "local OpenID selector", explicit, http.StatusForbidden)
+
+		ldap := iamAdminCall(t, caller, http.MethodGet, ldapURL, nil, nil, api.ListAccessKeysLDAPBulk)
+		assertIAMAdminStatus(t, "local LDAP self", ldap, http.StatusOK)
+		data, err := madmin.DecryptData(caller.SecretKey, ldap.Body)
+		mustIAM(t, err)
+		var users map[string]madmin.ListAccessKeysLDAPResp
+		mustIAM(t, json.Unmarshal(data, &users))
+		if len(users) != 0 {
+			t.Fatalf("expected no LDAP users, got %+v", users)
+		}
+		explicit = iamAdminCall(t, caller, http.MethodGet, ldapURL+"&userDNs="+local.AccessKey, nil, nil, api.ListAccessKeysLDAPBulk)
+		assertIAMAdminStatus(t, "local LDAP selector", explicit, http.StatusForbidden)
+	}
+
+	// Grant only targeted listing. The same local identities may now search by ID.
+	batchAuthzPolicy(ctx, t, sys, "list-accounts", `{"Effect":"Allow","Action":["admin:ListServiceAccounts"]}`)
+	_, err = sys.PolicyDBSet(ctx, local.AccessKey, "list-accounts", regUser, false)
+	mustIAM(t, err)
+	checkOpenID("empty admin selector", local, "&users=", false)
+	checkOpenID("mixed admin selectors", local, "&users="+byName, true)
+	checkOpenID("service by ID claim", service, byName, true)
+	checkOpenID("STS by ID claim", sts, byName, true)
+	all := iamAdminCall(t, local, http.MethodGet, openIDURL+"&all=true", nil, nil, api.ListAccessKeysOpenIDBulk)
+	assertIAMAdminStatus(t, "all users requires list users", all, http.StatusForbidden)
+}
+
+func TestIAMAdminLDAPSelfDN(t *testing.T) {
+	const dn = "uid=member,ou=people,dc=example,dc=org"
+	member := auth.Credentials{ParentUser: dn, Claims: map[string]any{ldapUser: dn}}
+	lookup := func(user string) (*xldap.DNSearchResult, error) {
+		switch user {
+		case "member":
+			return &xldap.DNSearchResult{NormDN: dn}, nil
+		case "other":
+			return &xldap.DNSearchResult{NormDN: "uid=other,ou=people,dc=example,dc=org"}, nil
+		default:
+			return nil, nil
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		cred  auth.Credentials
+		users []string
+		want  string
+	}{
+		{"implicit", member, nil, dn},
+		{"explicit DN", member, []string{dn}, dn},
+		{"login name", member, []string{"member"}, dn},
+		{"other DN", member, []string{"other"}, ""},
+		{"missing", member, []string{"missing"}, ""},
+		{"empty", member, []string{""}, ""},
+		{"multiple", member, []string{dn, "other"}, ""},
+		{"local parent", auth.Credentials{ParentUser: "member"}, []string{"member"}, ""},
+		{"different parent", auth.Credentials{ParentUser: "member", Claims: member.Claims}, []string{"member"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ldapSelfDN(tc.cred, tc.users, lookup); got != tc.want {
+				t.Errorf("ldapSelfDN = %q, want %q", got, tc.want)
 			}
 		})
 	}

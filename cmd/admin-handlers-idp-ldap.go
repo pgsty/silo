@@ -29,6 +29,7 @@ import (
 	"github.com/minio/minio/internal/auth"
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/mux"
+	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -484,6 +485,25 @@ func (a adminAPIHandlers) ListAccessKeysLDAP(w http.ResponseWriter, r *http.Requ
 	writeSuccessResponseJSON(w, encryptedData)
 }
 
+// ldapSelfDN returns the authenticated LDAP parent for an implicit self
+// listing or a single matching DN or login name. Local names are not DNs.
+func ldapSelfDN(cred auth.Credentials, users []string, lookup func(string) (*xldap.DNSearchResult, error)) string {
+	dn, _ := cred.Claims[ldapUser].(string)
+	if dn == "" || dn != cred.ParentUser || len(users) > 1 {
+		return ""
+	}
+	if len(users) == 0 || users[0] == dn {
+		return dn
+	}
+	if users[0] != "" {
+		result, err := lookup(users[0])
+		if err == nil && result != nil && result.NormDN == dn {
+			return dn
+		}
+	}
+	return ""
+}
+
 // ListAccessKeysLDAPBulk - GET /minio/admin/v3/idp/ldap/list-access-keys-bulk
 func (a adminAPIHandlers) ListAccessKeysLDAPBulk(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -503,7 +523,6 @@ func (a adminAPIHandlers) ListAccessKeysLDAPBulk(w http.ResponseWriter, r *http.
 
 	dnList := r.Form["userDNs"]
 	isAll := r.Form.Get("all") == "true"
-	selfOnly := !isAll && len(dnList) == 0
 
 	if isAll && len(dnList) > 0 {
 		// This should be checked on client side, so return generic error
@@ -511,7 +530,7 @@ func (a adminAPIHandlers) ListAccessKeysLDAPBulk(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Empty DN list and not self, list access keys for all users
+	var selfDN string
 	if isAll {
 		if !globalIAMSys.IsAllowed(policy.Args{
 			AccountName:     cred.AccessKey,
@@ -524,16 +543,10 @@ func (a adminAPIHandlers) ListAccessKeysLDAPBulk(w http.ResponseWriter, r *http.
 			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 			return
 		}
-	} else if len(dnList) == 1 {
-		var dn string
-		foundResult, err := globalIAMSys.LDAPConfig.GetValidatedDNForUsername(dnList[0])
-		if err == nil {
-			dn = foundResult.NormDN
-		}
-		if dn == cred.ParentUser || dnList[0] == cred.ParentUser {
-			selfOnly = true
-		}
+	} else {
+		selfDN = ldapSelfDN(cred, dnList, globalIAMSys.LDAPConfig.GetValidatedDNForUsername)
 	}
+	selfOnly := !isAll && (len(dnList) == 0 || selfDN != "")
 
 	if !globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
@@ -548,12 +561,8 @@ func (a adminAPIHandlers) ListAccessKeysLDAPBulk(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if selfOnly && len(dnList) == 0 {
-		selfDN := cred.AccessKey
-		if cred.ParentUser != "" {
-			selfDN = cred.ParentUser
-		}
-		dnList = append(dnList, selfDN)
+	if len(dnList) == 0 && selfDN != "" {
+		dnList = []string{selfDN}
 	}
 
 	var ldapUserList []string
@@ -574,7 +583,8 @@ func (a adminAPIHandlers) ListAccessKeysLDAPBulk(w http.ResponseWriter, r *http.
 				writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 				return
 			}
-			if foundResult == nil {
+			// An alias must still resolve to the authorized parent.
+			if foundResult == nil || (selfOnly && foundResult.NormDN != selfDN) {
 				continue
 			}
 			ldapUserList = append(ldapUserList, foundResult.NormDN)

@@ -67,7 +67,11 @@ func (a adminAPIHandlers) ListAccessKeysOpenIDBulk(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// Empty DN list and not self, list access keys for all users
+	// A local user's derived credentials also have a parent. Only an OpenID
+	// session or service account has the parent derived from its subject and issuer.
+	subject, _ := cred.Claims[subClaim].(string)
+	issuer, _ := cred.Claims[issClaim].(string)
+	isOpenID := subject != "" && cred.ParentUser == openIDParentUser(subject, issuer)
 	if isAll {
 		if !globalIAMSys.IsAllowed(policy.Args{
 			AccountName:     cred.AccessKey,
@@ -80,7 +84,7 @@ func (a adminAPIHandlers) ListAccessKeysOpenIDBulk(w http.ResponseWriter, r *htt
 			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 			return
 		}
-	} else if len(userList) == 1 && userList[0] == cred.ParentUser {
+	} else if len(userList) == 1 && isOpenID && userList[0] == cred.ParentUser {
 		selfOnly = true
 	}
 
@@ -95,14 +99,6 @@ func (a adminAPIHandlers) ListAccessKeysOpenIDBulk(w http.ResponseWriter, r *htt
 	}) {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
-	}
-
-	if selfOnly && len(userList) == 0 {
-		selfDN := cred.AccessKey
-		if cred.ParentUser != "" {
-			selfDN = cred.ParentUser
-		}
-		userList = append(userList, selfDN)
 	}
 
 	listType := r.Form.Get("listType")
@@ -153,6 +149,7 @@ func (a adminAPIHandlers) ListAccessKeysOpenIDBulk(w http.ResponseWriter, r *htt
 	}
 
 	userSet := set.CreateStringSet(userList...)
+	userSet.Remove("") // An empty selector must not match a missing ID claim.
 	accessKeys, err := globalIAMSys.ListAllAccessKeys(ctx)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
@@ -184,8 +181,12 @@ func (a adminAPIHandlers) ListAccessKeysOpenIDBulk(w http.ResponseWriter, r *htt
 		if idClaim := globalIAMSys.OpenIDConfig.GetUserIDClaim(matchingCfgName); idClaim != "" {
 			id, _ = accessKey.Claims[idClaim].(string)
 		}
-		if !userSet.IsEmpty() && !userSet.Contains(accessKey.ParentUser) && !userSet.Contains(id) {
-			continue // skip if not in the user list
+		if selfOnly {
+			if !isOpenID || accessKey.ParentUser != cred.ParentUser {
+				continue
+			}
+		} else if !isAll && !userSet.Contains(accessKey.ParentUser) && !userSet.Contains(id) {
+			continue
 		}
 		openIDUserAccessKeys, ok := cfgToUsersMap[matchingCfgName][accessKey.ParentUser]
 
