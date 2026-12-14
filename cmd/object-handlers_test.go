@@ -24,6 +24,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"hash"
@@ -47,6 +48,7 @@ import (
 	"github.com/minio/minio/internal/hash/sha256"
 	xhttp "github.com/minio/minio/internal/http"
 	ioutilx "github.com/minio/minio/internal/ioutil"
+	"github.com/minio/minio/internal/logger"
 )
 
 // Type to capture different modifications to API request to simulate failure cases.
@@ -100,6 +102,119 @@ func assertObjectContents(t *testing.T, obj ObjectLayer, bucketName, objectName 
 	}
 	if !bytes.Equal(got, expected) {
 		t.Fatalf("unexpected object contents: got %d bytes, expected %d bytes", len(got), len(expected))
+	}
+}
+
+func TestSetHeadGetRespHeaders(t *testing.T) {
+	params := url.Values{
+		"response-content-language": {"fr", "de"},
+		"Response-Cache-Control":    {"max-age=300"},
+	}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want string
+	}{
+		{"no request info", t.Context(), "en"},
+		{"anonymous", logger.SetReqInfo(t.Context(), &logger.ReqInfo{}), "en"},
+		{"authenticated", logger.SetReqInfo(t.Context(), &logger.ReqInfo{Cred: auth.Credentials{AccessKey: "reader"}}), "fr,de"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set(xhttp.ContentLanguage, "en")
+			setHeadGetRespHeaders(tc.ctx, rec, params)
+			if got := rec.Header().Get(xhttp.ContentLanguage); got != tc.want {
+				t.Errorf("Content-Language = %q, want %q", got, tc.want)
+			}
+			if got := rec.Header().Get(xhttp.CacheControl); got != "" {
+				t.Errorf("unexpected Cache-Control for noncanonical parameter: %q", got)
+			}
+		})
+	}
+}
+
+func TestAPIObjectResponseHeaders(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:          t,
+		endpoints:  []string{"GetObject", "HeadObject"},
+		objAPITest: testAPIObjectResponseHeaders,
+	})
+}
+
+func testAPIObjectResponseHeaders(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+	const key = "documents.zip"
+	archive := testZIPArchive(t).Bytes()
+	reader := mustGetPutObjReader(t, bytes.NewReader(archive), int64(len(archive)), "", "")
+	opts := ObjectOptions{UserDefined: map[string]string{xhttp.ContentDisposition: "inline"}}
+	if _, err := obj.PutObject(t.Context(), bucket, key, reader, opts); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := json.Marshal(getAnonReadOnlyObjectPolicy(bucket, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketPolicyConfig, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	params := url.Values{"response-content-disposition": {"attachment"}}
+	for _, tc := range []struct {
+		object, disposition string
+		body                []byte
+	}{
+		{key, "inline", archive},
+		{key + "/entry.txt", "", []byte("archive content")},
+	} {
+		target := makeTestTargetURL("", bucket, tc.object, params)
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, mode := range []string{"anonymous", "signed-v2", "signed-v4", "presigned-v2", "presigned-v4"} {
+				t.Run(backend+"/"+tc.object+"/"+method+"/"+mode, func(t *testing.T) {
+					req, err := newTestRequest(method, target, 0, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.object != key {
+						req.Header.Set(xMinIOExtract, "true")
+					}
+					if mode != "signed-v4" {
+						req.Header.Del(xhttp.AmzContentSha256)
+					}
+					want := "attachment"
+					switch mode {
+					case "anonymous":
+						want = tc.disposition
+					case "signed-v2":
+						err = signRequestV2(req, cred.AccessKey, cred.SecretKey)
+					case "signed-v4":
+						err = signRequestV4(req, cred.AccessKey, cred.SecretKey)
+					case "presigned-v2":
+						err = preSignV2(req, cred.AccessKey, cred.SecretKey, 600)
+					case "presigned-v4":
+						err = preSignV4(req, cred.AccessKey, cred.SecretKey, 600)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.RequestURI = req.URL.RequestURI()
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+					}
+					if got := rec.Header().Get(xhttp.ContentDisposition); got != want {
+						t.Errorf("Content-Disposition = %q, want %q", got, want)
+					}
+					wantBody := tc.body
+					if method == http.MethodHead {
+						wantBody = nil
+					}
+					if !bytes.Equal(rec.Body.Bytes(), wantBody) {
+						t.Errorf("unexpected %s response body of %d bytes", method, rec.Body.Len())
+					}
+				})
+			}
+		}
 	}
 }
 

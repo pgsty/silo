@@ -66,7 +66,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
-// supportedHeadGetReqParams - supported request parameters for GET and HEAD presigned request.
+// supportedHeadGetReqParams maps signed GET and HEAD parameters to response headers.
 var supportedHeadGetReqParams = map[string]string{
 	"response-expires":             xhttp.Expires,
 	"response-content-type":        xhttp.ContentType,
@@ -92,10 +92,19 @@ const (
 	maxSelectRequestSize = 2 << 20
 )
 
-// setHeadGetRespHeaders - set any requested parameters as response headers.
-func setHeadGetRespHeaders(w http.ResponseWriter, reqParams url.Values) {
+// setHeadGetRespHeaders applies response overrides only to authenticated reads.
+func setHeadGetRespHeaders(ctx context.Context, w http.ResponseWriter, reqParams url.Values) {
+	if len(reqParams) == 0 {
+		return
+	}
+	reqInfo := logger.GetReqInfo(ctx)
+	if reqInfo == nil || reqInfo.Cred.AccessKey == "" {
+		return
+	}
+
+	// Match the exact parameter names used by Signature V2 canonicalization.
 	for k, v := range reqParams {
-		if header, ok := supportedHeadGetReqParams[strings.ToLower(k)]; ok {
+		if header, ok := supportedHeadGetReqParams[k]; ok {
 			w.Header()[header] = []string{strings.Join(v, ",")}
 		}
 	}
@@ -605,7 +614,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 		setPartsCountHeaders(w, objInfo)
 	}
 
-	setHeadGetRespHeaders(w, r.Form)
+	setHeadGetRespHeaders(ctx, w, r.Form)
 
 	var iw io.Writer = w
 
@@ -1127,7 +1136,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 	}
 
 	// Set any additional requested response headers.
-	setHeadGetRespHeaders(w, r.Form)
+	setHeadGetRespHeaders(ctx, w, r.Form)
 
 	// Successful response.
 	if rs != nil || opts.PartNumber > 0 {
