@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -130,6 +131,101 @@ func testAPICopyObjectReplicaTaggingTimestampUnderKMS(obj ObjectLayer, instance,
 				if w.Code != http.StatusOK || w.Body.String() != data {
 					t.Fatalf("%s: GET %d %q", event.name, w.Code, w.Body.String())
 				}
+			}
+		})
+	}
+}
+
+func TestAPICopyObjectReplicaEncryption(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject", "PutObject"},
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+		wrapDisk:          func(disk StorageAPI) StorageAPI { return tagTestCapacityDisk{StorageAPI: disk} },
+		objAPITest:        testAPICopyObjectReplicaEncryption,
+	})
+}
+
+func testAPICopyObjectReplicaEncryption(obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+	oldKMS, oldAuto := GlobalKMS, globalAutoEncryption
+	GlobalKMS, globalAutoEncryption = kms.NewStub("bucket-key"), false
+	defer func() { GlobalKMS, globalAutoEncryption = oldKMS, oldAuto }()
+	if err := GlobalKMS.CreateKey(t.Context(), &kms.CreateKeyRequest{Name: "version-key"}); err != nil {
+		t.Fatal(err)
+	}
+	defer setCopyChecksumCompression(false)()
+	data := bytes.Repeat([]byte("replica contents"), 1024)
+	kmsContext := base64.StdEncoding.EncodeToString([]byte(`{"project":"archive"}`))
+	for _, tc := range []struct {
+		name                                string
+		source, want                        crypto.Type
+		bucketKMS, explicitS3, otherVersion bool
+	}{
+		{name: "s3", source: crypto.S3, want: crypto.S3},
+		{name: "kms", source: crypto.S3KMS, want: crypto.S3KMS},
+		{name: "s3-over-bucket-kms", source: crypto.S3, want: crypto.S3, bucketKMS: true},
+		{name: "kms-over-bucket-key", source: crypto.S3KMS, want: crypto.S3KMS, bucketKMS: true},
+		{name: "explicit-s3", source: crypto.S3KMS, want: crypto.S3, explicitS3: true},
+		{name: "different-version", source: crypto.S3KMS, otherVersion: true},
+	} {
+		t.Run(backend+"/"+tc.name, func(t *testing.T) {
+			key := tc.name + ".txt"
+			headers := map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionAES}
+			if tc.source == crypto.S3KMS {
+				headers[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionKMS
+				headers[xhttp.AmzServerSideEncryptionKmsID] = "version-key"
+				headers[xhttp.AmzServerSideEncryptionKmsContext] = kmsContext
+			}
+			putCopyChecksumSource(t, router, creds, bucket, key, data, headers)
+			source, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+			if err != nil || source.VersionID == "" {
+				t.Fatalf("source version %q: %v", source.VersionID, err)
+			}
+			if tc.bucketKMS {
+				config := []byte(`<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>bucket-key</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`)
+				if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketSSEConfig, config); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if _, err := globalBucketMetadataSys.Delete(t.Context(), bucket, bucketSSEConfig); err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+			version := source.VersionID
+			update := map[string]string{
+				xhttp.AmzMetadataDirective:        replaceDirective,
+				xhttp.AmzObjectTagging:            "state=archived",
+				xhttp.MinIOSourceTaggingTimestamp: source.ModTime.Add(time.Hour).Format(time.RFC3339Nano),
+			}
+			if tc.explicitS3 {
+				update[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionAES
+			}
+			if tc.otherVersion {
+				version = mustGetUUID()
+				update[xhttp.AmzCopySource] = "/" + bucket + "/" + key + "?versionId=" + source.VersionID
+			}
+			sendReplicaLockCopy(t, router, creds, bucket, key, version, update)
+			opts := ObjectOptions{VersionID: version}
+			got, err := obj.GetObjectInfo(t.Context(), bucket, key, opts)
+			if err != nil || got.VersionID != version || got.UserTags != "state=archived" {
+				t.Fatalf("version=%q tags=%q err=%v", got.VersionID, got.UserTags, err)
+			}
+			if kind, _ := crypto.IsEncrypted(got.UserDefined); kind != tc.want {
+				t.Errorf("encryption=%v, want %v", kind, tc.want)
+			}
+			if tc.want == crypto.S3KMS {
+				if got.UserDefined[crypto.MetaKeyID] != "version-key" || got.UserDefined[crypto.MetaContext] != kmsContext {
+					t.Error("replica lost its KMS key ID or context")
+				}
+			} else if _, ok := got.UserDefined[crypto.MetaContext]; ok {
+				t.Error("unexpected KMS context")
+			}
+			if tc.want != nil && got.IsCompressed() {
+				t.Error("encrypted replica was compressed despite compression policy")
+			}
+			if !bytes.Equal(readCopyChecksumObject(t, obj, bucket, key, opts), data) {
+				t.Error("replica contents changed")
 			}
 		})
 	}

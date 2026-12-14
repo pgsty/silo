@@ -1405,10 +1405,14 @@ func selfCopyNeedsQuota(srcVersionID string, dstOpts ObjectOptions, rewritesData
 		// Metadata updates stay on the current version, even after suspension.
 		return false
 	}
+	return !selfCopyTargetsSameVersion(srcVersionID, dstOpts)
+}
+
+func selfCopyTargetsSameVersion(srcVersionID string, dstOpts ObjectOptions) bool {
 	if dstOpts.Versioned && dstOpts.VersionID == "" {
-		return true // The object layer assigns a new version ID.
+		return false // The object layer assigns a new version ID.
 	}
-	return normalizeVersionID(srcVersionID) != normalizeVersionID(dstOpts.VersionID)
+	return normalizeVersionID(srcVersionID) == normalizeVersionID(dstOpts.VersionID)
 }
 
 // preserveCopyTransformMetadata keeps the metadata needed to read reused
@@ -1741,6 +1745,24 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	if isMaxObjectSize(srcInfo.Size) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
 		return
+	}
+
+	// Replication updates metadata by copying a version onto itself. A
+	// rewrite must retain that replica's encryption ahead of bucket defaults
+	// unless the sender explicitly chose another mode. Compression below
+	// also depends on the effective destination headers.
+	if replicaTrusted && cpSrcDstSame && selfCopyTargetsSameVersion(srcInfo.VersionID, dstOpts) && !crypto.Requested(authReq.Header) {
+		switch kind, _ := crypto.IsEncrypted(srcInfo.UserDefined); kind {
+		case crypto.S3:
+			r.Header.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+			r.Header.Del(xhttp.AmzServerSideEncryptionKmsID)
+		case crypto.S3KMS:
+			r.Header.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+			r.Header.Set(xhttp.AmzServerSideEncryptionKmsID, srcInfo.KMSKeyID())
+			if value, ok := srcInfo.UserDefined[crypto.MetaContext]; ok {
+				r.Header.Set(xhttp.AmzServerSideEncryptionKmsContext, value)
+			}
+		}
 	}
 
 	// We have to copy metadata only if source and destination are same.
