@@ -180,7 +180,7 @@ type s3HFlag uint8
 
 const (
 	// when provided, disables Gzip compression.
-	noGZS3HFlag = 1 << iota
+	noGZS3HFlag s3HFlag = 1 << iota
 
 	// when provided, enables only tracing of headers. Otherwise, both headers
 	// and body are traced.

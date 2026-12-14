@@ -37,6 +37,7 @@ import (
 	"github.com/minio/minio/internal/config"
 	"github.com/minio/minio/internal/event/target"
 	"github.com/minio/minio/internal/kms"
+	"github.com/minio/minio/internal/mcontext"
 	"github.com/minio/mux"
 )
 
@@ -303,6 +304,76 @@ func TestAdminServerInfo(t *testing.T) {
 
 	if results.Region != globalMinioDefaultRegion {
 		t.Errorf("Expected %s, got %s", globalMinioDefaultRegion, results.Region)
+	}
+}
+
+func TestAdminRouteTraceModes(t *testing.T) {
+	bed, err := prepareAdminErasureTestBed(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bed.TearDown()
+
+	// Tracing is configured before authentication. Use unsigned requests to
+	// check the registered modes without starting any administrative work.
+	for _, tt := range []struct {
+		method, path string
+		wantBody     bool
+	}{
+		{http.MethodGet, "/inspect-data", false},
+		{http.MethodPost, "/inspect-data", false},
+		{http.MethodGet, "/metrics", false},
+		{http.MethodGet, "/profiling/download", false},
+		{http.MethodPost, "/profile", false},
+		{http.MethodGet, "/info", true},
+	} {
+		t.Run(tt.method+tt.path, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, adminPathPrefix+adminAPIVersionPrefix+tt.path, nil)
+			rec := httptest.NewRecorder()
+			handler := httpTracerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				bed.router.ServeHTTP(w, r)
+				tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
+				if !ok || tc.FuncName == "" || !tc.ResponseRecorder.LogErrBody {
+					t.Fatal("expected a traced handler with error logging enabled")
+				}
+				if tc.RequestRecorder.LogBody != tt.wantBody || tc.ResponseRecorder.LogAllBody != tt.wantBody {
+					t.Errorf("request and response body tracing = %t, %t, want both %t",
+						tc.RequestRecorder.LogBody, tc.ResponseRecorder.LogAllBody, tt.wantBody)
+				}
+			}))
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusForbidden)
+			}
+		})
+	}
+
+	// A successful stream still delivers the requested sample to the client.
+	query := url.Values{
+		"n":       {"1"},
+		"by-host": {"true"},
+		"types":   {fmt.Sprintf("%d", madmin.MetricsMem)},
+	}
+	req, err := buildAdminRequest(query, http.MethodGet, "/metrics", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := req.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	rec, trace := recordHTTPTrace(t, req, bed.router)
+	if rec.Code != http.StatusOK || trace.RespInfo.StatusCode != rec.Code {
+		t.Fatalf("metrics status = %d, traced status = %d", rec.Code, trace.RespInfo.StatusCode)
+	}
+	var sample madmin.RealtimeMetrics
+	if err := json.Unmarshal(rec.Body.Bytes(), &sample); err != nil {
+		t.Fatal(err)
+	}
+	if !sample.Final || len(sample.Hosts) != 1 || sample.ByHost[sample.Hosts[0]].Mem == nil {
+		t.Error("expected one final memory sample")
+	}
+	if string(trace.ReqInfo.Body) != "<BLOB>" || string(trace.RespInfo.Body) != "<BLOB>" {
+		t.Error("expected placeholders for both metrics bodies")
 	}
 }
 
