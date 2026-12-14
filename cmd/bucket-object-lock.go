@@ -401,6 +401,11 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 	if err != nil {
 		return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 	}
+	// Match putOpts before checking the destination. Only trusted replication
+	// may select a version. Directory writes select the null version below.
+	if opts.VersionID != "" && !opts.ReplicationRequest {
+		return mode, retainDate, legalHold, ErrAccessDenied
+	}
 	if isDirObject(object) && opts.VersionID == "" {
 		opts.VersionID = nullVersionID
 	}

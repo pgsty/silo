@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -383,6 +384,36 @@ func testAPIVersionAddressedWriteRequiresReplicationTrust(obj ObjectLayer, insta
 		t.Fatal(err)
 	}
 	vid := info.VersionID
+
+	for _, tc := range []struct {
+		name, key, versionID string
+		trusted, replica     bool
+		wantCode             APIErrorCode
+		wantReads            []string
+	}{
+		{name: "new version", key: "addressed"},
+		{name: "explicit version", key: "addressed", versionID: vid, wantCode: ErrAccessDenied},
+		{name: "explicit null", key: "addressed", versionID: nullVersionID, wantCode: ErrAccessDenied},
+		{name: "invalid version", key: "addressed", versionID: "invalid", wantCode: ErrInvalidVersionID},
+		{name: "directory", key: "dir/", wantReads: []string{nullVersionID}},
+		{name: "trusted marker", key: "addressed", versionID: vid, trusted: true, wantReads: []string{vid}},
+		{name: "replica", key: "addressed", versionID: vid, trusted: true, replica: true},
+	} {
+		t.Run(instanceType+"/lock preflight/"+tc.name, func(t *testing.T) {
+			ctx := withReplicationTrust(t.Context(), tc.trusted, tc.replica)
+			r := httptest.NewRequestWithContext(ctx, http.MethodPut, "/", nil)
+			r.Form = url.Values{xhttp.VersionID: {tc.versionID}}
+			var reads []string
+			getInfo := func(_ context.Context, _, _ string, opts ObjectOptions) (ObjectInfo, error) {
+				reads = append(reads, opts.VersionID)
+				return ObjectInfo{}, VersionNotFound{}
+			}
+			_, _, _, code := checkPutObjectLockAllowed(ctx, r, bucket, tc.key, getInfo, ErrNone, ErrNone, isReplicaTrusted(ctx))
+			if code != tc.wantCode || !slices.Equal(reads, tc.wantReads) {
+				t.Fatalf("got %s, reads %q, want %s, reads %q", niceError(code), reads, niceError(tc.wantCode), tc.wantReads)
+			}
+		})
+	}
 
 	unchanged := func(t *testing.T) {
 		t.Helper()
