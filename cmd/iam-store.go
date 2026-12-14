@@ -2779,6 +2779,10 @@ func (store *IAMStoreSys) SetUserStatus(ctx context.Context, accessKey string, s
 
 // AddServiceAccount - add a new service account
 func (store *IAMStoreSys) AddServiceAccount(ctx context.Context, cred auth.Credentials) (updatedAt time.Time, err error) {
+	if !isCanonicalIAMAccessKey(cred.AccessKey) {
+		return updatedAt, errInvalidArgument
+	}
+
 	cache := store.lock()
 	defer store.unlock()
 
@@ -3037,6 +3041,10 @@ func (store *IAMStoreSys) ListAccessKeys(ctx context.Context) ([]auth.Credential
 
 // AddUser - adds/updates long term user account to storage.
 func (store *IAMStoreSys) AddUser(ctx context.Context, accessKey string, ureq madmin.AddOrUpdateUserReq) (updatedAt time.Time, err error) {
+	if !isCanonicalIAMAccessKey(accessKey) {
+		return updatedAt, errInvalidArgument
+	}
+
 	cache := store.lock()
 	defer store.unlock()
 

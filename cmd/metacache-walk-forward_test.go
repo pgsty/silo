@@ -137,10 +137,14 @@ func TestWalkDirLimit(t *testing.T) {
 	if err := s.MakeVol(t.Context(), bucket); err != nil {
 		t.Fatal(err)
 	}
+	// The directory object "k/" and a literal prefix share a disk directory.
+	// Their keys must be returned in logical order, even across page limits.
+	const literal = "k" + globalDirSuffixWithSlash
 	// In walk order. "p-q/" and "p/" are on the directory stack together.
 	keys := []string{
 		"d/1", "d/2", "d/3", "d/4", "e", "f", "g/h/1", "g/h/2", "g/i", "g/j/1",
-		"k/", "k/1", "p-q/1", "p-q/2", "p/1", "p/2", "z",
+		"k/", "k/1", "k0", literal + "1", literal + "sub" + globalDirSuffixWithSlash + "2",
+		"p-q/1", "p-q/2", "p/1", "p/2", "z",
 	}
 	for _, key := range keys {
 		fi := newFileInfo(key, 2, 2)
@@ -151,7 +155,7 @@ func TestWalkDirLimit(t *testing.T) {
 	}
 	// A drive that stops at its limit must return a prefix of the full walk:
 	// the merge across drives treats every name it skipped as missing there.
-	for _, marker := range []string{"", "d/2", "d/5", "g/h/2", "k/", "p-q/2", "p/2"} {
+	for _, marker := range []string{"", "d/2", "d/5", "g/h/2", "k/", "k0", literal + "1", literal + "sub/", "p-q/2", "p/2"} {
 		first, _ := slices.BinarySearch(keys, marker)
 		for limit := 0; limit <= len(keys)-first; limit++ {
 			var stream bytes.Buffer
@@ -297,7 +301,8 @@ func TestListObjectsForwardPagination(t *testing.T) {
 
 	t.Run("folder marker pages", func(t *testing.T) {
 		const root = "marker-pages/"
-		for _, k := range []string{"d/", "d/0", "d/1", "e/x", "e/y", "f", "g/a/b", "h", "i/", "j"} {
+		const literal = "d" + globalDirSuffixWithSlash
+		for _, k := range []string{"d/", "d/0", "d/1", literal + "x", "e/x", "e/y", "f", "g/a/b", "h", "i/", "j"} {
 			nullQuorumPut(t, z, bucket, root+k, nil, ObjectOptions{})
 		}
 		for _, tc := range []struct {
@@ -306,8 +311,10 @@ func TestListObjectsForwardPagination(t *testing.T) {
 		}{
 			{"d/", "", []string{"d/", "d/0", "d/1"}},
 			{"d/", "/", []string{"d/", "d/0", "d/1"}},
-			{"", "/", []string{"d/", "e/", "f", "g/", "h", "i/", "j"}},
-			{"d", "/", []string{"d/"}},
+			{"", "/", []string{"d/", literal, "e/", "f", "g/", "h", "i/", "j"}},
+			{"d", "/", []string{"d/", literal}},
+			{"d_", "/", []string{literal}},
+			{"d_", "", []string{literal + "x"}},
 		} {
 			for _, v := range []int{1, 2} {
 				for _, size := range []int{1, 2, 3} {

@@ -2008,6 +2008,11 @@ func (sys *IAMSys) CheckKey(ctx context.Context, accessKey string) (u UserIdenti
 		return newUserIdentity(globalActiveCred), true, nil
 	}
 
+	// Cached identities must meet the same name requirements as stored ones.
+	if !isCanonicalIAMAccessKey(accessKey) {
+		return u, false, nil
+	}
+
 	loadUserCalled := false
 	select {
 	case <-sys.configLoaded:

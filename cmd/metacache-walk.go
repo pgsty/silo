@@ -438,13 +438,13 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 				continue
 			}
 			if hasSuffixByte(entry, SlashSeparatorChar) {
-				if strings.HasSuffix(entry, globalDirSuffixWithSlash) {
-					// An explicit directory object has a known logical name.
-					name := strings.TrimSuffix(entry, globalDirSuffixWithSlash) + slashSeparator
-					if name >= forward {
-						entries[i] = name
+				// A directory marker and children under the literal disk name
+				// sort separately. Keep both candidates for the metadata pass.
+				if base, ok := strings.CutSuffix(entry, globalDirSuffixWithSlash); ok && base != "" {
+					name := base + slashSeparator
+					if name >= forward && strings.HasPrefix(name, prefix) {
+						entries = append(entries, name)
 					}
-					continue
 				}
 				// The disk directory may be a leaf object or contain children.
 				// Keep ancestors of the marker even though they compare smaller.
@@ -516,9 +516,9 @@ func (s *xlStorage) WalkDir(ctx context.Context, opts WalkDirOptions, wr io.Writ
 			// Check it by attempting to read metadata.
 			diskName := encodeDirObject(meta.name)
 
-			// A truncated cache must not end the walk. Treat it like a
-			// directory without its own object and still visit its children.
-			if !opts.SkipSetCaches || !isSetLocalCache(opts.Bucket, meta.name) {
+			// The marker candidate owns the metadata of a suffixed directory.
+			// Visit its literal name and skipped set caches for children only.
+			if !strings.HasSuffix(entry, globalDirSuffix) && (!opts.SkipSetCaches || !isSetLocalCache(opts.Bucket, meta.name)) {
 				meta.metadata, err = read(pathJoinBuf(sb, volumeDir, diskName, xlStorageFormatFile), true)
 				if err != nil {
 					return err

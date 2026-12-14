@@ -411,13 +411,63 @@ func TestIAMLoadStoredAccessKey(t *testing.T) {
 	}
 }
 
+func TestIAMAccessKeyInventory(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	// Canonical names may share a prefix with an existing record.
+	users := []string{"team", "team/" + iamIdentityFile, "team.json/reader", "staff" + globalDirSuffix}
+	for _, key := range users {
+		_, err := f.sys.CreateUser(f.ctx, key, madmin.AddOrUpdateUserReq{SecretKey: "test-password", Status: madmin.AccountEnabled})
+		mustIAM(t, err)
+		_, err = f.sys.PolicyDBSet(f.ctx, key, "readonly", regUser, false)
+		mustIAM(t, err)
+	}
+	services := []string{globalDirSuffix, "ops" + globalDirSuffixWithSlash + "daily", "ops/key" + globalDirSuffix}
+	for _, key := range services {
+		f.service(t, key)
+	}
+
+	// Use a fresh cache so a lookup cannot fill in a missing list entry.
+	store := f.sibling(t)
+	for _, key := range users {
+		if u, ok := store.GetUser(key); !ok || u.Credentials.AccessKey != key {
+			t.Errorf("missing user %q after reload", key)
+		}
+		if mp, ok := store.GetMappedPolicy(key, false); !ok || mp.Policies != "readonly" {
+			t.Errorf("missing policy for %q after reload", key)
+		}
+	}
+	for _, key := range services {
+		if u, ok := store.GetUser(key); !ok || u.Credentials.AccessKey != key || u.Credentials.ParentUser != f.parent.AccessKey {
+			t.Errorf("missing service account %q after reload", key)
+		}
+	}
+}
+
 func TestIAMRejectNoncanonicalAccessKey(t *testing.T) {
 	// No storage is attached. Rejection must precede reads and expiry cleanup.
 	ctx := t.Context()
 	objects := newIAMObjectStore(nil, MinIOUsersSysType)
 	ies := newIAMEtcdStore(nil, MinIOUsersSysType)
+	sys := NewIAMSys()
+	sys.store = &IAMStoreSys{IAMStorageAPI: objects}
+	close(sys.configLoaded)
 	expired := UTCNow().Add(-time.Hour)
-	for _, key := range []string{"", "/reader", "reader/", "team//reader", "team/./reader"} {
+	for _, key := range []string{"", "/reader", "reader/", "team//reader", "team/./reader", "team/../reader"} {
+		req := madmin.AddOrUpdateUserReq{SecretKey: "test-password", Status: madmin.AccountEnabled}
+		if _, err := sys.store.AddUser(ctx, key, req); !errors.Is(err, errInvalidArgument) {
+			t.Errorf("add user %q: %v", key, err)
+		}
+		cred := auth.Credentials{AccessKey: key, SecretKey: req.SecretKey, ParentUser: "team"}
+		if _, err := sys.store.AddServiceAccount(ctx, cred); !errors.Is(err, errInvalidArgument) {
+			t.Errorf("add service account %q: %v", key, err)
+		}
+
+		// A cached entry must follow the same rule as a fresh load.
+		objects.iamUsersMap[key] = newUserIdentity(auth.Credentials{AccessKey: key, SecretKey: req.SecretKey})
+		if _, ok, err := sys.CheckKey(ctx, key); err != nil || ok {
+			t.Errorf("check cached key %q: ok=%v, err=%v", key, ok, err)
+		}
+
 		loaded := make(map[string]UserIdentity)
 		for _, store := range []IAMStorageAPI{objects, ies} {
 			if err := store.loadUser(ctx, key, regUser, loaded); !errors.Is(err, errNoSuchUser) {
