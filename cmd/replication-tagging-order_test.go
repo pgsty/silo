@@ -633,3 +633,68 @@ func TestAPITaggingUnqualifiedCopyOrdering(t *testing.T) {
 		t.Logf("%s: unqualified COPY keeps stored ties and ordered deletion", instance)
 	}})
 }
+
+func TestAPICopyObjectReplicaTagPolicy(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"CopyObject"},
+		wrapDisk:  func(d StorageAPI) StorageAPI { return tagTestCapacityDisk{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig, enabledBucketVersioningConfig); err != nil {
+				t.Fatal(err)
+			}
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":["s3:GetObjectVersion","s3:ReplicateObject"],"Resource":"arn:aws:s3:::%[1]s/*"},
+				{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/*",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":["red","green"]}}}
+			]}`, bucket))
+
+			const (
+				older   = "2026-09-15T01:00:00Z"
+				current = "2026-09-15T02:00:00Z"
+				newer   = "2026-09-15T03:00:00Z"
+			)
+			for _, tc := range []struct {
+				name, stored, incoming, stamp string
+				status                        int
+				wantTags, wantStamp           string
+			}{
+				{"newer", "team=blue", "team=red", newer, http.StatusOK, "team=red", newer},
+				{"retained-allowed", "team=green", "team=red", older, http.StatusOK, "team=green", current},
+				{"retained-denied", "team=blue", "team=red", older, http.StatusForbidden, "team=blue", current},
+				{"retained-empty", "", "team=red", "", http.StatusForbidden, "", current},
+				{"incoming-denied", "team=red", "team=blue", older, http.StatusForbidden, "team=red", current},
+			} {
+				t.Run(instance+"/"+tc.name, func(t *testing.T) {
+					oi, err := obj.PutObject(t.Context(), bucket, tc.name, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{
+						Versioned: true, UserDefined: map[string]string{xhttp.AmzObjectTagging: tc.stored, r5TagStamp: current},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					path := "/" + bucket + "/" + tc.name + "?versionId=" + oi.VersionID
+					oi.UserTags = tc.incoming
+					headers := getCopyObjMetadata(oi, "")
+					headers[xhttp.AmzCopySource] = path
+					headers[xhttp.MinIOSourceReplicationRequest] = "true"
+					headers[xhttp.AmzMetadataDirective] = "REPLACE"
+					headers["X-Amz-Meta-Revision"] = "updated"
+					if tc.stamp != "" {
+						headers[xhttp.MinIOSourceTaggingTimestamp] = tc.stamp
+					}
+					w := r5Request(t, router, user, http.MethodPut, path, "", headers)
+					if w.Code != tc.status {
+						t.Fatalf("CopyObject status = %d, want %d: %s", w.Code, tc.status, w.Body.String())
+					}
+					got := r5Stored(t, obj, bucket, tc.name, oi.VersionID, tc.wantTags, tc.wantStamp)
+					// A successful copy can retain the same tags. Check the metadata independently.
+					_, updated := caseInsensitiveMap(got.UserDefined).Lookup("X-Amz-Meta-Revision")
+					if updated != (tc.status == http.StatusOK) {
+						t.Errorf("metadata updated = %v for status %d", updated, tc.status)
+					}
+				})
+			}
+		},
+	})
+}

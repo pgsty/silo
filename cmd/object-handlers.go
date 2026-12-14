@@ -2092,15 +2092,14 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.UserDefined[xhttp.AmzObjectTagging] = objTags
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp] = monotonicMetadataTimestamp(UTCNow().Format(time.RFC3339Nano), localTagTimestamp)
 	}
-	if !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
-		finalDstTags := srcInfo.UserDefined[xhttp.AmzObjectTagging]
-		if finalDstTags != srcInfo.UserTags {
-			if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
-				return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &finalDstTags)
-			}); s3Error != ErrNone {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
-				return
-			}
+	// PutObject already authorized objTags from the source (COPY) or request
+	// (REPLACE). Replication can retain different destination tags in either case.
+	if finalDstTags := srcInfo.UserDefined[xhttp.AmzObjectTagging]; finalDstTags != objTags {
+		if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
+			return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &finalDstTags)
+		}); s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+			return
 		}
 	}
 	// SSE-C rotation snapshots reserved metadata before the tag decision. Its
