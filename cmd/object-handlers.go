@@ -1382,6 +1382,20 @@ func copyRewritesObjectData(metadataOnly bool, srcOpts, dstOpts ObjectOptions) b
 	return true
 }
 
+// selfCopyNeedsQuota reports whether the result occupies a different version
+// of the same key. The usage scanner counts each version at its logical size,
+// even when versions share the underlying data.
+func selfCopyNeedsQuota(srcVersionID string, dstOpts ObjectOptions, rewritesData bool) bool {
+	if !dstOpts.Versioned && !rewritesData {
+		// Metadata updates stay on the current version, even after suspension.
+		return false
+	}
+	if dstOpts.Versioned && dstOpts.VersionID == "" {
+		return true // The object layer assigns a new version ID.
+	}
+	return normalizeVersionID(srcVersionID) != normalizeVersionID(dstOpts.VersionID)
+}
+
 // preserveCopyTransformMetadata keeps the metadata needed to read reused
 // source bytes. REPLACE may omit these fields or supply replica metadata for
 // other bytes. Even an empty multipart marker is significant.
@@ -2152,7 +2166,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// server-side checksum recomputation; both of those rewrite the object data.
 	metadataOnly := srcInfo.metadataOnly && !srcInfo.Legacy && !dstOpts.WantServerSideChecksumType.IsSet()
 
-	if copyRewritesObjectData(metadataOnly, copySrcOpts, dstOpts) {
+	rewritesData := copyRewritesObjectData(metadataOnly, copySrcOpts, dstOpts)
+	if rewritesData {
 		// A full copy has its own data. Restore state belongs to the
 		// temporary local copy of the tiered source.
 		for _, key := range restoreFieldKeys {
@@ -2201,6 +2216,15 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// is requested, we need to read the source to recompute the checksum.
 	if dstOpts.WantServerSideChecksumType.IsSet() {
 		srcInfo.metadataOnly = false
+	}
+
+	// Other keys were checked above. For a self-copy, wait until the write
+	// plan is final and the request has passed the invalid-copy check.
+	if cpSrcDstSame && selfCopyNeedsQuota(srcInfo.VersionID, dstOpts, rewritesData) {
+		if err := enforceBucketQuotaHard(lockCtx, dstBucket, actualSize); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
 	}
 
 	var objInfo ObjectInfo

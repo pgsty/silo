@@ -83,7 +83,7 @@ func TestIsBktQuotaCfgReplicated(t *testing.T) {
 	}
 }
 
-func setMultipartTestQuota(t *testing.T, bucket string, size int) {
+func setTestBucketQuota(t *testing.T, bucket string, size int) {
 	t.Helper()
 	config, err := json.Marshal(madmin.BucketQuota{Type: madmin.HardQuota, Size: uint64(size)})
 	if err != nil {
@@ -118,7 +118,7 @@ func TestCompleteMultipartBucketQuota(t *testing.T) {
 						t.Fatalf("%s completion returned %d, want %d: %s", key, rec.Code, want, rec.Body.String())
 					}
 				}
-				setMultipartTestQuota(t, bucket, len(data[0])+512)
+				setTestBucketQuota(t, bucket, len(data[0])+512)
 				complete(etags, full, http.StatusBadRequest)
 				if _, err := obj.GetObjectInfo(ctx, bucket, key, ObjectOptions{}); !isErrObjectNotFound(err) {
 					t.Fatalf("rejected object is visible: %v", err)
@@ -128,7 +128,7 @@ func TestCompleteMultipartBucketQuota(t *testing.T) {
 					t.Fatalf("lost parts after quota error: %d, %v", len(parts.Parts), err)
 				}
 				if key == "retry" {
-					setMultipartTestQuota(t, bucket, 4*len(full))
+					setTestBucketQuota(t, bucket, 4*len(full))
 					complete(etags, full, http.StatusOK)
 				} else {
 					complete(etags[:1], data[0], http.StatusOK)
@@ -158,7 +158,7 @@ func TestCopyPartBucketQuotaUsesRangeLength(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			setMultipartTestQuota(t, bucket, 4096)
+			setTestBucketQuota(t, bucket, 4096)
 			for _, tc := range []struct {
 				span string
 				want int
@@ -185,6 +185,107 @@ func TestCopyPartBucketQuotaUsesRangeLength(t *testing.T) {
 			parts, err := obj.ListObjectParts(ctx, bucket, key, mp.UploadID, 0, 10, ObjectOptions{})
 			if err != nil || len(parts.Parts) != 1 || parts.Parts[0].Size != 1024 {
 				t.Fatalf("unexpected range parts: %+v, %v", parts.Parts, err)
+			}
+		},
+	})
+}
+
+func TestSelfCopyNeedsQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		src     string
+		dst     ObjectOptions
+		rewrite bool
+		want    bool
+	}{
+		{"unversioned rewrite", "", ObjectOptions{}, true, false},
+		{"new version sharing data", "v1", ObjectOptions{Versioned: true}, false, true},
+		{"new version from null", "", ObjectOptions{Versioned: true}, true, true},
+		{"directory null version", "", ObjectOptions{Versioned: true, VersionID: nullVersionID}, true, false},
+		{"same named version", "v1", ObjectOptions{Versioned: true, VersionID: "v1"}, true, false},
+		{"different named version", "v1", ObjectOptions{Versioned: true, VersionID: "v2"}, false, true},
+		{"suspended metadata update", "v1", ObjectOptions{VersionSuspended: true}, false, false},
+		{"suspended write to null", "v1", ObjectOptions{VersionSuspended: true}, true, true},
+		{"suspended null replacement", nullVersionID, ObjectOptions{VersionSuspended: true}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := selfCopyNeedsQuota(tc.src, tc.dst, tc.rewrite); got != tc.want {
+				t.Fatalf("selfCopyNeedsQuota = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCopyObjectVersionQuota(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject", "PutObject"},
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+		wrapDisk:          func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			// An existing checksum lets a metadata update share non-inline data.
+			const key = "versioned"
+			data := bytes.Repeat([]byte("abcdefgh"), 256*1024)
+			putCopyChecksumSource(t, router, creds, bucket, key, data, map[string]string{
+				xhttp.AmzChecksumCRC32: mustChecksum(t, hash.ChecksumCRC32, data),
+			})
+			current := func() ObjectInfo {
+				t.Helper()
+				oi, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return oi
+			}
+			before := current()
+			if before.Inlined || before.VersionID == "" {
+				t.Fatal("expected a named version with non-inline data")
+			}
+			copySelf := func(headers map[string]string, want APIErrorCode) {
+				t.Helper()
+				rec := copyChecksumRequest(t, router, creds, bucket, key, key, headers)
+				if want == ErrNone {
+					if rec.Code != http.StatusOK {
+						t.Fatalf("CopyObject returned %d: %s", rec.Code, rec.Body.String())
+					}
+					return
+				}
+				expected := errorCodes.ToAPIErr(want)
+				if rec.Code != expected.HTTPStatusCode || apiErrorCode(t, rec) != expected.Code {
+					t.Fatalf("expected %s, got %d: %s", expected.Code, rec.Code, rec.Body.String())
+				}
+			}
+
+			setTestBucketQuota(t, bucket, len(data))
+			replace := map[string]string{xhttp.AmzMetadataDirective: "REPLACE"}
+			rewrite := map[string]string{
+				xhttp.AmzMetadataDirective: "REPLACE",
+				xhttp.AmzChecksumAlgo:      hash.ChecksumSHA256.String(),
+			}
+			copySelf(nil, ErrInvalidCopyDest)
+			copySelf(replace, ErrAdminBucketQuotaExceeded)
+			copySelf(rewrite, ErrAdminBucketQuotaExceeded)
+			if after := current(); after.VersionID != before.VersionID || after.NumVersions != before.NumVersions {
+				t.Fatal("rejected copy changed the stored versions")
+			}
+
+			setTestBucketQuota(t, bucket, 4*len(data))
+			copySelf(replace, ErrNone)
+			added := current()
+			if added.VersionID == "" || added.VersionID == before.VersionID {
+				t.Fatal("expected a new version after raising the quota")
+			}
+
+			// Suspending versioning leaves the current named version in place.
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig,
+				[]byte(`<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`)); err != nil {
+				t.Fatal(err)
+			}
+			setTestBucketQuota(t, bucket, len(data))
+			copySelf(rewrite, ErrAdminBucketQuotaExceeded)
+			copySelf(replace, ErrNone)
+			if got := current().VersionID; got != added.VersionID {
+				t.Fatalf("metadata update changed version from %q to %q", added.VersionID, got)
 			}
 		},
 	})
