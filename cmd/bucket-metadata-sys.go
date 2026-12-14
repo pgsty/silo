@@ -89,6 +89,7 @@ func (sys *BucketMetadataSys) Remove(buckets ...string) {
 		delete(sys.metadataMap, bucket)
 		sys.clearLoadFailure(bucket)
 		globalBucketMonitor.DeleteBucket(bucket)
+		prefixUsageCache.Delete(bucket)
 	}
 	sys.Unlock()
 }
@@ -104,10 +105,12 @@ func (sys *BucketMetadataSys) RemoveStaleBuckets(diskBuckets set.StringSet) {
 		} // doesn't exist on disk remove from memory.
 		delete(sys.metadataMap, bucket)
 		globalBucketMonitor.DeleteBucket(bucket)
+		prefixUsageCache.Delete(bucket)
 	}
 	for bucket := range sys.loadFailed {
 		if !diskBuckets.Contains(bucket) {
 			sys.clearLoadFailure(bucket)
+			prefixUsageCache.Delete(bucket)
 		}
 	}
 }

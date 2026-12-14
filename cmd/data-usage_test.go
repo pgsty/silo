@@ -22,12 +22,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/cachevalue"
 )
 
@@ -540,6 +542,58 @@ func generateUsageTestFiles(t *testing.T, base, bucket string, nFolders, nFiles,
 			}
 		}
 	}
+}
+
+func TestPrefixUsageCachePerBucket(t *testing.T) {
+	ctx := t.Context()
+	z := configPools(t, 4, 4)
+	const photos, logs, reports = "usage-photos", "usage-logs", "usage-reports"
+	sys := NewBucketMetadataSys()
+	sys.Set(photos, newBucketMetadata(photos))
+	sys.Set(logs, newBucketMetadata(logs))
+	// A bucket can also be tracked solely by a failed metadata load.
+	sys.Lock()
+	sys.noteLoadFailure(reports)
+	sys.Unlock()
+	t.Cleanup(func() { sys.Remove(photos, logs, reports) })
+
+	save := func(pool int, bucket, prefix string, size int64) {
+		t.Helper()
+		cache := dataUsageCache{Info: dataUsageCacheInfo{Name: bucket}}
+		cache.replace(pathJoin(bucket, prefix), bucket, dataUsageEntry{Size: size})
+		if err := cache.save(ctx, z.serverPools[pool].sets[0], pathJoin(bucket, dataUsageCacheName)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(bucket string, want map[string]uint64) {
+		t.Helper()
+		got, err := loadPrefixUsageFromBackend(ctx, z, bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("prefix usage for %s = %v, want %v", bucket, got, want)
+		}
+	}
+
+	save(0, photos, "albums", 10)
+	save(1, photos, "albums", 15)
+	save(0, logs, "archive", 40)
+	check(photos, map[string]uint64{"albums": 25})
+	check(logs, map[string]uint64{"archive": 40})
+	check(reports, map[string]uint64{})
+
+	// New scanner results become visible on eviction. The other bucket
+	// should continue to use its cached totals.
+	save(0, photos, "albums", 50)
+	save(0, logs, "archive", 80)
+	save(1, reports, "daily", 5)
+	sys.RemoveStaleBuckets(set.CreateStringSet(photos))
+	check(photos, map[string]uint64{"albums": 25})
+	check(logs, map[string]uint64{"archive": 80})
+	check(reports, map[string]uint64{"daily": 5})
+	sys.Remove(photos)
+	check(photos, map[string]uint64{"albums": 65})
 }
 
 func TestDataUsageCacheSerialize(t *testing.T) {

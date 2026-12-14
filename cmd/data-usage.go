@@ -25,6 +25,7 @@ import (
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/minio/minio/internal/cachevalue"
+	"github.com/puzpuzpuz/xsync/v3"
 )
 
 const (
@@ -62,11 +63,11 @@ func storeDataUsageInBackend(ctx context.Context, objAPI ObjectLayer, dui <-chan
 	}
 }
 
-var prefixUsageCache = cachevalue.New[map[string]uint64]()
+// Each refresh function captures one bucket. Keep its cached result and
+// refresh schedule together until the bucket is removed.
+var prefixUsageCache = xsync.NewMapOf[string, *cachevalue.Cache[map[string]uint64]]()
 
-// loadPrefixUsageFromBackend returns prefix usages found in passed buckets
-//
-//	e.g.:  /testbucket/prefix => 355601334
+// loadPrefixUsageFromBackend sums a bucket's prefix sizes across all sets.
 func loadPrefixUsageFromBackend(ctx context.Context, objAPI ObjectLayer, bucket string) (map[string]uint64, error) {
 	z, ok := objAPI.(*erasureServerPools)
 	if !ok {
@@ -74,12 +75,12 @@ func loadPrefixUsageFromBackend(ctx context.Context, objAPI ObjectLayer, bucket 
 		return map[string]uint64{}, nil
 	}
 
-	cache := dataUsageCache{}
-
-	prefixUsageCache.InitOnce(30*time.Second,
+	usage, _ := prefixUsageCache.LoadOrCompute(bucket, cachevalue.New[map[string]uint64])
+	usage.InitOnce(30*time.Second,
 		// No need to fail upon Update() error, fallback to old value.
 		cachevalue.Opts{ReturnLastGood: true, NoWait: true},
 		func(ctx context.Context) (map[string]uint64, error) {
+			var cache dataUsageCache
 			m := make(map[string]uint64)
 			for _, pool := range z.serverPools {
 				for _, er := range pool.sets {
@@ -107,7 +108,7 @@ func loadPrefixUsageFromBackend(ctx context.Context, objAPI ObjectLayer, bucket 
 		},
 	)
 
-	return prefixUsageCache.GetWithCtx(ctx)
+	return usage.GetWithCtx(ctx)
 }
 
 func loadDataUsageFromBackend(ctx context.Context, objAPI ObjectLayer) (DataUsageInfo, error) {
