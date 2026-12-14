@@ -260,11 +260,12 @@ func TestAPIFederatedCopyObjectDestinationConditions(t *testing.T) {
 						putCopyChecksumSource(t, router, cred, dst, "target", []byte("original"), nil)
 					}
 					rec := federatedCopyRequest(t, router, cred, bucket, "source", dst, "target", tc.headers)
-					if rec.Code != tc.status {
+					switch {
+					case rec.Code != tc.status:
 						t.Errorf("COPY status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
-					} else if rec.Code == http.StatusPreconditionFailed {
+					case rec.Code == http.StatusPreconditionFailed:
 						multipartConditionError(t, rec, "PreconditionFailed")
-					} else if rec.Code == http.StatusNotFound {
+					case rec.Code == http.StatusNotFound:
 						multipartConditionError(t, rec, "NoSuchKey")
 					}
 					got := federationGetObject(t, router, cred, dst, "target", nil)
