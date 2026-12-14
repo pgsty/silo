@@ -63,6 +63,31 @@ func waitForListenPeers(ctx context.Context, ready <-chan struct{}, peers int) b
 	return ctx.Err() == nil
 }
 
+// A server-wide listener receives local and peer records in the same frame
+// format. Check every bucket before forwarding the original frame intact.
+// Reevaluate policy on each frame since a stream can stay open indefinitely.
+func allowListenNotification(ctx context.Context, r *http.Request, data []byte) bool {
+	var frame struct {
+		Records []struct {
+			S3 struct {
+				Bucket struct {
+					Name string `json:"name"`
+				} `json:"bucket"`
+			} `json:"s3"`
+		}
+	}
+	if err := json.Unmarshal(data, &frame); err != nil || len(frame.Records) == 0 {
+		return false
+	}
+	for _, record := range frame.Records {
+		bucket := record.S3.Bucket.Name
+		if bucket == "" || authorizeTargetWithTags(ctx, r, policy.ListenNotificationAction, bucket, "", "", "", nil) != ErrNone {
+			return false
+		}
+	}
+	return true
+}
+
 func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(newContext(r, w, "ListenNotification"))
 	defer cancel()
@@ -266,9 +291,12 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 	for {
 		select {
 		case ev := <-mergeCh:
-			_, err := w.Write(ev)
+			var writeErr error
+			if bucketName != "" || allowListenNotification(ctx, r, ev) {
+				_, writeErr = w.Write(ev)
+			}
 			grid.PutByteBuffer(ev)
-			if err != nil {
+			if writeErr != nil {
 				return
 			}
 			if len(mergeCh) == 0 {

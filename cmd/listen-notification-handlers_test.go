@@ -11,6 +11,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,8 +22,65 @@ import (
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/event"
 	"github.com/minio/minio/internal/grid"
+	"github.com/minio/minio/internal/logger"
 	"github.com/minio/minio/internal/pubsub"
 )
+
+func TestListenNotificationBucketPolicy(t *testing.T) {
+	ctx, iam, _ := prepareIAMRevisionFixture(t)
+	cred := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:ListenNotification","NotResource":"arn:aws:s3:::backups"},
+		{"Effect":"Deny","Action":"s3:ListenNotification","Resource":"arn:aws:s3:::archive"}
+	]}`)
+	info := &logger.ReqInfo{Cred: cred}
+	ctx = logger.SetReqInfo(ctx, info)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+
+	frame := func(buckets ...string) []byte {
+		t.Helper()
+		records := make([]event.Event, len(buckets))
+		for i, bucket := range buckets {
+			records[i].EventName = event.ObjectCreatedPut
+			records[i].S3.Bucket.Name = bucket
+		}
+		data, err := json.Marshal(struct{ Records []event.Event }{records})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"allowed", frame("photos"), true},
+		{"denied", frame("archive"), false},
+		{"excluded", frame("backups"), false},
+		{"all allowed", frame("photos", "music"), true},
+		{"mixed", frame("photos", "archive"), false},
+		{"empty bucket", frame("photos", ""), false},
+		{"missing bucket", []byte(`{"Records":[{}]}`), false},
+		{"empty records", frame(), false},
+		{"invalid JSON", []byte(`{"Records":`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := allowListenNotification(ctx, req, tc.data); got != tc.want {
+				t.Errorf("allowed = %t, want %t", got, tc.want)
+			}
+			if info.BucketName != "" {
+				t.Errorf("listener request bucket changed to %q", info.BucketName)
+			}
+		})
+	}
+
+	if _, err := iam.PolicyDBSet(ctx, cred.AccessKey, "", regUser, false); err != nil {
+		t.Fatal(err)
+	}
+	if allowListenNotification(ctx, req, frame("photos")) {
+		t.Error("listener retained access after policy removal")
+	}
+}
 
 func TestMirrorListenPeerBarrier(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
