@@ -50,9 +50,14 @@ import (
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/minio/minio-go/v7/pkg/tags"
+	"github.com/minio/minio/internal/arn"
+	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/config"
+	idplugin "github.com/minio/minio/internal/config/identity/plugin"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/ldap"
+	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -1547,8 +1552,172 @@ func targetIsLDAPAuthFailure(target error) bool {
 	return target != nil && target.Error() == "ldap authentication failed"
 }
 
+func assertSTSErrorResponse(t *testing.T, rec *httptest.ResponseRecorder, code STSErrorCode) {
+	t.Helper()
+	var resp STSErrorResponse
+	mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+	want := stsErrCodes.ToSTSErr(code)
+	if rec.Code != want.HTTPStatusCode || resp.Error.Code != want.Code {
+		t.Errorf("got %d %s, want %d %s", rec.Code, resp.Error.Code, want.HTTPStatusCode, want.Code)
+	}
+}
+
+func TestAssumeRolePolicyDuration(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "sts-limit", `{"Effect":"Deny","Action":["sts:AssumeRole"],
+		"Condition":{"NumericGreaterThan":{"sts:DurationSeconds":"1800"}}}`)
+	user := iamAdminUser(ctx, t, sys, "sts-user", "sts-limit")
+	member := iamAdminUser(ctx, t, sys, "sts-member", "readonly")
+	_, err := sys.AddUsersToGroup(ctx, "sts-group", []string{member.AccessKey})
+	mustIAM(t, err)
+	_, err = sys.PolicyDBSet(ctx, "sts-group", "sts-limit", regUser, true)
+	mustIAM(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		caller     auth.Credentials
+		requested  string
+		configured string
+		allowed    bool
+	}{
+		{"root", globalActiveCred, "", "", true},
+		{"no policy", iamAdminUser(ctx, t, sys, "sts-unmapped", ""), "", "", true},
+		{"at limit without explicit allow", user, "1800", "", true},
+		{"above limit", user, "1801", "", false},
+		{"group limit with default lifetime", member, "", "", false},
+		{"shorter configured lifetime", member, "3600", "15m", true},
+		{"longer configured lifetime", member, "900", "1h", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvMinioStsDuration, tc.configured)
+			form := url.Values{stsAction: {assumeRole}, stsVersion: {stsAPIVersion}}
+			if tc.requested != "" {
+				form.Set(stsDurationSeconds, tc.requested)
+			}
+			body := form.Encode()
+			req := httptest.NewRequest(http.MethodPost, "https://example.org/", strings.NewReader(body))
+			req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+			req.Header.Set(xhttp.AmzContentSha256, getSHA256Hash([]byte(body)))
+			req = signer.SignV4STS(*req, tc.caller.AccessKey, tc.caller.SecretKey, globalSite.Region())
+			rec := httptest.NewRecorder()
+			before := len(sys.store.GetSTSAndServiceAccounts())
+			(&stsAPIHandlers{}).AssumeRole(rec, req)
+			if tc.allowed {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected success, got HTTP %d", rec.Code)
+				}
+				var resp AssumeRoleResponse
+				mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+				if !resp.Result.Credentials.IsTemp() {
+					t.Error("missing temporary credentials")
+				}
+				return
+			}
+			assertSTSErrorResponse(t, rec, ErrSTSAccessDenied)
+			if len(sys.store.GetSTSAndServiceAccounts()) != before {
+				t.Error("denied request changed stored credentials")
+			}
+		})
+	}
+}
+
+func TestSTSDirectoryPolicyConditions(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "sts-directory", `{"Effect":"Deny","Action":["sts:AssumeRoleLDAPIdentity"],
+		"Condition":{"StringEquals":{"ldap:username":"alex","ldap:groups":"cn=staff,dc=example"}}}`)
+	req := httptest.NewRequest(http.MethodPost, "https://example.org/", nil)
+	req.Form = url.Values{stsAction: {ldapIdentity}}
+	cred := auth.Credentials{
+		ParentUser: "uid=alex,dc=example", Groups: []string{"cn=staff,dc=example"},
+		SessionToken: "session", Expiration: UTCNow().Add(time.Hour),
+	}
+	claims := stsClaims{ldapUserN: "alex", ldapUser: cred.ParentUser}
+	check := func() STSErrorCode {
+		return checkSTSAction(req, policy.AssumeRoleLDAPIdentityAction, cred, claims, time.Hour, "sts-directory")
+	}
+	if code := check(); code != ErrSTSAccessDenied {
+		t.Errorf("expected the directory name and group to match, got %v", code)
+	}
+	cred.Groups = nil
+	if code := check(); code != ErrSTSNone {
+		t.Errorf("expected a non-member to be allowed, got %v", code)
+	}
+	if req.Form.Get(stsAction) != ldapIdentity || cred.Claims != nil {
+		t.Error("policy evaluation changed the request or credentials")
+	}
+}
+
+func TestAssumeRoleWithCustomTokenPolicy(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "sts-custom", `{"Effect":"Deny","Action":["sts:AssumeRoleWithCustomToken"],
+		"Condition":{"NumericEquals":{"sts:DurationSeconds":"1800"}}}`)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(idplugin.AuthNSuccessResponse{User: "alex", MaxValiditySeconds: 1800})
+	}))
+	t.Cleanup(provider.Close)
+	u, err := xnet.ParseHTTPURL(provider.URL)
+	mustIAM(t, err)
+	role, err := arn.NewIAMRoleARN("sts-custom", "")
+	mustIAM(t, err)
+	const partial = "sts-custom,undefined"
+	for _, tc := range []struct {
+		name, policies, requested string
+		authz                     bool
+		want                      STSErrorCode
+	}{
+		{"partial role", partial, "900", false, ErrSTSNone},
+		{"partial role at provider limit", partial, "3600", false, ErrSTSAccessDenied},
+		{"missing role policies", "undefined", "3600", false, ErrSTSInvalidParameterValue},
+		{"external authorization only", "undefined", "3600", true, ErrSTSNone},
+		{"external authorization with local policy", partial, "900", true, ErrSTSNone},
+		{"local deny with external authorization", partial, "3600", true, ErrSTSAccessDenied},
+		{"policy load error", "unavailable", "900", true, ErrSTSInternalError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.authz {
+				iamAdminPlugin(t, true)
+			}
+			if tc.policies == "unavailable" {
+				store := sys.store.IAMStorageAPI
+				sys.store.IAMStorageAPI = &batchPolicyOutage{IAMStorageAPI: store, failed: tc.policies, err: errErasureReadQuorum}
+				t.Cleanup(func() { sys.store.IAMStorageAPI = store })
+			}
+			plugin := idplugin.New(t.Context(), idplugin.Args{
+				URL: u, RoleARN: role, RolePolicy: tc.policies, CloseRespFn: xhttp.DrainBody,
+			})
+			previous := newGlobalAuthNPluginFn()
+			setGlobalAuthNPlugin(plugin)
+			t.Cleanup(func() { setGlobalAuthNPlugin(previous) })
+			sys.rolesMap = plugin.GetRoleInfo()
+
+			req := httptest.NewRequest(http.MethodPost, "https://example.org/", nil)
+			req.Form = url.Values{
+				stsAction: {customTokenIdentity}, stsToken: {"test"}, stsRoleArn: {role.String()}, stsDurationSeconds: {tc.requested},
+			}
+			rec := httptest.NewRecorder()
+			before := len(sys.store.GetSTSAndServiceAccounts())
+			(&stsAPIHandlers{}).AssumeRoleWithCustomToken(rec, req)
+			if tc.want == ErrSTSNone {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected success, got HTTP %d", rec.Code)
+				}
+				var resp AssumeRoleWithCustomTokenResponse
+				mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+				if !resp.Result.Credentials.IsTemp() {
+					t.Error("missing temporary credentials")
+				}
+				return
+			}
+			assertSTSErrorResponse(t, rec, tc.want)
+			if len(sys.store.GetSTSAndServiceAccounts()) != before {
+				t.Error("failed request changed stored credentials")
+			}
+		})
+	}
+}
+
 func TestAssumeRoleWithCertificateChain(t *testing.T) {
-	_, sys := iamAdminFixture(t)
+	ctx, sys := iamAdminFixture(t)
 	sys.STSTLSConfig.Enabled = true
 
 	issue := func(name string, isCA bool, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
@@ -1581,6 +1750,9 @@ func TestAssumeRoleWithCertificateChain(t *testing.T) {
 	intermediate, intermediateKey := issue("intermediate", true, root, rootKey)
 	leaf, _ := issue("readonly", false, intermediate, intermediateKey)
 	direct, _ := issue("readonly", false, root, rootKey)
+	batchAuthzPolicy(ctx, t, sys, "sts-certificate", `{"Effect":"Deny","Action":["sts:AssumeRoleWithClientCertificate"]}`)
+	restricted, _ := issue("sts-certificate", false, root, rootKey)
+	unmapped, _ := issue("sts-undefined", false, root, rootKey)
 	longChain := append([]*x509.Certificate{leaf}, slices.Repeat([]*x509.Certificate{intermediate}, 11)...)
 
 	previousRoots := globalRootCAs
@@ -1595,6 +1767,8 @@ func TestAssumeRoleWithCertificateChain(t *testing.T) {
 		wantErr    STSErrorCode
 	}{
 		{"directly issued leaf", []*x509.Certificate{direct}, false, ErrSTSNone},
+		{"mapped policy denies issuance", []*x509.Certificate{restricted}, false, ErrSTSAccessDenied},
+		{"missing policy keeps storage error", []*x509.Certificate{unmapped}, false, ErrSTSInternalError},
 		{"verified chain", []*x509.Certificate{leaf, intermediate}, false, ErrSTSNone},
 		{"missing intermediate", []*x509.Certificate{leaf}, false, ErrSTSInvalidClientCertificate},
 		{"single leaf without verification", []*x509.Certificate{leaf}, true, ErrSTSNone},
@@ -1627,12 +1801,7 @@ func TestAssumeRoleWithCertificateChain(t *testing.T) {
 				}
 				return
 			}
-			var resp STSErrorResponse
-			mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-			want := stsErrCodes.ToSTSErr(tc.wantErr)
-			if rec.Code != want.HTTPStatusCode || resp.Error.Code != want.Code {
-				t.Errorf("got %d %s, want %d %s", rec.Code, resp.Error.Code, want.HTTPStatusCode, want.Code)
-			}
+			assertSTSErrorResponse(t, rec, tc.wantErr)
 		})
 	}
 }

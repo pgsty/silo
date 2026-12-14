@@ -244,6 +244,37 @@ func checkAssumeRoleAuth(ctx context.Context, r *http.Request) (auth.Credentials
 	return user, ErrNone
 }
 
+// checkSTSAction honors local denies even when an authorization plugin
+// handles later requests. An explicit STS allow is never required.
+func checkSTSAction(r *http.Request, action policy.Action, cred auth.Credentials, claims map[string]any, duration time.Duration, policies ...string) STSErrorCode {
+	// Like CurrentPolicies, GetCombinedPolicy skips confirmed missing names
+	// but returns a load error if the policy set could be incomplete.
+	combined, err := globalIAMSys.GetCombinedPolicy(policies...)
+	if err != nil {
+		iamLogIf(r.Context(), err)
+		return ErrSTSInternalError
+	}
+	if combined.IsEmpty() {
+		return ErrSTSNone
+	}
+
+	// Newly issued credentials carry claims only in the signed token.
+	cred.Claims = claims
+	// getConditionValues rebuilds Form from the query. Preserve the parsed POST.
+	values := getConditionValues(r.Clone(r.Context()), "", cred)
+	// Use whole seconds of the effective lifetime after defaults and provider limits.
+	values[stsDurationSeconds] = []string{strconv.FormatInt(int64(duration/time.Second), 10)}
+	if !combined.IsAllowed(policy.Args{
+		Action:          action,
+		DenyOnly:        true,
+		ConditionValues: values,
+		Claims:          claims,
+	}) {
+		return ErrSTSAccessDenied
+	}
+	return ErrSTSNone
+}
+
 func parseForm(r *http.Request) error {
 	if err := r.ParseForm(); err != nil {
 		return err
@@ -532,10 +563,13 @@ func (sts *stsAPIHandlers) AssumeRole(w http.ResponseWriter, r *http.Request) {
 		claims[tokenRevokeTypeClaim] = tokenRevokeType
 	}
 
-	// Validate that user.AccessKey's policies can be retrieved - it may not
-	// be in case the user is disabled.
-	if _, err = globalIAMSys.PolicyDBGet(user.AccessKey, user.Groups...); err != nil {
+	policies, err := globalIAMSys.PolicyDBGet(user.AccessKey, user.Groups...)
+	if err != nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, err)
+		return
+	}
+	if code := checkSTSAction(r, policy.AssumeRoleAction, user, user.Claims, duration, policies...); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
 		return
 	}
 
@@ -988,6 +1022,11 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 	// of large number of groups
 	cred.Groups = groupDistNames
 
+	if code := checkSTSAction(r, policy.AssumeRoleLDAPIdentityAction, cred, claims, expiryDur, ldapPolicies...); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
+		return
+	}
+
 	// Set the newly generated credentials, policyName is empty on purpose
 	// LDAP policies are applied automatically using their ldapUser, ldapGroups
 	// mapping.
@@ -1176,6 +1215,11 @@ func (sts *stsAPIHandlers) AssumeRoleWithCertificate(w http.ResponseWriter, r *h
 
 	tmpCredentials.ParentUser = parentUser
 	policyName := certificate.Subject.CommonName
+	if code := checkSTSAction(r, policy.AssumeRoleWithClientCertificateAction, tmpCredentials, claims, expiry, policyName); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
+		return
+	}
+
 	updatedAt, err := globalIAMSys.SetTempUser(ctx, tmpCredentials.AccessKey, tmpCredentials, policyName)
 	if err != nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInternalError, err)
@@ -1303,7 +1347,8 @@ func (sts *stsAPIHandlers) AssumeRoleWithCustomToken(w http.ResponseWriter, r *h
 	parentUser := "custom" + getKeySeparator() + res.Success.User
 
 	// metadata map
-	claims[expClaim] = UTCNow().Add(time.Duration(expiry) * time.Second).Unix()
+	duration := time.Duration(expiry) * time.Second
+	claims[expClaim] = UTCNow().Add(duration).Unix()
 	claims[subClaim] = parentUser
 	claims[roleArnClaim] = roleArn.String()
 	claims[parentClaim] = parentUser
@@ -1331,6 +1376,11 @@ func (sts *stsAPIHandlers) AssumeRoleWithCustomToken(w http.ResponseWriter, r *h
 	}
 
 	tmpCredentials.ParentUser = parentUser
+	if code := checkSTSAction(r, policy.AssumeRoleWithCustomTokenAction, tmpCredentials, claims, duration, policyName); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
+		return
+	}
+
 	updatedAt, err := globalIAMSys.SetTempUser(ctx, tmpCredentials.AccessKey, tmpCredentials, "")
 	if err != nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInternalError, err)
