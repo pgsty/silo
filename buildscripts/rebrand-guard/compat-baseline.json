@@ -810,6 +810,7 @@
     "/replication",
     "/replication/diff",
     "/replication/mrf",
+    "/replicator.lock",
     "/reports",
     "/restore-config-history-kv",
     "/revoke-tokens/{userProvider}",
