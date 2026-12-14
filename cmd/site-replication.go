@@ -3973,9 +3973,11 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 		}
 	}
 
-	if opts.Users && opts.Groups && opts.Policies && !opts.Buckets {
-		// serialize SiteReplicationMetaInfo calls - if data in cache is within
-		// healing interval, avoid fetching IAM data again from disk.
+	// Healing shares one cache entry for the complete IAM snapshot. Entity
+	// filters and requests for bucket or expiry data need their own results.
+	cacheIAM := opts.Users && opts.Groups && opts.Policies &&
+		!opts.Buckets && !opts.ILMExpiryRules && !opts.IsEntitySet()
+	if cacheIAM {
 		if metaInfo, ok := c.getSRCachedIAMInfo(); ok {
 			// PeerState belongs to this request, not to the cached IAM data.
 			metaInfo.State = info.State
@@ -4181,8 +4183,7 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 			maps.Copy(info.GroupDescMap, groupDescMap)
 		}
 	}
-	// cache SR metadata info for IAM
-	if opts.Users && opts.Groups && opts.Policies && !opts.Buckets {
+	if cacheIAM {
 		c.srCacheIAMInfo(info)
 	}
 

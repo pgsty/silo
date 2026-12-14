@@ -248,6 +248,83 @@ func TestSiteReplicationMetaInfoCachedPeerState(t *testing.T) {
 	}
 }
 
+func TestSiteReplicationMetaInfoIAMCacheScope(t *testing.T) {
+	site := newSvcAccSite(t)
+	const group, bucket = "readers", "photos"
+	_, err := site.sys.AddUsersToGroup(site.ctx, group, []string{site.parent.AccessKey})
+	mustIAM(t, err)
+	mustIAM(t, site.obj.MakeBucket(site.ctx, bucket, MakeBucketOptions{}))
+
+	full := madmin.SRStatusOptions{Users: true, Groups: true, Policies: true}
+	for _, tc := range []struct {
+		name string
+		opts madmin.SRStatusOptions
+	}{
+		{"user", madmin.SRStatusOptions{Entity: madmin.SRUserEntity, EntityValue: "other-user"}},
+		{"group", madmin.SRStatusOptions{Entity: madmin.SRGroupEntity, EntityValue: "other-group"}},
+		{"policy", madmin.SRStatusOptions{Entity: madmin.SRPolicyEntity, EntityValue: "other-policy"}},
+		{"bucket", madmin.SRStatusOptions{Entity: madmin.SRBucketEntity, EntityValue: bucket}},
+		{"expiry-rule", madmin.SRStatusOptions{Entity: madmin.SRILMExpiryRuleEntity, EntityValue: "archive"}},
+		{"all-expiry-rules", madmin.SRStatusOptions{ILMExpiryRules: true}},
+		{"all-buckets", madmin.SRStatusOptions{Buckets: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &SiteReplicationSys{enabled: true}
+			opts := tc.opts
+			opts.Users, opts.Groups, opts.Policies = true, true, true
+			checkRequest := func() {
+				t.Helper()
+				got, err := c.SiteReplicationMetaInfo(site.ctx, site.obj, opts)
+				mustIAM(t, err)
+				switch {
+				case opts.Entity == madmin.SRUserEntity:
+					if len(got.UserInfoMap) != 0 || len(got.UserPolicies) != 0 {
+						t.Fatal("unexpected records for a missing user")
+					}
+				case opts.Entity == madmin.SRGroupEntity:
+					if len(got.GroupDescMap) != 0 || len(got.GroupPolicies) != 0 {
+						t.Fatal("unexpected records for a missing group")
+					}
+				case opts.Entity == madmin.SRPolicyEntity:
+					if len(got.Policies) != 0 {
+						t.Fatal("unexpected records for a missing policy")
+					}
+				case opts.Buckets || opts.Entity == madmin.SRBucketEntity:
+					if _, ok := got.Buckets[bucket]; !ok {
+						t.Fatal("requested bucket missing")
+					}
+				case opts.ILMExpiryRules || opts.Entity == madmin.SRILMExpiryRuleEntity:
+					if got.ILMExpiryRules == nil {
+						t.Fatal("requested expiry rule listing missing")
+					}
+				}
+			}
+
+			checkRequest()
+			if _, ok := c.getSRCachedIAMInfo(); ok {
+				t.Fatal("request populated the full IAM cache")
+			}
+
+			iam, err := c.SiteReplicationMetaInfo(site.ctx, site.obj, full)
+			mustIAM(t, err)
+			if _, ok := iam.UserInfoMap[site.parent.AccessKey]; !ok {
+				t.Fatal("full IAM snapshot omitted the fixture user")
+			}
+			if _, ok := iam.GroupDescMap[group]; !ok || len(iam.Policies) == 0 || iam.Buckets != nil || iam.ILMExpiryRules != nil {
+				t.Fatal("expected the full IAM snapshot with no bucket or expiry data")
+			}
+			if _, ok := c.getSRCachedIAMInfo(); !ok {
+				t.Fatal("full IAM request did not populate the cache")
+			}
+
+			checkRequest()
+			if cached, ok := c.getSRCachedIAMInfo(); !ok || !reflect.DeepEqual(cached, iam) {
+				t.Fatal("request replaced the cached IAM snapshot")
+			}
+		})
+	}
+}
+
 func TestSiteReplicationHealSTSAndParentPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
