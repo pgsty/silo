@@ -4,6 +4,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -89,6 +90,130 @@ func TestAPIObjectLockDefaultRetentionWithLegalHold(t *testing.T) {
 						})
 					}
 				}
+			}
+		},
+	})
+}
+
+func newObjectLockPostRequest(t *testing.T, bucket, prefix string, signer auth.Credentials, lockFields map[string]string, fanOut bool) (*http.Request, []string) {
+	t.Helper()
+	now, region := UTCNow(), globalMinioDefaultRegion
+	var form struct {
+		Expiration string     `json:"expiration"`
+		Conditions [][]string `json:"conditions"`
+	}
+	if err := json.Unmarshal(buildGenericPolicy(now, signer.AccessKey, region, bucket, prefix, false), &form); err != nil {
+		t.Fatal(err)
+	}
+	fields := make(map[string]string)
+	for name, value := range lockFields {
+		form.Conditions = append(form.Conditions, []string{"eq", "$" + strings.ToLower(name), value})
+		fields[name] = value
+	}
+	keys := []string{prefix + "/upload.txt"}
+	if fanOut {
+		for _, cond := range form.Conditions {
+			if cond[1] == "$key" {
+				cond[0], cond[2] = "starts-with", prefix+"/"
+			}
+		}
+		form.Conditions = append(form.Conditions, []string{"starts-with", "$" + postPolicyFanOutList, ""})
+		keys = []string{prefix + "/a.txt", prefix + "/b.txt"}
+		fields[postPolicyFanOutList] = fmt.Sprintf(`{"key":%q} {"key":%q}`, keys[0], keys[1])
+	}
+	doc, err := json.Marshal(form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"),
+		signer.AccessKey, signer.SecretKey, region, now, doc, fields, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req, keys
+}
+
+func TestAPIObjectLockPostPolicy(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+			writer := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectFanOut"],"Resource":"arn:aws:s3:::%[1]s/*"},
+				{"Effect":"Allow","Action":"s3:PutObjectLegalHold","Resource":[
+					"arn:aws:s3:::%[1]s/held/*","arn:aws:s3:::%[1]s/limited/upload.txt","arn:aws:s3:::%[1]s/limited/a.txt"]}
+			]}`, bucket))
+			until := UTCNow().Add(72 * time.Hour).Truncate(time.Second).Add(789 * time.Millisecond)
+			retention := map[string]string{
+				xhttp.AmzObjectLockMode:            "Governance",
+				xhttp.AmzObjectLockRetainUntilDate: until.Format(time.RFC3339Nano),
+			}
+			hold := map[string]string{xhttp.AmzObjectLockLegalHold: "on"}
+			t.Run(backend+"/disabled", func(t *testing.T) {
+				req, _ := newObjectLockPostRequest(t, bucket, "disabled", root, hold, false)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				want := errorCodes.ToAPIErr(ErrInvalidBucketObjectLockConfiguration)
+				if rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+					t.Fatalf("POST to bucket without lock: %d %s", rec.Code, rec.Body.String())
+				}
+			})
+			setTestBucketDefaultRetention(t, bucket, "COMPLIANCE")
+			for _, tc := range []struct {
+				prefix string
+				signer auth.Credentials
+				fields map[string]string
+				fanOut bool
+				status int
+				mode   objectlock.RetMode
+				hold   objectlock.LegalHoldStatus
+			}{
+				{"default", writer, nil, false, http.StatusNoContent, objectlock.RetCompliance, ""},
+				{"held", writer, hold, false, http.StatusNoContent, objectlock.RetCompliance, objectlock.LegalHoldOn},
+				{"explicit", root, retention, false, http.StatusNoContent, objectlock.RetGovernance, ""},
+				{"no-retention", writer, retention, false, http.StatusForbidden, "", ""},
+				{"no-hold", writer, hold, false, http.StatusForbidden, "", ""},
+				{"copies", writer, nil, true, http.StatusOK, objectlock.RetCompliance, ""},
+				{"held/copies", writer, hold, true, http.StatusOK, objectlock.RetCompliance, objectlock.LegalHoldOn},
+				{"explicit/copies", root, retention, true, http.StatusOK, objectlock.RetGovernance, ""},
+				{"limited", writer, hold, true, http.StatusForbidden, "", ""},
+			} {
+				t.Run(backend+"/"+tc.prefix, func(t *testing.T) {
+					req, keys := newObjectLockPostRequest(t, bucket, tc.prefix, tc.signer, tc.fields, tc.fanOut)
+					before := UTCNow().Truncate(time.Millisecond)
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+					}
+					for _, key := range keys {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if tc.status == http.StatusForbidden {
+							if !isErrObjectNotFound(err) {
+								t.Errorf("expected %q to be absent, got %v", key, err)
+							}
+							continue
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						ret := objectlock.GetObjectRetentionMeta(info.UserDefined)
+						if ret.Mode != tc.mode {
+							t.Errorf("%q: mode %q, want %q", key, ret.Mode, tc.mode)
+						}
+						if tc.mode == objectlock.RetGovernance {
+							if !ret.RetainUntilDate.Equal(until) {
+								t.Errorf("%q: explicit deadline %v, want %v", key, ret.RetainUntilDate, until)
+							}
+						} else if ret.RetainUntilDate.Before(before.Add(48*time.Hour)) || ret.RetainUntilDate.After(UTCNow().Add(48*time.Hour)) {
+							t.Errorf("%q: expected two days of retention, got %v", key, ret.RetainUntilDate)
+						}
+						if got := objectlock.GetObjectLegalHoldMeta(info.UserDefined).Status; got != tc.hold {
+							t.Errorf("%q: legal hold %q, want %q", key, got, tc.hold)
+						}
+					}
+				})
 			}
 		},
 	})

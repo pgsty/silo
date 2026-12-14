@@ -352,7 +352,8 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					{Key: prefix + "/report.txt", UserMetadata: map[string]string{"X-Amz-Meta-Team": "reports"}},
 					{Key: prefix + "/archive" + globalDirSuffix},
 				}
-				infos, errs := fanOutPutObject(t.Context(), bucket, obj, entries, []byte("report"), fanOutOptions{})
+				lockReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+				infos, errs := fanOutPutObject(lockReq, bucket, obj, entries, []byte("report"), fanOutOptions{})
 				if !errors.Is(errs[0], errInvalidArgument) || infos[0].Name != entries[0].Key {
 					t.Fatalf("first entry = %q, %v, want its key and errInvalidArgument", infos[0].Name, errs[0])
 				}

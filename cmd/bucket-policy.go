@@ -210,8 +210,8 @@ func getConditionValuesWithTags(r *http.Request, lc string, cred auth.Credential
 	return getRequestConditionValues(r, lc, cred, existingTags, requestTags, r.Header)
 }
 
-func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, encryptionFields http.Header) map[string][]string {
-	conditions := newRequestConditions(r, lc, cred, requestTags, encryptionFields)
+func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, uploadFields http.Header) map[string][]string {
+	conditions := newRequestConditions(r, lc, cred, requestTags, uploadFields)
 	return conditions.forEvaluation(existingTags)
 }
 
@@ -255,7 +255,7 @@ func (c *requestConditions) forEvaluation(existingTags string) map[string][]stri
 	return c.values
 }
 
-func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, requestTags *string, encryptionFields http.Header) requestConditions {
+func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, requestTags *string, uploadFields http.Header) requestConditions {
 	var (
 		username = cred.AccessKey
 		claims   = cred.Claims
@@ -391,15 +391,16 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 		}
 	}
 
+	// POST uses signed form fields for Object Lock. Preserve their spelling
+	// for the subsequent POST policy check when normalizing IAM values.
 	for _, objLock := range []string{
 		xhttp.AmzObjectLockMode,
 		xhttp.AmzObjectLockLegalHold,
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
-		if values, ok := cloneHeader[objLock]; ok {
-			// Match the Object Lock parsers' uppercase mode and legal hold status.
+		if values, ok := uploadFields[objLock]; ok {
 			if len(values) > 0 && objLock != xhttp.AmzObjectLockRetainUntilDate {
-				values[0] = strings.ToUpper(values[0])
+				values = []string{strings.ToUpper(values[0])}
 			}
 			args[strings.TrimPrefix(objLock, "X-Amz-")] = firstConditionValue(values)
 		}
@@ -466,7 +467,7 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 	// and the original key ID spelling for the policy engine.
 	setEncryptionField := func(header string, key condition.KeyName) {
 		delete(args, key.Name())
-		if fields := encryptionFields[header]; len(fields) > 0 {
+		if fields := uploadFields[header]; len(fields) > 0 {
 			args[header] = []string{fields[0]}
 		} else {
 			delete(args, header)
@@ -474,7 +475,7 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 	}
 	setEncryptionField(xhttp.AmzServerSideEncryption, condition.S3XAmzServerSideEncryption)
 	setEncryptionField(xhttp.AmzServerSideEncryptionCustomerAlgorithm, condition.S3XAmzServerSideEncryptionCustomerAlgorithm)
-	if encryptionFields.Get(xhttp.AmzServerSideEncryption) == xhttp.AmzEncryptionKMS {
+	if uploadFields.Get(xhttp.AmzServerSideEncryption) == xhttp.AmzEncryptionKMS {
 		setEncryptionField(xhttp.AmzServerSideEncryptionKmsID, condition.S3XAmzServerSideEncryptionAwsKmsKeyID)
 	} else {
 		delete(args, condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name())

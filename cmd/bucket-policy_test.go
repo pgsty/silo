@@ -252,6 +252,38 @@ func TestGetConditionValuesObjectLockCase(t *testing.T) {
 	}
 }
 
+func TestGetConditionValuesObjectLockFormFields(t *testing.T) {
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://silo.local/reports", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Content-Type", "multipart/form-data")
+	r.Header.Set(xhttp.AmzObjectLockMode, "COMPLIANCE")
+	r.Header.Set(xhttp.AmzObjectLockLegalHold, "OFF")
+	form := http.Header{
+		xhttp.AmzObjectLockMode:            {"Governance"},
+		xhttp.AmzObjectLockLegalHold:       {"on"},
+		xhttp.AmzObjectLockRetainUntilDate: {"2035-02-01T12:00:00.123Z"},
+	}
+	got := getRequestConditionValues(r, "", auth.Credentials{}, "", nil, form)
+	absent := getRequestConditionValues(r, "", auth.Credentials{}, "", nil, http.Header{})
+	for key, want := range map[string]string{
+		"Object-Lock-Mode":              "GOVERNANCE",
+		"Object-Lock-Legal-Hold":        "ON",
+		"Object-Lock-Retain-Until-Date": form.Get(xhttp.AmzObjectLockRetainUntilDate),
+	} {
+		if !slices.Equal(got[key], []string{want}) {
+			t.Errorf("%s = %q, want %q", key, got[key], want)
+		}
+		if _, ok := absent[key]; ok {
+			t.Errorf("unexpected %s for a form without lock fields", key)
+		}
+	}
+	if form.Get(xhttp.AmzObjectLockMode) != "Governance" || form.Get(xhttp.AmzObjectLockLegalHold) != "on" {
+		t.Error("condition evaluation changed the signed form")
+	}
+}
+
 func TestGetConditionValuesSSEFields(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

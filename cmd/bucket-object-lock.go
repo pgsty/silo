@@ -464,6 +464,17 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 	return mode, retainDate, legalHold, ErrNone
 }
 
+// applyPostObjectLock applies the ordinary PUT rules to an authorized form
+// upload. The handler checks the signer's permissions for every key first.
+func applyPostObjectLock(r *http.Request, bucket, object string, getObjectInfo GetObjectInfoFn, metadata map[string]string) APIErrorCode {
+	mode, until, hold, code := checkPutObjectLockAllowed(r.Context(), r, bucket, object, getObjectInfo, ErrNone, ErrNone, false)
+	if code != ErrNone {
+		return code
+	}
+	applyReplicatedObjectLock(metadata, objectLockState{}, false, mode, until, hold, time.Time{}, time.Time{})
+	return ErrNone
+}
+
 // NewBucketObjectLockSys returns initialized BucketObjectLockSys
 func NewBucketObjectLockSys() *BucketObjectLockSys {
 	return &BucketObjectLockSys{}

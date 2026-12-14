@@ -21,7 +21,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/textproto"
 	"strings"
 	"sync"
@@ -65,8 +67,8 @@ type fanOutOptions struct {
 }
 
 // fanOutMetadata applies the POST form metadata rules to a single entry.
-// Entry fields are separate from HTTP headers, and fan-out does not apply
-// Object Lock settings. Reject those settings and internal keys explicitly.
+// Object Lock settings come from the signed form and bucket configuration.
+// Reject per-entry overrides and internal keys.
 func fanOutMetadata(ctx context.Context, entry minio.PutObjectFanOutEntry) (map[string]string, error) {
 	headers := make(textproto.MIMEHeader, len(entry.UserMetadata))
 	for key, value := range entry.UserMetadata {
@@ -92,7 +94,8 @@ func fanOutMetadata(ctx context.Context, entry minio.PutObjectFanOutEntry) (map[
 // fanOutPutObject takes an input source reader and fans out multiple PUT operations
 // based on the incoming fan-out request, a context cancellation by the caller
 // would ensure all fan-out operations are canceled.
-func fanOutPutObject(ctx context.Context, bucket string, objectAPI ObjectLayer, fanOutEntries []minio.PutObjectFanOutEntry, fanOutBuf []byte, opts fanOutOptions) ([]ObjectInfo, []error) {
+func fanOutPutObject(lockReq *http.Request, bucket string, objectAPI ObjectLayer, fanOutEntries []minio.PutObjectFanOutEntry, fanOutBuf []byte, opts fanOutOptions) ([]ObjectInfo, []error) {
+	ctx := lockReq.Context()
 	errs := make([]error, len(fanOutEntries))
 	objInfos := make([]ObjectInfo, len(fanOutEntries))
 
@@ -134,6 +137,10 @@ func fanOutPutObject(ctx context.Context, bucket string, objectAPI ObjectLayer, 
 			userDefined, err := fanOutMetadata(ctx, req)
 			if err != nil {
 				errs[idx] = err
+				return
+			}
+			if code := applyPostObjectLock(lockReq, bucket, req.Key, objectAPI.GetObjectInfo, userDefined); code != ErrNone {
+				errs[idx] = errors.New(errorCodes.ToAPIErr(code).Description)
 				return
 			}
 

@@ -1320,17 +1320,34 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	authArgs := policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
-		Action:          policy.PutObjectAction,
 		ConditionValues: getRequestConditionValues(r, "", cred, "", nil, formValues),
 		BucketName:      bucket,
-		ObjectName:      object,
 		IsOwner:         owner,
 		Claims:          cred.Claims,
 	}
+	actions := []policy.Action{policy.PutObjectAction}
 	if len(fanOutEntries) > 0 {
-		authArgs.Action = policy.PutObjectFanOutAction
+		actions[0] = policy.PutObjectFanOutAction
 	}
-	if !globalIAMSys.IsAllowed(authArgs) {
+	// Only explicit lock fields require extra permissions. Inheriting the
+	// bucket's default retention is part of the write itself.
+	if objectlock.IsObjectLockRetentionRequested(formValues) {
+		actions = append(actions, policy.PutObjectRetentionAction)
+	}
+	if objectlock.IsObjectLockLegalHoldRequested(formValues) {
+		actions = append(actions, policy.PutObjectLegalHoldAction)
+	}
+	isAllowed := func(key string) bool {
+		authArgs.ObjectName = key
+		for _, action := range actions {
+			authArgs.Action = action
+			if !globalIAMSys.IsAllowed(authArgs) {
+				return false
+			}
+		}
+		return true
+	}
+	if !isAllowed(object) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
@@ -1365,16 +1382,15 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 
 		lengthRange = postPolicyForm.Conditions.ContentLengthRange
-	} else if len(fanOutEntries) > 0 {
-		// Fan-out requires an explicit grant in a signed POST policy.
+	} else if len(fanOutEntries) > 0 || objectlock.IsObjectLockRequested(formValues) {
+		// Fan-out and explicit lock fields must be covered by a signed POST policy.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
 
 	// Authorize all destinations before starting the first batch of writes.
 	for i := range fanOutEntries {
-		authArgs.ObjectName = fanOutEntries[i].Key
-		if !globalIAMSys.IsAllowed(authArgs) {
+		if !isAllowed(fanOutEntries[i].Key) {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 			return
 		}
@@ -1450,11 +1466,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
 	}
-	if isDirObject(object) {
-		if _, _, _, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, false); s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
+	// Use the same form fields for Object Lock as for policy evaluation.
+	lockReq := r.WithContext(ctx)
+	lockReq.Header = formValues
+	if s3Err := applyPostObjectLock(lockReq, bucket, object, objectAPI.GetObjectInfo, metadata); s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
 	}
 	opts.WantChecksum = checksum
 
@@ -1590,10 +1607,10 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 			var done bool
 			if len(fanOutEntries) < concurrentSize {
-				objInfos, errs = fanOutPutObject(ctx, bucket, objectAPI, fanOutEntries, buf.Bytes()[:n], fanOutOpts)
+				objInfos, errs = fanOutPutObject(lockReq, bucket, objectAPI, fanOutEntries, buf.Bytes()[:n], fanOutOpts)
 				done = true
 			} else {
-				objInfos, errs = fanOutPutObject(ctx, bucket, objectAPI, fanOutEntries[:concurrentSize], buf.Bytes()[:n], fanOutOpts)
+				objInfos, errs = fanOutPutObject(lockReq, bucket, objectAPI, fanOutEntries[:concurrentSize], buf.Bytes()[:n], fanOutOpts)
 				fanOutEntries = fanOutEntries[concurrentSize:]
 			}
 
