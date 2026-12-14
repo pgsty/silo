@@ -207,7 +207,7 @@ func TestSelfCopyNeedsQuota(t *testing.T) {
 		{"directory null version", "", ObjectOptions{Versioned: true, VersionID: nullVersionID}, true, false},
 		{"same named version", "v1", ObjectOptions{Versioned: true, VersionID: "v1"}, true, false},
 		{"different named version", "v1", ObjectOptions{Versioned: true, VersionID: "v2"}, false, true},
-		{"suspended metadata update", "v1", ObjectOptions{VersionSuspended: true}, false, false},
+		{"suspended null metadata update", "", ObjectOptions{VersionSuspended: true}, false, false},
 		{"suspended write to null", "v1", ObjectOptions{VersionSuspended: true}, true, true},
 		{"suspended null replacement", nullVersionID, ObjectOptions{VersionSuspended: true}, true, false},
 	} {
@@ -279,17 +279,28 @@ func TestCopyObjectVersionQuota(t *testing.T) {
 				t.Fatal("expected a new version after raising the quota")
 			}
 
-			// Suspending versioning leaves the current named version in place.
+			// Both copies would add a null version alongside the named version.
 			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig,
 				[]byte(`<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`)); err != nil {
 				t.Fatal(err)
 			}
 			setTestBucketQuota(t, bucket, len(data))
+			copySelf(nil, ErrInvalidCopyDest)
 			copySelf(rewrite, ErrAdminBucketQuotaExceeded)
-			copySelf(replace, ErrNone)
-			if got := current().VersionID; got != added.VersionID {
-				t.Fatalf("metadata update changed version from %q to %q", added.VersionID, got)
+			copySelf(replace, ErrAdminBucketQuotaExceeded)
+			if got := current(); got.VersionID != added.VersionID || got.NumVersions != added.NumVersions {
+				t.Fatal("rejected copy changed the stored versions after suspension")
 			}
+
+			setTestBucketQuota(t, bucket, 4*len(data))
+			copySelf(replace, ErrNone)
+			if got := current(); normalizeVersionID(got.VersionID) != nullVersionID {
+				t.Fatalf("expected a null version after suspension, got %q", got.VersionID)
+			}
+
+			// Updating that null version in place needs no additional quota.
+			setTestBucketQuota(t, bucket, len(data))
+			copySelf(replace, ErrNone)
 		},
 	})
 }

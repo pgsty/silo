@@ -377,6 +377,57 @@ func testAPICopyObjectMetadataOnlyNullVersionCompressesRewrite(obj ObjectLayer, 
 	}
 }
 
+func TestAPICopyObjectExcludedPrefixPreservesNamedVersion(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject", "PutObject"},
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+		wrapDisk:          func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			const key = "reports/summary"
+			data := []byte("quarterly summary")
+			// An existing checksum lets the copy skip checksum recomputation.
+			putCopyChecksumSource(t, router, creds, bucket, key, data, map[string]string{
+				xhttp.AmzChecksumCRC32: mustChecksum(t, hash.ChecksumCRC32, data),
+				xhttp.AmzObjectTagging: "stage=draft",
+			})
+			before := assertCopyChecksum(t, obj, bucket, key, hash.ChecksumCRC32, data, false, nil)
+			if normalizeVersionID(before.VersionID) == nullVersionID || before.UserTags != "stage=draft" {
+				t.Fatal("expected a tagged, named source version")
+			}
+
+			const config = `<VersioningConfiguration><Status>Enabled</Status><ExcludedPrefixes><Prefix>reports/</Prefix></ExcludedPrefixes></VersioningConfiguration>`
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig, []byte(config)); err != nil {
+				t.Fatal(err)
+			}
+			rec := copyChecksumRequest(t, router, creds, bucket, key, key, map[string]string{
+				xhttp.AmzTagDirective:  "REPLACE",
+				xhttp.AmzObjectTagging: "stage=ready",
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("CopyObject returned %d: %s", rec.Code, rec.Body.String())
+			}
+			latest := assertCopyChecksum(t, obj, bucket, key, hash.ChecksumCRC32, data, false, nil)
+			if normalizeVersionID(latest.VersionID) != nullVersionID || latest.UserTags != "stage=ready" {
+				t.Fatalf("latest version = %q, tags = %q, want null with replacement tags", latest.VersionID, latest.UserTags)
+			}
+
+			original, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if original.UserTags != before.UserTags || !original.ModTime.Equal(before.ModTime) {
+				t.Fatalf("named version changed: tags = %q, modtime = %v", original.UserTags, original.ModTime)
+			}
+			for _, id := range []string{before.VersionID, nullVersionID} {
+				if got := readCopyChecksumObject(t, obj, bucket, key, ObjectOptions{VersionID: id}); !bytes.Equal(got, data) {
+					t.Fatalf("unexpected content for version %q", id)
+				}
+			}
+		},
+	})
+}
+
 func TestPreserveCopyTransformMetadata(t *testing.T) {
 	multipart := map[string]string{
 		crypto.MetaMultipart:     "",

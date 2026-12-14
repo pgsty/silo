@@ -1407,7 +1407,7 @@ func copyRewritesObjectData(metadataOnly bool, srcOpts, dstOpts ObjectOptions) b
 		// In-place update of the addressed version.
 		return false
 	case !dstOpts.Versioned && srcOpts.VersionID == "":
-		// In-place update of an unversioned object.
+		// In-place update of the current null version.
 		return false
 	case dstOpts.Versioned && srcOpts.VersionID != dstOpts.VersionID:
 		// A new version referencing the existing data.
@@ -1421,7 +1421,7 @@ func copyRewritesObjectData(metadataOnly bool, srcOpts, dstOpts ObjectOptions) b
 // even when versions share the underlying data.
 func selfCopyNeedsQuota(srcVersionID string, dstOpts ObjectOptions, rewritesData bool) bool {
 	if !dstOpts.Versioned && !rewritesData {
-		// Metadata updates stay on the current version, even after suspension.
+		// An in-place metadata update doesn't add a version.
 		return false
 	}
 	return !selfCopyTargetsSameVersion(srcVersionID, dstOpts)
@@ -1889,11 +1889,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	// Name the source version explicitly so a metadata-only copy into a
-	// versioned bucket adds a self-referential version instead of rewriting the
-	// object data. A null source version cannot be referenced this way.
+	// Pin the version we read for copy planning. Versioned self-copies can
+	// reference its data. After suspension or a prefix exclusion, a named
+	// version can still be current, but a self-copy writes the null version.
+	// Keep an implicit null source implicit for an in-place update.
 	copySrcOpts := srcOpts
-	if dstOpts.Versioned && copySrcOpts.VersionID == "" {
+	if copySrcOpts.VersionID == "" && (dstOpts.Versioned || cpSrcDstSame && srcInfo.VersionID != nullVersionID) {
 		copySrcOpts.VersionID = srcInfo.VersionID
 	}
 
@@ -2217,10 +2218,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationTimestamp] = UTCNow().Format(time.RFC3339Nano)
 	}
-	// srcInfo.metadataOnly is still cleared below for legacy sources and for
-	// server-side checksum recomputation; both of those rewrite the object data.
+	// Legacy sources and server-side checksum recomputation always need new data.
 	metadataOnly := srcInfo.metadataOnly && !srcInfo.Legacy && !dstOpts.WantServerSideChecksumType.IsSet()
-
 	rewritesData := copyRewritesObjectData(metadataOnly, copySrcOpts, dstOpts)
 	if rewritesData {
 		// A full copy has its own data. Restore state belongs to the
@@ -2267,11 +2266,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// After we've checked for an invalid copy (above), if a server-side checksum type
-	// is requested, we need to read the source to recompute the checksum.
-	if dstOpts.WantServerSideChecksumType.IsSet() {
-		srcInfo.metadataOnly = false
-	}
+	// After validating the request, use the final write plan for both the
+	// lookup of overwritten tiered data and the copy itself.
+	srcInfo.metadataOnly = !rewritesData
 
 	// Other keys were checked above. For a self-copy, wait until the write
 	// plan is final and the request has passed the invalid-copy check.
