@@ -324,3 +324,122 @@ func TestAPIProxyGetHeadTagCountAndLockHeaders(t *testing.T) {
 		}
 	}})
 }
+
+func TestAPIProxyGetHeadSelections(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		allowed := newDeleteAuthzPolicyUser(t, backend, bucket, fmt.Sprintf(`[
+			{"Effect":"Allow","Action":["s3:GetObjectVersion"],"Resource":["arn:aws:s3:::%s/*"],"Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"blue"}}}
+		]`, bucket))
+		denied := newDeleteAuthzPolicyUser(t, backend, bucket, fmt.Sprintf(`[
+			{"Effect":"Allow","Action":["s3:GetObjectVersion"],"Resource":["arn:aws:s3:::%s/*"]},
+			{"Effect":"Deny","Action":["s3:GetObjectVersion"],"Resource":["arn:aws:s3:::%s/*"],"Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"blue"}}}
+		]`, bucket, bucket))
+
+		versionID := mustGetUUID()
+		target := newILMTestTarget(t)
+		var stats, gets atomic.Int32
+		registerILMTestTarget(t, obj, bucket, target, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get(xhttp.VersionID) != versionID || r.Header.Get(xhttp.MinIOSourceProxyRequest) != "true" {
+				t.Errorf("missing version or proxy marker: %s", r.URL)
+			}
+			if r.Method == http.MethodHead {
+				stats.Add(1)
+				if r.Header.Get(xhttp.Range) != "" || r.Header.Get(xhttp.AmzTagDirective) != accessDirective {
+					t.Error("expected a metadata request with tags and no byte range")
+				}
+			} else {
+				gets.Add(1)
+				if r.Method != http.MethodGet || r.Header.Get(xhttp.IfMatch) != `"object-etag"` {
+					t.Errorf("unexpected body request: %s If-Match=%q", r.Method, r.Header.Get(xhttp.IfMatch))
+				}
+			}
+			part := r.URL.Query().Get(xhttp.PartNumber)
+			if part == "3" {
+				writeErrorResponseHeadersOnly(w, errorCodes.ToAPIErr(ErrInvalidPartNumber))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/unavailable") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if r.Method == http.MethodHead {
+				w.Header().Set(xhttp.AmzObjectTagging, "team=blue")
+			}
+			w.Header().Set(xhttp.LastModified, "Wed, 11 Nov 2026 00:00:00 GMT")
+			w.Header().Set(xhttp.ETag, `"object-etag"`)
+			w.Header().Set(xhttp.AmzVersionID, versionID)
+			if part == "2" || r.Header.Get(xhttp.Range) == "bytes=3-5" {
+				w.Header().Set(xhttp.ContentRange, "bytes 3-5/6")
+				w.Header().Set(xhttp.ContentLength, "3")
+				w.WriteHeader(http.StatusPartialContent)
+				if r.Method == http.MethodGet {
+					fmt.Fprint(w, "def")
+				}
+				return
+			}
+			w.Header().Set(xhttp.ContentLength, "6")
+		})
+		globalBucketTargetSys.Lock()
+		globalBucketTargetSys.targetsMap[bucket][0].Credentials = &madmin.Credentials{AccessKey: "read-proxy"}
+		globalBucketTargetSys.Unlock()
+		setILMTestReplicationConfig(t, bucket, target.arn, target.bucket)
+
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, tc := range []struct {
+				name, key, byteRange, part string
+				cred                       auth.Credentials
+				status                     int
+				wantStats                  int32
+			}{
+				{"range", "object", "bytes=3-5", "", allowed, http.StatusPartialContent, 1},
+				{"range-denied", "object", "bytes=3-5", "", denied, http.StatusForbidden, 1},
+				{"past-end", "object", "bytes=6-", "", allowed, http.StatusRequestedRangeNotSatisfiable, 1},
+				{"past-end-denied", "object", "bytes=6-", "", denied, http.StatusForbidden, 1},
+				{"part", "object", "", "2", allowed, http.StatusPartialContent, 1},
+				{"part-denied", "object", "", "2", denied, http.StatusForbidden, 1},
+				{"missing-part", "object", "", "3", allowed, http.StatusRequestedRangeNotSatisfiable, 2},
+				{"missing-part-denied", "object", "", "3", denied, http.StatusForbidden, 2},
+				{"metadata-unavailable", "unavailable", "", "3", root, http.StatusServiceUnavailable, 2},
+			} {
+				t.Run(backend+"/"+method+"/"+tc.name, func(t *testing.T) {
+					stats.Store(0)
+					gets.Store(0)
+					path := "/" + bucket + "/" + tc.key + "?versionId=" + versionID
+					headers := map[string]string{xhttp.IfMatch: `"object-etag"`}
+					if tc.part != "" {
+						path += "&partNumber=" + tc.part
+					} else {
+						headers[xhttp.Range] = tc.byteRange
+					}
+					req, err := newTestSignedRequestV4(method, path, 0, nil, tc.cred.AccessKey, tc.cred.SecretKey, headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("status=%d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+					}
+					if method == http.MethodHead && rec.Body.Len() != 0 {
+						t.Errorf("HEAD returned %d bytes", rec.Body.Len())
+					}
+					var wantGets int32
+					if tc.status == http.StatusPartialContent {
+						if rec.Header().Get(xhttp.ContentLength) != "3" || tc.byteRange != "" && rec.Header().Get(xhttp.ContentRange) != "bytes 3-5/6" {
+							t.Errorf("unexpected partial response headers: %v", rec.Header())
+						}
+						if method == http.MethodGet {
+							wantGets = 1
+							if rec.Body.String() != "def" {
+								t.Errorf("body=%q, want def", rec.Body.String())
+							}
+						}
+					}
+					if stats.Load() != tc.wantStats || gets.Load() != wantGets {
+						t.Errorf("peer HEAD/GET=%d/%d, want %d/%d", stats.Load(), gets.Load(), tc.wantStats, wantGets)
+					}
+				})
+			}
+		}
+	}})
+}

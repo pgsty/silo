@@ -2484,16 +2484,11 @@ type proxyResult struct {
 	Err   error
 }
 
-// get Reader from replication target if active-active replication is in place and
-// this node returns a 404
-func proxyGetToReplicationTarget(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (gr *GetObjectReader, proxy proxyResult, err error) {
-	tgt, oi, proxy := proxyHeadToRepTarget(ctx, bucket, object, rs, opts, proxyTargets)
-	if !proxy.Proxy {
-		return nil, proxy, nil
-	}
+// proxyGetToReplicationTarget fetches the selected bytes from the peer that supplied oi.
+func proxyGetToReplicationTarget(ctx context.Context, tgt *TargetClient, oi ObjectInfo, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
 	fn, _, _, err := NewGetObjectReader(nil, oi, opts, h)
 	if err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	gopts := minio.GetObjectOptions{
 		VersionID:            opts.VersionID,
@@ -2503,38 +2498,42 @@ func proxyGetToReplicationTarget(ctx context.Context, bucket, object string, rs 
 		},
 		PartNumber: opts.PartNumber,
 	}
-	// get correct offsets for encrypted object
+	// Check the range against the full object size before asking the peer
+	// for the selected bytes. The peer applies the range to the body.
 	if rs != nil {
+		if _, err := rs.GetLength(oi.Size); err != nil {
+			return nil, err
+		}
 		h, err := rs.ToHeader()
 		if err != nil {
-			return nil, proxy, err
+			return nil, err
 		}
 		gopts.Set(xhttp.Range, h)
 	}
 	// Make sure to match ETag when proxying.
 	if err = gopts.SetMatchETag(oi.ETag); err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	c := minio.Core{Client: tgt.Client}
-	obj, _, h, err := c.GetObject(ctx, tgt.Bucket, object, gopts)
+	obj, _, h, err := c.GetObject(ctx, tgt.Bucket, oi.Name, gopts)
 	if err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	closeReader := func() { obj.Close() }
 	reader, err := fn(obj, h, closeReader)
 	if err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	reader.ObjInfo = oi.Clone()
 	if rs != nil {
 		contentSize, err := parseSizeFromContentRange(h)
 		if err != nil {
-			return nil, proxy, err
+			return nil, err
 		}
 		reader.ObjInfo.Size = contentSize
 	}
 
-	return reader, proxyResult{Proxy: true}, nil
+	return reader, nil
 }
 
 func getProxyTargets(ctx context.Context, bucket, object string, opts ObjectOptions) (tgts *madmin.BucketTargets) {
@@ -2561,7 +2560,9 @@ func getProxyTargets(ctx context.Context, bucket, object string, opts ObjectOpti
 	return tgts
 }
 
-func proxyHeadToRepTarget(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (tgt *TargetClient, oi ObjectInfo, proxy proxyResult) {
+// proxyHeadToRepTarget reports Proxy when it found metadata. In that case
+// the caller must authorize oi.UserTags before reporting any part error.
+func proxyHeadToRepTarget(ctx context.Context, bucket, object string, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (tgt *TargetClient, oi ObjectInfo, proxy proxyResult) {
 	// this option is set when active-active replication is in place between site A -> B,
 	// and site B does not have the object yet.
 	if opts.ProxyRequest || (opts.ProxyHeaderSet && !opts.ProxyRequest) { // true only when site B sets MinIOSourceProxyRequest header
@@ -2587,21 +2588,19 @@ func proxyHeadToRepTarget(ctx context.Context, bucket, object string, rs *HTTPRa
 			PartNumber: opts.PartNumber,
 		}
 		gopts.Set(xhttp.AmzTagDirective, accessDirective)
-		if rs != nil {
-			h, err := rs.ToHeader()
-			if err != nil {
-				replLogIf(ctx, fmt.Errorf("invalid range header for %s/%s(%s) - %w", bucket, object, opts.VersionID, err))
-				continue
-			}
-			gopts.Set(xhttp.Range, h)
-		}
 
+		// Leave byte ranges to the caller so the stat returns the full size
+		// and tags. If the peer rejects a part, fetch the same object's tags
+		// before the caller decides whether to return the part error.
 		objInfo, err := tgt.StatObject(ctx, t.TargetBucket, object, gopts)
+		var partErr error
+		if err != nil && gopts.PartNumber > 0 && minio.ToErrorResponse(err).StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			partErr = err
+			gopts.PartNumber = 0
+			objInfo, err = tgt.StatObject(ctx, t.TargetBucket, object, gopts)
+		}
 		if err != nil {
 			perr = err
-			if isErrInvalidRange(ErrorRespToObjectError(err, bucket, object)) {
-				return nil, oi, proxyResult{Err: err}
-			}
 			continue
 		}
 
@@ -2636,17 +2635,10 @@ func proxyHeadToRepTarget(ctx context.Context, bucket, object string, rs *HTTPRa
 		if ok {
 			oi.ContentEncoding = ce
 		}
-		return tgt, oi, proxyResult{Proxy: true}
+		return tgt, oi, proxyResult{Proxy: true, Err: partErr}
 	}
 	proxy.Err = perr
 	return nil, oi, proxy
-}
-
-// get object info from replication target if active-active replication is in place and
-// this node returns a 404
-func proxyHeadToReplicationTarget(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (oi ObjectInfo, proxy proxyResult) {
-	_, oi, proxy = proxyHeadToRepTarget(ctx, bucket, object, rs, opts, proxyTargets)
-	return oi, proxy
 }
 
 func scheduleReplication(ctx context.Context, oi ObjectInfo, o ObjectLayer, dsc ReplicateDecision, opType replication.Type) {

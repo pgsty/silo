@@ -417,6 +417,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 
 	// Validate pre-conditions if any.
 	var storedTags *string // set once the object has been read far enough
+	precondOpts := opts
 	opts.CheckPrecondFn = func(oi ObjectInfo) bool {
 		storedTags = &oi.UserTags
 		if s3Error := authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, opts.VersionID, oi.UserTags); s3Error != ErrNone {
@@ -429,7 +430,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 			return true
 		}
 
-		return checkPreconditions(ctx, w, r, oi, opts)
+		return checkPreconditions(ctx, w, r, oi, precondOpts)
 	}
 
 	opts.FastGetObjInfo = true
@@ -446,13 +447,24 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 			proxytgts := getProxyTargets(ctx, bucket, object, opts)
 			if !proxytgts.Empty() && authorizeVersionedRequestWithPotentialTags(ctx, r, policy.GetObjectAction, opts.VersionID) == ErrNone {
 				globalReplicationStats.Load().incProxy(bucket, getObjectAPI, false)
-				// proxy to replication target if active-active replication is in place.
-				reader, proxy, perr = proxyGetToReplicationTarget(ctx, bucket, object, rs, r.Header, opts, proxytgts)
+				var tgt *TargetClient
+				var oi ObjectInfo
+				tgt, oi, proxy = proxyHeadToRepTarget(ctx, bucket, object, opts, proxytgts)
+				if proxy.Proxy && proxy.Err != nil {
+					// No reader will run CheckPrecondFn for a rejected part.
+					storedTags = &oi.UserTags
+				} else if proxy.Proxy {
+					// The peer validated the part and returned no local part list.
+					precondOpts.PartNumber = 0
+					reader, perr = proxyGetToReplicationTarget(ctx, tgt, oi, rs, r.Header, opts)
+				}
 				if perr != nil {
 					globalReplicationStats.Load().incProxy(bucket, getObjectAPI, true)
 					proxyGetErr := ErrorRespToObjectError(perr, bucket, object)
-					if !isErrBucketNotFound(proxyGetErr) && !isErrObjectNotFound(proxyGetErr) && !isErrVersionNotFound(proxyGetErr) &&
-						!isErrPreconditionFailed(proxyGetErr) && !isErrInvalidRange(proxyGetErr) {
+					if isErrInvalidRange(proxyGetErr) {
+						proxy.Err = perr
+					} else if !isErrBucketNotFound(proxyGetErr) && !isErrObjectNotFound(proxyGetErr) && !isErrVersionNotFound(proxyGetErr) &&
+						!isErrPreconditionFailed(proxyGetErr) {
 						replLogIf(ctx, fmt.Errorf("Proxying request (replication) failed for %s/%s(%s) - %w", bucket, object, opts.VersionID, perr))
 					}
 				}
@@ -468,7 +480,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 				return
 			}
 			// validate if the request indeed was authorized, if it wasn't we need to return "ErrAccessDenied"
-			// instead of any namespace related error. Use the stored tags if the callback read them.
+			// instead of any namespace related error. Use the stored tags when available.
 			var s3Error APIErrorCode
 			if storedTags != nil {
 				s3Error = authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, opts.VersionID, *storedTags)
@@ -951,6 +963,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 	opts.FastGetObjInfo = true
 
 	objInfo, err := getObjectInfo(ctx, bucket, object, opts)
+	precondOpts := opts
 	var proxy proxyResult
 	if err != nil && !objInfo.DeleteMarker && (isErrObjectNotFound(err) || isErrVersionNotFound(err) || isErrReadQuorum(err)) {
 		// proxy HEAD to replication target if active-active replication configured on bucket
@@ -958,9 +971,11 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		if !proxytgts.Empty() && authorizeVersionedRequestWithPotentialTags(ctx, r, policy.GetObjectAction, opts.VersionID) == ErrNone {
 			globalReplicationStats.Load().incProxy(bucket, headObjectAPI, false)
 			var oi ObjectInfo
-			oi, proxy = proxyHeadToReplicationTarget(ctx, bucket, object, rs, opts, proxytgts)
-			if proxy.Proxy && proxy.Err == nil {
+			_, oi, proxy = proxyHeadToRepTarget(ctx, bucket, object, opts, proxytgts)
+			if proxy.Proxy {
 				objInfo = oi
+				// The peer checks the part number and returns no local part list.
+				precondOpts.PartNumber = 0
 			}
 			if proxy.Err != nil {
 				globalReplicationStats.Load().incProxy(bucket, headObjectAPI, true)
@@ -968,9 +983,9 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		}
 	}
 
-	// objInfo carries the stored tags unless reading the object failed.
+	// A successful proxy stat supplies tags even for a deferred part error.
 	var s3Error APIErrorCode
-	if (err != nil && !proxy.Proxy) || proxy.Err != nil {
+	if err != nil && !proxy.Proxy {
 		readErr := err
 		if proxy.Err != nil {
 			readErr = proxy.Err
@@ -1068,7 +1083,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 	}
 
 	// Validate pre-conditions if any.
-	if checkPreconditions(ctx, w, r, objInfo, opts) {
+	if checkPreconditions(ctx, w, r, objInfo, precondOpts) {
 		return
 	}
 
