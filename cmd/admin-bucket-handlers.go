@@ -819,7 +819,7 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 				rpt.SetStatus(bucket, fileName, err)
 				continue
 			}
-			v, err := versioning.ParseConfig(io.LimitReader(reader, maxBucketVersioningConfigSize))
+			v, err := versioning.ParseConfigForWrite(io.LimitReader(reader, maxBucketVersioningConfigSize))
 			if err != nil {
 				rpt.SetStatus(bucket, fileName, err)
 				continue

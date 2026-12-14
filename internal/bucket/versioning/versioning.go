@@ -36,9 +36,13 @@ const (
 	Suspended State = "Suspended"
 )
 
+// Match the byte limit in cmd.checkObjectNameForLengthAndSlash.
+const maxObjectNameBytes = 1024
+
 var (
 	errExcludedPrefixNotSupported = Errorf("excluded prefixes extension supported only when versioning is enabled")
 	errTooManyExcludedPrefixes    = Errorf("too many excluded prefixes")
+	errExcludedPrefixTooLong      = Errorf("excluded prefix exceeds %d bytes", maxObjectNameBytes)
 )
 
 // ExcludedPrefix - holds individual prefixes excluded from being versioned.
@@ -96,26 +100,26 @@ func (v Versioning) Versioned(prefix string) bool {
 // PrefixEnabled - returns true if versioning is enabled at the bucket and given
 // prefix, false otherwise.
 func (v Versioning) PrefixEnabled(prefix string) bool {
-	if v.Status != Enabled {
-		return false
-	}
+	return v.Status == Enabled && !v.prefixExcluded(prefix)
+}
 
+func (v Versioning) prefixExcluded(prefix string) bool {
 	if prefix == "" {
-		return true
+		return false
 	}
 	if v.ExcludeFolders && strings.HasSuffix(prefix, "/") {
+		return true
+	}
+	// Only match patterns against names that fit within the object key limit.
+	if len(prefix) > maxObjectNameBytes {
 		return false
 	}
-
-	for _, sprefix := range v.ExcludedPrefixes {
-		// Note: all excluded prefix patterns end with `/` (See Validate)
-		sprefix.Prefix += "*"
-
-		if matched := wildcard.MatchSimple(sprefix.Prefix, prefix); matched {
-			return false
+	for _, excluded := range v.ExcludedPrefixes {
+		if wildcard.MatchSimple(excluded.Prefix+"*", prefix) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // Suspended - returns true if versioning is suspended
@@ -126,26 +130,7 @@ func (v Versioning) Suspended() bool {
 // PrefixSuspended - returns true if versioning is suspended at the bucket level
 // or suspended on the given prefix.
 func (v Versioning) PrefixSuspended(prefix string) bool {
-	if v.Status == Suspended {
-		return true
-	}
-	if v.Status == Enabled {
-		if prefix == "" {
-			return false
-		}
-		if v.ExcludeFolders && strings.HasSuffix(prefix, "/") {
-			return true
-		}
-
-		for _, sprefix := range v.ExcludedPrefixes {
-			// Note: all excluded prefix patterns end with `/` (See Validate)
-			sprefix.Prefix += "*"
-			if matched := wildcard.MatchSimple(sprefix.Prefix, prefix); matched {
-				return true
-			}
-		}
-	}
-	return false
+	return v.Status == Suspended || (v.Status == Enabled && v.prefixExcluded(prefix))
 }
 
 // PrefixesExcluded returns true if v contains one or more excluded object
@@ -164,4 +149,19 @@ func ParseConfig(reader io.Reader) (*Versioning, error) {
 		return nil, err
 	}
 	return &v, nil
+}
+
+// ParseConfigForWrite validates a versioning PUT or metadata import.
+// Keep ParseConfig compatible with longer prefixes in stored configurations.
+func ParseConfigForWrite(reader io.Reader) (*Versioning, error) {
+	v, err := ParseConfig(reader)
+	if err != nil {
+		return nil, err
+	}
+	for _, excluded := range v.ExcludedPrefixes {
+		if len(excluded.Prefix) > maxObjectNameBytes {
+			return nil, errExcludedPrefixTooLong
+		}
+	}
+	return v, nil
 }

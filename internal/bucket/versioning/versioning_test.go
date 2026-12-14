@@ -239,3 +239,61 @@ func TestExcludedPrefixesMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestParseConfigForWrite(t *testing.T) {
+	// The limit applies to the decoded bytes of each prefix, including the last.
+	const start = `<VersioningConfiguration><Status>Enabled</Status><ExcludedPrefixes><Prefix>tmp/</Prefix></ExcludedPrefixes><ExcludedPrefixes><Prefix>`
+	const end = `</Prefix></ExcludedPrefixes></VersioningConfiguration>`
+	prefix := strings.Repeat("é", 512) // 1024 bytes
+	v, err := ParseConfigForWrite(strings.NewReader(start + prefix + end))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.ExcludedPrefixes) != 2 || v.ExcludedPrefixes[1].Prefix != prefix {
+		t.Fatal("expected the full prefix at the byte limit")
+	}
+
+	legacy := start + prefix + "*" + end
+	if _, err = ParseConfigForWrite(strings.NewReader(legacy)); err != errExcludedPrefixTooLong {
+		t.Fatalf("write error = %v, want %v", err, errExcludedPrefixTooLong)
+	}
+	v, err = ParseConfig(strings.NewReader(legacy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.ExcludedPrefixes) != 2 || v.ExcludedPrefixes[1].Prefix != prefix+"*" {
+		t.Fatal("stored prefix changed on load")
+	}
+	if v.PrefixEnabled(prefix) || !v.PrefixSuspended(prefix) {
+		t.Fatal("stored exclusion should still apply to a valid key")
+	}
+}
+
+func TestPrefixVersioningLimits(t *testing.T) {
+	v := Versioning{
+		Status:           Enabled,
+		ExcludedPrefixes: []ExcludedPrefix{{Prefix: "tmp/"}},
+		ExcludeFolders:   true,
+	}
+	key := "tmp/" + strings.Repeat("é", 510) // 1024 bytes
+	for _, tc := range []struct {
+		name               string
+		config             Versioning
+		key                string
+		enabled, suspended bool
+	}{
+		{"bucket", v, "", true, false},
+		{"at limit", v, key, false, true},
+		{"above limit", v, key + "x", true, false},
+		{"folder", v, key + "/", false, true},
+		{"suspended", Versioning{Status: Suspended}, key + "x", false, true},
+		{"unversioned", Versioning{}, key, false, false},
+	} {
+		if got := tc.config.PrefixEnabled(tc.key); got != tc.enabled {
+			t.Errorf("%s: PrefixEnabled = %v, want %v", tc.name, got, tc.enabled)
+		}
+		if got := tc.config.PrefixSuspended(tc.key); got != tc.suspended {
+			t.Errorf("%s: PrefixSuspended = %v, want %v", tc.name, got, tc.suspended)
+		}
+	}
+}
