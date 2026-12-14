@@ -20,6 +20,7 @@ package csv
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -187,6 +188,17 @@ const csvSplitSize = 128 << 10
 // S3 Select allows up to 1 MiB per input record.
 const maxCharsPerRecord = 1 << 20
 
+// readCSVRecord keeps parser panics on the normal parse error path.
+// Recovery must run in the goroutine reading the header or data record.
+func readCSVRecord(cr *csv.Reader) (record []string, err error) {
+	defer func() {
+		if recover() != nil {
+			record, err = nil, errors.New("invalid CSV record")
+		}
+	}()
+	return cr.Read()
+}
+
 // startReaders will read the header if needed and spin up a parser
 // and a number of workers based on GOMAXPROCS.
 // If an error is returned no goroutines have been started and r.err will have been set.
@@ -203,7 +215,7 @@ func (r *Reader) startReaders(newReader func(io.Reader) *csv.Reader) error {
 			return errInvalidTextEncodingError()
 		}
 		reader := newReader(bytes.NewReader(b))
-		record, err := reader.Read()
+		record, err := readCSVRecord(reader)
 		if err != nil {
 			r.err = err
 			if err != io.EOF {
@@ -290,7 +302,7 @@ func (r *Reader) startReaders(newReader func(io.Reader) *csv.Reader) error {
 				err := func() error {
 					// Read all records until EOF or another error.
 					for {
-						record, err := cr.Read()
+						record, err := readCSVRecord(cr)
 						if err == io.EOF {
 							return nil
 						}

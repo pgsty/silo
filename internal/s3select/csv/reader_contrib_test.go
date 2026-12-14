@@ -17,16 +17,19 @@
 package csv
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/zip"
+	csv "github.com/minio/csvparser"
 	"github.com/minio/minio/internal/s3select/sql"
 )
 
@@ -272,6 +275,81 @@ func TestReadExtended(t *testing.T) {
 			}
 			if fields != c.totalFields {
 				t.Errorf("Case %d failed: expected %v results %v", i, c.totalFields, fields)
+			}
+		})
+	}
+}
+
+func TestReadCustomQuoteEscape(t *testing.T) {
+	src := strings.NewReader("name,note\n" + `Ada,"say \"hello\""`)
+	r, err := NewReader(io.NopCloser(src), &ReaderArgs{
+		FileHeaderInfo:       use,
+		RecordDelimiter:      defaultRecordDelimiter,
+		FieldDelimiter:       defaultFieldDelimiter,
+		QuoteCharacter:       defaultQuoteCharacter,
+		QuoteEscapeCharacter: `\`,
+		CommentCharacter:     defaultCommentCharacter,
+		unmarshaled:          true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	rec := NewRecord()
+	if _, err := r.Read(rec); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rec.columnNames, []string{"name", "note"}) {
+		t.Fatalf("unexpected columns %q", rec.columnNames)
+	}
+	if !slices.Equal(rec.csvRecord, []string{"Ada", `say "hello"`}) {
+		t.Fatalf("unexpected row %q", rec.csvRecord)
+	}
+	if _, err := r.Read(nil); err != io.EOF {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+}
+
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) {
+	panic("test parser failure")
+}
+
+func TestReadParserFailure(t *testing.T) {
+	for _, header := range []string{use, ignore, none} {
+		t.Run(header, func(t *testing.T) {
+			src := io.NopCloser(strings.NewReader("a,b\n"))
+			r := &Reader{
+				args:       &ReaderArgs{FileHeaderInfo: header},
+				readCloser: src,
+				buf:        bufio.NewReader(src),
+				close:      make(chan struct{}),
+			}
+			defer r.Close()
+
+			// Inject a failure inside the parser, leaving the splitter untouched.
+			err := r.startReaders(func(in io.Reader) *csv.Reader {
+				if header == none {
+					return csv.NewReader(io.MultiReader(in, panicReader{}))
+				}
+				return csv.NewReader(panicReader{})
+			})
+			if header == none {
+				if err != nil {
+					t.Fatal(err)
+				}
+				// A complete row must be delivered before the block's error.
+				rec := NewRecord()
+				if _, err := r.Read(rec); err != nil || !slices.Equal(rec.csvRecord, []string{"a", "b"}) {
+					t.Fatalf("expected a,b before error, got %v, %v", rec.csvRecord, err)
+				}
+				_, err = r.Read(nil)
+			}
+			e, ok := err.(*s3Error)
+			if !ok || e.ErrorCode() != "CSVParsingError" || e.HTTPStatusCode() != 400 || e.Cause() == nil {
+				t.Fatalf("expected CSVParsingError with a cause, got %v", err)
 			}
 		})
 	}
