@@ -18,7 +18,9 @@
 package hash
 
 import (
+	"bytes"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -251,10 +253,58 @@ func TestChecksumSerializeDeserializeMultiPart(t *testing.T) {
 		part2Checksum.Encoded,
 		part3Checksum.Encoded,
 	}
+	if len(readParts) != len(expectedChecksums) {
+		t.Fatalf("got %d part checksums, want %d", len(readParts), len(expectedChecksums))
+	}
 	for i, expected := range expectedChecksums {
 		if got := readParts[i][ChecksumCRC32C.String()]; got != expected {
 			t.Fatalf("want part%dChecksum.Encoded %s, got %s", i+1, expected, got)
 		}
+		got, multipart := ReadCheckSums(serializedOut, i+1)
+		if !multipart || got[checksumType.String()] != expected {
+			t.Fatalf("part %d = %v, multipart = %v, want %s", i+1, got, multipart, expected)
+		}
+	}
+
+	// A partial record must not publish even the first part or the aggregate.
+	for _, truncated := range [][]byte{
+		serializedOut[:len(serializedOut)-1],
+		serializedOut[:len(serializedOut)-len(checksumCombined)-1], // missing count
+	} {
+		if got := ReadPartCheckSums(truncated); len(got) != 0 {
+			t.Errorf("got parts from incomplete record: %v", got)
+		}
+		for _, part := range []int{0, 1} {
+			if got, _ := ReadCheckSums(truncated, part); len(got) != 0 {
+				t.Errorf("got checksum for part %d from incomplete record: %v", part, got)
+			}
+		}
+	}
+}
+
+func TestReadPartCheckSumsMultipleRecords(t *testing.T) {
+	data := []byte("report")
+	// Records without inline part checksums must leave the next record aligned.
+	plain := NewChecksumFromData(ChecksumSHA256, data)
+	summary := NewChecksumFromData(ChecksumSHA1|ChecksumMultipart, data)
+	summary.WantParts = 1
+	records := summary.AppendTo(plain.AppendTo(nil, nil), nil)
+
+	want := make(map[string]string)
+	for _, alg := range []ChecksumType{ChecksumCRC32, ChecksumCRC32C} {
+		part := NewChecksumFromData(alg, data)
+		want[alg.String()] = part.Encoded
+		sum := NewChecksumFromData(alg|ChecksumMultipart|ChecksumIncludesMultipart, part.Raw)
+		records = sum.AppendTo(records, part.Raw)
+	}
+	// A later record with more parts cannot be merged into the existing set.
+	part := NewChecksumFromData(ChecksumSHA1, data)
+	twoParts := bytes.Repeat(part.Raw, 2)
+	sum := NewChecksumFromData(ChecksumSHA1|ChecksumMultipart|ChecksumIncludesMultipart, twoParts)
+	records = sum.AppendTo(records, twoParts)
+
+	if got := ReadPartCheckSums(records); len(got) != 1 || !maps.Equal(got[0], want) {
+		t.Fatalf("got part checksums %v, want one part with %v", got, want)
 	}
 }
 

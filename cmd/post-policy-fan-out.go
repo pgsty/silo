@@ -22,7 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
+	"net/textproto"
 	"strings"
 	"sync"
 
@@ -64,6 +64,31 @@ type fanOutOptions struct {
 	MD5Hex   string
 }
 
+// fanOutMetadata applies the POST form metadata rules to a single entry.
+// Entry fields are separate from HTTP headers, and fan-out does not apply
+// Object Lock settings. Reject those settings and internal keys explicitly.
+func fanOutMetadata(ctx context.Context, entry minio.PutObjectFanOutEntry) (map[string]string, error) {
+	headers := make(textproto.MIMEHeader, len(entry.UserMetadata))
+	for key, value := range entry.UserMetadata {
+		if stringsHasPrefixFold(key, ReservedMetadataPrefix) ||
+			equals(key, xhttp.AmzObjectLockMode, xhttp.AmzObjectLockRetainUntilDate, xhttp.AmzObjectLockLegalHold) {
+			return nil, errInvalidArgument
+		}
+		headers[key] = []string{value}
+	}
+
+	metadata := make(map[string]string, len(headers)+1)
+	if err := extractMetadataFromMime(ctx, headers, metadata); err != nil {
+		return nil, err
+	}
+	tgs, err := tags.NewTags(entry.UserTags, true)
+	if err != nil {
+		return nil, err
+	}
+	metadata[xhttp.AmzObjectTagging] = tgs.String()
+	return metadata, nil
+}
+
 // fanOutPutObject takes an input source reader and fans out multiple PUT operations
 // based on the incoming fan-out request, a context cancellation by the caller
 // would ensure all fan-out operations are canceled.
@@ -102,16 +127,11 @@ func fanOutPutObject(ctx context.Context, bucket string, objectAPI ObjectLayer, 
 				}
 			}()
 
-			userDefined := make(map[string]string, len(req.UserMetadata))
-			maps.Copy(userDefined, req.UserMetadata)
-
-			tgs, err := tags.NewTags(req.UserTags, true)
+			userDefined, err := fanOutMetadata(ctx, req)
 			if err != nil {
 				errs[idx] = err
 				return
 			}
-
-			userDefined[xhttp.AmzObjectTagging] = tgs.String()
 
 			if opts.Kind != nil {
 				encrd, objectEncryptionKey, err := newEncryptReader(ctx, hr, opts.Kind, opts.KeyID, opts.Key, bucket, req.Key, userDefined, opts.KmsCtx)

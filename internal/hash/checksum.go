@@ -322,7 +322,7 @@ func ReadCheckSums(b []byte, part int) (cs map[string]string, isMP bool) {
 	res := make(map[string]string, 1)
 	for len(b) > 0 {
 		t, n := binary.Uvarint(b)
-		if n < 0 {
+		if n <= 0 {
 			break
 		}
 		b = b[n:]
@@ -337,29 +337,29 @@ func ReadCheckSums(b []byte, part int) (cs map[string]string, isMP bool) {
 		b = b[length:]
 		if typ.Is(ChecksumMultipart) {
 			isMP = true
-			t, n := binary.Uvarint(b)
-			if n < 0 {
+			parts, n := binary.Uvarint(b)
+			if n <= 0 {
 				break
 			}
 			if !typ.FullObjectRequested() {
-				cs = fmt.Sprintf("%s-%d", cs, t)
+				cs = fmt.Sprintf("%s-%d", cs, parts)
 			}
 			b = b[n:]
 			if part > 0 {
 				cs = ""
 			}
 			if typ.Is(ChecksumIncludesMultipart) {
-				wantLen := int(t) * length
-				if len(b) < wantLen {
+				// Bound the count by complete checksums before converting or multiplying it.
+				if parts > uint64(len(b)/length) {
 					break
 				}
 				// Read part checksum
-				if part > 0 && uint64(part) <= t {
+				if part > 0 && uint64(part) <= parts {
 					offset := (part - 1) * length
 					partCs := b[offset:]
 					cs = base64.StdEncoding.EncodeToString(partCs[:length])
 				}
-				b = b[wantLen:]
+				b = b[int(parts)*length:]
 			}
 		} else if part > 1 {
 			// For non-multipart, checksum is part 1.
@@ -394,22 +394,26 @@ func ReadPartCheckSums(b []byte) (res []map[string]string) {
 		}
 		// Skip main checksum
 		b = b[length:]
+		if !typ.Is(ChecksumMultipart) {
+			continue
+		}
 		parts, n := binary.Uvarint(b)
 		if n <= 0 {
 			break
 		}
+		b = b[n:]
 		if !typ.Is(ChecksumIncludesMultipart) {
 			continue
 		}
 
+		// Check the whole record before allocating or updating any part maps.
+		if parts > uint64(len(b)/length) || (len(res) > 0 && parts > uint64(len(res))) {
+			break
+		}
 		if len(res) == 0 {
 			res = make([]map[string]string, parts)
 		}
-		b = b[n:]
-		for part := 0; part < int(parts); part++ {
-			if len(b) < length {
-				break
-			}
+		for part := range parts {
 			// Read part checksum
 			cs := base64.StdEncoding.EncodeToString(b[:length])
 			b = b[length:]

@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
@@ -207,6 +209,45 @@ func TestDecodeFanOutEntries(t *testing.T) {
 	}
 }
 
+func TestFanOutMetadata(t *testing.T) {
+	entry := minio.PutObjectFanOutEntry{
+		UserMetadata: map[string]string{
+			"Content-Type":         "text/plain",
+			"x-amz-meta-team":      "reports",
+			"X-Minio-Meta-Week":    "42",
+			"X-Other":              "ignored",
+			xhttp.AmzObjectTagging: "source=header",
+		},
+		UserTags: map[string]string{"source": "entry"},
+	}
+	got, err := fanOutMetadata(t.Context(), entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"content-type":         "text/plain",
+		"x-amz-meta-team":      "reports",
+		"X-Minio-Meta-Week":    "42",
+		xhttp.AmzObjectTagging: "source=entry",
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("fan-out metadata = %v, want %v", got, want)
+	}
+
+	for _, key := range []string{
+		ReservedMetadataPrefix + "Example",
+		strings.ToUpper(ReservedMetadataPrefix) + "Example",
+		xhttp.AmzObjectLockMode,
+		strings.ToLower(xhttp.AmzObjectLockRetainUntilDate),
+		xhttp.AmzObjectLockLegalHold,
+	} {
+		entry.UserMetadata = map[string]string{key: "value"}
+		if got, err := fanOutMetadata(t.Context(), entry); !errors.Is(err, errInvalidArgument) || got != nil {
+			t.Errorf("metadata for %q = %v, %v, want nil, errInvalidArgument", key, got, err)
+		}
+	}
+}
+
 func TestPostPolicyFanOutUpload(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy"},
@@ -217,6 +258,23 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 			}]}`, bucket))
 			now, region := UTCNow(), globalMinioDefaultRegion
 			const prefix = "reports/daily"
+			t.Run("per-entry metadata", func(t *testing.T) {
+				entries := []minio.PutObjectFanOutEntry{
+					{Key: prefix + "/unsupported.txt", UserMetadata: map[string]string{xhttp.AmzObjectLockLegalHold: "OFF"}},
+					{Key: prefix + "/report.txt", UserMetadata: map[string]string{"X-Amz-Meta-Team": "reports"}},
+				}
+				infos, errs := fanOutPutObject(t.Context(), bucket, obj, entries, []byte("report"), fanOutOptions{})
+				if !errors.Is(errs[0], errInvalidArgument) || infos[0].Name != entries[0].Key {
+					t.Fatalf("first entry = %q, %v, want its key and errInvalidArgument", infos[0].Name, errs[0])
+				}
+				if _, err := obj.GetObjectInfo(t.Context(), bucket, entries[0].Key, ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Fatalf("expected rejected entry to be absent, got %v", err)
+				}
+				if errs[1] != nil || infos[1].UserDefined["X-Amz-Meta-Team"] != "reports" {
+					t.Fatalf("second entry metadata = %v, err = %v", infos[1].UserDefined, errs[1])
+				}
+			})
+
 			makePolicy := func(keyPrefix string) []byte {
 				t.Helper()
 				var form struct {
