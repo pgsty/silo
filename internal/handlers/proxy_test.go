@@ -182,6 +182,72 @@ func TestTrustNoProxiesIgnoresEveryForwardedHeader(t *testing.T) {
 	}
 }
 
+func TestLocalSourceIP(t *testing.T) {
+	for _, tc := range []struct {
+		name, proxies, peer, client, want string
+	}{
+		{"default", "", "127.0.0.1:9000", "192.0.2.10:2121", "192.0.2.10"},
+		{"no proxies", TrustNoProxies, "[::1]:9000", "[2001:db8::1]:22", "2001:db8::1"},
+		{"client in proxy range", "192.0.2.0/24", "127.0.0.1:9000", "192.0.2.10", "192.0.2.10"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withSourceIPTrust(t, tc.proxies)
+			r := requestFrom(tc.peer, nil)
+			r.Header.Set("Authorization", "test-signature")
+			r.Header.Set(xForwardedFor, "203.0.113.5")
+			SetLocalSourceIP(r, tc.client)
+			if got := GetSourceIPRaw(r); got != tc.want {
+				t.Fatalf("client IP = %q, want %q", got, tc.want)
+			}
+
+			prev := enableXFFHeader
+			enableXFFHeader = false
+			t.Cleanup(func() { enableXFFHeader = prev })
+			if got := GetSourceIPRaw(r); got != tc.want {
+				t.Errorf("client IP with XFF disabled = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLocalSourceIPConstraints(t *testing.T) {
+	withSourceIPTrust(t, TrustNoProxies)
+	const client = "192.0.2.10"
+	for _, tc := range []struct {
+		name   string
+		change func(*http.Request)
+	}{
+		{"remote peer", func(r *http.Request) { r.RemoteAddr = "203.0.113.5:9000" }},
+		{"different signature", func(r *http.Request) { r.Header.Set("Authorization", "another-signature") }},
+		{"different address", func(r *http.Request) {
+			r.Header.Set(xLocalSourceIP, strings.Replace(r.Header.Get(xLocalSourceIP), client, "192.0.2.11", 1))
+		}},
+		{"missing tag", func(r *http.Request) { r.Header.Set(xLocalSourceIP, client) }},
+		{"duplicate", func(r *http.Request) { r.Header.Add(xLocalSourceIP, r.Header.Get(xLocalSourceIP)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := requestFrom("127.0.0.1:9000", nil)
+			r.Header.Set("Authorization", "test-signature")
+			r.Header.Set(xForwardedFor, client)
+			SetLocalSourceIP(r, client)
+			tc.change(r)
+			if got := GetSourceIPRaw(r); got != CanonicalSourceIP(r.RemoteAddr) {
+				t.Errorf("expected TCP peer %q, got %q", r.RemoteAddr, got)
+			}
+		})
+	}
+
+	r := requestFrom("127.0.0.1:9000", nil)
+	for _, tc := range []struct{ ip, auth string }{{"invalid", "test-signature"}, {client, ""}} {
+		r.Header.Set(xLocalSourceIP, "stale")
+		r.Header.Set("Authorization", tc.auth)
+		SetLocalSourceIP(r, tc.ip)
+		if r.Header.Values(xLocalSourceIP) != nil {
+			t.Errorf("unexpected local header for %q with authorization %q", tc.ip, tc.auth)
+		}
+	}
+}
+
 // TestTrustedProxiesResolution covers the allow-list mode, where the peer decides
 // whether the request may speak for anyone else.
 func TestTrustedProxiesResolution(t *testing.T) {

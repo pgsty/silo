@@ -22,6 +22,10 @@
 package handlers
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"regexp"
@@ -38,6 +42,7 @@ var (
 	xForwardedProto  = http.CanonicalHeaderKey("X-Forwarded-Proto")
 	xForwardedScheme = http.CanonicalHeaderKey("X-Forwarded-Scheme")
 	xRealIP          = http.CanonicalHeaderKey("X-Real-IP")
+	xLocalSourceIP   = http.CanonicalHeaderKey("X-Silo-Local-Source-Ip")
 )
 
 var (
@@ -64,19 +69,24 @@ type sourceIPTrust int
 
 const (
 	trustAnyPeer     sourceIPTrust = iota // legacy default: honor headers from any peer
-	trustNoPeer                           // always use TCP peer
+	trustNoPeer                           // ignore proxy headers
 	trustListedPeers                      // honor headers only from allow-listed peers
 )
 
 var (
 	sourceIPPolicy sourceIPTrust
 	trustedProxies config.TrustedProxies
+
+	// FTP and SFTP call the S3 API in this process over loopback.
+	// Only this process can authenticate their session addresses.
+	localSourceIPKey [sha256.Size]byte
 )
 
 // Read at init only (matching upstream) so env-file reloads do not change it.
 var enableXFFHeader = env.Get(EnvXFFHeader, config.EnableOn) == config.EnableOn
 
 func init() {
+	_, _ = rand.Read(localSourceIPKey[:])
 	_ = ConfigureSourceIPTrust()
 }
 
@@ -133,11 +143,49 @@ func GetSourceScheme(r *http.Request) string {
 	return scheme
 }
 
-// GetSourceIPFromHeaders returns the trusted client IP from forwarded headers,
-// or "" to fall back to the TCP peer. Its result feeds aws:SourceIp and audit
-// logs, so trust is governed uniformly across X-Forwarded-For, X-Real-IP, and
-// Forwarded by EnvTrustedProxies.
+// SetLocalSourceIP records the FTP or SFTP session address on a signed
+// request to the local API. Bind it to the SDK's request signature so the
+// address is only valid with that Authorization header.
+func SetLocalSourceIP(r *http.Request, addr string) {
+	ip := CanonicalSourceIP(addr)
+	auth := r.Header.Get("Authorization")
+	if ip == "" || auth == "" {
+		r.Header.Del(xLocalSourceIP)
+		return
+	}
+	r.Header.Set(xLocalSourceIP, ip+";"+hex.EncodeToString(localSourceIPMAC(ip, auth)))
+}
+
+func localSourceIPMAC(ip, auth string) []byte {
+	mac := hmac.New(sha256.New, localSourceIPKey[:])
+	mac.Write([]byte(ip + "\n" + auth))
+	return mac.Sum(nil)
+}
+
+func localSourceIP(r *http.Request) string {
+	values := r.Header.Values(xLocalSourceIP)
+	if len(values) != 1 {
+		return ""
+	}
+	ip, tag, ok := strings.Cut(values[0], ";")
+	if !ok || len(tag) != 2*sha256.Size || !net.ParseIP(CanonicalSourceIP(r.RemoteAddr)).IsLoopback() {
+		return ""
+	}
+	auth := r.Header.Get("Authorization")
+	sum, err := hex.DecodeString(tag)
+	if err != nil || auth == "" || !hmac.Equal(sum, localSourceIPMAC(ip, auth)) {
+		return ""
+	}
+	return ip
+}
+
+// GetSourceIPFromHeaders resolves the client IP for aws:SourceIp and audit
+// logs, or returns "" to fall back to the TCP peer. Local session addresses
+// take precedence. EnvTrustedProxies governs all proxy headers as usual.
 func GetSourceIPFromHeaders(r *http.Request) string {
+	if ip := localSourceIP(r); ip != "" {
+		return ip
+	}
 	switch sourceIPPolicy {
 	case trustNoPeer:
 		return ""

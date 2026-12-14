@@ -33,6 +33,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/minio/minio/internal/handlers"
 	"github.com/pgsty/silo-pkg/v3/mimedb"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -110,8 +111,12 @@ type forwardForTransport struct {
 }
 
 func (f forwardForTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r.Header.Set("X-Forwarded-For", f.fwd)
-	return f.tr.RoundTrip(r)
+	// Keep the local headers on this round trip and share the upload trailers.
+	req := r.WithContext(r.Context())
+	req.Header = r.Header.Clone()
+	req.Header.Set("X-Forwarded-For", f.fwd)
+	handlers.SetLocalSourceIP(req, f.fwd)
+	return f.tr.RoundTrip(req)
 }
 
 func (f *sftpDriver) getMinIOClient() (*minio.Client, error) {

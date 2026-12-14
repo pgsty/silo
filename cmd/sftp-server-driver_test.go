@@ -11,12 +11,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/handlers"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
@@ -78,6 +81,52 @@ func TestSFTPWriterAtPipeFailure(t *testing.T) {
 				t.Fatalf("write: n=%d, err=%v", n, err)
 			}
 		})
+	}
+}
+
+// Exercise the SDK signature and the shared FTP/SFTP transport over HTTP.
+func TestSFTPClientSourceIP(t *testing.T) {
+	t.Cleanup(func() {
+		if err := handlers.ConfigureSourceIPTrust(); err != nil {
+			t.Errorf("restore proxy settings: %v", err)
+		}
+	})
+	t.Setenv(handlers.EnvTrustedProxies, handlers.TrustNoProxies)
+	if err := handlers.ConfigureSourceIPTrust(); err != nil {
+		t.Fatal(err)
+	}
+
+	const clientIP = "198.51.100.12"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-Forwarded-For"); got != clientIP {
+			t.Errorf("X-Forwarded-For = %q, want %q", got, clientIP)
+		}
+		if got := getConditionValues(r, "", auth.Credentials{})["SourceIp"]; len(got) != 1 || got[0] != clientIP {
+			t.Errorf("aws:SourceIp = %v, want %s", got, clientIP)
+		}
+		io.WriteString(w, "<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>")
+	}))
+	defer server.Close()
+
+	previousTLS, previousTransport := globalIsTLS, globalRemoteFTPClientTransport
+	globalIsTLS = false
+	globalRemoteFTPClientTransport = server.Client().Transport.(*http.Transport)
+	defer func() {
+		globalIsTLS, globalRemoteFTPClientTransport = previousTLS, previousTransport
+	}()
+	driver := sftpDriver{
+		endpoint: server.Listener.Addr().String(),
+		remoteIP: clientIP,
+		permissions: &ssh.Permissions{CriticalOptions: map[string]string{
+			"AccessKey": "test-user", "SecretKey": "test-secret",
+		}},
+	}
+	client, err := driver.getMinIOClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListBuckets(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
 
