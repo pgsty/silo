@@ -240,6 +240,24 @@ func testAPIPutObjectRetentionAuthorization(obj ObjectLayer, instanceType, bucke
 	})
 }
 
+func TestSetLegalHoldCondition(t *testing.T) {
+	conditions := map[string][]string{
+		"object-lock-legal-hold": {"ON"},
+		"Object-Lock-Legal-Hold": {"ON", "OFF"},
+		"versionid":              {nullVersionID},
+	}
+	setLegalHoldCondition(conditions, "OFF")
+	if _, ok := conditions["object-lock-legal-hold"]; ok {
+		t.Error("unexpected second spelling of legal hold condition")
+	}
+	if got := conditions["Object-Lock-Legal-Hold"]; len(got) != 1 || got[0] != "OFF" {
+		t.Errorf("legal hold condition = %q, want only OFF", got)
+	}
+	if got := conditions["versionid"]; len(got) != 1 || got[0] != nullVersionID {
+		t.Errorf("version condition changed to %q", got)
+	}
+}
+
 func TestAPIPutObjectLegalHoldAuthorization(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
@@ -289,7 +307,10 @@ func testAPIPutObjectLegalHoldAuthorization(obj ObjectLayer, instance, bucket st
 		{"conditional-allow", allowOn, on, "", http.StatusOK},
 		{"conditional-allow-with-header", allowOn, on, "OFF", http.StatusOK},
 		{"condition-unmet", allowOn, off, "", http.StatusForbidden},
+		{"condition-unmet-with-header", allowOn, off, "ON", http.StatusForbidden},
+		{"deny-condition-unmet", denyOff, on, "", http.StatusOK},
 		{"explicit-deny", denyOff, off, "", http.StatusForbidden},
+		{"explicit-deny-with-header", denyOff, off, "ON", http.StatusForbidden},
 		{"anonymous-allow", auth.AnonymousCredentials, on, "", http.StatusOK},
 		{"anonymous-deny", auth.AnonymousCredentials, off, "", http.StatusForbidden},
 		{"owner", root, off, "", http.StatusOK},

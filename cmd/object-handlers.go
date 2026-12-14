@@ -3615,6 +3615,14 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	}
 }
 
+// setLegalHoldCondition replaces both policy key spellings with one value
+// under the canonical key used by getConditionValues for Object Lock.
+func setLegalHoldCondition(conditions map[string][]string, status string) {
+	key := strings.TrimPrefix(xhttp.AmzObjectLockLegalHold, "X-Amz-")
+	delete(conditions, strings.ToLower(key))
+	conditions[key] = []string{status}
+}
+
 // PutObjectLegalHoldHandler - set legal hold configuration to object,
 func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := newContext(r, w, "PutObjectLegalHold")
@@ -3640,7 +3648,8 @@ func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r 
 		return
 	}
 
-	// Bound signature verification as well as parsing before authorization.
+	// Limit buffering for signed digests before the checksum wrapper is
+	// installed. The XML parser applies its read limit to all requests.
 	setVerifiedBodyLimit(r, objectlock.MaxObjectLockConfigSize)
 	if !validateLengthAndChecksum(r) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentMD5), r.URL)
@@ -3655,14 +3664,11 @@ func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r 
 		return
 	}
 
-	// Use the status we will store for both IAM and bucket policies. Keep
-	// the usual header spelling and remove any exact-name override.
+	// Evaluate IAM and bucket policies with the same status we store.
 	status := string(legalHold.Status)
 	reqInfo := logger.GetReqInfo(ctx)
 	conditions := getConditionValues(r, "", reqInfo.Cred)
-	const holdKey = "object-lock-legal-hold"
-	delete(conditions, holdKey)
-	conditions[http.CanonicalHeaderKey(holdKey)] = []string{status}
+	setLegalHoldCondition(conditions, status)
 	if s3Err := isPutActionAllowedWithConditions(bucket, object, policy.PutObjectLegalHoldAction, conditions, reqInfo.Cred, reqInfo.Owner); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
