@@ -32,6 +32,7 @@ import (
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -871,6 +872,61 @@ func TestAPIDeleteMultipleObjectsLimits(t *testing.T) {
 			want := errorCodes[tc.want]
 			if got := apiErrorCode(t, rec); rec.Code != want.HTTPStatusCode || got != want.Code {
 				t.Fatalf("got %d %s, want %d %s", rec.Code, got, want.HTTPStatusCode, want.Code)
+			}
+		})
+	}
+}
+
+func TestAPIDeleteMultipleObjectsChecksum(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, []string{"DeleteMultipleObjects"}, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := []byte("<Delete><Object><Key>item</Key></Object></Delete>")
+	for _, tc := range []struct {
+		name string
+		sha  string
+		want APIErrorCode
+	}{
+		{"matching digests", getSHA256Hash(doc), ErrNone},
+		{"SHA256 mismatch", getSHA256Hash([]byte("other")), ErrContentSHA256Mismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			src := strings.NewReader("value")
+			if _, err := z.PutObject(ctx, bucket, "item", mustGetPutObjReader(t, src, src.Size(), "", ""), ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+
+			req, err := newTestRequest(http.MethodPost, getDeleteMultipleObjectsURL("", bucket), int64(len(doc)), bytes.NewReader(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A transport checksum and a signed payload digest are independent.
+			req.Header.Del(xhttp.ContentMD5)
+			req.Header.Set(xhttp.AmzChecksumCRC32, mustChecksum(t, hash.ChecksumCRC32, doc))
+			req.Header.Set(xhttp.AmzContentSha256, tc.sha)
+			if err := signRequestV4(req, globalActiveCred.AccessKey, globalActiveCred.SecretKey); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if tc.want != ErrNone {
+				want := errorCodes[tc.want]
+				if got := apiErrorCode(t, rec); rec.Code != want.HTTPStatusCode || got != want.Code {
+					t.Fatalf("got %d %s, want %d %s", rec.Code, got, want.HTTPStatusCode, want.Code)
+				}
+				if got := bulkDeleteBody(t, z, bucket, "item", ""); got != "value" {
+					t.Fatalf("expected original object, got %q", got)
+				}
+				return
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("delete status %d: %s", rec.Code, rec.Body.String())
+			}
+			if _, err := z.GetObjectInfo(ctx, bucket, "item", ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("expected object to be deleted, got %v", err)
 			}
 		})
 	}

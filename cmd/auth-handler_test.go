@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
@@ -508,19 +509,30 @@ func TestRequestBodyDigests(t *testing.T) {
 	data := []byte("document")
 	other := []byte("other")
 	for _, tc := range []struct {
-		name string
-		md5  string
-		sha  string
-		want APIErrorCode
+		name    string
+		md5     string
+		sha     string
+		wrapped bool
+		want    APIErrorCode
 	}{
-		{"both", getMD5HashBase64(data), getSHA256Hash(data), ErrNone},
-		{"MD5", getMD5HashBase64(other), "", ErrBadDigest},
-		{"SHA256", getMD5HashBase64(data), getSHA256Hash(other), ErrContentSHA256Mismatch},
+		{"both", getMD5HashBase64(data), getSHA256Hash(data), false, ErrNone},
+		{"MD5", getMD5HashBase64(other), "", false, ErrBadDigest},
+		{"SHA256", getMD5HashBase64(data), getSHA256Hash(other), false, ErrContentSHA256Mismatch},
+		{"both over hash reader", getMD5HashBase64(data), getSHA256Hash(data), true, ErrNone},
+		{"MD5 over hash reader", getMD5HashBase64(other), "", true, ErrBadDigest},
+		{"SHA256 over hash reader", getMD5HashBase64(data), getSHA256Hash(other), true, ErrContentSHA256Mismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newRequest := func() *http.Request {
 				t.Helper()
 				r := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(data))
+				if tc.wrapped {
+					inner, err := hash.NewReader(t.Context(), r.Body, -1, "", "", -1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					r.Body = inner
+				}
 				r.Header.Set(xhttp.ContentMD5, tc.md5)
 				if tc.sha != "" {
 					r.Header.Set(xhttp.AmzContentSha256, tc.sha)

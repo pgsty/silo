@@ -670,7 +670,10 @@ func prepareRequestBody(ctx context.Context, r *http.Request, checkSHA256 bool) 
 		return ErrNone
 	}
 
-	reader, err := hash.NewReader(ctx, r.Body, -1, clientETag.String(), contentSHA256, -1)
+	// Keep the signed digests independent of any checksum reader already
+	// on the body. Expose only Read so hash.NewReader builds fresh hashers.
+	src := struct{ io.Reader }{r.Body}
+	reader, err := hash.NewReader(ctx, src, -1, clientETag.String(), contentSHA256, -1)
 	if err != nil {
 		return toAPIErrorCode(ctx, err)
 	}
