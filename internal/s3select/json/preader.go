@@ -35,42 +35,51 @@ type PReader struct {
 	args        *ReaderArgs
 	readCloser  io.ReadCloser             // raw input
 	buf         *bufio.Reader             // input to the splitter
-	current     []jstream.KVS             // current block of results to be returned
+	item        *queueItem                // block being consumed in input order
+	current     []jstream.KVS             // current batch of records within the block
 	recordsRead int                       // number of records read in current slice
 	input       chan *queueItem           // input for workers
 	queue       chan *queueItem           // output from workers in order
-	err         error                     // global error state, only touched by Reader.Read
+	err         error                     // global error state, only touched by Read and Close
 	bufferPool  bpool.Pool[[]byte]        // pool of []byte objects for input
 	kvDstPool   bpool.Pool[[]jstream.KVS] // pool of []jstream.KVS used for output
-	close       chan struct{}             // used for shutting down the splitter before end of stream
-	readerWg    sync.WaitGroup            // used to keep track of async reader.
+	close       chan struct{}             // stops the splitter and workers
+	readerWg    sync.WaitGroup            // waits for the splitter and workers
 }
 
 // queueItem is an item in the queue.
 type queueItem struct {
 	input []byte             // raw input sent to the worker
-	dst   chan []jstream.KVS // result of block decode
+	dst   chan []jstream.KVS // ordered batches, closed after err is final
 	err   error              // any error encountered will be set here
 }
 
 // Read - reads single record.
 // Once Read is called the previous record should no longer be referenced.
 func (r *PReader) Read(dst sql.Record) (sql.Record, error) {
-	// If we have have any records left, return these before any error.
-	for len(r.current) <= r.recordsRead {
+	// Finish each block's batches before reporting its error or advancing.
+	for r.recordsRead == len(r.current) {
 		if r.err != nil {
 			return nil, r.err
 		}
-		// Move to next block
-		item, ok := <-r.queue
-		if !ok {
-			r.err = io.EOF
-			return nil, r.err
+		if r.item == nil {
+			r.item = <-r.queue
+			if r.item == nil {
+				r.err = io.EOF
+				return nil, r.err
+			}
 		}
-		r.kvDstPool.Put(r.current)
-		r.current = <-item.dst
-		r.err = item.err
+		if r.current != nil {
+			clear(r.current)
+			r.kvDstPool.Put(r.current[:0])
+		}
+		var ok bool
+		r.current, ok = <-r.item.dst
 		r.recordsRead = 0
+		if !ok {
+			r.err = r.item.err
+			r.item = nil
+		}
 	}
 	kvRecord := r.current[r.recordsRead]
 	r.recordsRead++
@@ -90,8 +99,12 @@ func (r *PReader) Close() error {
 		close(r.close)
 		r.readerWg.Wait()
 		r.close = nil
+		r.input = nil
+		r.queue = nil
 	}
-	r.recordsRead = len(r.current)
+	r.item = nil
+	r.current = nil
+	r.recordsRead = 0
 	if r.err == nil {
 		r.err = io.EOF
 	}
@@ -158,32 +171,36 @@ func (r *PReader) nextSplit(skip int, dst []byte) ([]byte, error) {
 // 128KB appears to be a very reasonable default.
 const jsonSplitSize = 128 << 10
 
+// Bound decoded records independently of the input byte limit. A typical
+// split averaging at least 16 bytes per record still fits in one batch.
+const maxRecordsPerBatch = jsonSplitSize / 16
+
 // S3 Select allows up to 1 MiB per input record.
 const maxCharsPerRecord = 1 << 20
 
-// startReaders will read the header if needed and spin up a parser
-// and a number of workers based on GOMAXPROCS.
-// If an error is returned no goroutines have been started and r.err will have been set.
+// startReaders starts the input splitter and parallel JSON decoders.
 func (r *PReader) startReaders() {
 	r.bufferPool.New = func() []byte {
 		return make([]byte, jsonSplitSize+1024)
 	}
 
-	// Create queue
-	r.queue = make(chan *queueItem, runtime.GOMAXPROCS(0))
-	r.input = make(chan *queueItem, runtime.GOMAXPROCS(0))
-	r.readerWg.Add(1)
+	r.kvDstPool.New = func() []jstream.KVS {
+		return make([]jstream.KVS, 0, 1000)
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	r.queue = make(chan *queueItem, workers)
+	r.input = make(chan *queueItem, workers)
 
 	// Start splitter
-	go func() {
+	r.readerWg.Go(func() {
 		defer close(r.input)
 		defer close(r.queue)
-		defer r.readerWg.Done()
 		for {
 			next, err := r.nextSplit(jsonSplitSize, r.bufferPool.Get())
 			q := queueItem{
 				input: next,
-				dst:   make(chan []jstream.KVS, 1),
+				dst:   make(chan []jstream.KVS),
 				err:   err,
 			}
 			select {
@@ -202,53 +219,63 @@ func (r *PReader) startReaders() {
 				return
 			}
 		}
-	}()
+	})
 
-	// Start parsers
-	for range runtime.GOMAXPROCS(0) {
-		go func() {
+	for range workers {
+		r.readerWg.Go(func() {
 			for in := range r.input {
-				if len(in.input) == 0 {
-					if in.input != nil {
-						r.bufferPool.Put(in.input[:0])
-						in.input = nil
-					}
-					in.dst <- nil
-					continue
+				select {
+				case <-r.close:
+					return
+				default:
 				}
-				dst := r.kvDstPool.Get()
-				if len(dst) < 1000 {
-					dst = make([]jstream.KVS, 0, 1000)
+				if len(in.input) != 0 {
+					r.decode(in)
 				}
-
-				d := jstream.NewDecoder(bytes.NewBuffer(in.input), 0).ObjectAsKVS().MaxDepth(100)
-				stream := d.Stream()
-				all := dst[:0]
-				for mv := range stream {
-					var kvs jstream.KVS
-					if mv.ValueType == jstream.Object {
-						// This is a JSON object type (that preserves key
-						// order)
-						kvs, _ = mv.Value.(jstream.KVS)
-					} else {
-						// To be AWS S3 compatible Select for JSON needs to
-						// output non-object JSON as single column value
-						// i.e. a map with `_1` as key and value as the
-						// non-object.
-						kvs = jstream.KVS{jstream.KV{Key: "_1", Value: mv.Value}}
-					}
-					all = append(all, kvs)
-				}
-				// We don't need the input any more.
-				//nolint:staticcheck // SA6002 Using pointer would allocate more since we would have to copy slice header before taking a pointer.
-				r.bufferPool.Put(in.input)
+				r.bufferPool.Put(in.input[:0])
 				in.input = nil
-				if err := d.Err(); err != nil {
-					in.err = errJSONParsingError(err)
-				}
-				in.dst <- all
+				close(in.dst)
 			}
-		}()
+		})
+	}
+}
+
+// decode hands off one batch at a time. An unbuffered send keeps each
+// worker from accumulating batches while Read is on an earlier block.
+func (r *PReader) decode(in *queueItem) {
+	d := jstream.NewDecoder(bytes.NewBuffer(in.input), 0).ObjectAsKVS().MaxDepth(100)
+	stream := d.Stream()
+	batch := r.kvDstPool.Get()
+	for mv := range stream {
+		if len(batch) == maxRecordsPerBatch {
+			select {
+			case in.dst <- batch:
+				batch = r.kvDstPool.Get()
+			case <-r.close:
+				// The decoder must finish before its input can be reused.
+				for range stream {
+				}
+				return
+			}
+		}
+		var kvs jstream.KVS
+		if mv.ValueType == jstream.Object {
+			// Preserve object key order.
+			kvs, _ = mv.Value.(jstream.KVS)
+		} else {
+			// S3 Select returns non-objects as a single column.
+			kvs = jstream.KVS{{Key: "_1", Value: mv.Value}}
+		}
+		batch = append(batch, kvs)
+	}
+	if err := d.Err(); err != nil {
+		in.err = errJSONParsingError(err)
+	}
+	if len(batch) != 0 {
+		select {
+		case in.dst <- batch:
+		case <-r.close:
+		}
 	}
 }
 

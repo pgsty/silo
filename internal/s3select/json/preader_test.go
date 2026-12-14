@@ -19,10 +19,14 @@ package json
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 
 	"github.com/minio/minio/internal/s3select/sql"
 )
@@ -71,6 +75,74 @@ func TestNewPReader(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPReaderBatches(t *testing.T) {
+	// Each line has two values. Check their order across batches and splits.
+	var input strings.Builder
+	const pairs = 2*maxRecordsPerBatch + 1
+	for i := range pairs {
+		fmt.Fprintf(&input, "{\"id\":%d} %d\n", i, i)
+	}
+	r := NewPReader(io.NopCloser(strings.NewReader(input.String())), &ReaderArgs{})
+	defer r.Close()
+
+	dst := &Record{}
+	for i := range pairs {
+		for _, key := range []string{"id", "_1"} {
+			rec, err := r.Read(dst)
+			if err != nil {
+				t.Fatalf("pair %d, key %q: %v", i, key, err)
+			}
+			if len(r.current) > maxRecordsPerBatch {
+				t.Fatalf("batch has %d records, limit %d", len(r.current), maxRecordsPerBatch)
+			}
+			if rec != dst || len(dst.KVS) != 1 || dst.KVS[0].Key != key || dst.KVS[0].Value != float64(i) {
+				t.Fatalf("want %s=%d in reused record, got %v", key, i, rec)
+			}
+		}
+	}
+	if _, err := r.Read(dst); err != io.EOF {
+		t.Fatalf("want EOF, got %v", err)
+	}
+}
+
+func TestPReaderBatchError(t *testing.T) {
+	// An input error belongs after the last record, even at a batch boundary.
+	for _, count := range []int{maxRecordsPerBatch, maxRecordsPerBatch + 1} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			input := io.MultiReader(strings.NewReader(strings.Repeat("true\n", count)), iotest.ErrReader(io.ErrClosedPipe))
+			r := NewPReader(io.NopCloser(input), &ReaderArgs{})
+			defer r.Close()
+			dst := &Record{}
+			for i := range count {
+				if _, err := r.Read(dst); err != nil {
+					t.Fatalf("record %d of %d: %v", i, count, err)
+				}
+			}
+			if _, err := r.Read(dst); err != io.ErrClosedPipe {
+				t.Fatalf("after %d records, want %v, got %v", count, io.ErrClosedPipe, err)
+			}
+		})
+	}
+}
+
+func TestPReaderCloseMidBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		input := strings.Repeat("true\n", 4*maxRecordsPerBatch)
+		r := NewPReader(io.NopCloser(strings.NewReader(input)), &ReaderArgs{})
+		if _, err := r.Read(nil); err != nil {
+			t.Fatal(err)
+		}
+		// Let workers reach their next send with no reader taking batches.
+		synctest.Wait()
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Read(nil); err != io.EOF {
+			t.Fatalf("after Close, want EOF, got %v", err)
+		}
+	})
 }
 
 func BenchmarkPReader(b *testing.B) {
