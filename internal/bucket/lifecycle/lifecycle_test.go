@@ -31,6 +31,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/google/uuid"
 	"github.com/minio/minio/internal/bucket/object/lock"
+	"github.com/minio/minio/internal/bucket/replication"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -1574,5 +1575,25 @@ func TestDeleteAllVersions(t *testing.T) {
 	// The earlier upcoming lifecycle event must be picked, i.e rule with id "delmarker-exp-10"
 	if exp := ExpectedExpiryTime(opts.ModTime, 10); exp != event.Due {
 		t.Fatalf("Expected due %v but got %v, ruleID=%v", exp, event.Due, event.RuleID)
+	}
+
+	// Check both overdue expiration and prediction for the same latest marker.
+	now := opts.ModTime.Add(30 * 24 * time.Hour)
+	for _, tc := range []struct {
+		purge replication.VersionPurgeStatusType
+		want  Action
+	}{
+		{"", DelMarkerDeleteAllVersionsAction},
+		{replication.VersionPurgePending, NoneAction},
+		{replication.VersionPurgeFailed, NoneAction},
+		{replication.VersionPurgeComplete, NoneAction},
+	} {
+		opts.VersionPurgeStatus = tc.purge
+		for _, at := range []time.Time{now, {}} {
+			got := evaluator.eval([]ObjectOpts{opts}, at)[0]
+			if got.Action != tc.want {
+				t.Errorf("purge=%q at %v: got %v, want %v", tc.purge, at, got.Action, tc.want)
+			}
+		}
 	}
 }

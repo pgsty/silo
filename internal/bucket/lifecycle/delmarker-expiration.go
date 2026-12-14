@@ -66,7 +66,8 @@ func (de DelMarkerExpiration) MarshalXML(enc *xml.Encoder, start xml.StartElemen
 // NextDue returns upcoming DelMarkerExpiration date for obj if
 // applicable, returns false otherwise.
 func (de DelMarkerExpiration) NextDue(obj ObjectOpts) (time.Time, bool) {
-	if !obj.IsLatest || !obj.DeleteMarker {
+	// A version being purged can appear as a marker but must not expire older versions.
+	if !obj.IsLatest || !obj.DeleteMarker || !obj.VersionPurgeStatus.Empty() {
 		return time.Time{}, false
 	}
 

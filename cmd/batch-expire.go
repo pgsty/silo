@@ -157,7 +157,8 @@ func (ef BatchJobExpireFilter) matchesListing(obj ObjectInfo, now time.Time) boo
 			return false
 		}
 	case BatchJobExpireDeleted:
-		if !obj.DeleteMarker {
+		// A version being purged can appear as a marker without deleting the key.
+		if !obj.DeleteMarker || !obj.VersionPurgeStatus.Empty() {
 			return false
 		}
 	default:

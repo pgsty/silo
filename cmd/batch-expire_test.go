@@ -21,6 +21,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/minio/minio/internal/bucket/replication"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -121,5 +122,36 @@ expire: # Expire objects that match a condition
 	}
 	if !slices.Equal(multiPrefixJob.Expire.Prefix.F(), []string{"myprefix", "myprefix1"}) {
 		t.Fatal("Failed to parse batch-job-expire yaml")
+	}
+}
+
+func TestBatchExpireVersionPurgeStatus(t *testing.T) {
+	now := UTCNow()
+	job := BatchJobExpire{Rules: []BatchJobExpireFilter{
+		{Type: BatchJobExpireObject},
+		{Type: BatchJobExpireDeleted},
+	}}
+	for _, tc := range []struct {
+		marker bool
+		purge  VersionPurgeStatusType
+		want   *BatchJobExpireFilter
+	}{
+		{false, "", &job.Rules[0]},
+		{true, "", &job.Rules[1]},
+		{true, replication.VersionPurgePending, nil},
+		{true, replication.VersionPurgeFailed, nil},
+		{true, replication.VersionPurgeComplete, nil},
+	} {
+		obj := ObjectInfo{IsLatest: true, DeleteMarker: tc.marker, VersionPurgeStatus: tc.purge, ModTime: now}
+		got, err := job.matchRule(t.Context(), nil, obj, now)
+		if err != nil || got != tc.want {
+			t.Errorf("marker=%t purge=%q: matchRule = %v, %v, want %v, nil", tc.marker, tc.purge, got, err, tc.want)
+		}
+		for i := range job.Rules {
+			rule := &job.Rules[i]
+			if match := rule.Matches(obj, now); match != (rule == tc.want) {
+				t.Errorf("marker=%t purge=%q: %s.Matches = %t", tc.marker, tc.purge, rule.Type, match)
+			}
+		}
 	}
 }
