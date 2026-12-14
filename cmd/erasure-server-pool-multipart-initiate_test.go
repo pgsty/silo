@@ -145,10 +145,7 @@ func TestPoolsMultipartConditionalInitiateHTTP(t *testing.T) {
 								}
 								switch want {
 								case http.StatusPreconditionFailed:
-									multipartConditionError(t, rec, "PreconditionFailed")
-									if etag := multipartConditionResponseETag(rec); etag != current.ETag {
-										t.Errorf("412 describes ETag %s, want the current %s", etag, current.ETag)
-									}
+									checkWritePreconditionFailed(t, rec)
 								case http.StatusNotFound:
 									multipartConditionError(t, rec, "NoSuchKey")
 								}

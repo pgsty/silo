@@ -114,6 +114,10 @@ func TestCheckPreconditions(t *testing.T) {
 			if tc.expectedCode != recorder.Code {
 				t.Errorf("test: %s, got code: %d, want: %d", tc.name, recorder.Code, tc.expectedCode)
 			}
+			if tc.expectedCode == http.StatusNotModified && (multipartConditionResponseETag(recorder) != tc.objInfo.ETag ||
+				recorder.Header().Get(xhttp.LastModified) != tc.objInfo.ModTime.Format(http.TimeFormat)) {
+				t.Errorf("conditional HEAD missing object headers: %v", recorder.Header())
+			}
 		})
 	}
 	testCases = []struct {
@@ -175,6 +179,33 @@ func TestCheckPreconditions(t *testing.T) {
 			}
 			if tc.expectedCode != recorder.Code {
 				t.Errorf("test: %s, got code: %d, want: %d", tc.name, recorder.Code, tc.expectedCode)
+			}
+		})
+	}
+}
+
+func TestCheckPreconditionsPUT(t *testing.T) {
+	obj := ObjectInfo{ETag: "current", ModTime: time.Unix(100, 0)}
+	for _, tc := range []struct {
+		method, header, value string
+		wantStop              bool
+	}{
+		{http.MethodPut, xhttp.IfMatch, `"current"`, false},
+		{http.MethodPut, xhttp.IfMatch, `"old"`, true},
+		{http.MethodPost, xhttp.IfNoneMatch, `"old"`, false},
+		{http.MethodPost, xhttp.IfNoneMatch, "*", true},
+	} {
+		t.Run(tc.method+"/"+tc.header+"/"+tc.value, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/bucket/object", nil)
+			req.Header.Set(tc.header, tc.value)
+			rec := httptest.NewRecorder()
+			if stop := checkPreconditionsPUT(t.Context(), rec, req, obj, ObjectOptions{}); stop != tc.wantStop {
+				t.Fatalf("stop = %v, want %v", stop, tc.wantStop)
+			}
+			if tc.wantStop {
+				checkWritePreconditionFailed(t, rec)
+			} else if rec.Code != http.StatusOK || len(rec.Header()) != 0 || rec.Body.Len() != 0 {
+				t.Errorf("unexpected response before write: %d %v %s", rec.Code, rec.Header(), rec.Body)
 			}
 		})
 	}

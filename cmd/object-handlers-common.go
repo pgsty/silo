@@ -184,13 +184,10 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 	return false
 }
 
-// Validates the preconditions. Returns true if PUT operation should not proceed.
-// Preconditions supported are:
-//
-//	x-minio-source-mtime
-//	x-minio-source-etag
+// checkPreconditionsPUT reports whether a PUT or POST must stop. A writer
+// may lack read permission on the destination, so a failed precondition
+// must not return the stored object's ETag or Last-Modified header.
 func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.Request, objInfo ObjectInfo, opts ObjectOptions) bool {
-	// Return false for methods other than PUT.
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
 		return false
 	}
@@ -206,41 +203,14 @@ func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.R
 		return false
 	}
 
-	// Headers to be set of object content is not going to be written to the client.
-	writeHeaders := func() {
-		// set common headers
-		setCommonHeaders(w)
-
-		// set object-related metadata headers
-		w.Header().Set(xhttp.LastModified, objInfo.ModTime.UTC().Format(http.TimeFormat))
-
-		if objInfo.ETag != "" {
-			w.Header()[xhttp.ETag] = []string{"\"" + objInfo.ETag + "\""}
-		}
+	if match := r.Header.Get(xhttp.IfMatch); match != "" && !isETagEqual(objInfo.ETag, match) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+		return true
 	}
 
-	// If-Match : Return the object only if its entity tag (ETag) is the same as the one specified;
-	// otherwise return a 412 (precondition failed).
-	ifMatchETagHeader := r.Header.Get(xhttp.IfMatch)
-	if ifMatchETagHeader != "" {
-		if !isETagEqual(objInfo.ETag, ifMatchETagHeader) {
-			// If the object ETag does not match with the specified ETag.
-			writeHeaders()
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
-			return true
-		}
-	}
-
-	// If-None-Match : Return the object only if its entity tag (ETag) is different from the
-	// one specified otherwise, return a 304 (not modified).
-	ifNoneMatchETagHeader := r.Header.Get(xhttp.IfNoneMatch)
-	if ifNoneMatchETagHeader != "" {
-		if isETagEqual(objInfo.ETag, ifNoneMatchETagHeader) {
-			// If the object ETag matches with the specified ETag.
-			writeHeaders()
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
-			return true
-		}
+	if noneMatch := r.Header.Get(xhttp.IfNoneMatch); noneMatch != "" && isETagEqual(objInfo.ETag, noneMatch) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+		return true
 	}
 
 	etagMatch := opts.PreserveETag != "" && isETagEqual(objInfo.ETag, opts.PreserveETag)
@@ -257,7 +227,6 @@ func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.R
 	// Keep client preconditions above; relax only the internal duplicate check.
 	newerTags := isReplicaTrusted(r.Context()) && olderThan(objInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp], opts.ReplicationSourceTaggingTimestamp)
 	if etagMatch && vidMatch && !ssecReplica && !newerTags {
-		writeHeaders()
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
 		return true
 	}

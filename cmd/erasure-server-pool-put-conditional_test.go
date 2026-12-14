@@ -163,10 +163,7 @@ func TestPoolsConditionalPutHTTP(t *testing.T) {
 							t.Errorf("PUT status=%d want=%d: %s", put.Code, tc.status, put.Body.String())
 						}
 						if put.Code == http.StatusPreconditionFailed {
-							multipartConditionError(t, put, "PreconditionFailed")
-							if multipartConditionResponseETag(put) != current.ETag || put.Header().Get(xhttp.LastModified) != before.Header().Get(xhttp.LastModified) {
-								t.Errorf("412 headers do not describe current object: %v", put.Header())
-							}
+							checkWritePreconditionFailed(t, put)
 						}
 						get := multipartConditionRequest(t, router, http.MethodGet, url, "", nil)
 						wantBody, wantETag := "current", current.ETag
@@ -419,10 +416,7 @@ func TestPoolsConditionalPutReplicaDuplicateHTTP(t *testing.T) {
 			}
 			url := getPutObjectURL("", bucket, object)
 			put := multipartConditionRequest(t, router, http.MethodPut, url+"?versionId="+vid, "addressed", headers)
-			if put.Code != http.StatusPreconditionFailed {
-				t.Fatalf("replica duplicate: %d %s", put.Code, put.Body.String())
-			}
-			multipartConditionError(t, put, "PreconditionFailed")
+			checkWritePreconditionFailed(t, put)
 			get := multipartConditionRequest(t, router, http.MethodGet, url, "", nil)
 			if get.Code != http.StatusOK || get.Body.String() != "current" || multipartConditionResponseETag(get) != current.ETag {
 				t.Fatalf("duplicate changed current object: %d %q", get.Code, get.Body.String())
@@ -474,7 +468,7 @@ func TestPoolsConditionalPutConcurrentHTTP(t *testing.T) {
 						winnerETag = multipartConditionResponseETag(result)
 					case http.StatusPreconditionFailed:
 						failed++
-						multipartConditionError(t, result, "PreconditionFailed")
+						checkWritePreconditionFailed(t, result)
 					default:
 						t.Errorf("unexpected PUT %d: %s", result.Code, result.Body.String())
 					}

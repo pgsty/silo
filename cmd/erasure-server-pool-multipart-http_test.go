@@ -88,6 +88,20 @@ func multipartConditionError(t *testing.T, rec *httptest.ResponseRecorder, code 
 	}
 }
 
+func checkWritePreconditionFailed(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("got HTTP %d, want 412: %s", rec.Code, rec.Body)
+	}
+	multipartConditionError(t, rec, "PreconditionFailed")
+	// Check the committed headers, including the server's literal ETag spelling.
+	for key := range rec.Result().Header {
+		if strings.EqualFold(key, xhttp.ETag) || strings.EqualFold(key, xhttp.LastModified) {
+			t.Errorf("unexpected %s header on failed conditional write", key)
+		}
+	}
+}
+
 // State is deliberately placed per pool; the final request uses signed HTTP
 // and the real handler, precondition callback, erasure metadata and rename.
 func TestPoolsMultipartConditionalHTTPMatrix(t *testing.T) {
@@ -126,7 +140,7 @@ func TestPoolsMultipartConditionalHTTPMatrix(t *testing.T) {
 						t.Errorf("want HTTP %d, got %d: %s", want, rec.Code, rec.Body.String())
 					}
 					if want == 412 {
-						multipartConditionError(t, rec, "PreconditionFailed")
+						checkWritePreconditionFailed(t, rec)
 						got := multipartConditionRequest(t, router, http.MethodGet, getGetObjectURL("", bucket, object), "", nil)
 						if got.Code != 200 || got.Body.String() != "current" {
 							t.Errorf("rejected request must preserve current data: %d %q", got.Code, got.Body.String())
