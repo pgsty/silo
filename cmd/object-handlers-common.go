@@ -83,6 +83,9 @@ func checkCopySource(bucket, object string) APIErrorCode {
 	if isMinioMetaBucketName(bucket) || isMinioReservedBucket(bucket) {
 		return ErrAllAccessDisabled
 	}
+	if hasReservedDirSuffix(object) {
+		return ErrInvalidCopySource
+	}
 	return ErrNone
 }
 

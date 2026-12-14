@@ -910,6 +910,21 @@ func isDirObject(object string) bool {
 	return HasSuffix(object, globalDirSuffix)
 }
 
+// hasReservedDirSuffix checks logical keys before directory encoding. A
+// terminal storage suffix and children under it are reserved. An explicit
+// directory such as a__XLDIR__/ gets its own suffix and round-trips unchanged.
+func hasReservedDirSuffix(key string) bool {
+	suffix, component := globalDirSuffix, globalDirSuffixWithSlash
+	if runtime.GOOS == globalWindowsOSName {
+		// Match the case folding used by HasSuffix for stored directories.
+		key = strings.ToLower(key)
+		suffix = strings.ToLower(suffix)
+		component = suffix + slashSeparator
+	}
+	_, child, _ := strings.Cut(key, component)
+	return child != "" || strings.HasSuffix(key, suffix)
+}
+
 // Helper method to return total number of nodes in cluster
 func totalNodeCount() int {
 	totalNodesCount := len(globalEndpoints.Hostnames())

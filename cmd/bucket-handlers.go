@@ -515,7 +515,13 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	for index, object := range deleteObjectsReq.Objects {
 		reqInfo.ObjectName = object.ObjectName
 		reqInfo.VersionID = object.VersionID
-		if apiErrCode := authorizeRequest(authCtx, r, deleteObjectAction(object.VersionID)); apiErrCode != ErrNone {
+		var apiErrCode APIErrorCode
+		if hasReservedDirSuffix(object.ObjectName) {
+			apiErrCode = ErrInvalidObjectName
+		} else {
+			apiErrCode = authorizeRequest(authCtx, r, deleteObjectAction(object.VersionID))
+		}
+		if apiErrCode != ErrNone {
 			apiErr := errorCodes.ToAPIErr(apiErrCode)
 			deleteResults[index].errInfo = DeleteError{
 				Code:      apiErr.Code,
@@ -1299,6 +1305,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	reqInfo.Owner = owner
 	reqInfo.Region = region
 	reqInfo.Unlock()
+
+	if hasReservedDirSuffix(object) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+		return
+	}
 
 	fanOutEntries, err := decodeFanOutEntries(fanOutLists)
 	if err != nil {

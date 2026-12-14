@@ -187,6 +187,45 @@ func TestSSETLSHandler(t *testing.T) {
 	}
 }
 
+func TestRequestObjectNames(t *testing.T) {
+	saved := globalDomainNames
+	globalDomainNames = []string{"s3.example.org"}
+	t.Cleanup(func() { globalDomainNames = saved })
+
+	h := setRequestValidityMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, tc := range []struct {
+		target string
+		want   APIErrorCode
+	}{
+		{"/photos/album/", ErrNone},
+		{"/photos/album" + globalDirSuffix + ".txt", ErrNone},
+		{"/photos/album" + globalDirSuffixWithSlash, ErrNone},
+		{"/photos?prefix=album" + globalDirSuffix, ErrNone},
+		{minioReservedBucketPath + "/storage/" + globalDirSuffix, ErrNone},
+		{"/invalid_bucket/album" + globalDirSuffix, ErrInvalidBucketName},
+		{"/photos/album" + globalDirSuffix, ErrInvalidObjectName},
+		{"/photos/album" + globalDirSuffixWithSlash + "image.jpg", ErrInvalidObjectName},
+		{"https://photos.s3.example.org/album" + globalDirSuffix, ErrInvalidObjectName},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		req.Form = req.URL.Query()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if tc.want == ErrNone {
+			if rec.Code != http.StatusNoContent {
+				t.Errorf("%s: expected request to pass, got %d", tc.target, rec.Code)
+			}
+			continue
+		}
+		want := errorCodes[tc.want]
+		if rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+			t.Errorf("%s: got %d %s, want %s", tc.target, rec.Code, rec.Body, want.Code)
+		}
+	}
+}
+
 func Benchmark_hasBadPathComponent(t *testing.B) {
 	tests := []struct {
 		name  string

@@ -103,6 +103,10 @@ func fanOutPutObject(ctx context.Context, bucket string, objectAPI ObjectLayer, 
 			defer wg.Done()
 
 			objInfos[idx] = ObjectInfo{Name: req.Key}
+			if hasReservedDirSuffix(req.Key) {
+				errs[idx] = ObjectNameInvalid{Bucket: bucket, Object: req.Key}
+				return
+			}
 
 			hopts := hash.Options{
 				Size:       int64(len(fanOutBuf)),

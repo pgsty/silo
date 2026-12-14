@@ -286,16 +286,8 @@ func batchTargetKey(prefix, key string) string {
 	return prefix + slashSeparator + key
 }
 
-// SILO decodes a terminal __XLDIR__ as a slash. Walk skips children
-// beneath such a component, but an explicit directory like a__XLDIR__/
-// gets its own suffix on disk and round-trips unchanged.
-func batchKeyUsesDirSuffix(key string) bool {
-	_, child, _ := strings.Cut(key, globalDirSuffixWithSlash)
-	return child != "" || HasSuffix(key, globalDirSuffix)
-}
-
 func checkBatchSiloTarget(ctx context.Context, bucket, key string) error {
-	if batchKeyUsesDirSuffix(key) {
+	if hasReservedDirSuffix(key) {
 		return ObjectNameInvalid{Bucket: bucket, Object: key}
 	}
 	return checkPutObjectArgs(ctx, bucket, key)
@@ -307,7 +299,7 @@ func checkBatchSiloTarget(ctx context.Context, bucket, key string) error {
 // as a regular tar file (which rejects trailing slashes), and untar skips "."
 // and cleans regular-file paths.
 func batchSnowballPreservesKey(key string) bool {
-	if checkObjectNameForLengthAndSlash("", key) != nil || !IsValidObjectName(key) || batchKeyUsesDirSuffix(key) {
+	if checkObjectNameForLengthAndSlash("", key) != nil || !IsValidObjectName(key) || hasReservedDirSuffix(key) {
 		return false
 	}
 	return key == trimLeadingSlash(path.Clean(key))

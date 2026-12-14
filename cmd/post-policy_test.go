@@ -350,6 +350,7 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 				entries := []minio.PutObjectFanOutEntry{
 					{Key: prefix + "/unsupported.txt", UserMetadata: map[string]string{xhttp.AmzObjectLockLegalHold: "OFF"}},
 					{Key: prefix + "/report.txt", UserMetadata: map[string]string{"X-Amz-Meta-Team": "reports"}},
+					{Key: prefix + "/archive" + globalDirSuffix},
 				}
 				infos, errs := fanOutPutObject(t.Context(), bucket, obj, entries, []byte("report"), fanOutOptions{})
 				if !errors.Is(errs[0], errInvalidArgument) || infos[0].Name != entries[0].Key {
@@ -360,6 +361,9 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 				}
 				if errs[1] != nil || infos[1].UserDefined["X-Amz-Meta-Team"] != "reports" {
 					t.Fatalf("second entry metadata = %v, err = %v", infos[1].UserDefined, errs[1])
+				}
+				if infos[2].Name != entries[2].Key || !errors.Is(errs[2], ObjectNameInvalid{Bucket: bucket, Object: entries[2].Key}) {
+					t.Fatalf("third entry = %q, %v, want its key and ObjectNameInvalid", infos[2].Name, errs[2])
 				}
 			})
 
@@ -397,6 +401,7 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 				wantErr APIErrorCode
 			}{
 				{"signature before decoding", map[string]string{postPolicyFanOutList: "{", "x-amz-signature": "invalid"}, ErrSignatureDoesNotMatch},
+				{"reserved form key", map[string]string{"key": prefix + "/${filename}" + globalDirSuffix, postPolicyFanOutList: first}, ErrInvalidObjectName},
 				{"incomplete entry", map[string]string{postPolicyFanOutList: "{"}, ErrMalformedPOSTRequest},
 				{"single list over limit", map[string]string{postPolicyFanOutList: padded + second + " "}, ErrMalformedPOSTRequest},
 				{"combined lists over limit", map[string]string{postPolicyFanOutList: padded, other: second + " "}, ErrMalformedPOSTRequest},
@@ -715,6 +720,20 @@ func testPostPolicyBucketHandler(obj ObjectLayer, instanceType string, t TestErr
 		if rec.Code != test.expectedStatus {
 			t.Fatalf("Test %d: %s: Expected the response status to be `%d`, but instead found `%d`, Resp: %s", i+1, instanceType, test.expectedStatus, rec.Code, rec.Body)
 		}
+	}
+
+	// The key template is valid on its own. Check the name after expansion.
+	req, err := newPostRequestV2WithFilename("", bucketName, "testobject", "upload.txt"+globalDirSuffix,
+		credentials.SecretKey, map[string]string{xhttp.AmzAccessKeyID: credentials.AccessKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	apiRouter.ServeHTTP(rec, req)
+	want := errorCodes[ErrInvalidObjectName]
+	var resp APIErrorResponse
+	if rec.Code != want.HTTPStatusCode || xmlDecoder(rec.Body, &resp, 0) != nil || resp.Code != want.Code {
+		t.Fatalf("%s: expanded key returned %d %q, want %d %q", instanceType, rec.Code, resp.Code, want.HTTPStatusCode, want.Code)
 	}
 
 	// Test cases for signature-V4.
@@ -1078,6 +1097,10 @@ func postPresignSignatureV4(policyBase64 string, t time.Time, secretAccessKey, l
 }
 
 func newPostRequestV2(endPoint, bucketName, objectName string, secretKey string, formInputData map[string]string) (*http.Request, error) {
+	return newPostRequestV2WithFilename(endPoint, bucketName, objectName, "upload.txt", secretKey, formInputData)
+}
+
+func newPostRequestV2WithFilename(endPoint, bucketName, objectName, filename, secretKey string, formInputData map[string]string) (*http.Request, error) {
 	// Expire the request five minutes from now.
 	expirationTime := UTCNow().Add(time.Minute * 5)
 	// Create a new post policy.
@@ -1106,7 +1129,7 @@ func newPostRequestV2(endPoint, bucketName, objectName string, secretKey string,
 		w.WriteField(k, v)
 	}
 	// Set the File formData
-	writer, err := w.CreateFormFile("file", "upload.txt")
+	writer, err := w.CreateFormFile("file", filename)
 	if err != nil {
 		// return nil, err
 		return nil, err

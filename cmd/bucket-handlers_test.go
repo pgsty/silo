@@ -877,6 +877,37 @@ func TestAPIDeleteMultipleObjectsLimits(t *testing.T) {
 	}
 }
 
+func TestAPIDeleteMultipleObjectsNames(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, []string{"DeleteMultipleObjects"}, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reserved = "album" + globalDirSuffix
+	body := encodeResponse(DeleteObjectsRequest{Objects: []ObjectToDelete{
+		{ObjectV: ObjectV{ObjectName: reserved}},
+		{ObjectV: ObjectV{ObjectName: "photos/"}},
+		{ObjectV: ObjectV{ObjectName: reserved, VersionID: nullVersionID}},
+	}})
+	rec := r5Request(t, router, globalActiveCred, http.MethodPost, getDeleteMultipleObjectsURL("", bucket), string(body), nil)
+	var resp DeleteObjectsResponse
+	if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &resp) != nil {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+	}
+	if len(resp.Errors) != 2 {
+		t.Fatalf("unexpected per-key errors: %+v", resp.Errors)
+	}
+	for i, version := range []string{"", nullVersionID} {
+		got := resp.Errors[i]
+		if got.Key != reserved || got.VersionID != version || got.Code != errorCodes[ErrInvalidObjectName].Code {
+			t.Errorf("error %d = %+v, want invalid name for %q version %q", i, got, reserved, version)
+		}
+	}
+	if len(resp.DeletedObjects) != 1 || resp.DeletedObjects[0].ObjectName != "photos/" {
+		t.Errorf("unexpected successes: %+v", resp.DeletedObjects)
+	}
+}
+
 func TestAPIDeleteMultipleObjectsChecksum(t *testing.T) {
 	z, _ := bulkDeletePools(t, 1)
 	bucket, router, err := initAPIHandlerTest(t.Context(), z, []string{"DeleteMultipleObjects"}, MakeBucketOptions{})

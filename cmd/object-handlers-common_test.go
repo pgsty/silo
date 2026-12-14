@@ -186,6 +186,9 @@ func TestCheckCopySource(t *testing.T) {
 		want           APIErrorCode
 	}{
 		{"photos", "album/image.jpg", ErrNone},
+		{"photos", "album/", ErrNone},
+		{"photos", "album" + globalDirSuffix, ErrInvalidCopySource},
+		{"photos", "album" + globalDirSuffixWithSlash + "image.jpg", ErrInvalidCopySource},
 		{minioReservedBucket + "-archive", "file", ErrNone},
 		{"photos", minioMetaBucket, ErrNone},
 		{"", "file", ErrInvalidCopySource},

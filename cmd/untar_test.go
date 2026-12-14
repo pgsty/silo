@@ -48,6 +48,18 @@ func TestUntarEntryNames(t *testing.T) {
 			want:    []string{"import/docs/", "import/docs/readme..txt"},
 		},
 		{
+			name:    "validate the complete destination",
+			opts:    untarOptions{prefixAll: "import" + globalDirSuffixWithSlash},
+			entries: []tar.Header{file},
+			wantErr: ObjectNameInvalid{Object: "import" + globalDirSuffixWithSlash + "docs/readme..txt"},
+		},
+		{
+			name:    "skip reserved file and keep explicit directory",
+			opts:    untarOptions{ignoreErrs: true},
+			entries: []tar.Header{{Name: "file" + globalDirSuffix}, {Name: "docs" + globalDirSuffixWithSlash, Typeflag: tar.TypeDir}},
+			want:    []string{"docs" + globalDirSuffixWithSlash},
+		},
+		{
 			name:    "stop on invalid file",
 			opts:    untarOptions{prefixAll: "import/"},
 			entries: []tar.Header{dir, parentFile, file},

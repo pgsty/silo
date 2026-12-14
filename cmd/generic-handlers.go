@@ -448,29 +448,26 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			globalHTTPStats.rejectedRequestsInvalid.Add(1)
 			return
 		}
-		// For all other requests reject access to reserved buckets
-		bucketName, _ := request2BucketObjectName(r)
-		if isMinioReservedBucket(bucketName) || isMinioMetaBucket(bucketName) {
+		bucketName, objectName := request2BucketObjectName(r)
+		var invalidName APIErrorCode
+		switch {
+		case isMinioReservedBucket(bucketName) || isMinioMetaBucket(bucketName):
 			if !guessIsRPCReq(r) && !guessIsBrowserReq(r) && !guessIsHealthCheckReq(r) && !guessIsMetricsReq(r) && !isAdminReq(r) && !isKMSReq(r) {
-				if ok {
-					tc.FuncName = "handler.ValidRequest"
-					tc.ResponseRecorder.LogErrBody = true
-				}
-				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrAllAccessDisabled), r.URL)
-				return
+				invalidName = ErrAllAccessDisabled
 			}
-		} else {
-			// Validate bucket names if it is not empty
-			if bucketName != "" && s3utils.CheckValidBucketNameStrict(bucketName) != nil {
-				if ok {
-					tc.FuncName = "handler.ValidRequest"
-					tc.ResponseRecorder.LogErrBody = true
-				}
-				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrInvalidBucketName), r.URL)
-				return
+		case bucketName != "" && s3utils.CheckValidBucketNameStrict(bucketName) != nil:
+			invalidName = ErrInvalidBucketName
+		case hasReservedDirSuffix(objectName):
+			invalidName = ErrInvalidObjectName
+		}
+		if invalidName != ErrNone {
+			if ok {
+				tc.FuncName = "handler.ValidRequest"
+				tc.ResponseRecorder.LogErrBody = true
 			}
+			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
+			writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(invalidName), r.URL)
+			return
 		}
 		// Deny SSE-C requests if not made over TLS
 		if !globalIsTLS && (crypto.SSEC.IsRequested(r.Header) || crypto.SSECopy.IsRequested(r.Header)) {

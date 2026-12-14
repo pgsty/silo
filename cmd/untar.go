@@ -222,7 +222,11 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 		}
 		// Validate the cleaned entry before pathJoin can resolve any
 		// remaining parent components against the destination prefix.
-		if hasBadPathComponent(name) {
+		badComponent := hasBadPathComponent(name)
+		if !badComponent && o.prefixAll != "" {
+			name = pathJoin(o.prefixAll, name)
+		}
+		if badComponent || hasReservedDirSuffix(name) {
 			err := ObjectNameInvalid{Object: name}
 			if o.ignoreErrs {
 				s3LogIf(ctx, err)
@@ -230,9 +234,6 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 			}
 			wg.Wait()
 			return err
-		}
-		if o.prefixAll != "" {
-			name = pathJoin(o.prefixAll, name)
 		}
 
 		// Do small files async
