@@ -68,7 +68,9 @@ func objectVersionAction(base policy.Action, versionID string) (policy.Action, b
 	}
 }
 
-func isActionExplicitlyDenied(ctx context.Context, r *http.Request, action policy.Action, versionID, existingTags string, requestTags *string) bool {
+// isTargetActionExplicitlyDenied checks the target passed to authorizeTargetWithTags,
+// which can differ from the bucket and object recorded on the request.
+func isTargetActionExplicitlyDenied(ctx context.Context, r *http.Request, action policy.Action, bucket, object, versionID, existingTags string, requestTags *string) bool {
 	reqInfo := logger.GetReqInfo(ctx)
 	if reqInfo == nil {
 		return true
@@ -77,7 +79,6 @@ func isActionExplicitlyDenied(ctx context.Context, r *http.Request, action polic
 		return false
 	}
 	cred := reqInfo.Cred
-	bucket, object := reqInfo.BucketName, reqInfo.ObjectName
 
 	if cred.AccessKey == "" {
 		// BucketPolicy.IsAllowed evaluates explicit Deny statements first and
@@ -131,12 +132,12 @@ func authorizeVersionedRequestWithTags(ctx context.Context, r *http.Request, bas
 	if verAction, ok := objectVersionAction(baseAction, versionID); ok {
 		if authorizeTargetWithTags(ctx, r, verAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, requestTags) == ErrNone {
 			// Either action can grant access, but an explicit Deny on either takes precedence.
-			if isActionExplicitlyDenied(ctx, r, baseAction, versionID, existingTags, requestTags) {
+			if isTargetActionExplicitlyDenied(ctx, r, baseAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, requestTags) {
 				return ErrAccessDenied
 			}
 			return ErrNone
 		}
-		if isActionExplicitlyDenied(ctx, r, verAction, versionID, existingTags, requestTags) {
+		if isTargetActionExplicitlyDenied(ctx, r, verAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, requestTags) {
 			return ErrAccessDenied
 		}
 	}
@@ -264,11 +265,11 @@ func canReturnObjectTagsHeader(ctx context.Context, r *http.Request, versionID, 
 	if reqInfo == nil {
 		return false
 	}
-	if isActionExplicitlyDenied(ctx, r, policy.GetObjectTaggingAction, versionID, existingTags, nil) {
+	if isTargetActionExplicitlyDenied(ctx, r, policy.GetObjectTaggingAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, nil) {
 		return false
 	}
 	if verAction, ok := objectVersionAction(policy.GetObjectTaggingAction, versionID); ok {
-		if isActionExplicitlyDenied(ctx, r, verAction, versionID, existingTags, nil) {
+		if isTargetActionExplicitlyDenied(ctx, r, verAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, nil) {
 			return false
 		}
 	}

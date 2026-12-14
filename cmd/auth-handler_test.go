@@ -28,6 +28,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -36,6 +37,7 @@ import (
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -705,6 +707,51 @@ func TestValidateAdminSignature(t *testing.T) {
 			t.Errorf("Test %d: Unexpected s3error returned wanted %d, got %d", i+1, testCase.ErrCode, s3Error)
 		}
 	}
+}
+
+func TestListBucketVersionsAuthorization(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	const grants = `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"StringEquals":{"s3:prefix":["current/","archive/"]}}},
+		{"Effect":"Deny","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucketVersions",
+		 "Condition":{"StringEquals":{"s3:prefix":"archive/"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucketVersions",
+		 "Condition":{"StringEquals":{"s3:prefix":"history/"}}}
+	]}`
+	user := createTestPolicyUser(t, grants)
+	// Apply the same statements to anonymous callers through the bucket policy.
+	doc := strings.ReplaceAll(grants, `"Effect":`, `"Principal":"*","Effect":`)
+	meta := newBucketMetadata("catalog")
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	check := func(t *testing.T, cred auth.Credentials, action policy.Action, prefix string, want APIErrorCode) {
+		t.Helper()
+		// The explicit authorization target takes precedence over the request's object.
+		reqCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: "other", ObjectName: "item"})
+		req := httptest.NewRequest(http.MethodGet, "/catalog?prefix="+url.QueryEscape(prefix), nil)
+		if got := authorizeTargetWithTags(reqCtx, req, action, meta.Name, "", "", "", nil); got != want {
+			t.Errorf("%s prefix=%q: got %v, want %v", action, prefix, got, want)
+		}
+	}
+	for name, cred := range map[string]auth.Credentials{"iam": user, "anonymous": auth.AnonymousCredentials} {
+		t.Run(name, func(t *testing.T) {
+			check(t, cred, policy.ListBucketVersionsAction, "current/", ErrNone)
+			check(t, cred, policy.ListBucketVersionsAction, "archive/", ErrAccessDenied)
+			check(t, cred, policy.ListBucketAction, "archive/", ErrNone)
+			check(t, cred, policy.ListBucketVersionsAction, "history/", ErrNone)
+			check(t, cred, policy.ListBucketVersionsAction, "other/", ErrAccessDenied)
+		})
+	}
+
+	t.Run("plugin", func(t *testing.T) {
+		startRecordingAuthzPlugin(t, func(args policy.Args) bool { return args.Action != policy.ListBucketAction })
+		check(t, user, policy.ListBucketVersionsAction, "archive/", ErrNone)
+		check(t, auth.AnonymousCredentials, policy.ListBucketVersionsAction, "archive/", ErrAccessDenied)
+	})
 }
 
 func TestObjectConditionsPerEvaluation(t *testing.T) {

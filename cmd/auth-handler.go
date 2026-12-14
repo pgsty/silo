@@ -522,6 +522,19 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 		return buildAuthConditionValues(ctx, r, action, versionID, locationConstraint, credentials, existingTags, requestTags)
 	}
 
+	// Keep the legacy ListBucket grant for version listings unless a local
+	// policy explicitly denies ListBucketVersions on this target.
+	canFallbackToListBucket := func() bool {
+		if action != policy.ListBucketVersionsAction {
+			return false
+		}
+		// Plugins return only a boolean, so keep their two ordinary checks.
+		if cred.AccessKey != "" && newGlobalAuthZPluginFn() != nil {
+			return true
+		}
+		return !isTargetActionExplicitlyDenied(ctx, r, action, bucket, object, versionID, existingTags, requestTags)
+	}
+
 	if action != policy.ListAllMyBucketsAction && cred.AccessKey == "" {
 		// Anonymous checks are not meant for ListAllBuckets action
 		if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
@@ -537,9 +550,7 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 			return ErrNone
 		}
 
-		if action == policy.ListBucketVersionsAction {
-			// In AWS S3 s3:ListBucket permission is same as s3:ListBucketVersions permission
-			// verify as a fallback.
+		if canFallbackToListBucket() {
 			if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
 				AccountName:     cred.AccessKey,
 				Groups:          cred.Groups,
@@ -570,9 +581,7 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 		return ErrNone
 	}
 
-	if action == policy.ListBucketVersionsAction {
-		// In AWS S3 s3:ListBucket permission is same as s3:ListBucketVersions permission
-		// verify as a fallback.
+	if canFallbackToListBucket() {
 		if globalIAMSys.IsAllowed(policy.Args{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
