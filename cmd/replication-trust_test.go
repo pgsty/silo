@@ -148,9 +148,12 @@ func TestReplicationTrustControlsInternalOptionsAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !trustedComplete.ReplicationRequest || trustedComplete.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"] != "123" ||
+	if !trustedComplete.ReplicationRequest || !trustedComplete.MTime.Equal(mtime) ||
 		trustedComplete.UserDefined[ReplicationSsecChecksumHeader] != "checksum" {
 		t.Fatalf("trusted completion lost internal metadata: %#v", trustedComplete)
+	}
+	if _, ok := trustedComplete.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"]; ok {
+		t.Fatal("trusted completion forwarded the source size")
 	}
 
 	req := &http.Request{Header: headers.Clone(), Form: make(url.Values)}
@@ -794,15 +797,11 @@ func testAPISSECMultipartReplicationTrust(obj ObjectLayer, instanceType, bucketN
 	if err != nil {
 		t.Fatal(err)
 	}
-	actualSize, err := sourceInfo.GetActualSize()
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Completion must record the plaintext size even when the peer omits it.
 	replCompleteHeaders := map[string]string{
-		xhttp.MinIOSourceReplicationRequest:    "true",
-		xhttp.MinIOSourceMTime:                 sourceInfo.ModTime.Format(time.RFC3339Nano),
-		xhttp.MinIOSourceETag:                  sourceInfo.ETag,
-		xhttp.MinIOReplicationActualObjectSize: strconv.FormatInt(actualSize, 10),
+		xhttp.MinIOSourceReplicationRequest: "true",
+		xhttp.MinIOSourceMTime:              sourceInfo.ModTime.Format(time.RFC3339Nano),
+		xhttp.MinIOSourceETag:               sourceInfo.ETag,
 	}
 	replCompleteReq, err := newTestSignedRequestV4(http.MethodPost,
 		getCompleteMultipartUploadURL("", bucketName, object, replicaInit.UploadID), int64(len(replCompleteBody)),
@@ -814,6 +813,14 @@ func testAPISSECMultipartReplicationTrust(obj ObjectLayer, instanceType, bucketN
 	apiRouter.ServeHTTP(replCompleteRec, replCompleteReq)
 	if replCompleteRec.Code != http.StatusOK {
 		t.Fatalf("replica Complete status %d: %s", replCompleteRec.Code, replCompleteRec.Body.String())
+	}
+
+	replica, err := obj.GetObjectInfo(t.Context(), bucketName, object, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := replica.UserDefined[ReservedMetadataPrefix+"actual-size"]; got != strconv.Itoa(len(data)) {
+		t.Fatalf("replica actual-size = %q, want %d", got, len(data))
 	}
 
 	getReq, err := newTestSignedRequestV4(http.MethodGet, getGetObjectURL("", bucketName, object),
@@ -830,10 +837,7 @@ func testAPISSECMultipartReplicationTrust(obj ObjectLayer, instanceType, bucketN
 		t.Fatal("replicated SSE-C multipart object did not decrypt to source plaintext")
 	}
 
-	// A replicated SSE-C part is written as raw ciphertext, so its stored
-	// ActualSize is the ciphertext length. GetObjectAttributes must still
-	// report the part's plaintext length, which for this single-part object
-	// is the whole object size.
+	// Both the part and the object must report the same plaintext length.
 	attributes := attributesPartsFetch(t, apiRouter, credentials, bucketName, object, sseHeaders)
 	if len(attributes.ObjectParts.Parts) != 1 {
 		t.Fatalf("replica attributes part count %d, want 1", len(attributes.ObjectParts.Parts))

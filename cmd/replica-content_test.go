@@ -173,6 +173,11 @@ func TestAPIReplicaPreservesProtectedContent(t *testing.T) {
 									if err != nil {
 										t.Fatal(err)
 									}
+									if !altered {
+										// A peer may report its stored size on retransmit.
+										// Compression or encryption can make that differ from the GET length.
+										actual = src.Size
+									}
 									partHdrs[xhttp.MinIOReplicationActualObjectSize] = strconv.FormatInt(actual, 10)
 									rec = request(http.MethodPost, getCompleteMultipartUploadURL("", bucket, key, init.UploadID), complete, partHdrs)
 								}
@@ -191,6 +196,9 @@ func TestAPIReplicaPreservesProtectedContent(t *testing.T) {
 							got := request(http.MethodGet, getGetObjectURL("", bucket, key)+"?versionId="+src.VersionID, nil, getHdrs)
 							if got.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), body) {
 								t.Fatalf("%s %s: protected content changed or became unreadable: %d", backend, key, got.Code)
+							}
+							if length := got.Header().Get(xhttp.ContentLength); length != strconv.Itoa(len(body)) {
+								t.Fatalf("%s %s: Content-Length = %q, want %d", backend, key, length, len(body))
 							}
 						}
 					}

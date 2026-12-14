@@ -551,7 +551,6 @@ func completeMultipartOpts(ctx context.Context, r *http.Request, bucket, object 
 	}
 	if trustedReplication {
 		opts.ReplicationRequest = true
-		opts.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"] = r.Header.Get(xhttp.MinIOReplicationActualObjectSize)
 		if r.Header.Get(ReplicationSsecChecksumHeader) != "" {
 			opts.UserDefined[ReplicationSsecChecksumHeader] = r.Header.Get(ReplicationSsecChecksumHeader)
 		}

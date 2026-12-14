@@ -1622,14 +1622,9 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 	}
 
-	// Save the consolidated actual size.
-	if opts.ReplicationRequest {
-		if v := opts.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"]; v != "" {
-			fi.Metadata[ReservedMetadataPrefix+"actual-size"] = v
-		}
-	} else {
-		fi.Metadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(objectActualSize, 10)
-	}
+	// Use the validated parts' logical sizes for replicas too. PutObjectPart
+	// already accounts for encryption overhead on raw SSE-C replica parts.
+	fi.Metadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(objectActualSize, 10)
 
 	if opts.DataMovement {
 		fi.SetDataMov()
