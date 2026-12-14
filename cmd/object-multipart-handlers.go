@@ -430,9 +430,13 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 	var mi MultipartInfo
 	remoteCopy := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
 	if remoteCopy && hasReplicaStatus(r.Header) {
-		// A forwarded part has no local upload to authorize as a replica.
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-		return
+		// The remote upload has no local version or tags. Require a signed
+		// destination grant, then strip the controls and forward an ordinary part.
+		if !signedReplicationPeer(ctx, r) ||
+			authorizeTargetWithTags(ctx, r, policy.ReplicateObjectAction, dstBucket, dstObject, "", "", nil) != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
 	}
 	checkReplication := !remoteCopy && (hasReplicaStatus(r.Header) || hasReplicationMarker(r.Header))
 	if checkReplication {

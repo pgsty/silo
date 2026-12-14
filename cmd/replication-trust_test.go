@@ -1058,6 +1058,60 @@ func testAPICopyObjectMarkerOnlyDoesNotCopyCiphertext(obj ObjectLayer, instanceT
 	assertObjectContents(t, obj, bucketName, dstObject, data)
 }
 
+func TestAPIFederatedCopyPartReplicationTrust(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"CopyObjectPart", "PutObjectPart", "PutObject"},
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			putCopyChecksumSource(t, router, cred, bucket, "source", []byte("part"), nil)
+			remote, capture, cleanup := setupCopyObjectFederation(t, obj, router, backend, bucket)
+			defer cleanup()
+			peer := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/source"},
+				{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::`+remote+`/*"},
+				{"Effect":"Allow","Action":"s3:ReplicateObject","Resource":"arn:aws:s3:::`+remote+`/allowed"}
+			]}`)
+			headers := map[string]string{
+				xhttp.AmzCopySource:                 "/" + bucket + "/source",
+				xhttp.MinIOSourceReplicationRequest: "true",
+				xhttp.AmzBucketReplicationStatus:    "REPLICA",
+			}
+			copyPart := func(key string, want int) {
+				t.Helper()
+				up, err := obj.NewMultipartUpload(t.Context(), remote, key, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer obj.AbortMultipartUpload(t.Context(), remote, key, up.UploadID, ObjectOptions{})
+				target := getCopyObjectPartURL("", remote, key, up.UploadID, "1")
+				rec := retentionAuthzRequest(t, router, peer, http.MethodPut, target, nil, headers)
+				if rec.Code != want {
+					t.Fatalf("%s: status %d, want %d: %s", key, rec.Code, want, rec.Body.String())
+				}
+			}
+			copyPart("ordinary", http.StatusForbidden)
+			capture.mu.Lock()
+			if len(capture.headers) != 0 {
+				t.Error("denied copy reached the remote deployment")
+			}
+			capture.mu.Unlock()
+
+			copyPart("allowed", http.StatusOK)
+			capture.mu.Lock()
+			defer capture.mu.Unlock()
+			if len(capture.headers) == 0 {
+				t.Fatal("allowed copy was not forwarded")
+			}
+			for _, h := range capture.headers {
+				if hasReplicationRequestHeaders(h) {
+					t.Error("forwarded ordinary part carried replication controls")
+				}
+			}
+		},
+	})
+}
+
 func TestAPIDeleteObjectReplicationTrust(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
