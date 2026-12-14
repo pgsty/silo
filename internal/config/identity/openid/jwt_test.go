@@ -19,6 +19,7 @@ package openid
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -292,10 +293,16 @@ func TestJWTRetryRefreshesPublicKey(t *testing.T) {
 	defer server.Close()
 
 	cfg := newTestOpenIDConfig(t, server.URL, clientID, "unused-secret")
-	token := mustSignRS256Token(t, privateKey, keyID, clientID, subject, testIssuer)
+	previous := mustGenerateRSAKey(t)
+	initial := mustMarshalRSAJWKS(t, "previous", &previous.PublicKey)
+	if err := cfg.pubKeys.parseAndReplace(DummyRoleARN, bytes.NewReader(initial)); err != nil {
+		t.Fatal(err)
+	}
 
+	token := mustSignRS256Token(t, privateKey, keyID, clientID, subject, testIssuer)
 	claims := map[string]any{}
-	if err := cfg.Validate(t.Context(), DummyRoleARN, token, "", "", claims); err != nil {
+	clone := cfg.Clone()
+	if err := clone.Validate(t.Context(), DummyRoleARN, token, "", "", claims); err != nil {
 		t.Fatalf("expected retry path to refresh JWKS and accept the token, got: %v", err)
 	}
 	if got := claims["sub"]; got != subject {
@@ -303,6 +310,56 @@ func TestJWTRetryRefreshesPublicKey(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected one JWKS refresh during retry, got %d requests", hits.Load())
+	}
+	if cfg.pubKeys.get(DummyRoleARN, "previous") != nil {
+		t.Fatal("refresh through clone retained a key absent from the new set")
+	}
+	if !privateKey.PublicKey.Equal(cfg.pubKeys.get(DummyRoleARN, keyID)) {
+		t.Fatal("expected the refreshed key in the shared cache")
+	}
+}
+
+func TestPublicKeySetRefresh(t *testing.T) {
+	key := mustGenerateRSAKey(t)
+	pk := newPublicKeys()
+	pk.replace(DummyRoleARN, map[string]crypto.PublicKey{"current": &key.PublicKey})
+
+	// A valid first key must not become visible if a later key fails to decode.
+	var next JWKS
+	if err := json.Unmarshal(mustMarshalRSAJWKS(t, "next", &key.PublicKey), &next); err != nil {
+		t.Fatal(err)
+	}
+	next.Keys = append(next.Keys, &JWKS{Kty: "RSA"})
+	partial, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing keys", `{}`},
+		{"null keys", `{"keys":null}`},
+		{"null entry", `{"keys":[null]}`},
+		{"incomplete key", string(partial)},
+		{"extra document", `{"keys":[]} {}`},
+		{"invalid JSON", `{"keys":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := pk.parseAndReplace(DummyRoleARN, strings.NewReader(tc.body)); err == nil {
+				t.Fatal("expected refresh error")
+			}
+			if pk.get(DummyRoleARN, "current") != &key.PublicKey || pk.get(DummyRoleARN, "next") != nil {
+				t.Fatal("failed refresh changed the cached set")
+			}
+		})
+	}
+
+	if err := pk.parseAndReplace(DummyRoleARN, strings.NewReader(`{"keys":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if pk.get(DummyRoleARN, "current") != nil {
+		t.Fatal("an empty key set should clear the provider's keys")
 	}
 }
 
@@ -343,7 +400,7 @@ func TestJWTIssuer(t *testing.T) {
 			defer server.Close()
 
 			cfg := newTestOpenIDConfig(t, server.URL, "client", "")
-			cfg.pubKeys.add(DummyRoleARN, kid, &key.PublicKey)
+			cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &key.PublicKey})
 			provider := cfg.arnProviderCfgsMap[DummyRoleARN]
 			provider.ClaimUserinfo = true
 			provider.DiscoveryDoc = DiscoveryDoc{Issuer: tc.discovered, UserInfoEndpoint: server.URL}
@@ -434,7 +491,7 @@ func TestJWTRetryStillRejectsHMACType(t *testing.T) {
 
 	// Seed the old HMAC material explicitly to prove the retry parser still
 	// rejects HS256 before consulting the keyring.
-	cfg.pubKeys.add(DummyRoleARN, clientID, []byte(secret))
+	cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{clientID: []byte(secret)})
 
 	jwt := &jwtgo.Token{
 		Method: jwtgo.SigningMethodHS256,
@@ -531,12 +588,12 @@ func TestJWT(t *testing.T) {
      }`
 
 	pubKeys := newPublicKeys()
-	err := pubKeys.parseAndAdd(DummyRoleARN, bytes.NewBuffer([]byte(jsonkey)))
+	err := pubKeys.parseAndReplace(DummyRoleARN, strings.NewReader(jsonkey))
 	if err != nil {
 		t.Fatal("Error loading pubkeys:", err)
 	}
-	if len(pubKeys.pkMap) != 1 {
-		t.Fatalf("Expected 1 keys, got %d", len(pubKeys.pkMap))
+	if n := len(pubKeys.byProvider[DummyRoleARN]); n != 1 {
+		t.Fatalf("Expected 1 key, got %d", n)
 	}
 
 	u1, err := xnet.ParseHTTPURL("http://127.0.0.1:8443")

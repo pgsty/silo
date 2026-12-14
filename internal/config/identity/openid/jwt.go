@@ -35,56 +35,67 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
-// A key ID is local to the OpenID provider selected by the role ARN.
-type publicKeyID struct {
-	roleARN arn.ARN
-	kid     string
-}
-
 type publicKeys struct {
 	*sync.RWMutex
-	pkMap map[publicKeyID]crypto.PublicKey
+	// Each provider has its own set of keys indexed by key ID.
+	byProvider map[arn.ARN]map[string]crypto.PublicKey
 }
 
 func newPublicKeys() publicKeys {
 	return publicKeys{
-		RWMutex: &sync.RWMutex{},
-		pkMap:   make(map[publicKeyID]crypto.PublicKey),
+		RWMutex:    &sync.RWMutex{},
+		byProvider: make(map[arn.ARN]map[string]crypto.PublicKey),
 	}
 }
 
-func (pk *publicKeys) parseAndAdd(roleARN arn.ARN, b io.Reader) error {
+// parseAndReplace publishes a complete key set only after every key decodes.
+// An explicit empty array clears the provider's keys, unlike a missing array.
+func (pk *publicKeys) parseAndReplace(roleARN arn.ARN, b io.Reader) error {
 	var jwk JWKS
-	err := json.NewDecoder(b).Decode(&jwk)
-	if err != nil {
+	dec := json.NewDecoder(b)
+	if err := dec.Decode(&jwk); err != nil {
 		return err
 	}
+	if jwk.Keys == nil {
+		return errors.New("JWKS must contain a keys array")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("unexpected data after JWKS")
+	}
 
+	keys := make(map[string]crypto.PublicKey, len(jwk.Keys))
 	for _, key := range jwk.Keys {
+		if key == nil {
+			return errors.New("JWKS contains a null key")
+		}
 		pkey, err := key.DecodePublicKey()
 		if err != nil {
 			return err
 		}
-		pk.add(roleARN, key.Kid, pkey)
+		keys[key.Kid] = pkey
 	}
 
+	pk.replace(roleARN, keys)
 	return nil
 }
 
-func (pk *publicKeys) add(roleARN arn.ARN, kid string, key crypto.PublicKey) {
+func (pk *publicKeys) replace(roleARN arn.ARN, keys map[string]crypto.PublicKey) {
 	pk.Lock()
 	defer pk.Unlock()
 
-	pk.pkMap[publicKeyID{roleARN: roleARN, kid: kid}] = key
+	pk.byProvider[roleARN] = keys
 }
 
 func (pk *publicKeys) get(roleARN arn.ARN, kid string) crypto.PublicKey {
 	pk.RLock()
 	defer pk.RUnlock()
-	return pk.pkMap[publicKeyID{roleARN: roleARN, kid: kid}]
+	return pk.byProvider[roleARN][kid]
 }
 
-// PopulatePublicKey - populates a new publickey from the JWKS URL.
+// PopulatePublicKey refreshes the selected provider's keys from its JWKS URL.
 func (r *Config) PopulatePublicKey(arn arn.ARN) error {
 	pCfg := r.arnProviderCfgsMap[arn]
 	if pCfg.JWKS.URL == nil || pCfg.JWKS.URL.String() == "" {
@@ -104,7 +115,7 @@ func (r *Config) PopulatePublicKey(arn arn.ARN) error {
 		return errors.New(resp.Status)
 	}
 
-	return r.pubKeys.parseAndAdd(arn, resp.Body)
+	return r.pubKeys.parseAndReplace(arn, resp.Body)
 }
 
 // ErrTokenExpired - error token expired
