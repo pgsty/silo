@@ -1101,10 +1101,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	const mapEntryOverhead = 200
 
 	var (
-		reader        io.Reader
-		actualSize    int64 = -1
-		fileName      string
-		fanOutEntries = make([]minio.PutObjectFanOutEntry, 0, 100)
+		reader         io.Reader
+		actualSize     int64 = -1
+		fileName       string
+		fanOutLists    []string
+		fanOutListSize int64
 	)
 
 	maxParts := 1000
@@ -1154,23 +1155,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 		headerLen += int64(len(name)) + int64(len(fileName))
 		if name != "file" {
-			if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(postPolicyFanOutList) {
-				dec := json.NewDecoder(part)
-
-				// while the array contains values
-				for dec.More() {
-					var m minio.PutObjectFanOutEntry
-					if err := dec.Decode(&m); err != nil {
-						part.Close()
-						apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-						apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-						writeErrorResponse(ctx, w, apiErr, r.URL)
-						return
-					}
-					fanOutEntries = append(fanOutEntries, m)
-				}
-				part.Close()
-				continue
+			key := http.CanonicalHeaderKey(name)
+			isFanOut := key == http.CanonicalHeaderKey(postPolicyFanOutList)
+			if isFanOut {
+				// Repeated lists share one form field's byte limit.
+				maxMemoryBytes = min(maxMemoryBytes, maxFormFieldSize-fanOutListSize)
 			}
 
 			buf := bytebufferpool.Get()
@@ -1179,29 +1168,25 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			value := buf.String()
 			buf.Reset()
 			bytebufferpool.Put(buf)
-			part.Close()
 
 			if err != nil && err != io.EOF {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, err), r.URL)
 				return
 			}
-			maxMemoryBytes -= n
-			if maxMemoryBytes < 0 {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
+			if n > maxMemoryBytes || n > maxFormFieldSize {
+				// Closing an oversized part would drain the rest of it.
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, multipart.ErrMessageTooLarge), r.URL)
 				return
 			}
-			if n > maxFormFieldSize {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
-				return
-			}
+			part.Close()
 			headerLen += n
-			formValues[http.CanonicalHeaderKey(name)] = append(formValues[http.CanonicalHeaderKey(name)], value)
+			if isFanOut {
+				// Keep the raw lists separate until the policy signature is verified.
+				fanOutListSize += n
+				fanOutLists = append(fanOutLists, value)
+				continue
+			}
+			formValues[key] = append(formValues[key], value)
 			continue
 		}
 
@@ -1296,6 +1281,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	cred, errCode := doesPolicySignatureMatch(formValues)
 	if errCode != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(errCode), r.URL)
+		return
+	}
+
+	fanOutEntries, err := decodeFanOutEntries(fanOutLists)
+	if err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, err), r.URL)
 		return
 	}
 

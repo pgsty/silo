@@ -20,7 +20,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"maps"
+	"strings"
 	"sync"
 
 	"github.com/minio/minio-go/v7"
@@ -30,6 +33,27 @@ import (
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/kms"
 )
+
+const maxFanOutEntries = 10000
+
+// Each list field is a separate stream of JSON objects in the same upload.
+func decodeFanOutEntries(lists []string) ([]minio.PutObjectFanOutEntry, error) {
+	var entries []minio.PutObjectFanOutEntry
+	for _, list := range lists {
+		dec := json.NewDecoder(strings.NewReader(list))
+		for dec.More() {
+			if len(entries) >= maxFanOutEntries {
+				return nil, fmt.Errorf("fan-out list exceeds %d entries", maxFanOutEntries)
+			}
+			var entry minio.PutObjectFanOutEntry
+			if err := dec.Decode(&entry); err != nil {
+				return nil, err
+			}
+			entries = append(entries, entry)
+		}
+	}
+	return entries, nil
+}
 
 type fanOutOptions struct {
 	Kind     crypto.Type

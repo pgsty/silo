@@ -321,8 +321,8 @@ func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm, fanO
 		if len(fanOutEntries) > 0 {
 			switch policy.Key {
 			case "$" + postPolicyFanOutList:
-				// The raw list is streamed, so only an unrestricted prefix is
-				// supported here. Enforce destination constraints through $key.
+				// An unrestricted prefix opts into fan-out. Destination
+				// constraints are enforced through $key.
 				if op != policyCondStartsWith || policy.Value != "" {
 					return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
 				}

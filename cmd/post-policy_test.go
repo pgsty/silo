@@ -187,6 +187,26 @@ func TestPostPolicyBucketHandler(t *testing.T) {
 	ExecObjectLayerTest(t, testPostPolicyBucketHandler)
 }
 
+func TestDecodeFanOutEntries(t *testing.T) {
+	const first = `{"key":"reports/first.txt"}`
+	const last = `{"key":"reports/last.txt"}`
+	if entries, err := decodeFanOutEntries([]string{"", " \n"}); err != nil || len(entries) != 0 {
+		t.Fatalf("empty lists returned %d entries and %v", len(entries), err)
+	}
+
+	list := strings.Repeat(first+"\n", maxFanOutEntries-1)
+	entries, err := decodeFanOutEntries([]string{list, last})
+	if err != nil || len(entries) != maxFanOutEntries {
+		t.Fatalf("at limit got %d entries and %v", len(entries), err)
+	}
+	if entries[0].Key != "reports/first.txt" || entries[len(entries)-1].Key != "reports/last.txt" {
+		t.Fatal("entries out of order")
+	}
+	if entries, err := decodeFanOutEntries([]string{list, last + "\n" + first}); err == nil || len(entries) != 0 {
+		t.Fatalf("over limit got %d entries and %v", len(entries), err)
+	}
+}
+
 func TestPostPolicyFanOutUpload(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy"},
@@ -220,6 +240,48 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 			}
 
 			daily := makePolicy(prefix + "/")
+			const first = `{"key":"reports/daily/first.txt"}`
+			const second = `{"key":"reports/daily/second.txt"}`
+			padded := first + strings.Repeat(" ", int(maxFormFieldSize)-len(first)-len(second))
+			// Different field casing lets the request helper emit two list parts.
+			other := http.CanonicalHeaderKey(postPolicyFanOutList)
+			for _, tc := range []struct {
+				name    string
+				fields  map[string]string
+				wantErr APIErrorCode
+			}{
+				{"signature before decoding", map[string]string{postPolicyFanOutList: "{", "x-amz-signature": "invalid"}, ErrSignatureDoesNotMatch},
+				{"incomplete entry", map[string]string{postPolicyFanOutList: "{"}, ErrMalformedPOSTRequest},
+				{"single list over limit", map[string]string{postPolicyFanOutList: padded + second + " "}, ErrMalformedPOSTRequest},
+				{"combined lists over limit", map[string]string{postPolicyFanOutList: padded, other: second + " "}, ErrMalformedPOSTRequest},
+				{"combined lists at limit", map[string]string{postPolicyFanOutList: padded, other: second}, ErrNone},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"),
+						user.AccessKey, user.SecretKey, region, now, daily, tc.fields, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if tc.wantErr != ErrNone {
+						want := errorCodes.ToAPIErr(tc.wantErr)
+						if rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+							t.Fatalf("POST status %d, want %s: %s", rec.Code, want.Code, rec.Body.String())
+						}
+						return
+					}
+					if rec.Code != http.StatusOK {
+						t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+					}
+					for _, key := range []string{"reports/daily/first.txt", "reports/daily/second.txt"} {
+						if _, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{}); err != nil {
+							t.Errorf("expected %q to be stored: %v", key, err)
+						}
+					}
+				})
+			}
+
 			for _, tc := range []struct {
 				name       string
 				policy     []byte
