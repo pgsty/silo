@@ -356,10 +356,9 @@ func (lc Lifecycle) eval(obj ObjectOpts, now time.Time, remainingVersions int) E
 		return Event{}
 	}
 
-	// Handle expiry of restored object; NB Restored Objects have expiry set on
-	// them as part of RestoreObject API. They aren't governed by lifecycle
-	// rules.
-	if !obj.RestoreExpires.IsZero() && now.After(obj.RestoreExpires) {
+	// Only a transitioned version can have a temporary restored copy.
+	// Its restore deadline is independent of the bucket's lifecycle rules.
+	if obj.TransitionStatus == TransitionComplete && !obj.RestoreExpires.IsZero() && now.After(obj.RestoreExpires) {
 		action := DeleteRestoredAction
 		if !obj.IsLatest {
 			action = DeleteRestoredVersionAction

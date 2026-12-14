@@ -2152,8 +2152,14 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// server-side checksum recomputation; both of those rewrite the object data.
 	metadataOnly := srcInfo.metadataOnly && !srcInfo.Legacy && !dstOpts.WantServerSideChecksumType.IsSet()
 
-	// Compression metadata must describe the bytes that are actually stored.
 	if copyRewritesObjectData(metadataOnly, copySrcOpts, dstOpts) {
+		// A full copy has its own data. Restore state belongs to the
+		// temporary local copy of the tiered source.
+		for _, key := range restoreFieldKeys {
+			delete(srcInfo.UserDefined, key)
+		}
+
+		// Compression metadata must describe the bytes that are actually stored.
 		if isDstCompressed {
 			maps.Copy(srcInfo.UserDefined, compressMetadata)
 		} else {

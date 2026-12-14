@@ -763,6 +763,44 @@ func TestEval(t *testing.T) {
 	}
 }
 
+func TestEvalRestoreExpiry(t *testing.T) {
+	now := time.Date(2026, time.January, 5, 0, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	obj := ObjectOpts{Name: "object", ModTime: now.Add(-72 * time.Hour), IsLatest: true, RestoreExpires: past}
+	for _, tc := range []struct {
+		name   string
+		status string
+		latest bool
+		expiry time.Time
+		want   Action
+	}{
+		{"local", "", true, past, NoneAction},
+		{"local noncurrent", "", false, past, NoneAction},
+		{"pending transition", TransitionPending, true, past, NoneAction},
+		{"no restore", TransitionComplete, true, time.Time{}, NoneAction},
+		{"active restore", TransitionComplete, true, now.Add(time.Hour), NoneAction},
+		{"at deadline", TransitionComplete, true, now, NoneAction},
+		{"expired restore", TransitionComplete, true, past, DeleteRestoredAction},
+		{"expired noncurrent restore", TransitionComplete, false, past, DeleteRestoredVersionAction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := obj
+			opts.TransitionStatus = tc.status
+			opts.IsLatest = tc.latest
+			opts.RestoreExpires = tc.expiry
+			if got := (Lifecycle{}).eval(opts, now, 0); got.Action != tc.want {
+				t.Errorf("got %v, want %v", got.Action, tc.want)
+			}
+		})
+	}
+
+	// A local object with a stale restore date still follows ordinary rules.
+	lc := Lifecycle{Rules: []Rule{{ID: "expire", Status: Enabled, Expiration: Expiration{Days: 1}}}}
+	if got := lc.eval(obj, now, 0); got.Action != DeleteAction || got.RuleID != "expire" {
+		t.Errorf("expected expiration by bucket rule, got %+v", got)
+	}
+}
+
 func TestHasActiveRules(t *testing.T) {
 	testCases := []struct {
 		inputConfig string

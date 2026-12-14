@@ -27,10 +27,57 @@ import (
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/bucket/versioning"
 	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 )
+
+func TestAPICopyObjectRestoredSource(t *testing.T) {
+	r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+	if err := initConfigSubsystem(t.Context(), r.z); err != nil {
+		t.Fatal(err)
+	}
+	oi, body := nativeRestoreSeed(t, r, 0, false, false)
+	opts := nativeRestoreOptions(r, oi.VersionID)
+	opts.Transition.restoreDate = UTCNow().Format(http.TimeFormat)
+	if err := r.z.RestoreTransitionedObject(t.Context(), r.bucket, r.object, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	const dst = "permanent-copy"
+	router := initTestAPIEndPoints(r.z, []string{"CopyObject"})
+	rec := copyChecksumRequest(t, router, globalActiveCred, r.bucket, r.object, dst, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("CopyObject returned %d: %s", rec.Code, rec.Body.String())
+	}
+	copied, err := r.z.GetObjectInfo(t.Context(), r.bucket, dst, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range restoreFieldKeys {
+		if _, ok := copied.UserDefined[key]; ok {
+			t.Errorf("destination inherited %s", key)
+		}
+	}
+	if copied.TransitionedObject.Status != "" || copied.RestoreOngoing || !copied.RestoreExpires.IsZero() {
+		t.Error("expected an independent local copy")
+	}
+	if copied.UserDefined["x-amz-meta-preserve"] != "keep-me" {
+		t.Error("copy lost user metadata")
+	}
+	if got := readCopyChecksumObject(t, r.z, r.bucket, dst, ObjectOptions{}); !bytes.Equal(got, body) {
+		t.Error("copied contents differ")
+	}
+	source, err := r.z.GetObjectInfo(t.Context(), r.bucket, r.object, r.opts(oi.VersionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !source.RestoreExpires.After(UTCNow()) || source.UserDefined[xhttp.AmzRestoreExpiryDays] != "1" ||
+		source.UserDefined[xhttp.AmzRestoreRequestDate] != opts.Transition.restoreDate {
+		t.Error("source should retain its restore metadata")
+	}
+}
 
 func TestAPICopyObjectMetadataOnlyCompression(t *testing.T) {
 	defer DetectTestLeak(t)()
