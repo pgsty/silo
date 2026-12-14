@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -109,6 +110,46 @@ func TestIsHTTPHeaderSizeTooLarge(t *testing.T) {
 			t.Errorf("Test %d: Expected %v got %v", i, res, test.shouldFail)
 		}
 	}
+}
+
+func TestRequestLimitMiddlewareFormSize(t *testing.T) {
+	const prefix = "value="
+	body := prefix + strings.Repeat("a", stsRequestBodyLimit+1-len(prefix))
+	serve := func(method string, size int64, check func(*http.Request)) {
+		t.Helper()
+		// Use a stream with no declared length for both forms and uploads.
+		req := httptest.NewRequest(method, "/?q=ok", io.LimitReader(strings.NewReader(body), size))
+		req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h := setRequestLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			check(r)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("middleware returned HTTP %d", rec.Code)
+		}
+	}
+
+	serve(http.MethodPost, stsRequestBodyLimit, func(r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("form at limit: %v", err)
+		}
+		if r.Form.Get("q") != "ok" || r.Form.Get("value") != body[len(prefix):stsRequestBodyLimit] {
+			t.Error("form at limit did not preserve query and body values")
+		}
+	})
+	serve(http.MethodPost, stsRequestBodyLimit+1, func(r *http.Request) {
+		if err := r.ParseForm(); err == nil || len(r.PostForm) != 0 {
+			t.Error("expected an oversized form to fail without returning body values")
+		}
+	})
+	serve(http.MethodPut, stsRequestBodyLimit+1, func(r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil || n != stsRequestBodyLimit+1 {
+			t.Errorf("streamed upload: read %d bytes, err = %v", n, err)
+		}
+	})
 }
 
 var containsReservedMetadataTests = []struct {

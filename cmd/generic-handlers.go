@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path"
@@ -134,8 +135,12 @@ func setRequestLimitMiddleware(h http.Handler) http.Handler {
 			globalHTTPStats.rejectedRequestsHeader.Add(1)
 			return
 		}
-		// Restricting read data to a given maximum length
-		r.Body = http.MaxBytesReader(w, r.Body, requestMaxBodySize)
+
+		// ParseForm treats a directly assigned MaxBytesReader as the form limit.
+		// Expose only Read and Close so URL-encoded forms keep net/http's 10 MiB
+		// limit while streamed uploads retain the larger object limit.
+		limited := http.MaxBytesReader(w, r.Body, requestMaxBodySize)
+		r.Body = struct{ io.ReadCloser }{limited}
 		h.ServeHTTP(w, r)
 	})
 }
