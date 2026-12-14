@@ -37,9 +37,9 @@ type removalPeer struct {
 
 // Each loopback peer has its own test account. The server's ordinary
 // signature verifier looks up the coordinator's account in global IAM.
-func (p *removalPeer) signedRequest(r *http.Request) bool {
+func signedPeerRequest(r *http.Request, accessKey, secretKey string) bool {
 	sig, code := parseSignV4(r.Header.Get(xhttp.Authorization), "", serviceS3)
-	if code != ErrNone || sig.Credential.accessKey != siteReplicatorSvcAcc {
+	if code != ErrNone || sig.Credential.accessKey != accessKey {
 		return false
 	}
 	headers, code := extractSignedHeaders(sig.SignedHeaders, r)
@@ -49,7 +49,7 @@ func (p *removalPeer) signedRequest(r *http.Request) bool {
 	}
 	req := getCanonicalRequest(headers, r.Header.Get(xhttp.AmzContentSha256), r.URL.Query().Encode(), r.URL.Path, r.Method)
 	scope := sig.Credential.scope
-	key := getSigningKey(p.key, scope.date, scope.region, serviceS3)
+	key := getSigningKey(secretKey, scope.date, scope.region, serviceS3)
 	return compareSignatureV4(sig.Signature, getSignature(key, getStringToSign(req, at, sig.Credential.getScope())))
 }
 
@@ -58,7 +58,7 @@ func (p *removalPeer) serve(w http.ResponseWriter, r *http.Request) {
 	defer p.mu.Unlock()
 	_, op, _ := strings.Cut(r.URL.Path, "/site-replication/")
 	p.calls = append(p.calls, op)
-	if !p.signedRequest(r) {
+	if !signedPeerRequest(r, siteReplicatorSvcAcc, p.key) {
 		p.t.Errorf("%s: expected %s to use the peer's current account", p.id, op)
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -371,6 +371,73 @@ func TestSiteReplicationReplicatorJoinRetry(t *testing.T) {
 	mustIAM(t, c.PeerJoinReq(f.ctx, req, globalActiveCred))
 	mustIAM(t, c.PeerJoinReq(f.ctx, req, globalActiveCred))
 	f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
+}
+
+// Exercise the actual sender and its encrypted join requests. New sites
+// use their own administrator, existing members use the shared account.
+func TestSiteReplicationJoinRequests(t *testing.T) {
+	ctx, _, obj := prepareIAMRevisionFixture(t)
+	setObjectLayer(obj)
+	t.Cleanup(func() { globalSiteReplicatorCred.Set("") })
+	c := &SiteReplicationSys{}
+	builtins, err := siteBuiltinPolicies(ctx)
+	mustIAM(t, err)
+	settings := srIAMSettings{IDPSettings: c.GetIDPSettings(ctx), Builtins: builtins}
+	var mu sync.Mutex
+	joins := make(map[string][]madmin.SRPeerJoinReq)
+	site := func(id, name, user, password string) madmin.PeerSite {
+		server := httptest.NewServer(replicationTestPeerHandler(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/":
+				writeSuccessResponseXML(w, encodeResponse(generateListBucketsResponse(nil)))
+			case strings.HasSuffix(r.URL.Path, "/info"):
+				_ = json.NewEncoder(w).Encode(madmin.InfoMessage{DeploymentID: id})
+			case strings.HasSuffix(r.URL.Path, "/peer/idp-settings"):
+				_ = json.NewEncoder(w).Encode(settings)
+			case strings.HasSuffix(r.URL.Path, "/peer/join"):
+				mu.Lock()
+				defer mu.Unlock()
+				signer, secret := user, password
+				if previous := joins[id]; len(previous) > 0 {
+					signer, secret = previous[0].SvcAcctAccessKey, previous[0].SvcAcctSecretKey
+				}
+				var req madmin.SRPeerJoinReq
+				if !signedPeerRequest(r, signer, secret) || parseJSONBody(r.Context(), r.Body, &req, secret) != nil {
+					t.Errorf("%s: expected a join signed and encrypted by %s", name, signer)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if req.SvcAcctParent != user || req.SvcAcctAccessKey != siteReplicatorSvcAcc || req.Peers[id].Name != name {
+					t.Errorf("%s: incorrect owner, account or membership", name)
+				}
+				joins[id] = append(joins[id], req)
+			default:
+				t.Errorf("unexpected request to %s: %s", name, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return madmin.PeerSite{Name: name, Endpoint: server.URL, AccessKey: user, SecretKey: password}
+	}
+	local := site(globalDeploymentID(), "local", globalActiveCred.AccessKey, globalActiveCred.SecretKey)
+	second := site("second", "second", "second-owner", "second-join-secret")
+	third := site("third", "third", "third-owner", "third-join-secret")
+	for _, sites := range [][]madmin.PeerSite{{local, second}, {local, second, third}} {
+		status, err := c.AddPeerClusters(ctx, sites, madmin.SRAddOptions{})
+		mustIAM(t, err)
+		if !status.Success || status.InitialSyncErrorMessage != "" {
+			t.Fatalf("join with %d sites failed: %s %s", len(sites), status.ErrDetail, status.InitialSyncErrorMessage)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(joins) != 2 || len(joins["second"]) != 2 || len(joins["third"]) != 1 {
+		t.Fatal("expected two fresh joins and one extension")
+	}
+	original := joins["second"][0].SvcAcctSecretKey
+	if original == "" || joins["second"][1].SvcAcctSecretKey != original || joins["third"][0].SvcAcctSecretKey != original {
+		t.Fatal("extension must retain the group's original secret on every site")
+	}
 }
 
 func TestSiteReplicationJoinOwner(t *testing.T) {

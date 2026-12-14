@@ -102,7 +102,7 @@ var (
 		Cause: errors.New("no resync in progress"),
 		Code:  ErrSiteReplicationInvalidRequest,
 	}
-	errSRJoinOwner    = errSRInvalidRequest(errors.New("the joining site's service account must belong to the caller"))
+	errSRJoinOwner    = errSRInvalidRequest(errors.New("join credentials do not match the local service account or its owner"))
 	errSRResyncToSelf = SRError{
 		Cause: errors.New("invalid peer specified - cannot resync to self"),
 		Code:  ErrSiteReplicationInvalidRequest,

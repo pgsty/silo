@@ -285,11 +285,11 @@ func applyIAMReplicationItem(ctx context.Context, item iamReplicationItem) error
 	}
 	switch item.Type {
 	case iamSTSDeleteType:
+		if item.Name == "" || strings.ContainsAny(item.Name, "/\\") || item.UpdatedAt.IsZero() {
+			return errSRInvalidRequest(errInvalidArgument)
+		}
 		if err := checkPeerIAMKey(item.Name); err != nil {
 			return err
-		}
-		if strings.ContainsAny(item.Name, "/\\") || item.UpdatedAt.IsZero() {
-			return errSRInvalidRequest(errInvalidArgument)
 		}
 		if err := globalIAMSys.store.revokeTempUser(withPeerIAMCredential(ctx, item.UpdatedAt), item.Name, item.STSExpiresAt); err != nil {
 			return iamReplicationError(err)

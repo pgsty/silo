@@ -326,45 +326,60 @@ func TestSiteReplicationServiceAccountScope(t *testing.T) {
 	}
 }
 
+func wantLocalCredentialError(t *testing.T, err error) {
+	t.Helper()
+	var sr SRError
+	if !errors.As(err, &sr) || sr.Code != ErrSiteReplicationInvalidRequest || !errors.Is(err, errIAMLocalCredential) {
+		t.Fatalf("expected a site-local credential error, got %v", err)
+	}
+}
+
 func TestSiteReplicationPeerCredentialScope(t *testing.T) {
-	f := newGroupRefreshFixture(t)
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
 	root := globalActiveCred.AccessKey
 	peer := &globalSiteReplicationSys
+	user := iamAdminUser(ctx, t, sys, "team.reader@example.org", "")
 	at := UTCNow()
-	wantLocal := func(err error) {
-		t.Helper()
-		var sr SRError
-		if !errors.As(err, &sr) || sr.Code != ErrSiteReplicationInvalidRequest || !errors.Is(err, errIAMLocalCredential) {
-			t.Fatalf("expected a site-local credential error, got %v", err)
-		}
-	}
-
-	wantLocal(peer.PeerIAMUserChangeHandler(f.ctx, &madmin.SRIAMUser{AccessKey: root, IsDeleteReq: true}, at))
+	wantLocalCredentialError(t, peer.PeerIAMUserChangeHandler(ctx, &madmin.SRIAMUser{AccessKey: root, IsDeleteReq: true}, at))
 	boundary := iamReplicationItem{
 		SRIAMItem:      madmin.SRIAMItem{Type: iamUserBoundaryType, UpdatedAt: at},
 		UserRevocation: &iamUserBoundary{User: root, Before: at},
 	}
-	wantLocal(applyIAMReplicationItem(f.ctx, boundary))
+	wantLocalCredentialError(t, applyIAMReplicationItem(ctx, boundary))
 	for _, key := range []string{root, siteReplicatorSvcAcc} {
-		wantLocal(peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{
-			Create: &madmin.SRSvcAccCreate{AccessKey: "local-service", Parent: key},
-		}, at))
-		wantLocal(peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{Delete: &madmin.SRSvcAccDelete{AccessKey: key}}, at))
-		wantLocal(peer.PeerSTSAccHandler(f.ctx, &madmin.SRSTSCredential{AccessKey: "local-temp", ParentUser: key}, at))
-		wantLocal(peer.PeerSTSAccHandler(f.ctx, &madmin.SRSTSCredential{AccessKey: key, ParentUser: f.parent.AccessKey}, at))
-		wantLocal(applyIAMReplicationItem(f.ctx, iamReplicationItem{
+		for _, change := range []*madmin.SRSvcAccChange{
+			{Create: &madmin.SRSvcAccCreate{AccessKey: "local-service", Parent: key}},
+			{Create: &madmin.SRSvcAccCreate{AccessKey: key, Parent: user.AccessKey}},
+			{Update: &madmin.SRSvcAccUpdate{AccessKey: key}},
+			{Delete: &madmin.SRSvcAccDelete{AccessKey: key}},
+		} {
+			wantLocalCredentialError(t, peer.PeerSvcAccChangeHandler(ctx, change, at))
+		}
+		wantLocalCredentialError(t, peer.PeerSTSAccHandler(ctx, &madmin.SRSTSCredential{AccessKey: "local-temp", ParentUser: key}, at))
+		wantLocalCredentialError(t, peer.PeerSTSAccHandler(ctx, &madmin.SRSTSCredential{AccessKey: key, ParentUser: user.AccessKey}, at))
+		wantLocalCredentialError(t, applyIAMReplicationItem(ctx, iamReplicationItem{
 			SRIAMItem: madmin.SRIAMItem{Type: iamSTSDeleteType, Name: key, UpdatedAt: at},
 		}))
 	}
 
 	// A regular user's boundary still applies at its original time.
-	boundary.UserRevocation.User = f.parent.AccessKey
+	boundary.UserRevocation.User = user.AccessKey
 	boundary.UpdatedAt = at.Add(time.Minute)
-	mustIAM(t, applyIAMReplicationItem(f.ctx, boundary))
-	r, err := loadIAMRevision(f.ctx, f.sys.store, getUserIdentityPath(f.parent.AccessKey, regUser))
+	mustIAM(t, applyIAMReplicationItem(ctx, boundary))
+	r, err := loadIAMRevision(ctx, sys.store, getUserIdentityPath(user.AccessKey, regUser))
 	mustIAM(t, err)
 	if !r.Deleted || !r.RevokedBefore.Equal(at) {
 		t.Fatal("regular user's revocation lost its original time")
+	}
+
+	// A delete can arrive without a create. Preserve canonical legacy
+	// names even when new local users cannot contain a reserved character.
+	const legacy = "team=reader@example.org"
+	mustIAM(t, peer.PeerIAMUserChangeHandler(ctx, &madmin.SRIAMUser{AccessKey: legacy, IsDeleteReq: true}, at))
+	r, err = loadIAMRevision(ctx, sys.store, getUserIdentityPath(legacy, regUser))
+	mustIAM(t, err)
+	if !r.Deleted || !r.UpdatedAt.Equal(at) {
+		t.Fatal("missing deletion for a canonical legacy user name")
 	}
 }
 
@@ -385,9 +400,7 @@ func TestSiteReplicationPeerSTSOwner(t *testing.T) {
 		AccessKey: local.AccessKey, SecretKey: local.SecretKey, SessionToken: local.SessionToken,
 		ParentUser: f.parent.AccessKey, ParentPolicyMapping: "readwrite",
 	}
-	if err := globalSiteReplicationSys.PeerSTSAccHandler(f.ctx, peer, at); !errors.Is(err, errIAMLocalCredential) {
-		t.Fatalf("expected the stored token owner to be respected, got %v", err)
-	}
+	wantLocalCredentialError(t, globalSiteReplicationSys.PeerSTSAccHandler(f.ctx, peer, at))
 	var mp MappedPolicy
 	if err := f.sys.store.loadIAMConfig(f.ctx, &mp, getMappedPolicyPath(f.parent.AccessKey, stsUser, false)); !errors.Is(err, errConfigNotFound) {
 		t.Fatalf("expected no new STS policy mapping, got %v", err)
@@ -396,9 +409,7 @@ func TestSiteReplicationPeerSTSOwner(t *testing.T) {
 		SRIAMItem:    madmin.SRIAMItem{Type: iamSTSDeleteType, Name: local.AccessKey, UpdatedAt: at},
 		STSExpiresAt: local.Expiration.Add(globalMaxSkewTime),
 	}
-	if err := applyIAMReplicationItem(f.ctx, item); !errors.Is(err, errIAMLocalCredential) {
-		t.Fatalf("expected a local token to stay local, got %v", err)
-	}
+	wantLocalCredentialError(t, applyIAMReplicationItem(f.ctx, item))
 	r, err := loadIAMRevision(f.ctx, f.sys.store, getUserIdentityPath(local.AccessKey, stsUser))
 	mustIAM(t, err)
 	if r.Deleted || !r.UpdatedAt.Equal(created) || r.Credentials.ParentUser != local.ParentUser {
@@ -435,9 +446,7 @@ func TestSiteReplicationPeerServiceAccountOwner(t *testing.T) {
 		item := iamReplicationItem{SRIAMItem: madmin.SRIAMItem{
 			Type: madmin.SRIAMItemSvcAcc, UpdatedAt: created.Add(time.Minute), SvcAccChange: change,
 		}}
-		if err := applyIAMReplicationItem(f.ctx, item); !errors.Is(err, errIAMLocalCredential) {
-			t.Fatalf("expected the stored owner to be respected, got %v", err)
-		}
+		wantLocalCredentialError(t, applyIAMReplicationItem(f.ctx, item))
 		wantSvcAccRecord(t, "stored local account", svcAccStored(t, f, key), want)
 	}
 
