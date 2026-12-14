@@ -260,6 +260,116 @@ func TestIAMGroupItemWithoutGrantsYieldsToLaterRevocation(t *testing.T) {
 	}
 }
 
+func TestIAMGroupMemberRemovalOrdering(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	const group = "project-team"
+	origin := UTCNow().Add(-time.Hour)
+	removedAt := origin.Add(2 * time.Minute)
+	newer := removedAt.Add(time.Minute)
+	revision := newer.Add(time.Minute)
+
+	// A group written by another node is initially absent from this cache.
+	gi := newGroupInfo([]string{"early", "equal", "legacy", "later", "other"})
+	for _, user := range gi.Members {
+		iamAdminUser(withIAMReplicationTime(ctx, origin), t, sys, user, "")
+	}
+	gi.Status = statusDisabled
+	gi.UpdatedAt = revision
+	gi.MemberGrants = map[string]time.Time{
+		"early": origin, "equal": removedAt, "later": newer, "other": origin,
+	}
+	mustIAM(t, sys.store.saveIAMConfig(ctx, &gi, getGroupInfoPath(group)))
+
+	change := &madmin.SRGroupInfo{UpdateReq: madmin.GroupAddRemove{
+		Group: group, IsRemove: true, Members: []string{"early", "equal", "legacy", "later"},
+	}}
+	want := []string{"later", "other"}
+	for range 2 {
+		// Delivery and replay must agree in both directions of the cache.
+		mustIAM(t, globalSiteReplicationSys.PeerGroupInfoChangeHandler(ctx, change, removedAt))
+		gd, err := sys.GetGroupDescription(group)
+		mustIAM(t, err)
+		if !slices.Equal(gd.Members, want) || gd.Status != statusDisabled || !gd.UpdatedAt.Equal(revision) {
+			t.Fatalf("unexpected group after member removal: %+v", gd)
+		}
+		for _, user := range gi.Members {
+			info, err := sys.store.GetUserInfo(user)
+			mustIAM(t, err)
+			if slices.Contains(info.MemberOf, group) != slices.Contains(want, user) {
+				t.Fatalf("unexpected groups for %s: %v", user, info.MemberOf)
+			}
+		}
+	}
+
+	var stored GroupInfo
+	mustIAM(t, sys.store.loadIAMConfig(ctx, &stored, getGroupInfoPath(group)))
+	if !slices.Equal(stored.Members, want) || len(stored.MemberGrants) != len(want) ||
+		!stored.MemberGrants["later"].Equal(newer) || !stored.MemberGrants["other"].Equal(origin) ||
+		!stored.UpdatedAt.Equal(revision) || stored.Status != statusDisabled {
+		t.Fatalf("unexpected persisted group: %+v", stored)
+	}
+
+	// A newer removal advances the revision and clears the cached membership.
+	next := revision.Add(time.Minute)
+	mustIAM(t, globalSiteReplicationSys.PeerGroupInfoChangeHandler(ctx, change, next))
+	gd, err := sys.GetGroupDescription(group)
+	mustIAM(t, err)
+	info, err := sys.store.GetUserInfo("later")
+	mustIAM(t, err)
+	if !gd.UpdatedAt.Equal(next) || !slices.Equal(gd.Members, []string{"other"}) || len(info.MemberOf) != 0 {
+		t.Fatalf("unexpected group after newer removal: %+v, memberships %v", gd, info.MemberOf)
+	}
+}
+
+func TestIAMGroupMemberRemovalAcrossNodes(t *testing.T) {
+	ctx, sys, obj := prepareIAMRevisionFixture(t)
+	const group = "project-members"
+	iamAdminUser(ctx, t, sys, "first", "")
+	iamAdminUser(ctx, t, sys, "second", "")
+	origin := UTCNow()
+	_, err := sys.AddUsersToGroup(withIAMReplicationTime(ctx, origin), group, []string{"first"})
+	mustIAM(t, err)
+
+	// A sibling adds another member before the original node gets notified.
+	sibling := &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, sys.usersSysType)}
+	mustIAM(t, sibling.LoadIAMCache(ctx, true))
+	revision := origin.Add(2 * time.Minute)
+	_, err = sibling.AddUsersToGroup(withIAMReplicationTime(ctx, revision), group, []string{"second"})
+	mustIAM(t, err)
+	change := &madmin.SRGroupInfo{UpdateReq: madmin.GroupAddRemove{
+		Group: group, IsRemove: true, Members: []string{"first"},
+	}}
+	mustIAM(t, globalSiteReplicationSys.PeerGroupInfoChangeHandler(ctx, change, origin.Add(time.Minute)))
+
+	// The sibling must reload the change even at the same group revision.
+	mustIAM(t, sibling.GroupNotificationHandler(ctx, group))
+	for _, store := range []*IAMStoreSys{sys.store, sibling} {
+		gd, err := store.GetGroupDescription(group)
+		mustIAM(t, err)
+		if !slices.Equal(gd.Members, []string{"second"}) || !gd.UpdatedAt.Equal(revision) {
+			t.Fatalf("unexpected merged group: %+v", gd)
+		}
+		info, err := store.GetUserInfo("second")
+		mustIAM(t, err)
+		if !slices.Equal(info.MemberOf, []string{group}) {
+			t.Fatalf("missing sibling membership: %v", info.MemberOf)
+		}
+	}
+
+	// A local edit still validates users and advances a revision ahead of
+	// the local clock without applying a peer timestamp check.
+	if _, err := sys.RemoveUsersFromGroup(ctx, group, []string{"unknown"}); !errors.Is(err, errNoSuchUser) {
+		t.Fatalf("local validation returned %v, want %v", err, errNoSuchUser)
+	}
+	at, err := sys.RemoveUsersFromGroup(ctx, group, []string{"second"})
+	mustIAM(t, err)
+	gd, err := sys.GetGroupDescription(group)
+	mustIAM(t, err)
+	if !at.After(revision) || !gd.UpdatedAt.Equal(at) || len(gd.Members) != 0 {
+		t.Fatalf("unexpected group after local edit: %+v", gd)
+	}
+}
+
 func TestIAMGroupRevocationCommitAndRecreation(t *testing.T) {
 	for _, backend := range []string{"object", "etcd"} {
 		t.Run(backend, func(t *testing.T) { testIAMGroupRevocationCommitAndRecreation(t, backend) })

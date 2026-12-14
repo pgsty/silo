@@ -23,10 +23,10 @@ type (
 
 // Merge the intended mutation with the record read under the distributed
 // revision lock, not the older cache used to prepare the request.
-func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupInfo) {
+func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupInfo) context.Context {
 	op, ok := ctx.Value(iamGroupMutationKey{}).(iamGroupMutation)
 	if !ok || previous.Deleted || previous.Version == 0 {
-		return
+		return ctx
 	}
 	members := set.CreateStringSet(previous.Members...)
 	grants := maps.Clone(previous.MemberGrants)
@@ -37,9 +37,18 @@ func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupI
 	case op.StatusOnly:
 		// Only the status changes.
 	case op.Remove:
+		origin, replicated := iamReplicationTime(ctx)
 		for _, member := range op.Members {
+			if replicated && grants[member].After(origin) {
+				continue
+			}
 			members.Remove(member)
 			delete(grants, member)
+		}
+		// Compare grants with the original removal time before preserving a
+		// newer group revision for the commit.
+		if replicated && previous.UpdatedAt.After(origin) {
+			ctx = withIAMReplicationTime(ctx, previous.UpdatedAt)
 		}
 		next.Status = previous.Status
 	default:
@@ -59,6 +68,7 @@ func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupI
 	}
 	next.Members, next.MemberGrants = members.ToSlice(), grants
 	slices.Sort(next.Members)
+	return ctx
 }
 
 func (c *iamCache) effectiveGroupMembers(gi GroupInfo) []string {

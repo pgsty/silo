@@ -1050,14 +1050,17 @@ func removeMembersFromGroup(ctx context.Context, store *IAMStoreSys, cache *iamC
 	}
 	cache.iamGroupsMap[group] = gi
 
-	// update user-group membership map
-	for _, member := range members {
-		gset := cache.iamUserGroupMemberships[member]
-		if gset == nil {
-			continue
+	if _, replicated := iamReplicationTime(ctx); replicated && !updateCacheOnly {
+		// The locked merge can retain newer grants, including ones this
+		// node has not cached yet. Publish the committed memberships.
+		cache.removeGroupFromMembershipsMap(group)
+		cache.updateGroupMembershipsMap(group, &gi)
+	} else {
+		for _, member := range members {
+			if groups := cache.iamUserGroupMemberships[member]; groups != nil {
+				groups.Remove(group)
+			}
 		}
-		gset.Remove(group)
-		cache.iamUserGroupMemberships[member] = gset
 	}
 
 	cache.updatedAt = time.Now()
@@ -1074,7 +1077,9 @@ func (store *IAMStoreSys) RemoveUsersFromGroup(ctx context.Context, group string
 	defer store.unlock()
 
 	_, replicated := iamReplicationTime(ctx)
-	if len(members) != 0 {
+	// For peer removals the locked merge checks each grant instead of
+	// comparing the event time with the whole group's revision.
+	if len(members) != 0 && !replicated {
 		if err := store.checkIAMRevision(ctx, getGroupInfoPath(group), false); err != nil {
 			return updatedAt, err
 		}

@@ -1439,9 +1439,10 @@ func (c *SiteReplicationSys) PeerGroupInfoChangeHandler(ctx context.Context, cha
 	updReq := change.UpdateReq
 	var err error
 
-	// skip overwrite of local update if peer sent stale info
+	// The lookup also loads a missing group into the cache for member edits.
+	// Removals are ordered under the revision lock, per grant or whole group.
 	if !updatedAt.IsZero() && (!updReq.IsRemove || len(updReq.Members) != 0) {
-		if gd, err := globalIAMSys.GetGroupDescription(updReq.Group); err == nil && gd.UpdatedAt.After(updatedAt) {
+		if gd, err := globalIAMSys.GetGroupDescription(updReq.Group); err == nil && !updReq.IsRemove && gd.UpdatedAt.After(updatedAt) {
 			return nil
 		}
 	}

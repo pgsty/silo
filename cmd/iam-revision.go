@@ -580,7 +580,7 @@ func commitIAMRevisionLocked(ctx context.Context, store IAMStorageAPI, path stri
 			if err := store.loadIAMConfig(ctx, &group, path); err != nil && !errors.Is(err, errConfigNotFound) {
 				return err
 			}
-			mergeIAMGroupMutation(ctx, group, gi)
+			ctx = mergeIAMGroupMutation(ctx, group, gi)
 		}
 		if previous.RevokedBefore.After(*boundary) {
 			*boundary = previous.RevokedBefore
