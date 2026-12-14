@@ -320,6 +320,29 @@ func TestExtractSignedHeadersRequestHost(t *testing.T) {
 	}
 }
 
+func TestExtractSignedHeadersMultiplicity(t *testing.T) {
+	for _, tc := range []struct {
+		key    string
+		values []string
+		want   APIErrorCode
+	}{
+		{xhttp.MinIOSnowballPrefix, []string{"jan,feb"}, ErrNone},
+		{xhttp.MinIOSnowballPrefix, []string{"jan", "feb"}, ErrInvalidRequest},
+		{xhttp.AmzMetaName, []string{"jan", "feb"}, ErrNone},
+	} {
+		r := &http.Request{Host: "storage.example.org", Header: make(http.Header)}
+		for _, value := range tc.values {
+			r.Header.Add(tc.key, value)
+		}
+		headers, code := extractSignedHeaders([]string{"host", tc.key}, r)
+		if code != tc.want {
+			t.Errorf("%s %q: got %s, want %s", tc.key, tc.values, niceError(code), niceError(tc.want))
+		} else if code == ErrNone && !slices.Equal(headers.Values(tc.key), tc.values) {
+			t.Errorf("%s: got %q, want %q", tc.key, headers.Values(tc.key), tc.values)
+		}
+	}
+}
+
 func TestExtractSignedHeadersWhitespace(t *testing.T) {
 	signed := []string{"host", "x-label"}
 	for _, tc := range []struct {

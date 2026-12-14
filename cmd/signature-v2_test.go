@@ -358,6 +358,33 @@ func TestV2QueryMetadata(t *testing.T) {
 	}
 }
 
+func TestV2SingleValueHeaders(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	for _, presigned := range []bool{false, true} {
+		for _, tc := range []struct {
+			name   string
+			key    string
+			values []string
+			want   APIErrorCode
+		}{
+			{"copy source with comma", xhttp.AmzCopySource, []string{"/source/jan,feb"}, ErrNone},
+			{"repeated copy source", xhttp.AmzCopySource, []string{"/source/jan", "/source/feb"}, ErrInvalidCopySource},
+			{"prefix with comma", xhttp.MinIOSnowballPrefix, []string{"jan,feb"}, ErrNone},
+			{"repeated prefix", xhttp.MinIOSnowballPrefix, []string{"jan", "feb"}, ErrInvalidRequest},
+		} {
+			t.Run(fmt.Sprintf("presigned=%t/%s", presigned, tc.name), func(t *testing.T) {
+				r := httptest.NewRequest(http.MethodPut, "/bucket/object", nil)
+				for _, value := range tc.values {
+					r.Header.Add(tc.key, value)
+				}
+				if got := signAndAuthenticateV2(t, r, presigned); got != tc.want {
+					t.Fatalf("got %s, want %s", niceError(got), niceError(tc.want))
+				}
+			})
+		}
+	}
+}
+
 func TestV2ForceDeleteHeader(t *testing.T) {
 	setupSignatureBoundaryTest(t)
 	for _, presigned := range []bool{false, true} {

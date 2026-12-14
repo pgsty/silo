@@ -195,6 +195,19 @@ func sumHMAC(key []byte, data []byte) []byte {
 	return hash.Sum(nil)
 }
 
+// SigV2 and SigV4 join repeated values with commas, but the handlers read
+// these headers with Header.Get. Require a single field when present and
+// preserve any commas within its value.
+func checkSingleValueHeaders(headers http.Header) APIErrorCode {
+	if len(headers.Values(xhttp.AmzCopySource)) > 1 {
+		return ErrInvalidCopySource
+	}
+	if len(headers.Values(xhttp.MinIOSnowballPrefix)) > 1 {
+		return ErrInvalidRequest
+	}
+	return ErrNone
+}
+
 // extractSignedHeaders extract signed headers from Authorization header
 func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header, APIErrorCode) {
 	reqHeaders := r.Header
@@ -203,6 +216,9 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 	// if not return ErrUnsignedHeaders. "host" is mandatory.
 	if !slices.Contains(signedHeaders, "host") {
 		return nil, ErrUnsignedHeaders
+	}
+	if code := checkSingleValueHeaders(reqHeaders); code != ErrNone {
+		return nil, code
 	}
 	extractedSignedHeaders := make(http.Header)
 	for _, header := range signedHeaders {
@@ -215,14 +231,6 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 		}
 		val, ok := reqHeaders[key]
 		if ok {
-			// Canonicalization comma-joins repeated header fields, so a signature
-			// over the single value "/src/a,tail" also verifies a request carrying
-			// ["/src/a", "tail"]. The copy handlers read only Header.Get, so that
-			// rewrite would copy a different source than the one signed. Reject a
-			// repeated x-amz-copy-source; a single value may still contain commas.
-			if len(val) > 1 && strings.EqualFold(header, strings.ToLower(xhttp.AmzCopySource)) {
-				return nil, ErrInvalidCopySource
-			}
 			// Handlers read the original values. Reject surrounding whitespace
 			// that signV4TrimAll would omit from each signed header value.
 			for _, v := range val {

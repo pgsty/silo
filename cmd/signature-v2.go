@@ -176,7 +176,7 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	if !compareSignatureV2(gotSignature, expectedSignature) {
 		return ErrSignatureDoesNotMatch
 	}
-	if code := checkUnsignedFieldsV2(r.Header, query); code != ErrNone {
+	if code := checkRequestFieldsV2(r.Header, query); code != ErrNone {
 		return code
 	}
 
@@ -273,10 +273,10 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 	if !compareSignatureV2(v2Auth, expectedAuth) {
 		return ErrSignatureDoesNotMatch
 	}
-	return checkUnsignedFieldsV2(r.Header, query)
+	return checkRequestFieldsV2(r.Header, query)
 }
 
-func checkUnsignedFieldsV2(headers http.Header, query url.Values) APIErrorCode {
+func checkRequestFieldsV2(headers http.Header, query url.Values) APIErrorCode {
 	// SigV2 cannot sign the force-delete header. Clients using it must include
 	// it in the signed headers of a SigV4 request.
 	if _, present := headers[http.CanonicalHeaderKey(xhttp.MinIOForceDelete)]; present {
@@ -294,7 +294,7 @@ func checkUnsignedFieldsV2(headers http.Header, query url.Values) APIErrorCode {
 			return ErrSignatureDoesNotMatch
 		}
 	}
-	return ErrNone
+	return checkSingleValueHeaders(headers)
 }
 
 func calculateSignatureV2(stringToSign string, secret string) string {
