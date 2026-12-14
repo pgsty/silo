@@ -585,7 +585,16 @@ func (a adminAPIHandlers) ExportBucketMetadataHandler(w http.ResponseWriter, r *
 					writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 					return
 				}
-				configData, err := xml.Marshal(config)
+				// Match ListTargets without modifying the cached targets.
+				// Clone keeps only the access key and requires non-nil credentials.
+				targets := madmin.BucketTargets{Targets: make([]madmin.BucketTarget, len(config.Targets))}
+				for i, target := range config.Targets {
+					if target.Credentials != nil {
+						target = target.Clone()
+					}
+					targets.Targets[i] = target
+				}
+				configData, err := xml.Marshal(targets)
 				if err != nil {
 					writeErrorResponse(ctx, w, exportError(ctx, err, cfgFile, bucket), r.URL)
 					return
