@@ -1382,6 +1382,22 @@ func copyRewritesObjectData(metadataOnly bool, srcOpts, dstOpts ObjectOptions) b
 	return true
 }
 
+// preserveCopyTransformMetadata keeps the metadata needed to read reused
+// source bytes. REPLACE may omit these fields or supply replica metadata for
+// other bytes. Even an empty multipart marker is significant.
+func preserveCopyTransformMetadata(dst, src map[string]string) {
+	for _, key := range []string{
+		ReservedMetadataPrefix + "compression", ReservedMetadataPrefix + "actual-size",
+		crypto.MetaMultipart, crypto.MetaIV, crypto.MetaAlgorithm, crypto.MetaSealedKeySSEC,
+	} {
+		if value, ok := src[key]; ok {
+			dst[key] = value
+		} else {
+			delete(dst, key)
+		}
+	}
+}
+
 // CopyObjectHandler - Copy Object
 // ----------
 // This implementation of the PUT operation adds an object to a bucket
@@ -1698,15 +1714,6 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	} // no changes in storage-class expected so its a metadataonly operation.
 
 	var reader io.Reader = gr
-	sourceCompressMetadata := make(map[string]string, 2)
-	for _, key := range []string{
-		ReservedMetadataPrefix + "compression",
-		ReservedMetadataPrefix + "actual-size",
-	} {
-		if value, ok := srcInfo.UserDefined[key]; ok {
-			sourceCompressMetadata[key] = value
-		}
-	}
 
 	// Set the actual size to the compressed/decrypted size if encrypted.
 	actualSize, err := srcInfo.GetActualSize()
@@ -2021,7 +2028,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		localTagTimestamp = srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp]
 	}
 
-	srcInfo.UserDefined, err = getCpObjMetadataFromHeader(ctx, r, srcInfo.UserDefined, allowReplicationMetadata)
+	sourceMetadata := srcInfo.UserDefined
+	srcInfo.UserDefined, err = getCpObjMetadataFromHeader(ctx, r, sourceMetadata, allowReplicationMetadata)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
@@ -2138,11 +2146,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			delete(srcInfo.UserDefined, ReservedMetadataPrefix+"actual-size")
 		}
 	} else {
-		maps.Copy(srcInfo.UserDefined, sourceCompressMetadata)
+		preserveCopyTransformMetadata(srcInfo.UserDefined, sourceMetadata)
 	}
 
-	// We need to preserve the encryption headers set in EncryptRequest,
-	// so we do not want to override them, copy them instead.
+	// Apply newly generated encryption metadata last so an in-place SSE-C
+	// key rotation can replace the source seal.
 	maps.Copy(srcInfo.UserDefined, encMetadata)
 
 	// Ensure that metadata does not contain sensitive information

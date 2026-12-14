@@ -21,11 +21,13 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/base64"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 )
@@ -325,6 +327,47 @@ func testAPICopyObjectMetadataOnlyNullVersionCompressesRewrite(obj ObjectLayer, 
 	}
 	if got := readCopyChecksumObject(t, obj, bucketName, object, ObjectOptions{}); !bytes.Equal(got, data) {
 		t.Fatalf("%s: copied object body differs: got %d bytes, want %d", instanceType, len(got), len(data))
+	}
+}
+
+func TestPreserveCopyTransformMetadata(t *testing.T) {
+	multipart := map[string]string{
+		crypto.MetaMultipart:     "",
+		crypto.MetaIV:            "source-iv",
+		crypto.MetaAlgorithm:     "source-algorithm",
+		crypto.MetaSealedKeySSEC: "source-seal",
+	}
+	compressed := map[string]string{
+		ReservedMetadataPrefix + "compression": compressionAlgorithmV2,
+		ReservedMetadataPrefix + "actual-size": "8192",
+	}
+	for _, tc := range []struct {
+		name                string
+		source, replacement map[string]string
+	}{
+		{"plain", nil, multipart},
+		{"uncompressed", nil, compressed},
+		{"compressed", compressed, nil},
+		{"multipart SSE-C", multipart, nil},
+		{"single part SSE-C", map[string]string{
+			crypto.MetaIV:            "local-iv",
+			crypto.MetaAlgorithm:     "local-algorithm",
+			crypto.MetaSealedKeySSEC: "local-seal",
+		}, multipart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := map[string]string{"X-Amz-Meta-Label": "old"}
+			maps.Copy(src, tc.source)
+			dst := map[string]string{"X-Amz-Meta-Label": "new", xhttp.AmzObjectTagging: "stage=ready"}
+			want := maps.Clone(dst)
+			maps.Copy(dst, tc.replacement)
+			maps.Copy(want, tc.source)
+
+			preserveCopyTransformMetadata(dst, src)
+			if !maps.Equal(dst, want) {
+				t.Fatalf("copy metadata = %v, want %v", dst, want)
+			}
+		})
 	}
 }
 
