@@ -501,6 +501,17 @@ func dropOversizedArchiveIndex(metadata map[string]string) {
 	}
 }
 
+// cacheUploadedZIPIndex runs after the upload has committed. Reads can rebuild
+// the index, so a cache failure must leave the response and upload events intact.
+func cacheUploadedZIPIndex(ctx context.Context, objectAPI ObjectLayer, h http.Header, info *ObjectInfo) {
+	if h.Get(xMinIOExtract) != "true" || !HasSuffix(info.Name, archiveExt) {
+		return
+	}
+	opts := ObjectOptions{VersionID: info.VersionID, MTime: info.ModTime}
+	_, err := updateObjectMetadataWithZipInfo(ctx, objectAPI, info.Bucket, info.Name, opts)
+	s3LogIf(ctx, err)
+}
+
 // updateObjectMetadataWithZipInfo caches a bounded index on explicit upload
 // extraction. It returns the plaintext index even when it is too large to cache.
 func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) ([]byte, error) {
