@@ -1090,6 +1090,7 @@ func (sys *IAMSys) notifyForServiceAccount(ctx context.Context, accessKey string
 }
 
 type newServiceAccountOpts struct {
+	issuer                      *auth.Credentials // Authenticated caller for admin requests, nil for internal creates.
 	sessionPolicy               *policy.Policy
 	accessKey                   string
 	secretKey                   string
@@ -1217,6 +1218,12 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 		if err := setIAMParentRevocationClaim(ctx, sys.store, parentUser, m); err != nil {
 			return auth.Credentials{}, time.Time{}, err
 		}
+	}
+
+	// Recheck the caller after reading the parent's revocation boundary,
+	// before signing a new credential with that boundary.
+	if opts.issuer != nil && !sys.isCredentialCurrent(ctx, *opts.issuer) {
+		return auth.Credentials{}, time.Time{}, errAuthentication
 	}
 
 	var accessKey, secretKey string
@@ -2026,6 +2033,13 @@ func (sys *IAMSys) CheckKey(ctx context.Context, accessKey string) (u UserIdenti
 func (sys *IAMSys) GetUser(ctx context.Context, accessKey string) (u UserIdentity, ok bool) {
 	u, ok, _ = sys.CheckKey(ctx, accessKey)
 	return u, ok
+}
+
+// isCredentialCurrent checks that the credential used to sign the request
+// still matches the active credential for this access key.
+func (sys *IAMSys) isCredentialCurrent(ctx context.Context, cred auth.Credentials) bool {
+	u, ok := sys.GetUser(ctx, cred.AccessKey)
+	return ok && cred.Equal(u.Credentials)
 }
 
 // Notify all other MinIO peers to load group.

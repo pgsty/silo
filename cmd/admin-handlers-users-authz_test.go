@@ -120,6 +120,63 @@ func iamAdminPlugin(t *testing.T, allow bool) {
 	t.Cleanup(func() { setGlobalAuthZPlugin(previous) })
 }
 
+func TestIAMAdminUserCredentialRotation(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	api := adminAPIHandlers{}
+	caller := iamAdminUser(ctx, t, sys, "rotation-user", "readwrite")
+	update := madmin.AddOrUpdateUserReq{SecretKey: "updated-user-secret", Status: madmin.AccountEnabled}
+	rec := iamAdminCall(t, caller, http.MethodPut, "/minio/admin/v3/add-user?accessKey="+caller.AccessKey,
+		update, map[string]string{"accessKey": caller.AccessKey}, api.AddUser)
+	assertIAMAdminStatus(t, "change own password", rec, http.StatusOK)
+
+	if sys.isCredentialCurrent(ctx, caller) {
+		t.Error("previous credential is still current after rotation")
+	}
+	caller.SecretKey = update.SecretKey
+	if !sys.isCredentialCurrent(ctx, caller) {
+		t.Error("updated credential is not current")
+	}
+
+	mustIAM(t, sys.DeleteUser(ctx, caller.AccessKey, false))
+	if sys.isCredentialCurrent(ctx, caller) {
+		t.Error("deleted user's credential is still current")
+	}
+}
+
+func TestIAMAdminServiceAccountIssuer(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	issuer := iamAdminUser(ctx, t, sys, "issuing-admin", "consoleAdmin")
+	parent := iamAdminUser(ctx, t, sys, "service-parent", "readwrite")
+	create := madmin.AddServiceAccountReq{
+		TargetUser: parent.AccessKey, AccessKey: "delegated-service", SecretKey: "delegated-service-secret",
+	}
+	req := iamAdminRequest(t, issuer, http.MethodPut, "/minio/admin/v3/add-service-account", create)
+	req = req.WithContext(newContext(req, httptest.NewRecorder(), "AddServiceAccount"))
+	_, _, opts, _, target, apiErr := commonAddServiceAccount(req, false)
+	if apiErr.Code != "" {
+		t.Fatalf("prepare service account: %s", apiErr.Code)
+	}
+
+	// The caller and the account's parent have independent lifecycles.
+	_, err := sys.SetUserStatus(ctx, issuer.AccessKey, madmin.AccountDisabled)
+	mustIAM(t, err)
+	_, _, err = sys.NewServiceAccount(ctx, target, nil, opts)
+	if got := toAdminAPIErr(ctx, err); got.HTTPStatusCode != http.StatusForbidden || got.Code != errorCodes.ToAPIErr(ErrAccessDenied).Code {
+		t.Fatalf("disabled issuer: got %d %q, want 403 AccessDenied", got.HTTPStatusCode, got.Code)
+	}
+	if _, ok := sys.store.GetUser(create.AccessKey); ok {
+		t.Fatal("service account created for a disabled issuer")
+	}
+
+	_, err = sys.SetUserStatus(ctx, issuer.AccessKey, madmin.AccountEnabled)
+	mustIAM(t, err)
+	child, _, err := sys.NewServiceAccount(ctx, target, nil, opts)
+	mustIAM(t, err)
+	if child.ParentUser != parent.AccessKey {
+		t.Fatalf("service account parent = %q, want %q", child.ParentUser, parent.AccessKey)
+	}
+}
+
 func TestIAMAdminRootEmptyPolicy(t *testing.T) {
 	for _, doc := range []string{"", "null", "{}", `{"Statement":null}`} {
 		t.Run("policy="+doc, func(t *testing.T) {
