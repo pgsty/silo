@@ -687,13 +687,20 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 		ri.VersionsSkippedLocked = 0
 		ri.mu.Unlock()
 
-		objInfoCh := make(chan minio.ObjectInfo, 1)
+		type listedObject struct {
+			minio.ObjectInfo
+			prefix string
+		}
+		objInfoCh := make(chan listedObject, 1)
 		go func() {
 			prefixes := r.Source.Prefix.F()
 			if len(prefixes) == 0 {
 				prefixes = []string{""}
 			}
 			for _, prefix := range prefixes {
+				if ctx.Err() != nil {
+					break
+				}
 				prefixObjInfoCh := c.ListObjects(ctx, r.Source.Bucket, minio.ListObjectsOptions{
 					Prefix:       prefix,
 					WithVersions: minioSrc,
@@ -701,7 +708,7 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 					WithMetadata: true,
 				})
 				for obj := range prefixObjInfoCh {
-					objInfoCh <- obj
+					objInfoCh <- listedObject{ObjectInfo: obj, prefix: prefix}
 				}
 			}
 			xioutil.SafeClose(objInfoCh)
@@ -724,7 +731,12 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 				}
 				continue
 			}
-			oi := toObjectInfo(r.Source.Bucket, obj.Key, obj)
+			// Check the literal prefix of this LIST before any per-key lookup or copy.
+			if !strings.HasPrefix(obj.Key, obj.prefix) {
+				stop(batchJobAuthzError{reason: "source listing returned a key outside the requested prefix"})
+				continue
+			}
+			oi := toObjectInfo(r.Source.Bucket, obj.Key, obj.ObjectInfo)
 			if !minioSrc {
 				needTags := hasTags
 				// Check if metadata filter was requested and it is expected to have

@@ -149,7 +149,8 @@ func TestBatchReplicationRemoteListingDenied(t *testing.T) {
 		Replicate: &BatchJobReplicateV1{
 			Source: BatchJobReplicateSource{
 				Type: BatchJobReplicateResourceMinIO, Bucket: "remote", Endpoint: "https://source.invalid",
-				Creds: BatchJobReplicateCredentials{AccessKey: "test-access", SecretKey: "test-secret"},
+				Prefix: BatchJobPrefix{"daily/"},
+				Creds:  BatchJobReplicateCredentials{AccessKey: "test-access", SecretKey: "test-secret"},
 			},
 			Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: fixture.bucket},
 		},
@@ -158,8 +159,77 @@ func TestBatchReplicationRemoteListingDenied(t *testing.T) {
 		t.Fatalf("explicit remote denial was not terminal: %v", err)
 	}
 	report := fixture.jobInfo(t, &job)
-	if !report.Failed || report.Complete || report.FailureReason == "" || report.PausedReason != "" {
+	if !report.Failed || report.Complete || !strings.Contains(report.FailureReason, "source listing denied") || report.PausedReason != "" {
 		t.Fatalf("remote denial saved an invalid outcome: %+v", report)
+	}
+}
+
+func TestBatchReplicationRemoteListingPrefix(t *testing.T) {
+	const key = "daily/part-01"
+	for _, tc := range []struct {
+		name            string
+		prefixes        BatchJobPrefix
+		marker, refused bool
+	}{
+		{"partial-key", BatchJobPrefix{"empty/", "daily/part-"}, false, false},
+		{"different-list", BatchJobPrefix{"weekly/", "daily/"}, false, true},
+		{"case-sensitive-marker", BatchJobPrefix{"Daily/"}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchAuthzFixture(t)
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch {
+				case q.Has("location"):
+					io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+				case tc.marker && q.Has("versions"):
+					fmt.Fprintf(w, "<ListVersionsResult><DeleteMarker><Key>%s</Key><VersionId>%s</VersionId><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>", key, mustGetUUID())
+				case q.Has("list-type") && q.Get("prefix") == "empty/":
+					io.WriteString(w, "<ListBucketResult/>")
+				case !tc.marker && q.Has("list-type"):
+					fmt.Fprintf(w, "<ListBucketResult><Contents><Key>%s</Key><ETag>etag</ETag><Size>1</Size></Contents></ListBucketResult>", key)
+				case !tc.refused && r.Method == http.MethodGet && r.URL.Path == "/remote/"+key:
+					w.Header().Set("ETag", `"etag"`)
+					w.Header().Set("Last-Modified", UTCNow().Format(http.TimeFormat))
+					io.WriteString(w, "x")
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer remote.Close()
+			pull := batchPullJob(f.bucket)
+			pull.Source.Endpoint, pull.Source.Path, pull.Source.Prefix = remote.URL, "on", tc.prefixes
+			pull.Source.Creds = BatchJobReplicateCredentials{AccessKey: "ak", SecretKey: "sk"}
+			if !tc.marker {
+				pull.Source.Type = BatchJobReplicateResourceS3
+				if tc.refused {
+					// No metadata lookup should be needed to reject the listing.
+					pull.Flags.Filter.Metadata = []BatchJobKV{{Key: "x-amz-meta-color", Value: "green"}}
+				}
+			}
+			job := BatchJobRequest{
+				ID: "replicate-prefix" + getKeySeparator() + "0", Started: UTCNow(),
+				Submitter: batchRootSubmitter(t), Replicate: &pull,
+			}
+			mustIAM(t, pull.StartFromSource(f.ctx, f.obj, job))
+			report := f.jobInfo(t, &job)
+			info, err := f.obj.GetObjectInfo(f.ctx, f.bucket, key, ObjectOptions{})
+			if tc.refused {
+				if !report.Failed || report.Complete || report.PausedReason != "" || !strings.Contains(report.FailureReason, "prefix") ||
+					report.Objects != 0 || report.DeleteMarkers != 0 {
+					t.Fatalf("expected a terminal prefix refusal, got %+v", report)
+				}
+				if !isErrObjectNotFound(err) || info.DeleteMarker {
+					t.Fatalf("unexpected destination entry: marker=%v err=%v", info.DeleteMarker, err)
+				}
+				return
+			}
+			mustIAM(t, err)
+			if !report.Complete || report.Failed || report.Objects != 1 || info.Size != 1 {
+				t.Fatalf("matching key not copied: size=%d report=%+v", info.Size, report)
+			}
+		})
 	}
 }
 
