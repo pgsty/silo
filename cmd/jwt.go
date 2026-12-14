@@ -71,6 +71,10 @@ func metricsRequestAuthenticate(req *http.Request) (*xjwt.MapClaims, auth.Creden
 	claims := xjwt.NewMapClaims()
 	if err := xjwt.ParseWithClaims(token, claims, func(claims *xjwt.MapClaims) ([]byte, error) {
 		if claims.AccessKey != globalActiveCred.AccessKey {
+			// Require the same initial IAM load as checkKeyValid.
+			if !globalIAMSys.Ready() {
+				return nil, errIAMNotInitialized
+			}
 			u, ok := globalIAMSys.GetUser(req.Context(), claims.AccessKey)
 			if !ok {
 				// Credentials will be invalid but for disabled

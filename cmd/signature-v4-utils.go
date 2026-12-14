@@ -148,10 +148,8 @@ func isValidRegion(reqRegion string, confRegion string) bool {
 func checkKeyValid(r *http.Request, accessKey string) (auth.Credentials, bool, APIErrorCode) {
 	cred := globalActiveCred
 	if cred.AccessKey != accessKey {
-		if !globalIAMSys.Initialized() {
-			// Check if server has initialized, then only proceed
-			// to check for IAM users otherwise its okay for clients
-			// to retry with 503 errors when server is coming up.
+		// Let clients retry until the first IAM load makes group policies available.
+		if !globalIAMSys.Ready() {
 			return auth.Credentials{}, false, ErrIAMNotInitialized
 		}
 

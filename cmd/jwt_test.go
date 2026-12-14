@@ -98,6 +98,43 @@ func TestWebRequestAuthenticate(t *testing.T) {
 	}
 }
 
+func TestAuthenticationDuringIAMStartup(t *testing.T) {
+	ctx, source, obj := prepareIAMRevisionFixture(t)
+	user := iamAdminUser(ctx, t, source, "startup-user", "")
+
+	// Use the same backend with a fresh IAM store, before its first load.
+	sys := NewIAMSys()
+	sys.initStore(obj, nil)
+	globalIAMSys = sys
+	defer func() { globalIAMSys = source }()
+
+	check := func(cred auth.Credentials, wantOwner bool, wantCode APIErrorCode, wantErr error) {
+		t.Helper()
+		wantKey := cred.AccessKey
+		if wantCode != ErrNone {
+			wantKey = ""
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+		got, owner, code := checkKeyValid(req, cred.AccessKey)
+		if code != wantCode || owner != wantOwner || got.AccessKey != wantKey {
+			t.Errorf("checkKeyValid: key=%q owner=%t code=%v, want %q %t %v", got.AccessKey, owner, code, wantKey, wantOwner, wantCode)
+		}
+
+		token, err := getTokenString(cred.AccessKey, cred.SecretKey)
+		mustIAM(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		_, got, owner, err = metricsRequestAuthenticate(req)
+		if err != wantErr || owner != wantOwner || got.AccessKey != wantKey {
+			t.Errorf("metricsRequestAuthenticate: key=%q owner=%t err=%v, want %q %t %v", got.AccessKey, owner, err, wantKey, wantOwner, wantErr)
+		}
+	}
+
+	check(user, false, ErrIAMNotInitialized, errAuthentication)
+	check(globalActiveCred, true, ErrNone, nil)
+	mustIAM(t, sys.Load(ctx, true))
+	check(user, false, ErrNone, nil)
+}
+
 func TestMetricsAuthorization(t *testing.T) {
 	ctx, sys, _ := prepareIAMRevisionFixture(t)
 	// The user and its derived credentials share the same policy identity.
