@@ -91,18 +91,35 @@ func fanOutMetadata(ctx context.Context, entry minio.PutObjectFanOutEntry) (map[
 	return metadata, nil
 }
 
+// Prepare each entry once so authorization and storage use the same metadata.
+// Metadata errors remain per-object results in the fan-out response.
+type fanOutObject struct {
+	Key      string
+	Metadata map[string]string
+	Err      error
+}
+
+func prepareFanOutObjects(ctx context.Context, entries []minio.PutObjectFanOutEntry) []fanOutObject {
+	objects := make([]fanOutObject, len(entries))
+	for i, entry := range entries {
+		objects[i].Key = entry.Key
+		objects[i].Metadata, objects[i].Err = fanOutMetadata(ctx, entry)
+	}
+	return objects
+}
+
 // fanOutPutObject takes an input source reader and fans out multiple PUT operations
 // based on the incoming fan-out request, a context cancellation by the caller
 // would ensure all fan-out operations are canceled.
-func fanOutPutObject(lockReq *http.Request, bucket string, objectAPI ObjectLayer, fanOutEntries []minio.PutObjectFanOutEntry, fanOutBuf []byte, opts fanOutOptions) ([]ObjectInfo, []error) {
+func fanOutPutObject(lockReq *http.Request, bucket string, objectAPI ObjectLayer, objects []fanOutObject, fanOutBuf []byte, opts fanOutOptions) ([]ObjectInfo, []error) {
 	ctx := lockReq.Context()
-	errs := make([]error, len(fanOutEntries))
-	objInfos := make([]ObjectInfo, len(fanOutEntries))
+	errs := make([]error, len(objects))
+	objInfos := make([]ObjectInfo, len(objects))
 
 	var wg sync.WaitGroup
-	for i, req := range fanOutEntries {
+	for i, req := range objects {
 		wg.Add(1)
-		go func(idx int, req minio.PutObjectFanOutEntry) {
+		go func(idx int, req fanOutObject) {
 			defer wg.Done()
 
 			objInfos[idx] = ObjectInfo{Name: req.Key}
@@ -134,11 +151,11 @@ func fanOutPutObject(lockReq *http.Request, bucket string, objectAPI ObjectLayer
 				}
 			}()
 
-			userDefined, err := fanOutMetadata(ctx, req)
-			if err != nil {
-				errs[idx] = err
+			if req.Err != nil {
+				errs[idx] = req.Err
 				return
 			}
+			userDefined := req.Metadata
 			if code := applyPostObjectLock(lockReq, bucket, req.Key, objectAPI.GetObjectInfo, userDefined); code != ErrNone {
 				errs[idx] = errors.New(errorCodes.ToAPIErr(code).Description)
 				return

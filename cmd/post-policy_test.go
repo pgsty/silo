@@ -354,7 +354,8 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					{Key: prefix + "/archive" + globalDirSuffix},
 				}
 				lockReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
-				infos, errs := fanOutPutObject(lockReq, bucket, obj, entries, []byte("report"), fanOutOptions{})
+				objects := prepareFanOutObjects(t.Context(), entries)
+				infos, errs := fanOutPutObject(lockReq, bucket, obj, objects, []byte("report"), fanOutOptions{})
 				if !errors.Is(errs[0], errInvalidArgument) || infos[0].Name != entries[0].Key {
 					t.Fatalf("first entry = %q, %v, want its key and errInvalidArgument", infos[0].Name, errs[0])
 				}
@@ -486,6 +487,110 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 							}
 						} else if !isErrObjectNotFound(err) {
 							t.Errorf("expected %q to be absent, got %v", key, err)
+						}
+					}
+				})
+			}
+		},
+	})
+}
+
+func TestPostPolicyUploadConditions(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":["blue","green","yellow"],"s3:x-amz-storage-class":"STANDARD"}}},
+				{"Effect":"Deny","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*/upload.txt",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":"yellow"}}},
+				{"Effect":"Deny","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*/b.txt",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":"blue"}}}
+			]}`, bucket))
+			for _, tc := range []struct {
+				name   string
+				fanOut bool
+				team   string
+				class  string
+				status int
+			}{
+				{"form", false, "blue", "STANDARD", http.StatusNoContent},
+				{"form-tag", false, "yellow", "STANDARD", http.StatusForbidden},
+				{"form-class", false, "blue", "REDUCED_REDUNDANCY", http.StatusForbidden},
+				{"copies", true, "green", "STANDARD", http.StatusOK},
+				{"second-form-key", true, "yellow", "STANDARD", http.StatusForbidden},
+				{"second-destination", true, "blue", "STANDARD", http.StatusForbidden},
+				{"second-class", true, "green", "REDUCED_REDUNDANCY", http.StatusForbidden},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					now, region := UTCNow(), globalMinioDefaultRegion
+					var form struct {
+						Expiration string     `json:"expiration"`
+						Conditions [][]string `json:"conditions"`
+					}
+					if err := json.Unmarshal(buildGenericPolicy(now, user.AccessKey, region, bucket, tc.name, false), &form); err != nil {
+						t.Fatal(err)
+					}
+					prefix := tc.name + "/"
+					fields := make(map[string]string)
+					wantTags := map[string]string{prefix + "upload.txt": "team=" + tc.team}
+					if tc.fanOut {
+						for _, cond := range form.Conditions {
+							if cond[1] == "$key" {
+								cond[0], cond[2] = "starts-with", prefix
+							}
+						}
+						form.Conditions = append(form.Conditions, []string{"starts-with", "$" + postPolicyFanOutList, ""})
+						var list strings.Builder
+						enc := json.NewEncoder(&list)
+						for _, entry := range []minio.PutObjectFanOutEntry{
+							{
+								Key: prefix + "a.txt", UserTags: map[string]string{"team": "blue"},
+								UserMetadata: map[string]string{xhttp.AmzStorageClass: "STANDARD"},
+							},
+							{
+								Key: prefix + "b.txt", UserTags: map[string]string{"team": tc.team},
+								UserMetadata: map[string]string{"X-Amz-Storage-Class": tc.class},
+							},
+						} {
+							if err := enc.Encode(entry); err != nil {
+								t.Fatal(err)
+							}
+						}
+						fields[postPolicyFanOutList] = list.String()
+						wantTags = map[string]string{prefix + "a.txt": "team=blue", prefix + "b.txt": "team=" + tc.team}
+					} else {
+						fields[postPolicyBucketTagging] = "<Tagging><TagSet><Tag><Key>team</Key><Value>" + tc.team + "</Value></Tag></TagSet></Tagging>"
+						fields[xhttp.AmzStorageClass] = tc.class
+						for name, value := range fields {
+							form.Conditions = append(form.Conditions, []string{"eq", "$" + name, value})
+						}
+					}
+					doc, err := json.Marshal(form)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req, err := newPostRequestV4Generic("", bucket, tc.name, []byte("report"),
+						user.AccessKey, user.SecretKey, region, now, doc, fields, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+					}
+					for key, want := range wantTags {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if tc.status == http.StatusForbidden {
+							if !isErrObjectNotFound(err) {
+								t.Errorf("expected %q to be absent, got %v", key, err)
+							}
+							continue
+						}
+						if err != nil || info.UserTags != want || info.StorageClass != "STANDARD" {
+							t.Errorf("%q: tags=%q, class=%q, err=%v, want %q, STANDARD", key, info.UserTags, info.StorageClass, err, want)
 						}
 					}
 				})

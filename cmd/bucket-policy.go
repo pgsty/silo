@@ -247,6 +247,41 @@ func (c *requestConditions) forEvaluation(existingTags string) map[string][]stri
 	return c.values
 }
 
+// forPostUpload reuses the signed form's common conditions across destinations.
+// Replace the previous object's tags and storage class with the metadata that
+// will be passed to PutObject, including when either field is absent.
+func (c *requestConditions) forPostUpload(metadata map[string]string) map[string][]string {
+	values := c.forEvaluation("")
+	for _, key := range values["RequestObjectTagKeys"] {
+		delete(values, condition.NewKey(condition.RequestObjectTag, key).Name())
+	}
+	delete(values, "RequestObjectTagKeys")
+	addRequestTagConditions(values, metadata[xhttp.AmzObjectTagging])
+	if class, ok := metadata[xhttp.AmzStorageClass]; ok {
+		values[xhttp.AmzStorageClass] = []string{class}
+	} else {
+		delete(values, xhttp.AmzStorageClass)
+	}
+	return values
+}
+
+func addRequestTagConditions(args map[string][]string, userTags string) {
+	if userTags == "" {
+		return
+	}
+	tag, _ := tags.ParseObjectTags(userTags)
+	if tag == nil {
+		return
+	}
+	tagMap := tag.ToMap()
+	keys := make([]string, 0, len(tagMap))
+	for k, v := range tagMap {
+		args[condition.NewKey(condition.RequestObjectTag, k).Name()] = []string{v}
+		keys = append(keys, k)
+	}
+	args["RequestObjectTagKeys"] = keys
+}
+
 // setGroupConditionValues gives claims precedence over credential groups.
 // String claims are already in values. Built-in users and their derived
 // credentials can instead have memberships recorded only in IAM.
@@ -395,18 +430,7 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 	if requestTags != nil {
 		userTags = *requestTags
 	}
-	if userTags != "" {
-		tag, _ := tags.ParseObjectTags(userTags)
-		if tag != nil {
-			tagMap := tag.ToMap()
-			keys := make([]string, 0, len(tagMap))
-			for k, v := range tagMap {
-				args[condition.NewKey(condition.RequestObjectTag, k).Name()] = []string{v}
-				keys = append(keys, k)
-			}
-			args["RequestObjectTagKeys"] = keys
-		}
-	}
+	addRequestTagConditions(args, userTags)
 
 	// POST uses signed form fields for Object Lock. Preserve their spelling
 	// for the subsequent POST policy check when normalizing IAM values.

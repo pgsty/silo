@@ -1331,22 +1331,40 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	fanOutEntries, err := decodeFanOutEntries(fanOutLists)
+	entries, err := decodeFanOutEntries(fanOutLists)
 	if err != nil {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, err), r.URL)
 		return
 	}
 
+	metadata := make(map[string]string)
+	if err := extractMetadataFromMime(ctx, textproto.MIMEHeader(formValues), metadata); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	// Only the tagging XML supplies tags for a single upload. Fan-out
+	// destinations have their own metadata and tags.
+	delete(metadata, xhttp.AmzObjectTagging)
+	if tagging := formValues.Get(postPolicyBucketTagging); len(entries) == 0 && tagging != "" {
+		objTags, err := tags.ParseObjectXML(strings.NewReader(tagging))
+		if err != nil {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedPOSTRequest), r.URL)
+			return
+		}
+		metadata[xhttp.AmzObjectTagging] = objTags.String()
+	}
+
+	// Start with no request tags. Each upload supplies its own below.
+	conditions := newRequestConditions(r, "", cred, new(string), formValues)
 	authArgs := policy.Args{
-		AccountName:     cred.AccessKey,
-		Groups:          cred.Groups,
-		ConditionValues: getRequestConditionValues(r, "", cred, "", nil, formValues),
-		BucketName:      bucket,
-		IsOwner:         owner,
-		Claims:          cred.Claims,
+		AccountName: cred.AccessKey,
+		Groups:      cred.Groups,
+		BucketName:  bucket,
+		IsOwner:     owner,
+		Claims:      cred.Claims,
 	}
 	actions := []policy.Action{policy.PutObjectAction}
-	if len(fanOutEntries) > 0 {
+	if len(entries) > 0 {
 		actions[0] = policy.PutObjectFanOutAction
 	}
 	// Only explicit lock fields require extra permissions. Inheriting the
@@ -1357,8 +1375,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if objectlock.IsObjectLockLegalHoldRequested(formValues) {
 		actions = append(actions, policy.PutObjectLegalHoldAction)
 	}
-	isAllowed := func(key string) bool {
+	isAllowed := func(key string, metadata map[string]string) bool {
 		authArgs.ObjectName = key
+		authArgs.ConditionValues = conditions.forPostUpload(metadata)
 		for _, action := range actions {
 			authArgs.Action = action
 			if !globalIAMSys.IsAllowed(authArgs) {
@@ -1367,9 +1386,17 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 		return true
 	}
-	if !isAllowed(object) {
+	if len(entries) == 0 && !isAllowed(object, metadata) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
+	}
+	// The form key must be authorized for each object's conditions too.
+	fanOutEntries := prepareFanOutObjects(ctx, entries)
+	for _, dst := range fanOutEntries {
+		if !isAllowed(object, dst.Metadata) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
 	}
 
 	policyBytes, err := base64.StdEncoding.DecodeString(formValues.Get("Policy"))
@@ -1396,21 +1423,21 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 
 		// Make sure formValues adhere to policy restrictions.
-		if err = checkPostPolicy(formValues, postPolicyForm, fanOutEntries); err != nil {
+		if err = checkPostPolicy(formValues, postPolicyForm, entries); err != nil {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), r.URL)
 			return
 		}
 
 		lengthRange = postPolicyForm.Conditions.ContentLengthRange
-	} else if len(fanOutEntries) > 0 || objectlock.IsObjectLockRequested(formValues) {
+	} else if len(entries) > 0 || objectlock.IsObjectLockRequested(formValues) {
 		// Fan-out and explicit lock fields must be covered by a signed POST policy.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
 
 	// Authorize all destinations before starting the first batch of writes.
-	for i := range fanOutEntries {
-		if !isAllowed(fanOutEntries[i].Key) {
+	for _, dst := range fanOutEntries {
+		if !isAllowed(dst.Key, dst.Metadata) {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 			return
 		}
@@ -1460,14 +1487,6 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if lengthRange.Valid {
 		hashReader.SetExpectedMin(lengthRange.Min)
 		hashReader.SetExpectedMax(lengthRange.Max)
-	}
-
-	// Extract metadata to be saved from received Form.
-	metadata := make(map[string]string)
-	err = extractMetadataFromMime(ctx, textproto.MIMEHeader(formValues), metadata)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
 	}
 
 	rawReader := hashReader
@@ -1709,19 +1728,6 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 
 		return
-	}
-
-	if formValues.Get(postPolicyBucketTagging) != "" {
-		tags, err := tags.ParseObjectXML(strings.NewReader(formValues.Get(postPolicyBucketTagging)))
-		if err != nil {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedPOSTRequest), r.URL)
-			return
-		}
-		tagsStr := tags.String()
-		opts.UserDefined[xhttp.AmzObjectTagging] = tagsStr
-	} else {
-		// avoid user set an invalid tag using `X-Amz-Tagging`
-		delete(opts.UserDefined, xhttp.AmzObjectTagging)
 	}
 
 	objInfo, err := objectAPI.PutObject(ctx, bucket, object, pReader, opts)

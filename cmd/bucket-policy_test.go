@@ -716,6 +716,49 @@ func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
 	}
 }
 
+func TestPostUploadConditionValues(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.Header.Set(xhttp.AmzObjectTagging, "source=header")
+	r.Header.Set(xhttp.AmzStorageClass, "STANDARD")
+	r.Form = url.Values{xhttp.AmzStorageClass: {"REDUCED_REDUNDANCY"}}
+	form := make(http.Header)
+	form.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+	conditions := newRequestConditions(r, "", auth.Credentials{}, new(string), form)
+
+	// Reuse one request across destinations, as the handler does.
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+		keys     []string
+		team     []string
+		class    []string
+	}{
+		{"no fields", nil, nil, nil, nil},
+		{
+			"tag and class",
+			map[string]string{xhttp.AmzObjectTagging: "team=blue", xhttp.AmzStorageClass: "STANDARD"},
+			[]string{"team"},
+			[]string{"blue"},
+			[]string{"STANDARD"},
+		},
+		{"other tag", map[string]string{xhttp.AmzObjectTagging: "project=reports"}, []string{"project"}, nil, nil},
+		{"empty class", map[string]string{xhttp.AmzStorageClass: ""}, nil, nil, []string{""}},
+	} {
+		values := conditions.forPostUpload(tc.metadata)
+		for key, want := range map[string][]string{
+			condition.RequestObjectTagKeys.Name():       tc.keys,
+			"RequestObjectTag/team":                     tc.team,
+			"RequestObjectTag/source":                   nil,
+			condition.S3XAmzStorageClass.Name():         tc.class,
+			condition.S3XAmzServerSideEncryption.Name(): {xhttp.AmzEncryptionAES},
+		} {
+			if got := resolvedConditionValues(values, key); !slices.Equal(got, want) {
+				t.Errorf("%s: %s = %q, want %q", tc.name, key, got, want)
+			}
+		}
+	}
+}
+
 func TestGetConditionValuesUsesEffectiveRequestTags(t *testing.T) {
 	rawURL := "http://minio.local/bkt/obj?" + url.Values{
 		strings.ToLower(xhttp.AmzObjectTagging): {"security=public&virus=true"},
