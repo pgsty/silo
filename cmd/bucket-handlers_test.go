@@ -182,6 +182,53 @@ func testListObjectsNonExistentBucketHandler(_ ObjectLayer, instanceType, _ stri
 	}
 }
 
+func TestPutBucketTaggingHandler(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testPutBucketTaggingHandler})
+}
+
+func testPutBucketTaggingHandler(_ ObjectLayer, instanceType, bucket string, router http.Handler, owner auth.Credentials, t *testing.T) {
+	const doc = `<Tagging><TagSet><Tag><Key>team</Key><Value>storage</Value></Tag></TagSet></Tagging>`
+	const missing = "missing-bucket"
+	for _, tc := range []struct {
+		name, bucket string
+		creds        auth.Credentials
+		status       int
+		code         string
+	}{
+		{"anonymous", bucket, auth.Credentials{}, http.StatusForbidden, "AccessDenied"},
+		{"anonymous missing bucket", missing, auth.Credentials{}, http.StatusForbidden, "AccessDenied"},
+		{"owner missing bucket", missing, owner, http.StatusNotFound, "NoSuchBucket"},
+		{"owner", bucket, owner, http.StatusOK, ""},
+	} {
+		t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
+			body := strings.NewReader(doc)
+			target := makeTestTargetURL("", tc.bucket, "", url.Values{"tagging": {""}})
+			req, err := newTestSignedRequestV4(http.MethodPut, target, body.Size(), body, tc.creds.AccessKey, tc.creds.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("got status %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.code != "" {
+				if got := apiErrorCode(t, rec); got != tc.code {
+					t.Errorf("got error %q, want %q", got, tc.code)
+				}
+				return
+			}
+			tags, _, err := globalBucketMetadataSys.GetTaggingConfig(tc.bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tags.ToMap()["team"]; got != "storage" {
+				t.Errorf("got team tag %q, want storage", got)
+			}
+		})
+	}
+}
+
 // Wrapper for calling RemoveBucket HTTP handler tests for both Erasure multiple disks and single node setup.
 func TestRemoveBucketHandler(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testRemoveBucketHandler, endpoints: []string{"RemoveBucket"}})
