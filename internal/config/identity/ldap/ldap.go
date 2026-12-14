@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	ber "github.com/go-asn1-ber/asn1-ber"
 	ldap "github.com/go-ldap/ldap/v3"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/auth"
@@ -77,38 +78,42 @@ type loginTerm struct {
 	attribute, prefix, suffix string
 }
 
-// Only positive equality terms with one placeholder can supply a login name.
-// Compile the template so that escaped values and nested filters follow LDAP syntax.
-func loginTerms(filter string) []loginTerm {
-	root, err := ldap.CompileFilter(filter)
-	if err != nil {
-		return nil
+// loginTerms returns the positive equality terms that can identify the login.
+// An AND needs at least one such constraint. Every branch of an OR needs one,
+// since any branch on its own can select the directory entry.
+func loginTerms(node *ber.Packet) []loginTerm {
+	switch node.Tag {
+	case ldap.FilterEqualityMatch:
+		before, after, ok := strings.Cut(node.Children[1].Data.String(), "%s")
+		if ok && !strings.Contains(after, "%s") {
+			return []loginTerm{{node.Children[0].Data.String(), before, after}}
+		}
+	case ldap.FilterAnd, ldap.FilterOr:
+		var terms []loginTerm
+		for _, child := range node.Children {
+			sub := loginTerms(child)
+			if node.Tag == ldap.FilterOr && len(sub) == 0 {
+				return nil
+			}
+			terms = append(terms, sub...)
+		}
+		return terms
 	}
-	var terms []loginTerm
-	queue := root.Children[:0:0] // Keep the work queue independent of the filter tree.
-	queue = append(queue, root)
-	for i := 0; i < len(queue); i++ {
-		node := queue[i]
-		switch node.Tag {
-		case ldap.FilterAnd, ldap.FilterOr:
-			queue = append(queue, node.Children...)
-		case ldap.FilterEqualityMatch:
-			before, after, ok := strings.Cut(node.Children[1].Data.String(), "%s")
-			if ok && !strings.Contains(after, "%s") {
-				terms = append(terms, loginTerm{node.Children[0].Data.String(), before, after})
+	return nil
+}
+
+// loginNames extracts the directory's spelling of the part substituted for %s.
+func loginNames(terms []loginTerm, attrs map[string][]string) []string {
+	var names []string
+	for _, term := range terms {
+		for _, value := range attrs[strings.ToLower(term.attribute)] {
+			start, end := len(term.prefix), len(value)-len(term.suffix)
+			if start < end && strings.EqualFold(value[:start], term.prefix) && strings.EqualFold(value[end:], term.suffix) {
+				names = append(names, value[start:end])
 			}
 		}
 	}
-	return terms
-}
-
-// name extracts the directory's spelling of the part substituted for %s.
-func (term loginTerm) name(value string) string {
-	start, end := len(term.prefix), len(value)-len(term.suffix)
-	if start >= end || !strings.EqualFold(value[:start], term.prefix) || !strings.EqualFold(value[end:], term.suffix) {
-		return ""
-	}
-	return value[start:end]
+	return names
 }
 
 // Prefer an exact value, then a unique match ignoring case and insignificant spaces.
@@ -130,52 +135,75 @@ func matchingLogin(login string, names []string) string {
 	return match
 }
 
+// mergeLoginAttributes replaces any leaf RDN fallback with the stored attribute
+// values. A base search requests only missing login attributes, so a single
+// unmatched response and request can be paired even if the schema uses an alias.
+func mergeLoginAttributes(attrs map[string][]string, missing []string, returned map[string][]string) {
+	pending := make(map[string]bool, len(missing))
+	for _, key := range missing {
+		pending[strings.ToLower(key)] = true
+	}
+	var aliases [][]string
+	for key, values := range returned {
+		key = strings.ToLower(key)
+		if pending[key] {
+			attrs[key] = values
+			delete(pending, key)
+		} else {
+			aliases = append(aliases, values)
+		}
+	}
+	if len(pending) == 1 && len(aliases) == 1 {
+		for key := range pending {
+			attrs[key] = aliases[0]
+		}
+	}
+}
+
 // directoryUsername runs after LookupUsername has identified one entry. A login
 // attribute need not be in the DN or in the list of attributes exposed as claims.
 func directoryUsername(filter, login string, user *xldap.DNSearchResult, lookup func([]string) (*xldap.DNSearchResult, error)) (string, error) {
-	terms := loginTerms(filter)
+	root, err := ldap.CompileFilter(filter)
+	if err != nil {
+		return "", fmt.Errorf("invalid LDAP user DN search filter: %w", err)
+	}
+	terms := loginTerms(root)
 	if len(terms) == 0 {
 		return "", errors.New("LDAP user DN search filter requires a login name equality term")
-	}
-
-	var names, missing []string
-	add := func(term loginTerm, values ...string) {
-		for _, value := range values {
-			if name := term.name(value); name != "" {
-				names = append(names, name)
-			}
-		}
 	}
 	dn, err := ldap.ParseDN(user.ActualDN)
 	if err != nil {
 		return "", err
 	}
+
+	// Keep extra attributes separate from the configured claim attributes.
+	// A leaf RDN can preserve different casing from the stored attribute.
+	attrs := make(map[string][]string, len(user.Attributes))
+	for key, values := range user.Attributes {
+		attrs[strings.ToLower(key)] = values
+	}
+	var missing []string
 	for _, term := range terms {
+		key := strings.ToLower(term.attribute)
+		if _, ok := attrs[key]; ok {
+			continue
+		}
+		missing = append(missing, term.attribute)
+		attrs[key] = nil
 		if len(dn.RDNs) > 0 {
 			for _, attr := range dn.RDNs[0].Attributes {
-				if strings.EqualFold(attr.Type, term.attribute) {
-					add(term, attr.Value)
+				if strings.EqualFold(attr.Type, key) {
+					attrs[key] = append(attrs[key], attr.Value)
 				}
 			}
 		}
-		found := false
-		for key, values := range user.Attributes {
-			if strings.EqualFold(key, term.attribute) {
-				add(term, values...)
-				found = true
-			}
-		}
-		if !found && !slices.ContainsFunc(missing, func(key string) bool { return strings.EqualFold(key, term.attribute) }) {
-			missing = append(missing, term.attribute)
-		}
-	}
-	// With alternative login attributes, check for an exact match or a
-	// conflicting value before accepting a folded match.
-	if name := matchingLogin(login, names); name != "" && (name == login || len(terms) == 1 || len(missing) == 0) {
-		return name, nil
 	}
 
-	if len(missing) > 0 {
+	names := loginNames(terms, attrs)
+	match := matchingLogin(login, names)
+	// For alternatives, read the same missing attributes regardless of the
+	// input spelling. A stored value can supersede even an exact RDN match.
+	if len(missing) > 0 && (len(terms) > 1 || match == "") {
 		entry, err := lookup(missing)
 		if err != nil {
 			return "", err
@@ -183,22 +211,13 @@ func directoryUsername(filter, login string, user *xldap.DNSearchResult, lookup 
 		if entry == nil {
 			return "", errors.New("LDAP user entry unavailable during login name lookup")
 		}
-		for key, values := range entry.Attributes {
-			// The directory may use a schema alias for the requested attribute.
-			if len(missing) == 1 && len(entry.Attributes) == 1 {
-				key = missing[0]
-			}
-			for _, term := range terms {
-				if strings.EqualFold(key, term.attribute) {
-					add(term, values...)
-				}
-			}
-		}
-		if name := matchingLogin(login, names); name != "" {
-			return name, nil
-		}
+		mergeLoginAttributes(attrs, missing, entry.Attributes)
+		names = loginNames(terms, attrs)
+		match = matchingLogin(login, names)
 	}
-
+	if match != "" {
+		return match, nil
+	}
 	if len(names) == 0 {
 		return "", errors.New("LDAP login attribute is unavailable")
 	}

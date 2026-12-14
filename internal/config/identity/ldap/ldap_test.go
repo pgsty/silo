@@ -106,6 +106,25 @@ func TestDirectoryUsernameLocalValues(t *testing.T) {
 			attrs: map[string][]string{"uid": {"employee42"}, "userprincipalname": {"DEV-Pat@EXAMPLE.ORG"}},
 		},
 		{
+			name: "stored attribute takes precedence", filter: "(uid=%s)",
+			dn: "uid=Alice,dc=example", login: "ALICE", want: "alice",
+			attrs: map[string][]string{"UID": {"alice"}},
+		},
+		{
+			name: "alternatives with constraints", filter: "(|(&(objectClass=person)(uid=%s))(&(objectClass=service)(cn=%s)))",
+			dn: "cn=Reports,dc=example", login: "reports", want: "Reports",
+			attrs: map[string][]string{"uid": {"svc42"}, "cn": {"Reports"}},
+		},
+		{
+			name: "independent constraints", filter: "(&(uid=%s)(|(objectClass=inetOrgPerson)(objectClass=posixAccount)))",
+			dn: "uid=Alice,dc=example", login: "alice", want: "Alice",
+		},
+		{
+			name: "optional equality ignored", filter: "(&(|(uid=%s)(objectClass=person))(mail=%s@example.org))",
+			dn: "uid=pat,dc=example", login: "pat", want: "Pat",
+			attrs: map[string][]string{"mail": {"Pat@example.org"}},
+		},
+		{
 			name: "exact value preferred", filter: "(uid=%s)",
 			dn: "cn=Reader,dc=example", login: "reader", want: "reader",
 			attrs: map[string][]string{"uid": {"Reader", "reader"}},
@@ -152,6 +171,43 @@ func TestDirectoryUsernameLookup(t *testing.T) {
 	}
 }
 
+func TestDirectoryUsernameLookupAttributes(t *testing.T) {
+	entry := &xldap.DNSearchResult{ActualDN: "uid=Alice,dc=example"}
+	for _, tt := range []struct {
+		name, filter string
+		attrs        map[string][]string
+		want         string
+	}{
+		{
+			name: "stored value replaces RDN", filter: "(|(uid=%s)(mail=%s@example.org))",
+			attrs: map[string][]string{"UID": {"alice"}, "mail": {"alice@example.org"}}, want: "alice",
+		},
+		{
+			name: "RDN still available", filter: "(|(uid=%s)(mail=%s@example.org))",
+			attrs: map[string][]string{"mail": {"office@example.org"}}, want: "Alice",
+		},
+		{
+			name: "single alias", filter: "(userid=%s)",
+			attrs: map[string][]string{"uid": {"alice"}}, want: "alice",
+		},
+		{
+			name: "alias alongside exact attribute", filter: "(|(userid=%s)(mail=%s))",
+			attrs: map[string][]string{"uid": {"alice"}, "MAIL": {"alice@example.org"}}, want: "alice",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, login := range []string{"ALICE", "Alice", "alice"} {
+				got, err := directoryUsername(tt.filter, login, entry, func([]string) (*xldap.DNSearchResult, error) {
+					return &xldap.DNSearchResult{Attributes: tt.attrs}, nil
+				})
+				if err != nil || got != tt.want {
+					t.Fatalf("login %q: got %q, %v, want %q", login, got, err, tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestDirectoryUsernameAlternatives(t *testing.T) {
 	const filter = "(|(uid=%s)(mail=%s@example.org))"
 	entry := &xldap.DNSearchResult{
@@ -185,11 +241,22 @@ func TestDirectoryUsernameAlternatives(t *testing.T) {
 
 func TestDirectoryUsernameConstraints(t *testing.T) {
 	entry := &xldap.DNSearchResult{ActualDN: "cn=Reader,dc=example"}
-	for _, filter := range []string{"(uid=%s", "(!(uid=%s))", "(uid=%s*)", "(uid~=%s)", "(uid=%s%s)", "(objectClass=*)"} {
+	for _, filter := range []string{
+		"(uid=%s", "(!(uid=%s))", "(uid=%s*)", "(uid~=%s)", "(uid=%s%s)", "(objectClass=*)",
+		"(|(uid=%s)(mail=%s*))", "(|(uid=%s)(cn~=%s))", "(|(uid=%s)(!(other=%s)))",
+		"(|(uid=%s)(objectClass=person))", "(|(uid=%s)(uid:caseExactMatch:=%s))",
+	} {
 		got, err := directoryUsername(filter, "reader", entry, nil)
 		if err == nil || IsAuthError(err) || got != "" {
 			t.Errorf("filter %q: got %q, %v, want configuration error", filter, got, err)
 		}
+	}
+
+	got, err := directoryUsername("(uid=%s)", "reader", entry, func([]string) (*xldap.DNSearchResult, error) {
+		return nil, nil
+	})
+	if got != "" || err == nil || IsAuthError(err) {
+		t.Fatalf("missing directory entry: got %q, %v, want lookup error", got, err)
 	}
 
 	unavailable := errors.New("directory unavailable")
