@@ -63,23 +63,29 @@ func isTraceSecretQueryKey(key string) bool {
 	return false
 }
 
-// Match both query separators recognized by mux. Copy the raw text between
-// masked values so unrelated fields retain their order, spelling and escaping.
+// redactTraceQuery preserves raw spelling and escaping outside masked values.
 func redactTraceQuery(raw string) string {
 	var out strings.Builder
 	copied := 0
 	for start := 0; start < len(raw); {
-		end := len(raw)
-		if i := strings.IndexAny(raw[start:], "&;"); i >= 0 {
-			end = start + i
+		// mux recognizes names after either separator.
+		field := raw[start:]
+		if i := strings.IndexAny(field, "&;"); i >= 0 {
+			field = field[:i]
 		}
-		key, _, ok := strings.Cut(raw[start:end], "=")
-		if ok && isTraceSecretQueryKey(key) {
-			out.WriteString(raw[copied : start+len(key)])
-			out.WriteString("=*REDACTED*")
-			copied = end
+		key, _, ok := strings.Cut(field, "=")
+		if !ok || !isTraceSecretQueryKey(key) {
+			start += len(field) + 1
+			continue
 		}
-		start = end + 1
+
+		// A literal semicolon is ambiguous in a value. As in the original
+		// LDAP masking, withhold the rest of the ampersand-delimited field.
+		out.WriteString(raw[copied : start+len(key)])
+		out.WriteString("=*REDACTED*")
+		segment, _, _ := strings.Cut(raw[start:], "&")
+		copied = start + len(segment)
+		start = copied + 1
 	}
 	if copied == 0 {
 		return raw

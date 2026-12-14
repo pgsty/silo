@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -1653,8 +1654,17 @@ func TestSTSTraceBodies(t *testing.T) {
 	}
 	var response AssumeRoleResponse
 	mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &response))
-	if response.Result.Credentials.SessionToken == "" {
-		t.Error("expected the client to receive a session token")
+	cred := response.Result.Credentials
+	if cred.SessionToken == "" || cred.SecretKey == "" {
+		t.Fatal("expected the client to receive session credentials")
+	}
+	if trace.ReqInfo.Headers.Get(xhttp.Authorization) != "AWS4-HMAC-SHA256 **REDACTED**" {
+		t.Error("expected only the signing scheme in the trace")
+	}
+	data, err := json.Marshal(trace)
+	mustIAM(t, err)
+	if bytes.Contains(data, []byte(cred.SessionToken)) || bytes.Contains(data, []byte(cred.SecretKey)) {
+		t.Error("unexpected session credentials in trace metadata")
 	}
 	if string(trace.ReqInfo.Body) != "<BLOB>" || string(trace.RespInfo.Body) != "<BLOB>" {
 		t.Error("expected placeholders for both STS bodies")

@@ -101,7 +101,15 @@ func TestRedactTraceQuery(t *testing.T) {
 		},
 		{
 			";Token=one;;%54oken=two&flag;prefix=a%26b;Signature=three;",
-			";Token=*REDACTED*;;%54oken=*REDACTED*&flag;prefix=a%26b;Signature=*REDACTED*;",
+			";Token=*REDACTED*&flag;prefix=a%26b;Signature=*REDACTED*",
+		},
+		{
+			"LDAPPassword=first;second&Version=2011-06-15&Token=first%3Bsecond",
+			"LDAPPassword=*REDACTED*&Version=2011-06-15&Token=*REDACTED*",
+		},
+		{
+			"prefix=a%3Bb;flag&%54oken=one;two=three&flag=&partNumber=1",
+			"prefix=a%3Bb;flag&%54oken=*REDACTED*&flag=&partNumber=1",
 		},
 	}
 	for i, test := range testCases {
