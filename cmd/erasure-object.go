@@ -1041,14 +1041,12 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		if opts.metaEvidence != nil && totalResp == er.setDriveCount {
 			opts.metaEvidence.record(errs)
 		}
-		// when its a versioned bucket and empty versionID - at totalResp == setDriveCount
-		// we must use rawFileInfo to resolve versions to figure out the latest version.
 		if opts.VersionID == "" && totalResp == er.setDriveCount {
-			fi, onlineMeta, onlineDisks, modTime, etag, err = calcQuorum(pickLatestQuorumFilesInfo(ctx,
-				rawArr, errs, bucket, object, readData, opts.InclFreeVersions))
-		} else {
-			fi, onlineMeta, onlineDisks, modTime, etag, err = calcQuorum(metaArr, errs)
+			// Keep the selected version's metadata and errors together so quorum
+			// checks and dangling cleanup use the same version.
+			metaArr, errs = pickLatestQuorumFilesInfo(ctx, rawArr, errs, bucket, object, readData, opts.InclFreeVersions)
 		}
+		fi, onlineMeta, onlineDisks, modTime, etag, err = calcQuorum(metaArr, errs)
 		rw.Unlock()
 		if err == nil && (fi.InlineData() || len(fi.Data) > 0) {
 			break

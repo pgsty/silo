@@ -742,6 +742,88 @@ func TestHeadObjectNoQuorum(t *testing.T) {
 	}
 }
 
+type quorumVersionDisk struct {
+	StorageAPI
+	raw     RawFileInfo
+	deleted []string
+}
+
+func (d *quorumVersionDisk) IsOnline() bool { return true }
+
+func (d *quorumVersionDisk) ReadXL(context.Context, string, string, bool) (RawFileInfo, error) {
+	return d.raw, nil
+}
+
+func (d *quorumVersionDisk) DeleteVersion(_ context.Context, _, _ string, fi FileInfo, _ bool, _ DeleteOptions) error {
+	d.deleted = append(d.deleted, fi.VersionID)
+	return nil
+}
+
+func TestGetObjectFileInfoQuorumVersion(t *testing.T) {
+	const object = "object"
+	version := func(sec int64) FileInfo {
+		fi := newFileInfo(object, 6, 2)
+		fi.VersionID, fi.DataDir = mustGetUUID(), mustGetUUID()
+		fi.ModTime, fi.Size = time.Unix(sec, 0).UTC(), 1024
+		fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+		return fi
+	}
+	older, newer := version(1), version(2)
+
+	// All drives have the older version. Four matching histories select a
+	// version, but this object's data needs six drives for a successful read.
+	for _, tc := range []struct {
+		name        string
+		newerCopies int
+		readData    bool
+		wantVersion string
+		wantDeletes []string
+	}{
+		{name: "older in quorum", newerCopies: 1, wantVersion: older.VersionID},
+		{name: "newer readable", newerCopies: 8, readData: true, wantVersion: newer.VersionID},
+		{name: "newer dangling", newerCopies: 5, wantDeletes: []string{newer.VersionID}},
+		{name: "newer dangling with data", newerCopies: 5, readData: true, wantDeletes: []string{newer.VersionID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disks := make([]StorageAPI, 8)
+			for i := range disks {
+				var xl xlMetaV2
+				for _, fi := range []FileInfo{older, newer} {
+					if fi.VersionID == newer.VersionID && i < len(disks)-tc.newerCopies {
+						continue
+					}
+					fi.Erasure.Index = fi.Erasure.Distribution[i]
+					if err := xl.AddVersion(fi); err != nil {
+						t.Fatal(err)
+					}
+				}
+				buf, err := xl.AppendTo(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				disks[i] = &quorumVersionDisk{raw: RawFileInfo{Buf: buf}}
+			}
+			er := erasureObjects{
+				setDriveCount: len(disks), defaultParityCount: 2,
+				getDisks: func() []StorageAPI { return disks },
+			}
+			fi, _, _, err := er.getObjectFileInfo(t.Context(), "bucket", object, ObjectOptions{Versioned: true}, tc.readData)
+			if tc.wantVersion == "" {
+				if !isErrObjectNotFound(err) {
+					t.Fatalf("expected object not found after cleanup, got %v", err)
+				}
+			} else if err != nil || fi.VersionID != tc.wantVersion {
+				t.Fatalf("got version %q, err %v, want %q", fi.VersionID, err, tc.wantVersion)
+			}
+			for i, disk := range disks {
+				if got := disk.(*quorumVersionDisk).deleted; !slices.Equal(got, tc.wantDeletes) {
+					t.Errorf("drive %d deleted %q, want %q", i, got, tc.wantDeletes)
+				}
+			}
+		})
+	}
+}
+
 func TestPutObjectNoQuorum(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
