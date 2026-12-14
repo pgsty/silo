@@ -384,6 +384,77 @@ func testAPISnowballReplicationTrustIsPerEntry(obj ObjectLayer, instanceType, bu
 	}
 }
 
+func TestAPISnowballEntryModTime(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:          t,
+		objAPITest: testAPISnowballEntryModTime,
+	})
+}
+
+func testAPISnowballEntryModTime(obj ObjectLayer, instanceType, bucketName string,
+	apiRouter http.Handler, _ auth.Credentials, t *testing.T,
+) {
+	credentials := newSnowballReplicationTrustUser(t, instanceType, bucketName, "replica/")
+	now := UTCNow().Truncate(time.Second)
+	past, future := now.Add(-time.Hour), now.Add(time.Hour)
+	suspended := []byte(`<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`)
+	for _, tc := range []struct {
+		name       string
+		versioning []byte
+		entryTime  time.Time
+		marker     bool
+		keepTime   bool
+	}{
+		{name: "unversioned", entryTime: past, keepTime: true},
+		{name: "clock-ahead", entryTime: future},
+		{name: "missing-time"},
+		{name: "enabled", versioning: enabledBucketVersioningConfig, entryTime: past},
+		{name: "outside-replica-prefix", versioning: enabledBucketVersioningConfig, entryTime: past, marker: true},
+		{name: "replica/past", versioning: enabledBucketVersioningConfig, entryTime: past, marker: true, keepTime: true},
+		{name: "replica/clock-ahead", versioning: enabledBucketVersioningConfig, entryTime: future, marker: true, keepTime: true},
+		{name: "replica/missing-time", versioning: enabledBucketVersioningConfig, marker: true},
+		{name: "suspended", versioning: suspended, entryTime: past},
+	} {
+		t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
+			if tc.versioning != nil {
+				if _, err := globalBucketMetadataSys.Update(t.Context(), bucketName, bucketVersioningConfig, tc.versioning); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var body bytes.Buffer
+			tw := tar.NewWriter(&body)
+			if err := tw.WriteHeader(&tar.Header{Name: tc.name, Mode: 0o600, ModTime: tc.entryTime}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			headers := map[string]string{xhttp.AmzSnowballExtract: "true"}
+			if tc.marker {
+				headers[xhttp.MinIOSourceReplicationRequest] = "true"
+			}
+			start := UTCNow()
+			putCopyChecksumSource(t, apiRouter, credentials, bucketName, "archive.tar", body.Bytes(), headers)
+			end := UTCNow()
+
+			info, err := obj.GetObjectInfo(t.Context(), bucketName, tc.name, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.keepTime {
+				if !info.ModTime.Equal(tc.entryTime) {
+					t.Errorf("modification time = %v, want entry time %v", info.ModTime, tc.entryTime)
+				}
+			} else if info.ModTime.Before(start) || info.ModTime.After(end) {
+				t.Errorf("modification time = %v, want upload time in [%v, %v]", info.ModTime, start, end)
+			}
+		})
+	}
+}
+
 func TestAPISnowballInheritsBucketEncryption(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{

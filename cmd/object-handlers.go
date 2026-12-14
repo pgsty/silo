@@ -3149,9 +3149,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			return err
 		}
 
+		// Modification time orders versions even when versioning is suspended.
+		// Ordinary imports may keep past entry times only on unversioned keys.
+		now := UTCNow()
 		opts.MTime = info.ModTime()
-		if opts.MTime.Unix() <= 0 {
-			opts.MTime = UTCNow()
+		keepsVersions := opts.Versioned || opts.VersionSuspended
+		if opts.MTime.Unix() <= 0 || (!entryTrusted && (keepsVersions || opts.MTime.After(now))) {
+			opts.MTime = now
 		}
 		opts.IndexCB = idxCb
 
