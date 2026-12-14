@@ -150,6 +150,9 @@ func TestStreamingTrailerConditionValues(t *testing.T) {
 				r.Header.Set(xhttp.Authorization, tc.authorization)
 			}
 			values := getConditionValues(r, "", auth.Credentials{})
+			if got := values[xhttp.AmzContentSha256]; len(got) != 1 || got[0] != tc.payload {
+				t.Fatalf("payload condition = %q, want [%q]", got, tc.payload)
+			}
 			if got := strings.Join(values["signatureversion"], ""); got != tc.wantVersion {
 				t.Fatalf("signatureversion = %q, want %q", got, tc.wantVersion)
 			}

@@ -18,8 +18,10 @@
 package cmd
 
 import (
+	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"slices"
@@ -132,12 +134,15 @@ func TestGetConditionValuesRejectsClientSuppliedServerKeys(t *testing.T) {
 func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 	for name, source := range clientSuppliedConditionKeys {
 		t.Run(name, func(t *testing.T) {
-			hdr := map[string]string{name: "HEADER"}
 			var queryHdr map[string]string
-			if name == condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name() {
-				hdr[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionKMS
+			switch name {
+			case strings.ToLower(xhttp.AmzContentSha256):
+				queryHdr = map[string]string{xhttp.Authorization: signV4Algorithm + " Credential=test"}
+			case condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name():
 				queryHdr = map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionKMS}
 			}
+			hdr := map[string]string{name: "HEADER"}
+			maps.Copy(hdr, queryHdr)
 			fromHeader := condValuesForRequest(t, "http://minio.local/bkt/obj", hdr)
 			fromQuery := condValuesForRequest(t,
 				"http://minio.local/bkt/obj?"+url.Values{name: {"QUERY"}}.Encode(), queryHdr)
@@ -168,6 +173,49 @@ func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 		"http://minio.local/bkt/obj?"+url.Values{xhttp.AmzObjectLockMode: {"COMPLIANCE"}}.Encode(), nil)
 	if got := resolvedConditionValues(fromQuery, "object-lock-mode"); len(got) != 0 {
 		t.Errorf("object-lock query value reached header condition as %v", got)
+	}
+}
+
+func TestGetConditionValuesOmitsUnusedPayloadHash(t *testing.T) {
+	for _, tc := range []struct {
+		kind          authType
+		authorization string
+		query         string
+	}{
+		{kind: authTypeAnonymous},
+		{kind: authTypeUnknown, authorization: "Other test"},
+		{kind: authTypeSignedV2, authorization: signV2Algorithm + " test:signature"},
+		{kind: authTypePresignedV2, query: "?" + xhttp.AmzAccessKeyID + "=test"},
+		{kind: authTypePostPolicy},
+		{kind: authTypeJWT, authorization: jwtAlgorithm + " test"},
+		{kind: authTypeSTS, query: "?" + xhttp.Action + "=AssumeRole"},
+	} {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/bucket/object"+tc.query, nil)
+			if tc.kind == authTypePostPolicy {
+				r.Method = http.MethodPost
+				r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
+			}
+			if tc.authorization != "" {
+				r.Header.Set(xhttp.Authorization, tc.authorization)
+			}
+			if got := getRequestAuthType(r); got != tc.kind {
+				t.Fatalf("request type = %v, want %v", got, tc.kind)
+			}
+
+			for _, payload := range []string{emptySHA256, unsignedPayload} {
+				r.Header.Set(xhttp.AmzContentSha256, payload)
+				values := getConditionValues(r, "", auth.Credentials{})
+				for _, key := range []string{xhttp.AmzContentSha256, strings.ToLower(xhttp.AmzContentSha256)} {
+					if got, ok := values[key]; ok {
+						t.Errorf("condition %s = %q, want absent", key, got)
+					}
+				}
+				if got := r.Header.Get(xhttp.AmzContentSha256); got != payload {
+					t.Errorf("request payload hash changed from %q to %q", payload, got)
+				}
+			}
+		})
 	}
 }
 

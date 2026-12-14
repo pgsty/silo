@@ -386,17 +386,16 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 		}
 	}
 
-	// s3:x-amz-content-sha256 must name the payload hash the request is actually
-	// verified and enforced against, and only one such value. Presence of the
-	// header controls whether the key exists at all (AWS documents that the
-	// query-string form does not populate it), but the value comes from the same
-	// selection getContentSha256Cksum makes for verification: the presigned query
-	// value takes precedence over the header, and a repeated header contributes
-	// only its first value. Exposing every raw header value instead let a
-	// request satisfy a policy with a value the verifier never checked.
-	if _, ok := cloneHeader[xhttp.AmzContentSha256]; ok {
-		args[xhttp.AmzContentSha256] = []string{getContentSha256Cksum(r, serviceS3)}
-		cloneHeader.Del(xhttp.AmzContentSha256)
+	// Expose the payload hash for signed and presigned SigV4 requests
+	// and the framing marker for aws-chunked uploads, including unsigned
+	// trailers. A query parameter alone never creates the condition.
+	switch authType {
+	case authTypeSigned, authTypePresigned, authTypeStreamingSigned,
+		authTypeStreamingSignedTrailer, authTypeStreamingUnsignedTrailer:
+		if _, ok := r.Header[xhttp.AmzContentSha256]; ok {
+			// Match the verifier's presigned query precedence and first header value.
+			args[xhttp.AmzContentSha256] = []string{getContentSha256Cksum(r, serviceS3)}
+		}
 	}
 
 	// Tag keys are literal policy variables. Preserve dots and slashes in both tag sets.
@@ -434,7 +433,8 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 	}
 
 	for key, values := range cloneHeader {
-		if strings.EqualFold(key, xhttp.AmzObjectTagging) ||
+		if strings.EqualFold(key, xhttp.AmzContentSha256) ||
+			strings.EqualFold(key, xhttp.AmzObjectTagging) ||
 			strings.EqualFold(key, xhttp.AmzStorageClass) ||
 			strings.EqualFold(key, xhttp.AmzServerSideEncryption) ||
 			strings.EqualFold(key, xhttp.AmzServerSideEncryptionKmsID) ||
