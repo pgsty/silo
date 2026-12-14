@@ -118,6 +118,25 @@ func (r *Config) PopulatePublicKey(arn arn.ARN) error {
 	return r.pubKeys.parseAndReplace(arn, resp.Body)
 }
 
+const jwksRefreshInterval = 5 * time.Second
+
+// refreshPublicKey limits on-demand JWKS requests per provider.
+// Waiters retry verification with the shared keys once the fetch completes.
+func (r *Config) refreshPublicKey(roleARN arn.ARN) error {
+	jwks := &r.arnProviderCfgsMap[roleARN].JWKS
+	jwks.refreshMu.Lock()
+	defer jwks.refreshMu.Unlock()
+
+	if time.Since(jwks.lastRefresh) < jwksRefreshInterval {
+		return nil
+	}
+
+	err := r.PopulatePublicKey(roleARN)
+	// Space retries from completion, including failed requests.
+	jwks.lastRefresh = time.Now()
+	return err
+}
+
 // ErrTokenExpired - error token expired
 var (
 	ErrTokenExpired = errors.New("token expired")
@@ -204,9 +223,12 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 	delete(mclaims, issClaim)
 	jwtToken, err := jp.ParseWithClaims(token, &mclaims, keyFuncCallback)
 	if err != nil {
-		// Re-populate the public key in-case the JWKS
-		// pubkeys are refreshed
-		if err = r.PopulatePublicKey(arn); err != nil {
+		// Key rotation can change verification results, but cannot fix
+		// malformed tokens or failed claim checks.
+		if !errors.Is(err, jwtgo.ErrTokenUnverifiable) && !errors.Is(err, jwtgo.ErrTokenSignatureInvalid) {
+			return err
+		}
+		if err = r.refreshPublicKey(arn); err != nil {
 			return err
 		}
 		jwtToken, err = jp.ParseWithClaims(token, &mclaims, keyFuncCallback)

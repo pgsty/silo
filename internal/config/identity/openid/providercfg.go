@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/minio/minio/internal/arn"
 	"github.com/minio/minio/internal/config"
@@ -37,6 +39,10 @@ type providerCfg struct {
 
 	JWKS struct {
 		URL *xnet.URL
+
+		// Config clones share the same provider and refresh interval.
+		refreshMu   sync.Mutex
+		lastRefresh time.Time
 	}
 	URL                *xnet.URL
 	ClaimPrefix        string

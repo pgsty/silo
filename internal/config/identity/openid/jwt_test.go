@@ -24,6 +24,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"math/big"
@@ -31,6 +32,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -376,6 +378,94 @@ func TestJWTRetryRefreshesPublicKey(t *testing.T) {
 	}
 }
 
+func TestJWTRefreshSkipsParseAndClaimErrors(t *testing.T) {
+	const kid = "current"
+	key := mustGenerateRSAKey(t)
+	server, hits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &key.PublicKey))
+	defer server.Close()
+	cfg := newTestOpenIDConfig(t, server.URL, "client", "")
+	if err := cfg.PopulatePublicKey(DummyRoleARN); err != nil {
+		t.Fatal(err)
+	}
+
+	token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, jwtgo.MapClaims{
+		"iss": testIssuer,
+		"aud": "client",
+		"sub": "user",
+		"exp": time.Now().Add(-time.Hour).Unix(),
+	})
+	token.Header["kid"] = kid
+	expired, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cfg.Validate(t.Context(), DummyRoleARN, "invalid", "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenMalformed) {
+		t.Fatalf("expected a parsing error, got %v", err)
+	}
+	if err := cfg.Validate(t.Context(), DummyRoleARN, expired, "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenExpired) {
+		t.Fatalf("expected an expiry error, got %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected only the initial JWKS fetch, got %d requests", got)
+	}
+}
+
+func TestJWTRefreshInterval(t *testing.T) {
+	const kid = "current"
+	oldKey, newKey := mustGenerateRSAKey(t), mustGenerateRSAKey(t)
+	body := mustMarshalRSAJWKS(t, kid, &newKey.PublicKey)
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	cfg := newTestOpenIDConfig(t, server.URL, "client", "")
+	cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &oldKey.PublicKey})
+	clone := cfg.Clone()
+	oldToken := mustSignRS256Token(t, oldKey, kid, "client", "user", testIssuer)
+	newToken := mustSignRS256Token(t, newKey, kid, "client", "user", testIssuer)
+
+	// The provider rotates the key under the same ID. A failed fetch is
+	// shared across clones and leaves the cached key usable.
+	var wg sync.WaitGroup
+	for _, c := range []*Config{&cfg, &clone} {
+		wg.Go(func() {
+			if err := c.Validate(t.Context(), DummyRoleARN, newToken, "", "", map[string]any{}); err == nil {
+				t.Error("accepted the new key before a successful refresh")
+			}
+		})
+	}
+	wg.Wait()
+	if err := cfg.Validate(t.Context(), DummyRoleARN, oldToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("validating with the cached key: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected one refresh attempt, got %d", got)
+	}
+
+	// Advance past the interval without sleeping. All validators have returned.
+	cfg.arnProviderCfgsMap[DummyRoleARN].JWKS.lastRefresh = time.Now().Add(-jwksRefreshInterval)
+	if err := clone.Validate(t.Context(), DummyRoleARN, newToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("refreshing after the interval: %v", err)
+	}
+	if err := cfg.Validate(t.Context(), DummyRoleARN, oldToken, "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenSignatureInvalid) {
+		t.Fatalf("expected the previous key to be rejected, got %v", err)
+	}
+	nextToken := mustSignRS256Token(t, newKey, "next", "client", "user", testIssuer)
+	if err := cfg.Validate(t.Context(), DummyRoleARN, nextToken, "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenUnverifiable) {
+		t.Fatalf("expected an unknown key ID error, got %v", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected one refresh per interval, got %d requests", got)
+	}
+}
+
 func TestPublicKeySetRefresh(t *testing.T) {
 	key := mustGenerateRSAKey(t)
 	pk := newPublicKeys()
@@ -508,20 +598,20 @@ func TestJWTProviderKeyIsolation(t *testing.T) {
 	cfg.arnProviderCfgsMap[roleARN] = provider
 	cfg.ProviderCfgs["2"] = provider
 
-	if err := cfg.PopulatePublicKey(DummyRoleARN); err != nil {
-		t.Fatal(err)
+	claimToken := mustSignRS256Token(t, claimKey, kid, "claim-client", "claim-user", testIssuer)
+	if err := cfg.Validate(t.Context(), DummyRoleARN, claimToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("refreshing claim provider: %v", err)
 	}
 	if cfg.pubKeys.get(roleARN, kid) != nil {
 		t.Fatal("expected a cache miss before loading the role provider's keys")
 	}
 
-	// Refresh the role provider through a clone, then use both cached keys.
+	// The claim provider's refresh interval must not delay the role provider.
 	roleToken := mustSignRS256Token(t, roleKey, kid, provider.ClientID, "role-user", provider.DiscoveryDoc.Issuer)
 	clone := cfg.Clone()
 	if err := clone.Validate(t.Context(), roleARN, roleToken, "", "", map[string]any{}); err != nil {
 		t.Fatalf("refreshing role provider: %v", err)
 	}
-	claimToken := mustSignRS256Token(t, claimKey, kid, "claim-client", "claim-user", testIssuer)
 	if err := cfg.Validate(t.Context(), DummyRoleARN, claimToken, "", "", map[string]any{}); err != nil {
 		t.Fatalf("validating with cached claim provider key: %v", err)
 	}
