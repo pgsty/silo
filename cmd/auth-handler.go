@@ -467,6 +467,7 @@ func actionUsesObjectVersion(action policy.Action) bool {
 	case policy.DeleteObjectAction, policy.DeleteObjectVersionAction,
 		policy.ReplicateDeleteAction, policy.BypassGovernanceRetentionAction,
 		policy.GetObjectRetentionAction, policy.GetObjectLegalHoldAction,
+		policy.PutObjectRetentionAction, policy.PutObjectLegalHoldAction,
 		policy.GetObjectAction, policy.GetObjectVersionAction,
 		policy.GetObjectAttributesAction, policy.GetObjectVersionAttributesAction,
 		policy.GetObjectTaggingAction, policy.GetObjectVersionTaggingAction,
@@ -951,7 +952,10 @@ func isPutActionAllowedWithCred(bucketName, objectName string, r *http.Request, 
 	if cred.AccessKey == "" {
 		conditionCred = auth.AnonymousCredentials
 	}
-	conditions := getConditionValuesWithTags(r, "", conditionCred, "", requestTags)
+	// Object Lock headers apply to the destination, even when the copy
+	// source names a version. A replica write may name its own version.
+	versionID := strings.TrimSpace(r.Form.Get(xhttp.VersionID))
+	conditions := buildAuthConditionValues(r.Context(), r, action, versionID, "", conditionCred, "", requestTags)
 	if action == policy.PutObjectRetentionAction {
 		// An invalid or missing pair yields a zero date. checkPutObjectLockAllowed
 		// rejects invalid headers or treats an empty replica update as a removal.

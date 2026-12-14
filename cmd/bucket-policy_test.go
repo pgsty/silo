@@ -628,13 +628,6 @@ func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 		t.Fatal("Null s3:versionid=true matched a request with versionId")
 	}
 
-	copySourceVersion := condValuesForRequest(t, "http://minio.local/bkt/copied", map[string]string{
-		xhttp.AmzCopySource: "/source-bucket/source-object?" + url.Values{xhttp.VersionID: {versionID}}.Encode(),
-	})
-	if got := copySourceVersion["versionid"]; !slices.Equal(got, []string{versionID}) {
-		t.Fatalf("copy source versionId was lost: got %v", got)
-	}
-
 	// The object layer trims the version before acting on it; the condition value
 	// must be the same effective string, or a padded ?versionId=V%20 would let a
 	// StringEquals/Deny on s3:versionid see a different value than the one deleted.
@@ -642,13 +635,6 @@ func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 		"http://minio.local/bkt/obj?"+url.Values{xhttp.VersionID: {versionID + " "}}.Encode(), nil)
 	if got := paddedVersion["versionid"]; !slices.Equal(got, []string{versionID}) {
 		t.Fatalf("a padded versionId was not trimmed to the effective value: got %v", got)
-	}
-
-	paddedCopySource := condValuesForRequest(t, "http://minio.local/bkt/copied", map[string]string{
-		xhttp.AmzCopySource: "/source-bucket/source-object?" + url.Values{xhttp.VersionID: {versionID + " "}}.Encode(),
-	})
-	if got := paddedCopySource["versionid"]; !slices.Equal(got, []string{versionID}) {
-		t.Fatalf("a padded copy source versionId was not trimmed: got %v", got)
 	}
 
 	// A whitespace-only versionId names no version once trimmed, exactly as the
@@ -660,6 +646,41 @@ func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 	}
 	if !condition.NewFunctions(nullVersionID).Evaluate(blankVersion) {
 		t.Fatal("Null s3:versionid=true did not match a request whose versionId was only whitespace")
+	}
+}
+
+func TestCopySourceVersionConditions(t *testing.T) {
+	const version = "7f4b6b5f-bf25-4e98-95df-90cba8070dd8"
+	source := "/bkt/source?" + url.Values{xhttp.VersionID: {version + " "}}.Encode()
+	r := httptest.NewRequest(http.MethodPut, "/bkt/copied", nil)
+	r.Header.Set(xhttp.AmzCopySource, source)
+
+	// The header is a policy field in its own right. A request without a
+	// copy handler has no corresponding source version.
+	values := getConditionValues(r, "", auth.AnonymousCredentials)
+	if got := values[xhttp.AmzCopySource]; !slices.Equal(got, []string{source}) {
+		t.Errorf("copy source header = %q, want %q", got, source)
+	}
+	if got, ok := values["versionid"]; ok {
+		t.Errorf("unexpected versionid outside a copy: %q", got)
+	}
+
+	path, vid := parseCopySource(r)
+	if path != "/bkt/source" || vid != version {
+		t.Fatalf("copy source = %q version %q, want /bkt/source version %q", path, vid, version)
+	}
+	ctx, copyReq := withCopySourceVersion(t.Context(), r, vid)
+	for _, req := range []*http.Request{copyReq, copyReq.Clone(ctx)} {
+		got := buildAuthConditionValues(ctx, req, policy.PutObjectAction, "", "", auth.AnonymousCredentials, "", nil)["versionid"]
+		if !slices.Equal(got, []string{version}) {
+			t.Errorf("copy versionid = %q, want %q", got, version)
+		}
+	}
+
+	copyReq.URL.RawQuery = url.Values{xhttp.VersionID: {nullVersionID}}.Encode()
+	copyReq.Form = copyReq.URL.Query()
+	if got := getConditionValues(copyReq, "", auth.AnonymousCredentials)["versionid"]; !slices.Equal(got, []string{nullVersionID}) {
+		t.Errorf("explicit destination versionid = %q, want %q", got, nullVersionID)
 	}
 }
 
@@ -704,13 +725,17 @@ func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
 			}
 			query := url.Values{xhttp.VersionID: {tc.input}}.Encode()
 			check("query", condValuesForRequest(t, target+"?"+query, nil))
-			check("copy source", condValuesForRequest(t, target, map[string]string{
-				xhttp.AmzCopySource: "/bkt/source?" + query,
-			}))
+			req := httptest.NewRequest(http.MethodPut, target, nil)
+			req.Header.Set(xhttp.AmzCopySource, "/bkt/source?"+query)
+			_, vid := parseCopySource(req)
+			_, req = withCopySourceVersion(t.Context(), req, vid)
+			check("copy source", getConditionValues(req, "", auth.Credentials{}))
 			check("object", buildAuthConditionValues(t.Context(), r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
 			check("shared", buildAuthConditionValues(ctx, r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
 			check("retention", buildAuthConditionValues(ctx, r, policy.GetObjectRetentionAction, tc.input, "", auth.Credentials{}, "", nil))
 			check("legal hold", buildAuthConditionValues(ctx, r, policy.GetObjectLegalHoldAction, tc.input, "", auth.Credentials{}, "", nil))
+			check("write retention", buildAuthConditionValues(ctx, r, policy.PutObjectRetentionAction, tc.input, "", auth.Credentials{}, "", nil))
+			check("write legal hold", buildAuthConditionValues(ctx, r, policy.PutObjectLegalHoldAction, tc.input, "", auth.Credentials{}, "", nil))
 			check("batch", p.conditionValues(batchAuthzRequest{versionID: tc.input}))
 		})
 	}

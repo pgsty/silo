@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -72,6 +73,16 @@ func setFederatedWriteTime(w http.ResponseWriter, r *http.Request, modified time
 	if isFederatedInternalRequest(r.UserAgent()) && !modified.IsZero() {
 		w.Header().Set(federatedLastModified, modified.UTC().Format(time.RFC3339Nano))
 	}
+}
+
+// parseCopySource decodes the source once for policy checks and the object read.
+// Keep the raw path on parse errors for the usual source validation.
+func parseCopySource(r *http.Request) (path, versionID string) {
+	path = r.Header.Get(xhttp.AmzCopySource)
+	if u, err := url.Parse(path); err == nil {
+		return u.Path, strings.TrimSpace(u.Query().Get(xhttp.VersionID))
+	}
+	return path, ""
 }
 
 // checkCopySource validates the decoded source for CopyObject and UploadPartCopy.

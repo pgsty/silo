@@ -757,6 +757,56 @@ func TestListBucketVersionsAuthorization(t *testing.T) {
 	})
 }
 
+func TestCopyObjectLockVersionPolicy(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	const grants = `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog/*",
+		 "Action":["s3:PutObjectRetention","s3:PutObjectLegalHold"],
+		 "Condition":{"Null":{"s3:versionid":"true"}}}
+	]}`
+	user := createTestPolicyUser(t, grants)
+	meta := newBucketMetadata("catalog")
+	doc := strings.ReplaceAll(grants, `"Effect":`, `"Principal":"*","Effect":`)
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	r := httptest.NewRequest(http.MethodPut, "/catalog/copy", nil)
+	r.Header.Set(xhttp.AmzCopySource, "/catalog/source?versionId=7f4b6b5f-bf25-4e98-95df-90cba8070dd8")
+	r.Header.Set(xhttp.AmzObjectLockLegalHold, "ON")
+	r.Header.Set(xhttp.AmzObjectLockMode, "GOVERNANCE")
+	r.Header.Set(xhttp.AmzObjectLockRetainUntilDate, UTCNow().Add(24*time.Hour).Format(time.RFC3339))
+	_, vid := parseCopySource(r)
+	_, r = withCopySourceVersion(ctx, r, vid)
+
+	// A new destination has no named version. A replica may specify one.
+	for name, cred := range map[string]auth.Credentials{"iam": user, "anonymous": auth.AnonymousCredentials} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				version string
+				want    APIErrorCode
+			}{
+				{"", ErrNone},
+				{"  ", ErrNone},
+				{nullVersionID, ErrAccessDenied},
+				{"8cde5204-d3f4-4db5-80d8-ebe0f9be39e8", ErrAccessDenied},
+			} {
+				req := r.Clone(r.Context())
+				if tc.version != "" {
+					req.URL.RawQuery = url.Values{xhttp.VersionID: {tc.version}}.Encode()
+				}
+				req.Form = req.URL.Query()
+				for _, action := range []policy.Action{policy.PutObjectRetentionAction, policy.PutObjectLegalHoldAction} {
+					if got := isPutActionAllowedWithCred(meta.Name, "copy", req, action, nil, cred, false); got != tc.want {
+						t.Errorf("%s version=%q: got %v, want %v", action, tc.version, got, tc.want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestObjectConditionsPerEvaluation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, cred := range []auth.Credentials{auth.AnonymousCredentials, {AccessKey: "reader"}} {

@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -190,6 +191,18 @@ func versionIDForPolicy(versionID string) string {
 	return id.String()
 }
 
+type copySourceVersionKey struct{}
+
+// Only CopyObject and UploadPartCopy use a source version as a fallback
+// for request conditions. Keep it on both the request and its later clones.
+func withCopySourceVersion(ctx context.Context, r *http.Request, versionID string) (context.Context, *http.Request) {
+	if versionID == "" {
+		return ctx, r
+	}
+	ctx = context.WithValue(ctx, copySourceVersionKey{}, versionID)
+	return ctx, r.WithContext(ctx)
+}
+
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	return getConditionValuesWithExistingTags(r, lc, cred, "")
 }
@@ -331,14 +344,10 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 		}
 	}
 
-	// Match the version the object layer will act on: newContext and getOpts both
-	// TrimSpace this value, so leaving it untrimmed here would let a padded
-	// ?versionId=V%20 present a different s3:versionid than the effective version.
+	// Match newContext and getOpts. Only a copy handler supplies a fallback.
 	vid := strings.TrimSpace(r.Form.Get(xhttp.VersionID))
 	if vid == "" {
-		if u, err := url.Parse(r.Header.Get(xhttp.AmzCopySource)); err == nil {
-			vid = strings.TrimSpace(u.Query().Get(xhttp.VersionID))
-		}
+		vid, _ = r.Context().Value(copySourceVersionKey{}).(string)
 	}
 
 	authType := getRequestAuthType(r)
