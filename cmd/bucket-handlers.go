@@ -1271,7 +1271,6 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// by the filename attribute passed in multipart
 		formValues.Set("Key", strings.ReplaceAll(formValues.Get("Key"), "${filename}", fileName))
 	}
-	object := trimLeadingSlash(formValues.Get("Key"))
 
 	successRedirect := formValues.Get("success_action_redirect")
 	successStatus := formValues.Get("success_action_status")
@@ -1306,6 +1305,13 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	reqInfo.Region = region
 	reqInfo.Unlock()
 
+	// Check the expanded policy key before trimLeadingSlash can remove dot segments.
+	formKey := formValues.Get("Key")
+	if hasBadPathComponent(formKey) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+		return
+	}
+	object := trimLeadingSlash(formKey)
 	if hasReservedDirSuffix(object) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
 		return

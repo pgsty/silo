@@ -733,18 +733,41 @@ func testPostPolicyBucketHandler(obj ObjectLayer, instanceType string, t TestErr
 		}
 	}
 
-	// The key template is valid on its own. Check the name after expansion.
-	req, err := newPostRequestV2WithFilename("", bucketName, "testobject", "upload.txt"+globalDirSuffix,
-		credentials.SecretKey, map[string]string{xhttp.AmzAccessKeyID: credentials.AccessKey})
+	// A leading slash is allowed, and dots within a name are ordinary characters.
+	req, err := newPostRequestV2("", bucketName, "/.photos/2026..12", credentials.SecretKey,
+		map[string]string{xhttp.AmzAccessKeyID: credentials.AccessKey})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
 	apiRouter.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("%s: dotted key returned %d: %s", instanceType, rec.Code, rec.Body)
+	}
+	if _, err := obj.GetObjectInfo(context.Background(), bucketName, ".photos/2026..12/upload.txt", opts); err != nil {
+		t.Fatalf("%s: reading dotted key: %v", instanceType, err)
+	}
+
+	// Validate the expanded key before normalizing a leading slash.
 	want := errorCodes[ErrInvalidObjectName]
-	var resp APIErrorResponse
-	if rec.Code != want.HTTPStatusCode || xmlDecoder(rec.Body, &resp, 0) != nil || resp.Code != want.Code {
-		t.Fatalf("%s: expanded key returned %d %q, want %d %q", instanceType, rec.Code, resp.Code, want.HTTPStatusCode, want.Code)
+	for _, tc := range []struct {
+		prefix, filename string
+	}{
+		{"testobject", "upload.txt" + globalDirSuffix},
+		{"/photos/.", "upload.txt"},
+		{"/photos/..", "upload.txt"},
+	} {
+		req, err := newPostRequestV2WithFilename("", bucketName, tc.prefix, tc.filename,
+			credentials.SecretKey, map[string]string{xhttp.AmzAccessKeyID: credentials.AccessKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		apiRouter.ServeHTTP(rec, req)
+		var resp APIErrorResponse
+		if rec.Code != want.HTTPStatusCode || xmlDecoder(rec.Body, &resp, 0) != nil || resp.Code != want.Code {
+			t.Fatalf("%s: expanded key %q returned %d %q, want %d %q", instanceType, tc.prefix+"/"+tc.filename, rec.Code, resp.Code, want.HTTPStatusCode, want.Code)
+		}
 	}
 
 	// Test cases for signature-V4.
