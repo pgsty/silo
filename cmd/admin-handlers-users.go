@@ -1385,58 +1385,6 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Set prefix value for "s3:prefix" policy conditionals.
-	r.Header.Set("prefix", "")
-
-	// Set delimiter value for "s3:delimiter" policy conditionals.
-	r.Header.Set("delimiter", SlashSeparator)
-
-	// Check if we are asked to return prefix usage
-	enablePrefixUsage := r.Form.Get("prefix-usage") == "true"
-
-	isAllowedAccess := func(bucketName string) (rd, wr bool) {
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.ListBucketAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			rd = true
-		}
-
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.GetBucketLocationAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			rd = true
-		}
-
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.PutObjectAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			wr = true
-		}
-
-		return rd, wr
-	}
-
 	// If etcd, dns federation configured list buckets from etcd.
 	var err error
 	var buckets []BucketInfo
@@ -1532,8 +1480,31 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 		Policy:      buf,
 	}
 
+	conditions := getConditionValues(r, "", cred)
+	var prefixConditions map[string][]string
+	if r.Form.Get("prefix-usage") == "true" {
+		// Prefix usage lists all top-level prefixes, independent of any
+		// list parameters on the account info request.
+		prefixConditions = maps.Clone(conditions)
+		prefixConditions["prefix"] = []string{""}
+		prefixConditions["delimiter"] = []string{SlashSeparator}
+		delete(prefixConditions, "max-keys")
+	}
+
 	for _, bucket := range buckets {
-		rd, wr := isAllowedAccess(bucket.Name)
+		allowed := func(action policy.Action, values map[string][]string) bool {
+			return globalIAMSys.IsAllowed(policy.Args{
+				AccountName:     cred.AccessKey,
+				Groups:          cred.Groups,
+				Action:          action,
+				BucketName:      bucket.Name,
+				ConditionValues: values,
+				IsOwner:         owner,
+				Claims:          cred.Claims,
+			})
+		}
+		rd := allowed(policy.ListBucketAction, conditions) || allowed(policy.GetBucketLocationAction, conditions)
+		wr := allowed(policy.PutObjectAction, conditions)
 		if rd || wr {
 			// Fetch the data usage of the current bucket
 			bui := globalBucketQuotaSys.GetBucketUsageInfo(ctx, bucket.Name)
@@ -1542,16 +1513,31 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 			objectsHist := bui.ObjectSizesHistogram
 			versionsHist := bui.ObjectVersionsHistogram
 
-			// Fetch the prefix usage of the current bucket
 			var prefixUsage map[string]uint64
-			if enablePrefixUsage {
+			if prefixConditions != nil && allowed(policy.ListBucketAction, prefixConditions) {
 				prefixUsage, _ = loadPrefixUsageFromBackend(ctx, objectAPI, bucket.Name)
 			}
 
-			lcfg, _ := globalBucketObjectLockSys.Get(bucket.Name)
-			quota, _ := globalBucketQuotaSys.Get(ctx, bucket.Name)
-			rcfg, _, _ := globalBucketMetadataSys.GetReplicationConfig(ctx, bucket.Name)
-			tcfg, _, _ := globalBucketMetadataSys.GetTaggingConfig(bucket.Name)
+			// Bucket visibility and each configuration read are separate decisions.
+			details := &madmin.BucketDetails{}
+			if allowed(policy.GetBucketVersioningAction, conditions) {
+				details.Versioning = globalBucketVersioningSys.Enabled(bucket.Name)
+				details.VersioningSuspended = globalBucketVersioningSys.Suspended(bucket.Name)
+			}
+			if allowed(policy.GetReplicationConfigurationAction, conditions) {
+				cfg, _, _ := globalBucketMetadataSys.GetReplicationConfig(ctx, bucket.Name)
+				details.Replication = cfg != nil
+			}
+			if allowed(policy.GetBucketObjectLockConfigurationAction, conditions) {
+				cfg, _ := globalBucketObjectLockSys.Get(bucket.Name)
+				details.Locking = cfg.LockEnabled
+			}
+			if allowed(policy.GetBucketQuotaAdminAction, conditions) {
+				details.Quota, _ = globalBucketQuotaSys.Get(ctx, bucket.Name)
+			}
+			if allowed(policy.GetBucketTaggingAction, conditions) {
+				details.Tagging, _, _ = globalBucketMetadataSys.GetTaggingConfig(bucket.Name)
+			}
 
 			acctInfo.Buckets = append(acctInfo.Buckets, madmin.BucketAccessInfo{
 				Name:                    bucket.Name,
@@ -1561,14 +1547,7 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 				ObjectSizesHistogram:    objectsHist,
 				ObjectVersionsHistogram: versionsHist,
 				PrefixUsage:             prefixUsage,
-				Details: &madmin.BucketDetails{
-					Versioning:          globalBucketVersioningSys.Enabled(bucket.Name),
-					VersioningSuspended: globalBucketVersioningSys.Suspended(bucket.Name),
-					Replication:         rcfg != nil,
-					Locking:             lcfg.LockEnabled,
-					Quota:               quota,
-					Tagging:             tcfg,
-				},
+				Details:                 details,
 				Access: madmin.AccountAccess{
 					Read:  rd,
 					Write: wr,
