@@ -139,6 +139,20 @@ Default port '8021' can be changed via
 --ftp="address=:3021"
 ```
 
+To bind the FTP control listener to a specific interface, include its local address,
+for example `--ftp="address=127.0.0.1:8021"`. An empty host keeps the listener on all interfaces.
+The host also supplies the default address for passive mode.
+
+Behind NAT, use `public-ip` to advertise an external IPv4 address in PASV replies
+while binding to a local address. If you previously used an external address in
+`address`, move it to `public-ip`.
+
+```
+--ftp="address=10.0.0.5:8021" --ftp="public-ip=203.0.113.5"
+```
+
+Passive data ports still listen on all interfaces during transfers.
+
 ### Change FTP passive port range
 
 By default FTP requests OS to give a free port automatically, however you may want to restrict

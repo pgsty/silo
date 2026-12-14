@@ -68,9 +68,10 @@ func (log *minioLogger) PrintResponse(sessionID string, code int, message string
 	}
 }
 
-func startFTPServer(args []string) {
+func ftpServerOptions(args []string) (*ftp.Options, error) {
 	var (
-		port          int
+		port          = 8021
+		listenHost    string
 		publicIP      string
 		portRange     string
 		tlsPrivateKey string
@@ -82,22 +83,29 @@ func startFTPServer(args []string) {
 	for _, arg := range args {
 		tokens := strings.SplitN(arg, "=", 2)
 		if len(tokens) != 2 {
-			logger.Fatal(fmt.Errorf("invalid arguments passed to --ftp=%s", arg), "unable to start FTP server")
+			return nil, fmt.Errorf("invalid arguments passed to --ftp=%s", arg)
 		}
 		switch tokens[0] {
 		case "address":
 			host, portStr, err := net.SplitHostPort(tokens[1])
 			if err != nil {
-				logger.Fatal(fmt.Errorf("invalid arguments passed to --ftp=%s (%v)", arg, err), "unable to start FTP server")
+				return nil, fmt.Errorf("invalid arguments passed to --ftp=%s (%v)", arg, err)
 			}
 			port, err = strconv.Atoi(portStr)
 			if err != nil {
-				logger.Fatal(fmt.Errorf("invalid arguments passed to --ftp=%s (%v)", arg, err), "unable to start FTP server")
+				return nil, fmt.Errorf("invalid arguments passed to --ftp=%s (%v)", arg, err)
 			}
 			if port < 1 || port > 65535 {
-				logger.Fatal(fmt.Errorf("invalid arguments passed to --ftp=%s, (port number must be between 1 to 65535)", arg), "unable to start FTP server")
+				return nil, fmt.Errorf("invalid arguments passed to --ftp=%s, (port number must be between 1 to 65535)", arg)
 			}
-			publicIP = host
+			listenHost = host
+		case "public-ip":
+			// PASV advertises an IPv4 address. EPSV only advertises a port.
+			ip := net.ParseIP(tokens[1]).To4()
+			if ip == nil {
+				return nil, fmt.Errorf("invalid arguments passed to --ftp=%s (expected an IPv4 address)", arg)
+			}
+			publicIP = ip.String()
 		case "passive-port-range":
 			portRange = tokens[1]
 		case "tls-private-key":
@@ -107,23 +115,21 @@ func startFTPServer(args []string) {
 		case "force-tls":
 			forceTLS, err = strconv.ParseBool(tokens[1])
 			if err != nil {
-				logger.Fatal(fmt.Errorf("invalid arguments passed to --ftp=%s (%v)", arg, err), "unable to start FTP server")
+				return nil, fmt.Errorf("invalid arguments passed to --ftp=%s (%v)", arg, err)
 			}
 		}
 	}
 
-	// Verify if only partial inputs are given for FTP(secure)
-	{
-		if tlsPrivateKey == "" && tlsPublicCert != "" {
-			logger.Fatal(fmt.Errorf("invalid TLS arguments provided missing private key --ftp=\"tls-private-key=path/to/private.key\""), "unable to start FTP server")
-		}
+	// Default to the configured host unless PASV needs a separate address behind NAT.
+	if publicIP == "" {
+		publicIP = listenHost
+	}
 
-		if tlsPrivateKey != "" && tlsPublicCert == "" {
-			logger.Fatal(fmt.Errorf("invalid TLS arguments provided missing public cert --ftp=\"tls-public-cert=path/to/public.crt\""), "unable to start FTP server")
-		}
-		if port == 0 {
-			port = 8021 // Default FTP port, since no port was given.
-		}
+	if tlsPrivateKey == "" && tlsPublicCert != "" {
+		return nil, fmt.Errorf("invalid TLS arguments provided missing private key --ftp=\"tls-private-key=path/to/private.key\"")
+	}
+	if tlsPrivateKey != "" && tlsPublicCert == "" {
+		return nil, fmt.Errorf("invalid TLS arguments provided missing public cert --ftp=\"tls-public-cert=path/to/public.crt\"")
 	}
 
 	// If no TLS certs were provided, server is running in TLS for S3 API
@@ -136,7 +142,7 @@ func startFTPServer(args []string) {
 	tls := tlsPrivateKey != "" && tlsPublicCert != ""
 
 	if forceTLS && !tls {
-		logger.Fatal(fmt.Errorf("invalid TLS arguments provided. force-tls, but missing private key --ftp=\"tls-private-key=path/to/private.key\""), "unable to start FTP server")
+		return nil, fmt.Errorf("invalid TLS arguments provided. force-tls, but missing private key --ftp=\"tls-private-key=path/to/private.key\"")
 	}
 
 	name := "Silo FTP Server"
@@ -144,10 +150,11 @@ func startFTPServer(args []string) {
 		name = "Silo FTP(Secure) Server"
 	}
 
-	ftpServer, err := ftp.NewServer(&ftp.Options{
+	return &ftp.Options{
 		Name:           name,
 		WelcomeMessage: fmt.Sprintf("Welcome to '%s' FTP Server Version='%s' License='%s'", MinioStoreName, MinioLicense, Version),
 		Driver:         NewFTPDriver(),
+		Hostname:       listenHost,
 		Port:           port,
 		Perm:           ftp.NewSimplePerm("nobody", "nobody"),
 		TLS:            tls,
@@ -158,12 +165,21 @@ func startFTPServer(args []string) {
 		PassivePorts:   portRange,
 		PublicIP:       publicIP,
 		ForceTLS:       forceTLS,
-	})
+	}, nil
+}
+
+func startFTPServer(args []string) {
+	opts, err := ftpServerOptions(args)
+	if err != nil {
+		logger.Fatal(err, "unable to start FTP server")
+	}
+
+	ftpServer, err := ftp.NewServer(opts)
 	if err != nil {
 		logger.Fatal(err, "unable to initialize FTP server")
 	}
 
-	logger.Info(fmt.Sprintf("%s listening on %s", name, net.JoinHostPort(publicIP, strconv.Itoa(port))))
+	logger.Info(fmt.Sprintf("%s listening on %s", opts.Name, net.JoinHostPort(opts.Hostname, strconv.Itoa(opts.Port))))
 
 	if err = ftpServer.ListenAndServe(); err != nil {
 		logger.Fatal(err, "unable to start FTP server")
