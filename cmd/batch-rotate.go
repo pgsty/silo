@@ -251,6 +251,13 @@ func (r *BatchJobKeyRotateV1) rotateAuthzRequests(oi ObjectInfo) []batchAuthzReq
 	}
 }
 
+// rotationSource identifies the source encryption and whether this job can
+// rotate it. SSE-S3 can migrate to SSE-KMS, but the reverse is disallowed.
+func (e BatchJobKeyRotateEncryption) rotationSource(metadata map[string]string) (crypto.Type, bool) {
+	kind, _ := crypto.IsEncrypted(metadata)
+	return kind, kind == crypto.S3 || (kind == crypto.S3KMS && e.Type != sses3)
+}
+
 // KeyRotate rotates the encryption key of an object. An authorized rotation
 // returns ObjectLocked without rewriting a protected version.
 func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, objInfo ObjectInfo, sub *batchJobSubmitter) error {
@@ -260,12 +267,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	if objInfo.DeleteMarker || !objInfo.VersionPurgeStatus.Empty() {
 		return nil
 	}
-	sseKMS := crypto.S3KMS.IsEncrypted(objInfo.UserDefined)
-	sseS3 := crypto.S3.IsEncrypted(objInfo.UserDefined)
-	if !sseKMS && !sseS3 { // neither sse-s3 nor sse-kms disallowed
-		return errInvalidEncryptionParameters
-	}
-	if sseKMS && r.Encryption.Type == sses3 { // previously encrypted with sse-kms, now sse-s3 disallowed
+	if _, ok := r.Encryption.rotationSource(objInfo.UserDefined); !ok {
 		return errInvalidEncryptionParameters
 	}
 	versioned := globalBucketVersioningSys.PrefixEnabled(srcBucket, srcObject)
@@ -289,6 +291,12 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	obj, pool, err := batchRotateRead(ctx, api, r.Bucket, objInfo.Name, opts)
 	if err != nil {
 		return err
+	}
+	// Another rotation can change the encryption without changing the version
+	// ID. Use the copy read under the write lock for all rewrite decisions.
+	sourceKind, ok := r.Encryption.rotationSource(obj.UserDefined)
+	if !ok {
+		return errInvalidEncryptionParameters
 	}
 	// Decide on the version as it is under the lock that the rewrite holds,
 	// before any key is requested, with the metadata of all its copies.
@@ -317,12 +325,10 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 		newKeyID       string
 		newKeyContext  kms.Context
 		replaceContext bool
-		targetKind     crypto.Type = crypto.S3
+		targetKind     = sourceKind
 	)
-	if sseKMS || r.Encryption.Type == ssekms {
+	if r.Encryption.Type == ssekms {
 		targetKind = crypto.S3KMS
-	}
-	if (sseKMS || sseS3) && r.Encryption.Type == ssekms {
 		newKeyContext, err = r.Encryption.parseContext()
 		if err != nil {
 			return err
@@ -340,7 +346,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	}
 
 	if oi.Legacy {
-		if targetKind == crypto.S3KMS && !replaceContext && len(newKeyContext) == 0 && sseKMS {
+		if sourceKind == crypto.S3KMS && !replaceContext {
 			_, _, _, newKeyContext, err = crypto.S3KMS.ParseMetadata(oi.UserDefined)
 			if err != nil {
 				return err

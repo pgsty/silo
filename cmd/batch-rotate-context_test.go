@@ -181,3 +181,66 @@ func TestBatchRotationInvalidUTF8LeavesObjectReadable(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchRotationRechecksSourceEncryption(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	previous := GlobalKMS
+	t.Cleanup(func() { GlobalKMS = previous })
+	configured, err := kms.NewBuiltin("rotation-key", bytes.Repeat([]byte{0x42}, 32))
+	mustIAM(t, err)
+	GlobalKMS = configured
+	sub := batchRootSubmitter(t)
+	payload := []byte("keep the current version readable")
+
+	for _, tc := range []struct {
+		name    string
+		source  crypto.Type
+		target  BatchKeyRotationType
+		wantErr error
+	}{
+		{"unencrypted", nil, ssekms, errInvalidEncryptionParameters},
+		{"kms-to-s3", crypto.S3KMS, sses3, errInvalidEncryptionParameters},
+		{"kms-to-kms", crypto.S3KMS, ssekms, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			object := "rotation/" + tc.name
+			metadata := make(map[string]string)
+			body := payload
+			if tc.source != nil {
+				key, err := newEncryptMetadata(f.ctx, tc.source, "rotation-key", nil, f.bucket, object, metadata, kms.Context{"tenant": "current"})
+				mustIAM(t, err)
+				body, err = io.ReadAll(crypto.EncryptSinglePart(bytes.NewReader(payload), key))
+				mustIAM(t, err)
+			}
+			reader := mustGetPutObjReader(t, bytes.NewReader(body), int64(len(body)), "", "")
+			stored, err := f.obj.PutObject(f.ctx, f.bucket, object, reader, ObjectOptions{Versioned: true, UserDefined: metadata})
+			mustIAM(t, err)
+			opts := ObjectOptions{VersionID: stored.VersionID}
+			before, err := f.obj.GetObjectInfo(f.ctx, f.bucket, object, opts)
+			mustIAM(t, err)
+
+			// The walk saw SSE-S3 for this version before its encryption changed.
+			listed := before
+			listed.UserDefined = map[string]string{crypto.MetaSealedKeyS3: "listed"}
+			job := BatchJobKeyRotateV1{Bucket: f.bucket, Encryption: BatchJobKeyRotateEncryption{Type: tc.target}}
+			if err := job.KeyRotate(f.ctx, f.obj, listed, sub); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("KeyRotate returned %v, want %v", err, tc.wantErr)
+			}
+			after, err := f.obj.GetObjectInfo(f.ctx, f.bucket, object, opts)
+			mustIAM(t, err)
+			if tc.wantErr == nil {
+				if seal := after.UserDefined[crypto.MetaSealedKeyKMS]; seal == "" || seal == before.UserDefined[crypto.MetaSealedKeyKMS] {
+					t.Fatal("expected a new SSE-KMS seal")
+				}
+				if after.UserDefined[crypto.MetaContext] != before.UserDefined[crypto.MetaContext] {
+					t.Fatal("rotation lost the current KMS context")
+				}
+			} else if !after.ModTime.Equal(before.ModTime) || !maps.Equal(after.UserDefined, before.UserDefined) {
+				t.Fatal("rejected rotation changed the version")
+			}
+			if got := readCopyChecksumObject(t, f.obj, f.bucket, object, opts); !bytes.Equal(got, payload) {
+				t.Fatal("object content changed")
+			}
+		})
+	}
+}
