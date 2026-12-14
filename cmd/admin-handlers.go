@@ -1308,15 +1308,34 @@ func extractHealInitParams(vars map[string]string, qParams url.Values, r io.Read
 func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.HealAdminAction)
+	vars := mux.Vars(r)
+	objectAPI, checkBucket := validateAdminBucketScope(ctx, w, r, policy.HealAdminAction, vars[mgmtBucket])
 	if objectAPI == nil {
 		return
 	}
 
-	hip, errCode := extractHealInitParams(mux.Vars(r), r.Form, r.Body)
+	hip, errCode := extractHealInitParams(vars, r.Form, r.Body)
 	if errCode != ErrNone {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(errCode), r.URL)
 		return
+	}
+
+	// A site-wide heal is all or nothing. Use the same bucket list for
+	// authorization and traversal, even if new buckets appear after launch.
+	var buckets []BucketInfo
+	if hip.bucket == "" {
+		var err error
+		buckets, err = objectAPI.ListBuckets(ctx, BucketOptions{})
+		if err != nil {
+			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+			return
+		}
+		for _, bi := range buckets {
+			if code := checkBucket(bi.Name); code != ErrNone {
+				writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+				return
+			}
+		}
 	}
 
 	// Analyze the heal token and route the request accordingly
@@ -1447,7 +1466,7 @@ func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 			respCh <- hr
 		}()
 	case hip.clientToken == "":
-		nh := newHealSequence(GlobalContext, hip.bucket, hip.objPrefix, handlers.GetSourceIP(r), hip.hs, hip.forceStart)
+		nh := newHealSequence(GlobalContext, hip.bucket, hip.objPrefix, handlers.GetSourceIP(r), hip.hs, hip.forceStart, buckets)
 		go func() {
 			respBytes, apiErr, errMsg := globalAllHealState.LaunchNewHealSequence(nh, objectAPI)
 			hr := healResp{respBytes, apiErr, errMsg}

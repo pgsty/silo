@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,13 +58,11 @@ const (
 func (a adminAPIHandlers) PutBucketQuotaConfigHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.SetBucketQuotaAdminAction)
+	bucket := pathClean(mux.Vars(r)["bucket"])
+	objectAPI, _ := validateAdminBucketReq(ctx, w, r, policy.SetBucketQuotaAdminAction, bucket)
 	if objectAPI == nil {
 		return
 	}
-
-	vars := mux.Vars(r)
-	bucket := pathClean(vars["bucket"])
 
 	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{}); err != nil {
 		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
@@ -106,13 +105,11 @@ func (a adminAPIHandlers) PutBucketQuotaConfigHandler(w http.ResponseWriter, r *
 func (a adminAPIHandlers) GetBucketQuotaConfigHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.GetBucketQuotaAdminAction)
+	bucket := pathClean(mux.Vars(r)["bucket"])
+	objectAPI, _ := validateAdminBucketReq(ctx, w, r, policy.GetBucketQuotaAdminAction, bucket)
 	if objectAPI == nil {
 		return
 	}
-
-	vars := mux.Vars(r)
-	bucket := pathClean(vars["bucket"])
 
 	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{}); err != nil {
 		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
@@ -144,7 +141,7 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 	update := r.Form.Get("update") == "true"
 
 	// Get current object layer instance.
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.SetBucketTargetAction)
+	objectAPI, cred := validateAdminBucketReq(ctx, w, r, policy.SetBucketTargetAction, bucket)
 	if objectAPI == nil {
 		return
 	}
@@ -155,11 +152,6 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	cred, _, s3Err := validateAdminSignature(ctx, r, "")
-	if s3Err != ErrNone {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
-	}
 	password := cred.SecretKey
 
 	reqBytes, err := madmin.DecryptData(password, io.LimitReader(r.Body, r.ContentLength))
@@ -287,7 +279,7 @@ func (a adminAPIHandlers) ListRemoteTargetsHandler(w http.ResponseWriter, r *htt
 	arnType := vars["type"]
 
 	// Get current object layer instance.
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.GetBucketTargetAction)
+	objectAPI, checkBucket := validateAdminBucketScope(ctx, w, r, policy.GetBucketTargetAction, bucket)
 	if objectAPI == nil {
 		return
 	}
@@ -303,6 +295,14 @@ func (a adminAPIHandlers) ListRemoteTargetsHandler(w http.ResponseWriter, r *htt
 		}
 	}
 	targets := globalBucketTargetSys.ListTargets(ctx, bucket, arnType)
+	if bucket == "" {
+		targets = slices.DeleteFunc(targets, func(t madmin.BucketTarget) bool {
+			return checkBucket(t.SourceBucket) != ErrNone
+		})
+		if len(targets) == 0 {
+			targets = nil // Match ListTargets when no targets are configured.
+		}
+	}
 	data, err := json.Marshal(targets)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
@@ -321,7 +321,7 @@ func (a adminAPIHandlers) RemoveRemoteTargetHandler(w http.ResponseWriter, r *ht
 	arn := vars["arn"]
 
 	// Get current object layer instance.
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.SetBucketTargetAction)
+	objectAPI, _ := validateAdminBucketReq(ctx, w, r, policy.SetBucketTargetAction, bucket)
 	if objectAPI == nil {
 		return
 	}
@@ -361,7 +361,7 @@ func (a adminAPIHandlers) ExportBucketMetadataHandler(w http.ResponseWriter, r *
 
 	bucket := pathClean(r.Form.Get("bucket"))
 	// Get current object layer instance.
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ExportBucketMetadataAction)
+	objectAPI, checkBucket := validateAdminBucketScope(ctx, w, r, policy.ExportBucketMetadataAction, bucket)
 	if objectAPI == nil {
 		return
 	}
@@ -422,6 +422,9 @@ func (a adminAPIHandlers) ExportBucketMetadataHandler(w http.ResponseWriter, r *
 		bucketTargetsFile,
 	}
 	for _, bi := range buckets {
+		if checkBucket(bi.Name) != ErrNone {
+			continue
+		}
 		for _, cfgFile := range cfgFiles {
 			cfgPath := pathJoin(bi.Name, cfgFile)
 			bucket := bi.Name
@@ -693,7 +696,7 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 	ctx := r.Context()
 
 	// Get current object layer instance.
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ImportBucketMetadataAction)
+	objectAPI, checkBucket := validateAdminBucketScope(ctx, w, r, policy.ImportBucketMetadataAction, "")
 	if objectAPI == nil {
 		return
 	}
@@ -735,6 +738,12 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 			continue
 		}
 		bucket := slc[0]
+		// All subsequent import passes skip blocked buckets, including creation.
+		if code := checkBucket(bucket); code != ErrNone {
+			rpt.SetStatus(bucket, "", errors.New(errorCodes[code].Description))
+			blockedBuckets[bucket] = struct{}{}
+			continue
+		}
 		meta, err := readBucketMetadata(ctx, objectAPI, bucket)
 		if err == nil {
 			bucketMap[bucket] = &meta
@@ -1190,7 +1199,7 @@ func (a adminAPIHandlers) ReplicationDiffHandler(w http.ResponseWriter, r *http.
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ReplicationDiff)
+	objectAPI, _ := validateAdminBucketReq(ctx, w, r, policy.ReplicationDiff, bucket)
 	if objectAPI == nil {
 		return
 	}
@@ -1252,7 +1261,7 @@ func (a adminAPIHandlers) ReplicationMRFHandler(w http.ResponseWriter, r *http.R
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ReplicationDiff)
+	objectAPI, checkBucket := validateAdminBucketScope(ctx, w, r, policy.ReplicationDiff, bucket)
 	if objectAPI == nil {
 		return
 	}
@@ -1282,6 +1291,9 @@ func (a adminAPIHandlers) ReplicationMRFHandler(w http.ResponseWriter, r *http.R
 		case entry, ok := <-mrfCh:
 			if !ok {
 				return
+			}
+			if checkBucket(entry.Bucket) != ErrNone {
+				continue
 			}
 			if err := enc.Encode(entry); err != nil {
 				return

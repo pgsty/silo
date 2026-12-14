@@ -185,19 +185,23 @@ func checkAdminRequestAuth(ctx context.Context, r *http.Request, action policy.A
 	if s3Err != ErrNone {
 		return cred, s3Err
 	}
-	if globalIAMSys.IsAllowed(policy.Args{
+	if !adminActionAllowed(r, cred, owner, action, "") {
+		return cred, ErrAccessDenied
+	}
+	return cred, ErrNone
+}
+
+// adminActionAllowed passes the effective bucket to IAM for resource-scoped actions.
+func adminActionAllowed(r *http.Request, cred auth.Credentials, owner bool, action policy.AdminAction, bucket string) bool {
+	return globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
 		Action:          policy.Action(action),
+		BucketName:      bucket,
 		ConditionValues: getConditionValues(r, "", cred),
 		IsOwner:         owner,
 		Claims:          cred.Claims,
-	}) {
-		// Request is allowed return the appropriate access key.
-		return cred, ErrNone
-	}
-
-	return cred, ErrAccessDenied
+	})
 }
 
 // Fetch the security token set by the client.

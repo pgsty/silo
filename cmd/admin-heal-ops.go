@@ -419,6 +419,9 @@ type healSequence struct {
 	// bucket, and object on which heal seq. was initiated
 	bucket, object string
 
+	// Buckets authorized at the start of a site-wide heal.
+	buckets []BucketInfo
+
 	// Report healing progress
 	reportProgress bool
 
@@ -469,10 +472,10 @@ type healSequence struct {
 	mutex sync.RWMutex
 }
 
-// NewHealSequence - creates healSettings, assumes bucket and
-// objPrefix are already validated.
+// newHealSequence takes a validated bucket and prefix or the list of
+// authorized buckets for a site-wide heal.
 func newHealSequence(ctx context.Context, bucket, objPrefix, clientAddr string,
-	hs madmin.HealOpts, forceStart bool,
+	hs madmin.HealOpts, forceStart bool, buckets []BucketInfo,
 ) *healSequence {
 	reqInfo := &logger.ReqInfo{RemoteHost: clientAddr, API: "Heal", BucketName: bucket}
 	reqInfo.AppendTags("prefix", objPrefix)
@@ -482,6 +485,7 @@ func newHealSequence(ctx context.Context, bucket, objPrefix, clientAddr string,
 
 	return &healSequence{
 		bucket:         bucket,
+		buckets:        buckets,
 		object:         objPrefix,
 		reportProgress: true,
 		startTime:      UTCNow(),
@@ -833,9 +837,7 @@ func (h *healSequence) traverseAndHeal(objAPI ObjectLayer) {
 // which in-turn heals the respective meta directory path and any files in int.
 func (h *healSequence) healMinioSysMeta(objAPI ObjectLayer, metaPrefix string) func() error {
 	return func() error {
-		// NOTE: Healing on meta is run regardless
-		// of any bucket being selected, this is to ensure that
-		// meta are always upto date and correct.
+		// Only site-wide sequences reach this step from healItems.
 		h.settings.Recursive = true
 		return objAPI.HealObjects(h.ctx, minioMetaBucket, metaPrefix, h.settings, func(bucket, object, versionID string, scanMode madmin.HealScanMode) error {
 			if h.isQuitting() {
@@ -863,18 +865,15 @@ func (h *healSequence) healBuckets(objAPI ObjectLayer) error {
 		return h.healBucket(objAPI, h.bucket, false)
 	}
 
-	buckets, err := objAPI.ListBuckets(h.ctx, BucketOptions{})
-	if err != nil {
-		return errFnHealFromAPIErr(h.ctx, err)
-	}
-
+	buckets := h.buckets
+	h.buckets = nil
 	// Heal latest buckets first.
 	sort.Slice(buckets, func(i, j int) bool {
 		return buckets[i].Created.After(buckets[j].Created)
 	})
 
 	for _, bucket := range buckets {
-		if err = h.healBucket(objAPI, bucket.Name, false); err != nil {
+		if err := h.healBucket(objAPI, bucket.Name, false); err != nil {
 			return err
 		}
 	}

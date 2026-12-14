@@ -272,6 +272,7 @@ func (sys *BucketTargetSys) ListTargets(ctx context.Context, bucket, arnType str
 		if ts, err := sys.ListBucketTargets(ctx, bucket); err == nil {
 			for _, t := range ts.Targets {
 				if string(t.Type) == arnType || arnType == "" {
+					t.SourceBucket = bucket
 					if hs, ok := h[t.URL().Host]; ok {
 						t.TotalDowntime = hs.offlineDuration
 						t.Online = hs.Online
@@ -290,9 +291,11 @@ func (sys *BucketTargetSys) ListTargets(ctx context.Context, bucket, arnType str
 	}
 	sys.RLock()
 	defer sys.RUnlock()
-	for _, tgts := range sys.targetsMap {
+	for source, tgts := range sys.targetsMap {
 		for _, t := range tgts {
 			if string(t.Type) == arnType || arnType == "" {
+				// The map key identifies the owning bucket even for older target records.
+				t.SourceBucket = source
 				if hs, ok := h[t.URL().Host]; ok {
 					t.TotalDowntime = hs.offlineDuration
 					t.Online = hs.Online

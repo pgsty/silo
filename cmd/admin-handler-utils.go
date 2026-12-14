@@ -25,6 +25,7 @@ import (
 
 	"github.com/minio/kms-go/kes"
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/config"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -66,6 +67,70 @@ func validateAdminReq(ctx context.Context, w http.ResponseWriter, r *http.Reques
 	}
 	writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 	return nil, auth.Credentials{}
+}
+
+// validateAdminBucketReq is for operations requiring a single named bucket.
+func validateAdminBucketReq(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.AdminAction, bucket string) (ObjectLayer, auth.Credentials) {
+	objectAPI, cred, _ := authorizeAdminBucket(ctx, w, r, action, bucket, false)
+	return objectAPI, cred
+}
+
+// authorizeAdminBucket checks the same bucket the handler will use. Operations
+// spanning multiple buckets retain their original request-level permission check.
+func authorizeAdminBucket(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.AdminAction, bucket string, allowEmpty bool) (ObjectLayer, auth.Credentials, bool) {
+	objectAPI := adminObjectLayer(ctx, w, r)
+	if objectAPI == nil {
+		return nil, auth.Credentials{}, false
+	}
+
+	cred, owner, code := validateAdminSignature(ctx, r, "")
+	if code == ErrNone {
+		code = checkAdminBucketAction(r, cred, owner, action, bucket, allowEmpty)
+	}
+	if code != ErrNone {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+		return nil, auth.Credentials{}, false
+	}
+	return objectAPI, cred, owner
+}
+
+func checkAdminBucketAction(r *http.Request, cred auth.Credentials, owner bool, action policy.AdminAction, bucket string, allowEmpty bool) APIErrorCode {
+	if (!allowEmpty || bucket != "") && s3utils.CheckValidBucketName(bucket) != nil {
+		return ErrInvalidBucketName
+	}
+	if !adminActionAllowed(r, cred, owner, action, bucket) {
+		return ErrAccessDenied
+	}
+	return ErrNone
+}
+
+// validateAdminBucketScope also accepts an empty bucket. Callers must check
+// every concrete bucket with the returned function before using it.
+func validateAdminBucketScope(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.AdminAction, bucket string) (ObjectLayer, func(string) APIErrorCode) {
+	objectAPI, cred, owner := authorizeAdminBucket(ctx, w, r, action, bucket, true)
+	if objectAPI == nil {
+		return nil, nil
+	}
+	if bucket != "" {
+		return objectAPI, func(name string) APIErrorCode {
+			if name != bucket {
+				return ErrAccessDenied
+			}
+			return ErrNone
+		}
+	}
+
+	// Archive entries and backlog records can repeat a bucket many times.
+	// Decisions are local to this request and used serially by the handler.
+	checked := make(map[string]APIErrorCode)
+	return objectAPI, func(name string) APIErrorCode {
+		if code, found := checked[name]; found {
+			return code
+		}
+		code := checkAdminBucketAction(r, cred, owner, action, name, false)
+		checked[name] = code
+		return code
+	}
 }
 
 // AdminError - is a generic error for all admin APIs.
