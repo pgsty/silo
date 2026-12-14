@@ -161,13 +161,14 @@ func TestSFTPLDAPKeyLogin(t *testing.T) {
 		},
 	}
 	conn := newSSHConnMock("READER")
-	if perms, err := processLDAPAuthentication(key, nil, conn.User(), dir); !errors.Is(err, errSFTPUserHasNoPolicies) || perms != nil {
+	directory := ftpLoginDirectory{dir, conn.RemoteAddr}
+	if perms, err := processLDAPAuthentication(key, nil, conn.User(), directory); !errors.Is(err, errSFTPUserHasNoPolicies) || perms != nil {
 		t.Fatal("a directory key login requires a policy")
 	}
 	_, err = sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
 	mustIAM(t, err)
 
-	pending, err := processLDAPAuthentication(key, nil, conn.User(), dir)
+	pending, err := processLDAPAuthentication(key, nil, conn.User(), directory)
 	mustIAM(t, err)
 	accounts, err := sys.ListSTSAccounts(ctx, dir.dn)
 	mustIAM(t, err)

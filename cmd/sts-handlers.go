@@ -300,8 +300,8 @@ func getTokenSigningKey() (string, error) {
 	return secret, nil
 }
 
-// stsLDAPLoginRateLimiter throttles LDAP STS logins per source IP. It does not
-// bucket by username on purpose: a username-keyed bucket is shared across all
+// stsLDAPLoginRateLimiter limits LDAP password logins per source IP across
+// STS, FTP and SFTP. A username-keyed bucket would be shared across all
 // sources, so a single client sending bad-password attempts for a known account
 // could keep that account's bucket drained and lock the legitimate user out.
 //

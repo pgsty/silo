@@ -37,6 +37,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio/internal/auth"
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
+	"github.com/minio/minio/internal/handlers"
 	"github.com/pgsty/silo-pkg/v3/mimedb"
 	ftp "goftp.io/server/v2"
 )
@@ -273,6 +274,33 @@ type ftpDirectory interface {
 	GetExpiryDuration(string) (time.Duration, error)
 }
 
+var errLDAPLoginThrottled = errors.New("LDAP login throttled, please retry later")
+
+// ftpLoginDirectory shares the STS password login limit with FTP and SFTP.
+// Only a password bind needs the connection's peer address.
+type ftpLoginDirectory struct {
+	ftpDirectory
+	remoteAddr func() net.Addr
+}
+
+func (d ftpLoginDirectory) Bind(username, password string) (*idldap.User, []string, error) {
+	var sourceIP string
+	if addr := d.remoteAddr(); addr != nil {
+		sourceIP = handlers.CanonicalSourceIP(addr.String())
+	}
+	reservation := globalSTSLDAPLoginRateLimiter.Reserve(sourceIP)
+	if reservation == nil {
+		return nil, nil, errLDAPLoginThrottled
+	}
+	defer reservation.Cancel()
+
+	user, groups, err := d.ftpDirectory.Bind(username, password)
+	if idldap.IsAuthError(err) {
+		reservation.Commit()
+	}
+	return user, groups, err
+}
+
 const ftpSessionLogin = "silo.ftpLogin"
 
 // An access key and an LDAP username can have the same spelling. Keep the
@@ -286,10 +314,11 @@ func (driver *ftpDriver) CheckPasswd(c *ftp.Context, username, password string) 
 	stopFn := globalFtpMetrics.log(c, username)
 	defer stopFn(0, err)
 
-	return checkFTPPasswd(c.Sess, username, password, &globalIAMSys.LDAPConfig)
+	directory := ftpLoginDirectory{&globalIAMSys.LDAPConfig, c.Sess.RemoteAddr}
+	return checkFTPPasswd(c.Sess, username, password, directory)
 }
 
-func checkFTPPasswd(sess *ftp.Session, username, password string, directory ftpDirectory) (bool, error) {
+func checkFTPPasswd(sess *ftp.Session, username, password string, directory ftpLoginDirectory) (bool, error) {
 	// goftp only replaces LoginUser after a successful password check.
 	accept := func(ldapDN string) (bool, error) {
 		sess.Data[ftpSessionLogin] = ftpLogin{username: username, ldapDN: ldapDN}

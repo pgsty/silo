@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -140,12 +142,20 @@ type ftpTestDirectory struct {
 	attributes map[string][]string
 	groups     []string
 	binds      int
+	bindErr    error
+}
+
+func (d *ftpTestDirectory) from(addr net.Addr) ftpLoginDirectory {
+	return ftpLoginDirectory{d, func() net.Addr { return addr }}
 }
 
 func (d *ftpTestDirectory) Enabled() bool { return true }
 
 func (d *ftpTestDirectory) Bind(username, password string) (*idldap.User, []string, error) {
 	d.binds++
+	if d.bindErr != nil {
+		return nil, nil, d.bindErr
+	}
 	if password != "directory-password" {
 		return nil, nil, errAuthentication
 	}
@@ -166,6 +176,63 @@ func (d *ftpTestDirectory) GetExpiryDuration(string) (time.Duration, error) {
 	return time.Hour, nil
 }
 
+func TestFTPLDAPLoginLimit(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	dir := &ftpTestDirectory{username: "reader", dn: "uid=reader,dc=example,dc=org"}
+	_, err := sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
+	mustIAM(t, err)
+
+	sess := &ftp.Session{Data: make(map[string]any)}
+	ftpPeer := dir.from(&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1200})
+	sftpPeer := dir.from(&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1300})
+	req := &http.Request{RemoteAddr: "192.0.2.1:1400"}
+	const password = "directory-password"
+
+	withGlobalSTSLDAPLoginRateLimiterForTest(newSTSLDAPLoginRateLimiter(time.Hour, 1, time.Hour), func() {
+		held := reserveSTSLDAPLogin(req)
+		if held == nil {
+			t.Fatal("expected an initial STS reservation")
+		}
+		if ok, err := checkFTPPasswd(sess, dir.username, password, ftpPeer); ok || !errors.Is(err, errLDAPLoginThrottled) || dir.binds != 0 {
+			t.Fatalf("FTP must respect an outstanding STS reservation, got ok=%t err=%v binds=%d", ok, err, dir.binds)
+		}
+		held.Cancel()
+
+		if ok, err := checkFTPPasswd(sess, dir.username, password, ftpPeer); !ok || err != nil {
+			t.Fatalf("FTP login failed after cancellation: %v", err)
+		}
+		login := sess.Data[ftpSessionLogin]
+		dir.bindErr = io.ErrUnexpectedEOF
+		if ok, err := checkFTPPasswd(sess, dir.username, password, ftpPeer); ok || !errors.Is(err, dir.bindErr) {
+			t.Fatalf("expected a directory error after successful login, got ok=%t err=%v", ok, err)
+		}
+
+		dir.bindErr = matchingAuthError{}
+		if perms, err := processLDAPAuthentication(nil, []byte(password), dir.username, sftpPeer); perms != nil || !idldap.IsAuthError(err) {
+			t.Fatalf("expected an SFTP bind after a directory error, got %v", err)
+		}
+		dir.bindErr = nil
+		if reserveSTSLDAPLogin(req) != nil {
+			t.Fatal("STS must count the SFTP authentication failure")
+		}
+		before := dir.binds
+		if ok, err := checkFTPPasswd(sess, dir.username, password, ftpPeer); ok || !errors.Is(err, errLDAPLoginThrottled) {
+			t.Fatalf("expected FTP throttling, got ok=%t err=%v", ok, err)
+		}
+		if perms, err := processLDAPAuthentication(nil, []byte(password), dir.username, sftpPeer); perms != nil || !errors.Is(err, errLDAPLoginThrottled) {
+			t.Fatalf("expected SFTP throttling, got %v", err)
+		}
+		if dir.binds != before || sess.Data[ftpSessionLogin] != login {
+			t.Fatal("throttled logins must leave the directory and current FTP login untouched")
+		}
+
+		other := dir.from(&net.TCPAddr{IP: net.ParseIP("192.0.2.2"), Port: 1200})
+		if ok, err := checkFTPPasswd(sess, dir.username, password, other); !ok || err != nil {
+			t.Fatalf("independent peer login failed: %v", err)
+		}
+	})
+}
+
 func TestFTPPasswordIdentities(t *testing.T) {
 	ctx, sys, _ := prepareIAMRevisionFixture(t)
 	sa, _, err := sys.NewServiceAccount(ctx, "ftp-parent", nil, newServiceAccountOpts{
@@ -173,6 +240,7 @@ func TestFTPPasswordIdentities(t *testing.T) {
 	})
 	mustIAM(t, err)
 	dir := &ftpTestDirectory{username: "reader", dn: "uid=reader,dc=example,dc=org"}
+	directory := dir.from(nil)
 	_, err = sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
 	mustIAM(t, err)
 
@@ -191,7 +259,7 @@ func TestFTPPasswordIdentities(t *testing.T) {
 		sess := &ftp.Session{Data: make(map[string]any)}
 		login := func(password string) ftpLogin {
 			t.Helper()
-			ok, err := checkFTPPasswd(sess, sa.AccessKey, password, dir)
+			ok, err := checkFTPPasswd(sess, sa.AccessKey, password, directory)
 			if err != nil || !ok {
 				t.Fatalf("login failed: %v", err)
 			}
@@ -209,7 +277,7 @@ func TestFTPPasswordIdentities(t *testing.T) {
 		mustIAM(t, err)
 		checkDirectoryUser(t, value.AccessKeyID, value.SessionToken)
 
-		if ok, err := checkFTPPasswd(sess, sa.AccessKey, "incorrect", dir); ok || err != nil || sess.Data[ftpSessionLogin] != ldapLogin {
+		if ok, err := checkFTPPasswd(sess, sa.AccessKey, "incorrect", directory); ok || err != nil || sess.Data[ftpSessionLogin] != ldapLogin {
 			t.Fatal("failed password check changed the active FTP login")
 		}
 		before := dir.binds
@@ -225,15 +293,15 @@ func TestFTPPasswordIdentities(t *testing.T) {
 
 	t.Run("SFTP", func(t *testing.T) {
 		before := dir.binds
-		perms, err := processLDAPAuthentication(nil, []byte(sa.SecretKey), sa.AccessKey, dir)
+		perms, err := processLDAPAuthentication(nil, []byte(sa.SecretKey), sa.AccessKey, directory)
 		mustIAM(t, err)
 		if dir.binds != before || perms.CriticalOptions["AccessKey"] != sa.AccessKey || perms.CriticalOptions["SessionToken"] != "" {
 			t.Fatal("expected service account permissions without a bind")
 		}
-		perms, err = processLDAPAuthentication(nil, []byte("directory-password"), sa.AccessKey, dir)
+		perms, err = processLDAPAuthentication(nil, []byte("directory-password"), sa.AccessKey, directory)
 		mustIAM(t, err)
 		checkDirectoryUser(t, perms.CriticalOptions["AccessKey"], perms.CriticalOptions["SessionToken"])
-		if perms, err = processLDAPAuthentication(nil, []byte("incorrect"), sa.AccessKey, dir); err == nil || perms != nil {
+		if perms, err = processLDAPAuthentication(nil, []byte("incorrect"), sa.AccessKey, directory); err == nil || perms != nil {
 			t.Fatal("invalid password returned permissions")
 		}
 	})
@@ -242,17 +310,18 @@ func TestFTPPasswordIdentities(t *testing.T) {
 func TestFTPLoginConstraints(t *testing.T) {
 	ctx, sys, _ := prepareIAMRevisionFixture(t)
 	dir := &ftpTestDirectory{username: "reader", dn: "uid=reader,dc=example,dc=org"}
+	directory := dir.from(nil)
 	sess := &ftp.Session{Data: make(map[string]any)}
-	if ok, err := checkFTPPasswd(sess, dir.username, "directory-password", dir); err != nil || ok || sess.Data[ftpSessionLogin] != nil {
+	if ok, err := checkFTPPasswd(sess, dir.username, "directory-password", directory); err != nil || ok || sess.Data[ftpSessionLogin] != nil {
 		t.Fatal("directory login requires a policy")
 	}
-	if perms, err := processLDAPAuthentication(nil, []byte("directory-password"), dir.username, dir); !errors.Is(err, errSFTPUserHasNoPolicies) || perms != nil {
+	if perms, err := processLDAPAuthentication(nil, []byte("directory-password"), dir.username, directory); !errors.Is(err, errSFTPUserHasNoPolicies) || perms != nil {
 		t.Fatal("SFTP directory login requires a policy")
 	}
 
 	_, err := sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
 	mustIAM(t, err)
-	ok, err := checkFTPPasswd(sess, dir.username, "directory-password", dir)
+	ok, err := checkFTPPasswd(sess, dir.username, "directory-password", directory)
 	if err != nil || !ok {
 		t.Fatalf("directory login failed: %v", err)
 	}

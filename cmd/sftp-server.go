@@ -148,12 +148,13 @@ func sshPasswordAuth(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) 
 }
 
 func authenticateSSHConnection(c ssh.ConnMetadata, key ssh.PublicKey, pass []byte) (*ssh.Permissions, error) {
+	directory := ftpLoginDirectory{&globalIAMSys.LDAPConfig, c.RemoteAddr}
 	user, found := strings.CutSuffix(c.User(), "=ldap")
 	if found {
-		if !globalIAMSys.LDAPConfig.Enabled() {
+		if !directory.Enabled() {
 			return nil, errSFTPLDAPNotEnabled
 		}
-		return processLDAPAuthentication(key, pass, user, &globalIAMSys.LDAPConfig)
+		return processLDAPAuthentication(key, pass, user, directory)
 	}
 
 	user, found = strings.CutSuffix(c.User(), "=svc")
@@ -161,8 +162,8 @@ func authenticateSSHConnection(c ssh.ConnMetadata, key ssh.PublicKey, pass []byt
 		goto internalAuth
 	}
 
-	if globalIAMSys.LDAPConfig.Enabled() {
-		perms, _ := processLDAPAuthentication(key, pass, user, &globalIAMSys.LDAPConfig)
+	if directory.Enabled() {
+		perms, _ := processLDAPAuthentication(key, pass, user, directory)
 		if perms != nil {
 			return perms, nil
 		}
@@ -219,7 +220,7 @@ type sftpLDAPLogin struct {
 	expiry time.Duration
 }
 
-func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, directory ftpDirectory) (perms *ssh.Permissions, err error) {
+func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, directory ftpLoginDirectory) (perms *ssh.Permissions, err error) {
 	var lookupResult *idldap.User
 	var targetGroups []string
 
