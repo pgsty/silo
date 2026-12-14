@@ -31,12 +31,26 @@ import (
 	"github.com/minio/minio/internal/auth"
 )
 
-// Tests the part number list validation of the CompleteMultipartUpload handler.
-// The list must be strictly increasing: duplicate or out-of-order part numbers
-// are rejected with InvalidPartOrder, and the rejection must happen before the
-// target object is assembled. Only the ordering is constrained - part numbers
-// need not start at 1 and need not be consecutive, so [1,3] and [5,9] are both
-// legal and must be accepted.
+func TestValidateCompletePartNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		number int
+		want   APIErrorCode
+	}{
+		{-1, ErrInvalidPart},
+		{0, ErrInvalidPart},
+		{1, ErrNone},
+		{globalMaxPartID, ErrNone},
+		{globalMaxPartID + 1, ErrInvalidMaxParts},
+	} {
+		got := validateCompletePartNumbers([]CompletePart{{PartNumber: tc.number}})
+		if got != tc.want {
+			t.Errorf("part number %d: got %v, want %v", tc.number, got, tc.want)
+		}
+	}
+}
+
+// Completion accepts strictly increasing part numbers in the upload range,
+// including gaps. Rejected lists must leave the upload available for retry.
 func TestAPICompleteMultipartHandlerPartOrder(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
@@ -109,11 +123,20 @@ func testAPICompleteMultipartHandlerPartOrder(obj ObjectLayer, instanceType, buc
 			expectedErr:        ErrInvalidPartOrder,
 		},
 
-		// Regression guard. The order loop starts at index 1 and so is a no-op
-		// for an empty list; an empty list is only rejected because the handler
-		// screens it out first. This pins that dependency down - without the
-		// len()==0 check the empty list reaches readParts() and panics the
-		// process on partMetaPaths[0] in xl-storage-disk-id-check.go.
+		{
+			name:               "part-below-minimum",
+			upload:             []int{1},
+			complete:           []int{0, 1},
+			expectedRespStatus: http.StatusBadRequest,
+			expectedErr:        ErrInvalidPart,
+		},
+		{
+			name:               "part-above-maximum",
+			upload:             []int{1},
+			complete:           []int{1, globalMaxPartID + 1},
+			expectedRespStatus: http.StatusBadRequest,
+			expectedErr:        ErrInvalidMaxParts,
+		},
 		{
 			name:               "empty-parts",
 			upload:             []int{1},
@@ -122,9 +145,7 @@ func testAPICompleteMultipartHandlerPartOrder(obj ObjectLayer, instanceType, buc
 			expectedErr:        ErrMissingPart,
 		},
 
-		// Regression guard. Legal lists that must keep working. Part numbers
-		// only have to increase: they need not start at 1 and need not be
-		// consecutive, so none of these may be rejected.
+		// Valid part numbers need not start at 1 or be consecutive.
 		{
 			name:               "single-part",
 			upload:             []int{1},

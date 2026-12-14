@@ -1127,6 +1127,27 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 	writeSuccessResponseHeadersOnly(w)
 }
 
+// validateCompletePartNumbers enforces the same bounds as part uploads.
+// Strict ordering limits the list to globalMaxPartID entries while allowing
+// gaps and a first part other than 1.
+func validateCompletePartNumbers(parts []CompletePart) APIErrorCode {
+	if len(parts) == 0 {
+		return ErrMissingPart
+	}
+	for i := range parts {
+		n := parts[i].PartNumber
+		switch {
+		case n <= 0:
+			return ErrInvalidPart
+		case isMaxPartID(n):
+			return ErrInvalidMaxParts
+		case i > 0 && n <= parts[i-1].PartNumber:
+			return ErrInvalidPartOrder
+		}
+	}
+	return ErrNone
+}
+
 // CompleteMultipartUploadHandler - Complete multipart upload.
 func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := newContext(r, w, "CompleteMultipartUpload")
@@ -1175,20 +1196,9 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	if len(complMultipartUpload.Parts) == 0 {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingPart), r.URL)
+	if s3Error := validateCompletePartNumbers(complMultipartUpload.Parts); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
-	}
-
-	// The parts list must be strictly increasing by part number. Gaps are
-	// allowed, repeats are not - sort.SliceIsSorted() with a '<' predicate
-	// considers equal neighbors sorted, so it is checked explicitly here,
-	// before anything is assembled into the target object.
-	for i := 1; i < len(complMultipartUpload.Parts); i++ {
-		if complMultipartUpload.Parts[i-1].PartNumber >= complMultipartUpload.Parts[i].PartNumber {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidPartOrder), r.URL)
-			return
-		}
 	}
 
 	// Reject retention or governance headers if set, CompleteMultipartUpload spec
