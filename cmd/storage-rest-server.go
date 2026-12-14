@@ -138,15 +138,15 @@ func (s *storageRESTServer) writeErrorResponse(w http.ResponseWriter, err error)
 // DefaultSkewTime - skew time is 15 minutes between minio peers.
 const DefaultSkewTime = 15 * time.Minute
 
-// validateStorageRequestToken will validate the token against the provided audience.
+// validateStorageRequestToken verifies an internode token.
 func validateStorageRequestToken(token string) error {
 	claims := xjwt.NewStandardClaims()
 	if err := xjwt.ParseWithStandardClaims(token, claims, []byte(globalActiveCred.SecretKey)); err != nil {
 		return errAuthentication
 	}
 
-	owner := claims.AccessKey == globalActiveCred.AccessKey || claims.Subject == globalActiveCred.AccessKey
-	if !owner {
+	// authenticateNode sets accessKey explicitly. Other token types can share the same subject.
+	if claims.AccessKey != globalActiveCred.AccessKey {
 		return errAuthentication
 	}
 

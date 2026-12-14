@@ -93,6 +93,42 @@ func TestWebRequestAuthenticate(t *testing.T) {
 	}
 }
 
+func TestValidateStorageRequestToken(t *testing.T) {
+	creds := globalActiveCred
+	token, err := authenticateNode(creds.AccessKey, creds.SecretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateStorageRequestToken(token); err != nil {
+		t.Fatalf("valid node token: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		accessKey string
+		subject   string
+		wantErr   error
+	}{
+		{name: "access key only", accessKey: creds.AccessKey},
+		{name: "missing access key", subject: creds.AccessKey, wantErr: errAuthentication},
+		{name: "different access key", accessKey: "other", subject: creds.AccessKey, wantErr: errAuthentication},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := xjwt.NewStandardClaims()
+			claims.SetExpiry(UTCNow().Add(defaultInterNodeJWTExpiry))
+			claims.AccessKey = tc.accessKey
+			claims.Subject = tc.subject
+			token, err := jwtgo.NewWithClaims(jwtgo.SigningMethodHS512, claims).SignedString([]byte(creds.SecretKey))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := validateStorageRequestToken(token); got != tc.wantErr {
+				t.Errorf("validateStorageRequestToken() = %v, want %v", got, tc.wantErr)
+			}
+		})
+	}
+}
+
 func BenchmarkParseJWTStandardClaims(b *testing.B) {
 	ctx, cancel := context.WithCancel(b.Context())
 	defer cancel()
