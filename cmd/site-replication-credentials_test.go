@@ -493,6 +493,11 @@ func TestSiteReplicationJoinOwner(t *testing.T) {
 	}
 	f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
 
+	_, err = globalIAMSys.UpdateServiceAccount(f.ctx, siteReplicatorSvcAcc, updateServiceAccountOpts{status: auth.AccountOff})
+	mustIAM(t, err)
+	if err := c.PeerJoinReq(f.ctx, req, account.Credentials); !errors.Is(err, errSRJoinOwner) {
+		t.Fatalf("extension must use an active account: %v", err)
+	}
 	mustIAM(t, globalIAMSys.DeleteServiceAccount(f.ctx, siteReplicatorSvcAcc, false))
 	if err := c.PeerJoinReq(f.ctx, req, account.Credentials); !errors.Is(err, errSRJoinOwner) {
 		t.Fatalf("extension must not create an account: %v", err)

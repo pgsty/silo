@@ -2181,7 +2181,10 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 				}
 				if child.Credentials.IsServiceAccount() {
 					childCtx, _ := iamChildDeletionContext(cleanupCtx, child)
-					if err := store.deleteUserIdentity(childCtx, key, svcUser); err != nil && !errors.Is(err, errIAMStaleUpdate) {
+					// A site-local account found in place of the cached child
+					// is outside this revocation. The parent change still stands.
+					err := store.deleteUserIdentity(childCtx, key, svcUser)
+					if err != nil && !errors.Is(err, errIAMStaleUpdate) && !errors.Is(err, errIAMLocalCredential) {
 						cleanupErrors = append(cleanupErrors, err)
 					}
 				}

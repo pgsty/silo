@@ -670,7 +670,7 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 		}
 	case err == nil && extending:
 		// An extension reuses the current account. Rotation is separate.
-		if account.Credentials.SecretKey != caller.SecretKey || account.Credentials.SecretKey != arg.SvcAcctSecretKey {
+		if !account.Credentials.IsValid() || account.Credentials.SecretKey != caller.SecretKey || account.Credentials.SecretKey != arg.SvcAcctSecretKey {
 			return errSRJoinOwner
 		}
 	case err == nil && account.Credentials.ParentUser != caller.AccessKey:
@@ -1411,7 +1411,8 @@ func checkPeerIAMKey(key string) error {
 
 // PeerIAMUserChangeHandler - copies IAM user to local.
 func (c *SiteReplicationSys) PeerIAMUserChangeHandler(ctx context.Context, change *madmin.SRIAMUser, updatedAt time.Time) error {
-	ctx = withIAMReplicationTime(ctx, updatedAt)
+	// User revocation may also clean up service accounts from the cache.
+	ctx = withPeerIAMCredential(ctx, updatedAt)
 	if change == nil {
 		return errSRInvalidRequest(errInvalidArgument)
 	}
@@ -1672,6 +1673,11 @@ func (c *SiteReplicationSys) PeerSTSAccHandler(ctx context.Context, stsCred *mad
 	}
 
 	mapClaims := claims.Map()
+	// Some identity providers omit the parent claim. When present, it
+	// must also be in scope for site replication.
+	if parent, ok := mapClaims[parentClaim].(string); ok && isSiteLocalIAMKey(parent) {
+		return errSRInvalidRequest(errIAMLocalCredential)
+	}
 	expiry, err := auth.ExpToInt64(mapClaims["exp"])
 	if err != nil {
 		return fmt.Errorf("Expiry claim was not found: %v: %w", mapClaims, err)

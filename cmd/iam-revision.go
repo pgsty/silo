@@ -167,7 +167,8 @@ func loadIAMRevision(ctx context.Context, store IAMStorageAPI, path string) (iam
 }
 
 func (r iamRevision) localCredentialConflict(ctx context.Context) bool {
-	return !r.Deleted && isSiteLocalIAMKey(r.Credentials.ParentUser) && iamReplicationMetaOf(ctx).peerCredential
+	return !r.Deleted && iamReplicationMetaOf(ctx).peerCredential &&
+		(isSiteLocalIAMKey(r.Credentials.AccessKey) || isSiteLocalIAMKey(r.Credentials.ParentUser))
 }
 
 func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, deleting bool) error {
