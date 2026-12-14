@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -28,7 +29,12 @@ func TestBatchRotationContextValidation(t *testing.T) {
 			t.Fatalf("accepted invalid context %q", encoded)
 		}
 	}
-	for _, raw := range []string{"", `{}`, `null`, `{"tenant":"acme"}`} {
+	maxTenant := strings.Repeat("a", base64.StdEncoding.DecodedLen(maxHeaderSize)-len(`{"tenant":""}`))
+	oversized := base64.StdEncoding.EncodeToString([]byte(`{"tenant":"` + maxTenant + `a"}`))
+	if err := (BatchJobKeyRotateEncryption{Type: ssekms, Key: "key", Context: oversized}).Validate(); !errors.Is(err, errInvalidArgument) {
+		t.Fatalf("oversized context: got %v, want errInvalidArgument", err)
+	}
+	for _, raw := range []string{"", `{}`, `null`, `{"tenant":"acme"}`, `{"tenant":"` + maxTenant + `"}`} {
 		encoded := base64.StdEncoding.EncodeToString([]byte(raw))
 		if raw == "" {
 			encoded = ""

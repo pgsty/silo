@@ -22,6 +22,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
 
 	xhttp "github.com/minio/minio/internal/http"
@@ -29,6 +30,7 @@ import (
 )
 
 func TestKMSParseHTTPContext(t *testing.T) {
+	maxTenant := strings.Repeat("a", base64.StdEncoding.DecodedLen(MaxKMSContextSize)-len(`{"tenant":""}`))
 	for _, tc := range []struct {
 		name, raw string
 		want      kms.Context
@@ -38,6 +40,8 @@ func TestKMSParseHTTPContext(t *testing.T) {
 		{name: "empty", raw: `{}`, want: kms.Context{}},
 		{name: "null", raw: `null`},
 		{name: "unicode", raw: `{"区域":"杭州","emoji":"🔑","�":"replacement"}`, want: kms.Context{"区域": "杭州", "emoji": "🔑", "�": "replacement"}},
+		{name: "at-limit", raw: `{"tenant":"` + maxTenant + `"}`, want: kms.Context{"tenant": maxTenant}},
+		{name: "over-limit", raw: `{"tenant":"` + maxTenant + `a"}`, invalid: true},
 		{name: "array", raw: `[]`, invalid: true},
 		{name: "invalid-json", raw: `not-json`, invalid: true},
 		{name: "trailing-json", raw: `{"tenant":"ok"} {}`, invalid: true},

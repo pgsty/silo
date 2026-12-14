@@ -98,6 +98,9 @@ func batchKeyRotateContext(encoded string) (kms.Context, error) {
 	if encoded == "" {
 		return ctx, nil
 	}
+	if len(encoded) > crypto.MaxKMSContextSize {
+		return nil, fmt.Errorf("KMS context is too large: %w", errInvalidArgument)
+	}
 	b, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return nil, err

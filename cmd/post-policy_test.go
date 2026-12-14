@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -596,6 +597,21 @@ func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 				if rec.Code != http.StatusBadRequest {
 					t.Fatalf("%s returned %d, want 400: %s", bad.name, rec.Code, rec.Body.String())
 				}
+			}
+
+			// A signed form must respect the same encoded context limit as a header.
+			raw := `{"tenant":"` + strings.Repeat("a", base64.StdEncoding.DecodedLen(maxHeaderSize)) + `"}`
+			tooLarge := postSignedForm(user, map[string]string{
+				xhttp.AmzServerSideEncryption:           xhttp.AmzEncryptionKMS,
+				xhttp.AmzServerSideEncryptionKmsID:      keyID,
+				xhttp.AmzServerSideEncryptionKmsContext: base64.StdEncoding.EncodeToString([]byte(raw)),
+			})
+			var response APIErrorResponse
+			if err := xml.Unmarshal(tooLarge.Body.Bytes(), &response); err != nil || tooLarge.Code != http.StatusBadRequest || response.Code != "InvalidArgument" {
+				t.Fatalf("oversized context: got %d %s, want 400 InvalidArgument (decode: %v)", tooLarge.Code, tooLarge.Body.String(), err)
+			}
+			if _, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/upload.txt", ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("expected no object after rejected upload, got %v", err)
 			}
 
 			rec := postSignedForm(user, map[string]string{

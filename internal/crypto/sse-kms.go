@@ -32,6 +32,10 @@ import (
 	"github.com/minio/minio/internal/logger"
 )
 
+// MaxKMSContextSize limits a base64-encoded context supplied for encryption.
+// Apply the S3 request header budget to POST fields and batch options too.
+const MaxKMSContextSize = 8 * 1024
+
 type ssekms struct{}
 
 var (
@@ -82,6 +86,10 @@ func (ssekms) ParseHTTP(h http.Header) (string, kms.Context, error) {
 			Err:     "KMS context must be valid base64-encoded JSON with string values",
 		}
 		if len(context) == 0 {
+			return "", nil, invalidContext
+		}
+		if len(context[0]) > MaxKMSContextSize {
+			invalidContext.Err = "KMS context is too large"
 			return "", nil, invalidContext
 		}
 		b, err := base64.StdEncoding.DecodeString(context[0])
