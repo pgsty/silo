@@ -946,13 +946,22 @@ func isPutActionAllowedWithCred(bucketName, objectName string, r *http.Request, 
 		return ErrNone
 	}
 
+	conditionCred := cred
+	if cred.AccessKey == "" {
+		conditionCred = auth.AnonymousCredentials
+	}
+	conditions := getConditionValuesWithTags(r, "", conditionCred, "", requestTags)
+	return isPutActionAllowedWithConditions(bucketName, objectName, action, conditions, cred, owner)
+}
+
+func isPutActionAllowedWithConditions(bucketName, objectName string, action policy.Action, conditions map[string][]string, cred auth.Credentials, owner bool) APIErrorCode {
 	if cred.AccessKey == "" {
 		if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
 			Action:          action,
 			BucketName:      bucketName,
-			ConditionValues: getConditionValuesWithTags(r, "", auth.AnonymousCredentials, "", requestTags),
+			ConditionValues: conditions,
 			IsOwner:         false,
 			ObjectName:      objectName,
 		}) {
@@ -966,7 +975,7 @@ func isPutActionAllowedWithCred(bucketName, objectName string, r *http.Request, 
 		Groups:          cred.Groups,
 		Action:          action,
 		BucketName:      bucketName,
-		ConditionValues: getConditionValuesWithTags(r, "", cred, "", requestTags),
+		ConditionValues: conditions,
 		ObjectName:      objectName,
 		IsOwner:         owner,
 		Claims:          cred.Claims,

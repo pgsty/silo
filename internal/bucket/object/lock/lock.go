@@ -305,13 +305,13 @@ func (config *Config) ToRetention() Retention {
 	return r
 }
 
-// Maximum 4KiB size per object lock config.
-const maxObjectLockConfigSize = 1 << 12
+// MaxObjectLockConfigSize limits Object Lock configuration and legal hold XML.
+const MaxObjectLockConfigSize = 1 << 12
 
 // ParseObjectLockConfig parses ObjectLockConfig from xml
 func ParseObjectLockConfig(reader io.Reader) (*Config, error) {
 	config := Config{}
-	if err := xml.NewDecoder(io.LimitReader(reader, maxObjectLockConfigSize)).Decode(&config); err != nil {
+	if err := xml.NewDecoder(io.LimitReader(reader, MaxObjectLockConfigSize)).Decode(&config); err != nil {
 		return nil, err
 	}
 
@@ -582,7 +582,7 @@ func (l *ObjectLegalHold) IsEmpty() bool {
 
 // ParseObjectLegalHold decodes the XML into ObjectLegalHold
 func ParseObjectLegalHold(reader io.Reader) (hold *ObjectLegalHold, err error) {
-	buf, err := io.ReadAll(io.LimitReader(reader, maxObjectLockConfigSize))
+	buf, err := io.ReadAll(io.LimitReader(reader, MaxObjectLockConfigSize))
 	if err != nil {
 		return nil, err
 	}

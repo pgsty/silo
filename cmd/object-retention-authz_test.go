@@ -240,6 +240,106 @@ func testAPIPutObjectRetentionAuthorization(obj ObjectLayer, instanceType, bucke
 	})
 }
 
+func TestAPIPutObjectLegalHoldAuthorization(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:                 t,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true, LockEnabled: true},
+		objAPITest:        testAPIPutObjectLegalHoldAuthorization,
+	})
+}
+
+func testAPIPutObjectLegalHoldAuthorization(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+	allowOn := newRetentionPolicyUser(t, instance, `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::`+bucket+`/*",
+			"Condition": {"StringEquals": {"s3:object-lock-legal-hold": "ON"}}
+		}]
+	}`)
+	denyOff := newRetentionPolicyUser(t, instance, `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{"Effect": "Allow", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::`+bucket+`/*"},
+			{"Effect": "Deny", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::`+bucket+`/*",
+			 "Condition": {"StringEquals": {"s3:object-lock-legal-hold": "OFF"}}}
+		]
+	}`)
+	bucketPolicy := []byte(`{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow", "Principal": "*", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::` + bucket + `/*",
+			"Condition": {"StringEquals": {"s3:object-lock-legal-hold": "ON"}}
+		}]
+	}`)
+	if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketPolicyConfig, bucketPolicy); err != nil {
+		t.Fatal(err)
+	}
+
+	const on = `<LegalHold><Status>ON</Status></LegalHold>`
+	const off = `<LegalHold><Status>OFF</Status></LegalHold>`
+	maxOn := on + strings.Repeat(" ", objectlock.MaxObjectLockConfigSize-len(on))
+	for _, tc := range []struct {
+		name   string
+		cred   auth.Credentials
+		body   string
+		header string
+		want   int
+	}{
+		{"conditional-allow", allowOn, on, "", http.StatusOK},
+		{"conditional-allow-with-header", allowOn, on, "OFF", http.StatusOK},
+		{"condition-unmet", allowOn, off, "", http.StatusForbidden},
+		{"explicit-deny", denyOff, off, "", http.StatusForbidden},
+		{"anonymous-allow", auth.AnonymousCredentials, on, "", http.StatusOK},
+		{"anonymous-deny", auth.AnonymousCredentials, off, "", http.StatusForbidden},
+		{"owner", root, off, "", http.StatusOK},
+		{"at-limit", allowOn, maxOn, "", http.StatusOK},
+		{"over-limit", allowOn, maxOn + " ", "", http.StatusBadRequest},
+		{"missing-status", root, "<LegalHold/>", "", http.StatusBadRequest},
+	} {
+		t.Run(instance+"/"+tc.name, func(t *testing.T) {
+			initial, requested := objectlock.LegalHoldOff, objectlock.LegalHoldOn
+			if tc.body == off {
+				initial, requested = objectlock.LegalHoldOn, objectlock.LegalHoldOff
+			}
+			key := "legal-hold/" + tc.name
+			before, err := obj.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{
+				Versioned:   true,
+				UserDefined: map[string]string{strings.ToLower(xhttp.AmzObjectLockLegalHold): string(initial)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := makeTestTargetURL("", bucket, key, url.Values{"legal-hold": {""}, "versionId": {before.VersionID}})
+			headers := make(map[string]string)
+			if tc.header != "" {
+				headers[xhttp.AmzObjectLockLegalHold] = tc.header
+			}
+			rec := retentionAuthzRequest(t, router, tc.cred, http.MethodPut, target, []byte(tc.body), headers)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+			after, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want != http.StatusOK {
+				retentionOverwriteUnchanged(t, before, after)
+			} else if got := objectlock.GetObjectLegalHoldMeta(after.UserDefined).Status; got != requested {
+				t.Errorf("stored legal hold = %q, want %q", got, requested)
+			}
+		})
+	}
+
+	t.Run(instance+"/authorize-before-bucket-lookup", func(t *testing.T) {
+		target := makeTestTargetURL("", "legal-hold-missing", "object", url.Values{"legal-hold": {""}})
+		rec := retentionAuthzRequest(t, router, allowOn, http.MethodPut, target, []byte(on), nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
 // TestAPIVersionAddressedWriteRequiresReplicationTrust covers SN-2026-016: a
 // caller-chosen destination versionId is honored only for trusted replication,
 // and write paths cannot overwrite locked versions via directory keys or
