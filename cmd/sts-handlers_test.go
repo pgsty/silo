@@ -1641,8 +1641,9 @@ func TestSTSTraceBodies(t *testing.T) {
 	router := mux.NewRouter()
 	registerSTSRouter(router)
 
+	const path = "/sts-trace-bodies"
 	form := url.Values{stsAction: {assumeRole}, stsVersion: {stsAPIVersion}}.Encode()
-	req := httptest.NewRequest(http.MethodPost, "http://localhost/", strings.NewReader(form))
+	req := httptest.NewRequest(http.MethodPost, "http://localhost"+path, strings.NewReader(form))
 	req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
 	req.Header.Set(xhttp.AmzContentSha256, getSHA256Hash([]byte(form)))
 	req = signer.SignV4STS(*req, globalActiveCred.AccessKey, globalActiveCred.SecretKey, globalSite.Region())
@@ -1659,15 +1660,28 @@ func TestSTSTraceBodies(t *testing.T) {
 		t.Error("expected placeholders for both STS bodies")
 	}
 
-	// The form handler still records the error response for a missing version.
-	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader("Action="+webIdentity))
-	req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
-	rec, trace = recordHTTPTrace(t, req, router)
-	if rec.Code != http.StatusBadRequest || trace.RespInfo.StatusCode != rec.Code {
-		t.Fatalf("missing version status = %d, trace status = %d", rec.Code, trace.RespInfo.StatusCode)
-	}
-	if string(trace.ReqInfo.Body) != "<BLOB>" || !bytes.Equal(trace.RespInfo.Body, rec.Body.Bytes()) {
-		t.Error("expected only the STS error response in the trace")
+	// Missing fields return a diagnostic response without contacting a provider.
+	const ldapQuery = "Action=" + ldapIdentity + "&Version=" + stsAPIVersion + "&LDAPUsername=&LDAPPassword="
+	for _, tc := range []struct {
+		name, target, body, wantQuery string
+	}{
+		{"missing version", path, "Action=" + webIdentity, ""},
+		{"missing username", path + "?" + ldapQuery + "example", "", ldapQuery + "*REDACTED*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+			req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+			rec, trace := recordHTTPTrace(t, req, router)
+			if rec.Code != http.StatusBadRequest || trace.RespInfo.StatusCode != rec.Code {
+				t.Fatalf("status = %d, trace status = %d", rec.Code, trace.RespInfo.StatusCode)
+			}
+			if trace.ReqInfo.RawQuery != tc.wantQuery || string(trace.ReqInfo.Body) != "<BLOB>" {
+				t.Error("unexpected STS request trace")
+			}
+			if rec.Body.Len() == 0 || !bytes.Equal(trace.RespInfo.Body, rec.Body.Bytes()) {
+				t.Error("expected the STS error response in the trace")
+			}
+		})
 	}
 }
 

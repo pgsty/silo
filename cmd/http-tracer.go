@@ -47,33 +47,45 @@ func redactTraceAuthorization(value string) string {
 	return redactedText
 }
 
-// redactTraceQuery matches decoded names but preserves the original order,
-// spelling and escaping of the other fields in the trace.
+func isTraceSecretQueryKey(key string) bool {
+	name, err := url.QueryUnescape(key)
+	if err != nil {
+		return false
+	}
+	for _, secret := range []string{
+		stsLDAPPassword, stsToken, stsWebIdentityToken, stsWebIdentityAccessToken,
+		xhttp.AmzSecurityToken, xhttp.AmzSignature, xhttp.AmzSignatureV2,
+	} {
+		if strings.EqualFold(name, secret) {
+			return true
+		}
+	}
+	return false
+}
+
+// Match both query separators recognized by mux. Copy the raw text between
+// masked values so unrelated fields retain their order, spelling and escaping.
 func redactTraceQuery(raw string) string {
-	if raw == "" {
+	var out strings.Builder
+	copied := 0
+	for start := 0; start < len(raw); {
+		end := len(raw)
+		if i := strings.IndexAny(raw[start:], "&;"); i >= 0 {
+			end = start + i
+		}
+		key, _, ok := strings.Cut(raw[start:end], "=")
+		if ok && isTraceSecretQueryKey(key) {
+			out.WriteString(raw[copied : start+len(key)])
+			out.WriteString("=*REDACTED*")
+			copied = end
+		}
+		start = end + 1
+	}
+	if copied == 0 {
 		return raw
 	}
-	fields := strings.Split(raw, "&")
-	for i, field := range fields {
-		key, _, ok := strings.Cut(field, "=")
-		if !ok {
-			continue
-		}
-		name, err := url.QueryUnescape(key)
-		if err != nil {
-			continue
-		}
-		for _, secret := range []string{
-			stsLDAPPassword, stsToken, stsWebIdentityToken, stsWebIdentityAccessToken,
-			xhttp.AmzSecurityToken, xhttp.AmzSignature, xhttp.AmzSignatureV2,
-		} {
-			if strings.EqualFold(name, secret) {
-				fields[i] = key + "=*REDACTED*"
-				break
-			}
-		}
-	}
-	return strings.Join(fields, "&")
+	out.WriteString(raw[copied:])
+	return out.String()
 }
 
 // getOpName sanitizes the operation name for mc

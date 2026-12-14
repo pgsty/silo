@@ -95,6 +95,14 @@ func TestRedactTraceQuery(t *testing.T) {
 			"foo=Token=example&%zz=raw&%54oken=one=two&Token",
 			"foo=Token=example&%zz=raw&%54oken=*REDACTED*&Token",
 		},
+		{
+			"prefix=a%3Bb;LDAPPassword=example&Version=2011-06-15",
+			"prefix=a%3Bb;LDAPPassword=*REDACTED*&Version=2011-06-15",
+		},
+		{
+			";Token=one;;%54oken=two&flag;prefix=a%26b;Signature=three;",
+			";Token=*REDACTED*;;%54oken=*REDACTED*&flag;prefix=a%26b;Signature=*REDACTED*;",
+		},
 	}
 	for i, test := range testCases {
 		gotQuery := redactTraceQuery(test.query)
@@ -131,7 +139,10 @@ func TestHTTPTracerRequestHeaders(t *testing.T) {
 	const query = "prefix=a%2Fb&X-Amz-Signature=example"
 	req := httptest.NewRequest(http.MethodGet, "/trace-headers?"+query, nil)
 	req.Header[xhttp.Authorization] = []string{"Bearer first", "AWS4-HMAC-SHA256 example", "bEaReR second", "AWS example", "Other example"}
-	sensitive := []string{xhttp.AmzSecurityToken, xhttp.AmzServerSideEncryptionCustomerKey, xhttp.AmzServerSideEncryptionCopyCustomerKey, "Cookie", "cookie"}
+	sensitive := []string{
+		xhttp.AmzSecurityToken, xhttp.AmzServerSideEncryptionCustomerKey,
+		xhttp.AmzServerSideEncryptionCopyCustomerKey, "Cookie", "cookie",
+	}
 	for _, key := range sensitive {
 		req.Header[key] = []string{"first", "second"}
 	}
