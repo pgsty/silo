@@ -68,6 +68,30 @@ func failBucketSave(t *testing.T, z *erasureServerPools, bucket string, n int, m
 	return err
 }
 
+func TestGetBucketInfoNames(t *testing.T) {
+	ctx := t.Context()
+	z := configPools(t, 4)
+	for _, name := range []string{"", "ab", "photos/2026"} {
+		for _, opts := range []BucketOptions{{}, {NoMetadata: true, Deleted: true}} {
+			if _, err := z.GetBucketInfo(ctx, name, opts); !errors.Is(err, BucketNameInvalid{Bucket: name}) {
+				t.Errorf("GetBucketInfo(%q, %+v) = %v, want BucketNameInvalid", name, opts, err)
+			}
+		}
+	}
+
+	if err := z.MakeBucket(ctx, "photos", MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"photos", minioMetaBucket, minioMetaMultipartBucket} {
+		if info, err := z.GetBucketInfo(ctx, name, BucketOptions{NoMetadata: true}); err != nil || info.Name != name {
+			t.Errorf("GetBucketInfo(%q) returned name %q, err %v", name, info.Name, err)
+		}
+	}
+	if _, err := z.GetBucketInfo(ctx, "Legacy_Photos", BucketOptions{}); !isErrBucketNotFound(err) {
+		t.Errorf("missing legacy bucket: got %v, want BucketNotFound", err)
+	}
+}
+
 func TestMakeBucketMetadataSaveRetry(t *testing.T) {
 	ctx := t.Context()
 	z := configPools(t, 4)

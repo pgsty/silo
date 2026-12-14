@@ -95,7 +95,7 @@ func authorizeAdminBucket(ctx context.Context, w http.ResponseWriter, r *http.Re
 }
 
 func checkAdminBucketAction(r *http.Request, cred auth.Credentials, owner bool, action policy.AdminAction, bucket string, allowEmpty bool) APIErrorCode {
-	if (!allowEmpty || bucket != "") && s3utils.CheckValidBucketName(bucket) != nil {
+	if (!allowEmpty || bucket != "") && (isMinioReservedBucket(bucket) || s3utils.CheckValidBucketName(bucket) != nil) {
 		return ErrInvalidBucketName
 	}
 	if !adminActionAllowed(r, cred, owner, action, bucket) {

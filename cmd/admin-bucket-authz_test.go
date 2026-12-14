@@ -64,6 +64,7 @@ func TestAdminBucketAuthorization(t *testing.T) {
 			}
 			request(t, user, http.MethodGet, "/get-bucket-quota?bucket=project-b", nil, http.StatusForbidden)
 		}
+		request(t, operator, http.MethodGet, "/get-bucket-quota?bucket="+minioReservedBucket, nil, http.StatusBadRequest)
 		request(t, operator, http.MethodGet, "/get-bucket-quota?bucket=ab", nil, http.StatusBadRequest)
 		request(t, operator, http.MethodGet, "/get-bucket-quota?bucket=", nil, http.StatusBadRequest)
 	})

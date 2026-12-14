@@ -2862,6 +2862,11 @@ func (z *erasureServerPools) CompleteMultipartUpload(ctx context.Context, bucket
 
 // GetBucketInfo - returns bucket info from one of the erasure coded serverPools.
 func (z *erasureServerPools) GetBucketInfo(ctx context.Context, bucket string, opts BucketOptions) (bucketInfo BucketInfo, err error) {
+	// Lookups also serve legacy bucket names and internal metadata volumes.
+	if !isMinioMetaBucketName(bucket) && s3utils.CheckValidBucketName(bucket) != nil {
+		return bucketInfo, BucketNameInvalid{Bucket: bucket}
+	}
+
 	bucketInfo, err = z.s3Peer.GetBucketInfo(ctx, bucket, opts)
 	if err != nil {
 		return bucketInfo, toObjectErr(err, bucket)

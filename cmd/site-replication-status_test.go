@@ -189,6 +189,43 @@ func TestSiteReplicationStatusRemoteUnlocked(t *testing.T) {
 	}
 }
 
+type statusBucketLayer struct {
+	ObjectLayer
+	calls int
+}
+
+func (o *statusBucketLayer) GetBucketInfo(_ context.Context, bucket string, opts BucketOptions) (BucketInfo, error) {
+	o.calls++
+	if opts.Deleted {
+		return BucketInfo{Name: bucket, Deleted: time.Unix(100, 0)}, nil
+	}
+	return BucketInfo{}, BucketNotFound{Bucket: bucket}
+}
+
+func TestSiteReplicationMetaInfoBucketFilter(t *testing.T) {
+	c := &SiteReplicationSys{enabled: true, state: srState{Name: "local"}}
+	obj := &statusBucketLayer{}
+	opts := madmin.SRStatusOptions{Entity: madmin.SRBucketEntity, PeerState: true, ShowDeleted: true}
+	for _, name := range []string{"", "ab", "photos/2026", minioMetaBucket} {
+		opts.EntityValue = name
+		info, err := c.SiteReplicationMetaInfo(t.Context(), obj, opts)
+		if err != nil || info.State.Name != "local" || len(info.Buckets) != 0 || obj.calls != 0 {
+			t.Fatalf("filter %q: state=%q buckets=%v calls=%d err=%v", name, info.State.Name, info.Buckets, obj.calls, err)
+		}
+	}
+
+	opts.EntityValue = "Legacy_Photos"
+	info, err := c.SiteReplicationMetaInfo(t.Context(), obj, opts)
+	if err != nil || len(info.Buckets) != 1 || !info.Buckets[opts.EntityValue].DeletedAt.Equal(time.Unix(100, 0)) {
+		t.Fatalf("deleted bucket: buckets=%v err=%v", info.Buckets, err)
+	}
+	opts.ShowDeleted = false
+	info, err = c.SiteReplicationMetaInfo(t.Context(), obj, opts)
+	if err != nil || len(info.Buckets) != 0 || obj.calls != 2 {
+		t.Fatalf("missing bucket: buckets=%v calls=%d err=%v", info.Buckets, obj.calls, err)
+	}
+}
+
 func TestSiteReplicationMetaInfoCachedPeerState(t *testing.T) {
 	site := newSvcAccSite(t)
 	c := &globalSiteReplicationSys
