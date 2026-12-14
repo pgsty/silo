@@ -18,6 +18,9 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - The read quorum policy is unchanged. When different drives go offline
   in succession, an older version can appear current. Restore availability
   and verify the intended versions before copying disputed objects.
+- Each tier check uses a unique `probeobject-<UUID>` key. If the backend
+  policy allows only the exact key `probeobject`, allow writes, reads and
+  deletes on the new keys under the configured tier prefix.
 
 ### Storage, listings and replication
 
