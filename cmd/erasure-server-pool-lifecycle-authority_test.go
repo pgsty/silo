@@ -1753,6 +1753,38 @@ func TestSinglePoolLifecycleVersionExpiry(t *testing.T) {
 	}
 }
 
+func TestLifecycleExpireNoncurrentMarker(t *testing.T) {
+	s := newSplitILM(t, versioning.Enabled, authorityNoncurrentRule)
+	pool := s.z.serverPools[0]
+	ctx := t.Context()
+	for _, suspended := range []bool{false, true} {
+		key := fmt.Sprintf("ncv-marker-suspended-%t", suspended)
+		s.write(key, splitAt("old", 6, 0))
+		marker, err := pool.DeleteObject(ctx, s.bucket, key, ObjectOptions{
+			Versioned: !suspended, VersionSuspended: suspended, MTime: UTCNow().Add(-5 * 24 * time.Hour),
+		})
+		if err != nil || !marker.DeleteMarker || marker.VersionID == "" || (marker.VersionID == nullVersionID) != suspended {
+			t.Fatalf("%s: create marker: version=%q marker=%t err=%v", key, marker.VersionID, marker.DeleteMarker, err)
+		}
+		s.write(key, splitAt("new", 3, 0))
+
+		// One drive has both data versions but missed the marker write.
+		removeAuthorityCopies(t, s, 0, key, marker.VersionID, authorityDrives(0, 1))
+		removed, err := pool.DeleteObject(ctx, s.bucket, key, ObjectOptions{
+			Versioned: true, VersionID: marker.VersionID, Expiration: ExpirationOptions{Expire: true},
+		})
+		if err != nil || !removed.DeleteMarker || removed.VersionID != marker.VersionID {
+			t.Fatalf("%s: expire %q: version=%q marker=%t err=%v", key, marker.VersionID, removed.VersionID, removed.DeleteMarker, err)
+		}
+		if got := countPurgeMarkers(t, pool.getHashedSet(key).getDisks(), s.bucket, key, marker.VersionID); got != 0 {
+			t.Errorf("%s: %d drives still hold the expired marker", key, got)
+		}
+		if got := s.view(0)[key]; !slices.Equal(got, []string{"new", "old"}) {
+			t.Errorf("%s: remaining versions %v, want [new old]", key, got)
+		}
+	}
+}
+
 // A single pool keeps the explicit refusal rather than a not-found result.
 func TestPoolsLifecycleSinglePoolRefusal(t *testing.T) {
 	s := newSplitILM(t, versioning.Enabled, splitILMRules)

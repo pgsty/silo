@@ -2467,13 +2467,13 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 	}
 
 	purge := opts.isVersionPurge()
-	// A null ID can be reused, so it does not get the UUID purge retry
-	// rules. Explicitly removing a stored null marker still needs a
-	// physical delete, even after versioning has been re-enabled.
-	removeNullMarker := opts.VersionID == nullVersionID && !opts.DeleteMarker && !markDelete && goi.DeleteMarker && goi.DataBlocks == 0
-	if purge || removeNullMarker {
-		// A delete marker describes the version being removed; it is not an
-		// instruction to create that marker on disks which already lack it.
+	// A data version pending purge also looks deleted, but keeps its erasure layout.
+	storedMarker := goi.DeleteMarker && goi.DataBlocks == 0
+	// Reusable null IDs and lifecycle expiries skip the UUID purge retry
+	// rules. Removing either kind of marker must still leave it absent
+	// on drives that missed its creation.
+	removeMarker := (opts.VersionID == nullVersionID || versionExpiry) && storedMarker && !opts.DeleteMarker && !markDelete
+	if purge || removeMarker {
 		markDelete, deleteMarker = false, false
 	}
 
@@ -2556,12 +2556,9 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 	}
 
 	oi := dfi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
-	if purge || removeNullMarker {
-		// Preserve the DELETE response's identity without reusing it as a disk
-		// instruction to create a marker. The lookup also exposes a data
-		// version pending purge as deleted for visibility; only a stored
-		// marker, which carries no erasure layout, is reported as one.
-		oi.DeleteMarker = goi.DeleteMarker && goi.DataBlocks == 0
+	if purge || removeMarker {
+		// Keep the removed version's identity in the response only.
+		oi.DeleteMarker = storedMarker
 	}
 	return oi, nil
 }
