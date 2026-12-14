@@ -2256,6 +2256,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// key rotation can replace the source seal.
 	maps.Copy(srcInfo.UserDefined, encMetadata)
 
+	// Filter after the merge since key rotation also carries reserved metadata.
+	if sseC && srcInfo.UserDefined[archiveTypeMetadataKey] != archiveTypeEnc {
+		delete(srcInfo.UserDefined, archiveInfoMetadataKey)
+		delete(srcInfo.UserDefined, archiveTypeMetadataKey)
+	}
+
 	// Ensure that metadata does not contain sensitive information
 	crypto.RemoveSensitiveEntries(srcInfo.UserDefined)
 

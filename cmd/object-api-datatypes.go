@@ -27,6 +27,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/replication"
+	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/hash"
 )
 
@@ -232,26 +233,26 @@ func (o ObjectInfo) ExpiresStr() string {
 	return expires
 }
 
-// ArchiveInfo returns any saved zip archive meta information.
-// It will be decrypted if needed.
+// ArchiveInfo returns the cached ZIP index, or nil to read the archive.
 func (o *ObjectInfo) ArchiveInfo(h http.Header) []byte {
-	if len(o.UserDefined) == 0 {
-		return nil
-	}
 	z, ok := o.UserDefined[archiveInfoMetadataKey]
 	if !ok {
 		return nil
 	}
-	data := []byte(z)
-	if v, ok := o.UserDefined[archiveTypeMetadataKey]; ok && v == archiveTypeEnc {
-		decrypted, err := o.metadataDecrypter(h)(archiveTypeEnc, data)
+	if o.UserDefined[archiveTypeMetadataKey] == archiveTypeEnc {
+		data, err := o.metadataDecrypter(h)(archiveTypeEnc, []byte(z))
 		if err != nil {
 			encLogIf(GlobalContext, err)
 			return nil
 		}
-		data = decrypted
+		return data
 	}
-	return data
+	// Older copies can have a plaintext index. Read the archive with the
+	// customer key instead of relying on that index.
+	if crypto.SSEC.IsEncrypted(o.UserDefined) {
+		return nil
+	}
+	return []byte(z)
 }
 
 // Clone - Returns a cloned copy of current objectInfo

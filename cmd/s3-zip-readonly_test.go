@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/zipindex"
 )
@@ -193,6 +194,94 @@ func TestCopyArchiveIndexMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestArchiveInfoSSEC(t *testing.T) {
+	const index = "cached index"
+	oi := ObjectInfo{Bucket: "bucket", Name: "archive.zip", UserDefined: map[string]string{
+		archiveInfoMetadataKey: index,
+		archiveTypeMetadataKey: archiveType,
+	}}
+	if got := string(oi.ArchiveInfo(nil)); got != index {
+		t.Fatal("expected the original index for a plain archive")
+	}
+
+	key := bytes.Repeat([]byte{0x31}, 32)
+	objectKey, err := newEncryptMetadata(t.Context(), crypto.SSEC, "", key, oi.Bucket, oi.Name, oi.UserDefined, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := make(http.Header)
+	for k, v := range copyChecksumSSECHeaders(key) {
+		headers.Set(k, v)
+	}
+	// A legacy plaintext index is always a cache miss, even with a key.
+	for _, kind := range []string{archiveType, "", "unknown"} {
+		oi.UserDefined[archiveTypeMetadataKey] = kind
+		if oi.ArchiveInfo(nil) != nil || oi.ArchiveInfo(headers) != nil {
+			t.Fatalf("used an unencrypted SSE-C archive index of type %q", kind)
+		}
+	}
+
+	oi.UserDefined[archiveTypeMetadataKey] = archiveTypeEnc
+	oi.UserDefined[archiveInfoMetadataKey] = string(metadataEncrypter(objectKey)(archiveTypeEnc, []byte(index)))
+	if got := string(oi.ArchiveInfo(headers)); got != index {
+		t.Fatal("expected the decrypted archive index")
+	}
+}
+
+func TestAPICopyArchiveIndexSSEC(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			previousTLS := globalIsTLS
+			globalIsTLS = true
+			defer func() { globalIsTLS = previousTLS }()
+
+			const src, dst = "indexed.zip", "copy.zip"
+			putCopyChecksumSource(t, router, cred, bucket, src, testZIPArchive(t).Bytes(), map[string]string{xMinIOExtract: "true"})
+			source, err := obj.GetObjectInfo(t.Context(), bucket, src, ObjectOptions{})
+			if err != nil || source.UserDefined[archiveTypeMetadataKey] != archiveType || len(source.ArchiveInfo(nil)) == 0 {
+				t.Fatalf("%s: expected an indexed source: %v", backend, err)
+			}
+
+			headers := copyChecksumSSECHeaders(bytes.Repeat([]byte{0x42}, 32))
+			rec := copyChecksumRequest(t, router, cred, bucket, src, dst, headers)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: copy: %d %s", backend, rec.Code, rec.Body.String())
+			}
+			copied, err := obj.GetObjectInfo(t.Context(), bucket, dst, ObjectOptions{})
+			if err != nil || !crypto.SSEC.IsEncrypted(copied.UserDefined) {
+				t.Fatalf("%s: expected an SSE-C copy: %v", backend, err)
+			}
+			for _, k := range []string{archiveTypeMetadataKey, archiveInfoMetadataKey} {
+				if _, ok := copied.UserDefined[k]; ok {
+					t.Fatalf("%s: copied plaintext index field %q", backend, k)
+				}
+			}
+
+			// The customer can still read the archive without a cached index.
+			headers[xMinIOExtract] = "true"
+			entry := getGetObjectURL("", bucket, dst+"/entry.txt")
+			rec = attributesPartsSignedRequest(t, router, cred, http.MethodHead, entry, nil, headers)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: HEAD entry: %d", backend, rec.Code)
+			}
+			rec = attributesPartsSignedRequest(t, router, cred, http.MethodGet, entry, nil, headers)
+			if rec.Code != http.StatusOK || rec.Body.String() != "archive content" {
+				t.Fatalf("%s: GET entry: %d %s", backend, rec.Code, rec.Body.String())
+			}
+			rec = attributesPartsSignedRequest(t, router, cred, http.MethodGet, "/"+bucket+"?list-type=2&prefix="+dst+"/", nil, headers)
+			if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("entry.txt")) {
+				t.Fatalf("%s: list archive: %d %s", backend, rec.Code, rec.Body.String())
+			}
+			after, err := obj.GetObjectInfo(t.Context(), bucket, dst, ObjectOptions{})
+			if err != nil || !maps.Equal(copied.UserDefined, after.UserDefined) {
+				t.Fatalf("%s: read changed archive metadata: %v", backend, err)
+			}
+		},
+	})
 }
 
 type archiveListingLayer struct {
