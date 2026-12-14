@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/set"
 	xhttp "github.com/minio/minio/internal/http"
@@ -282,7 +283,7 @@ var keyInPolicyExceptions = map[string]bool{
 // checkPostPolicy - apply policy conditions and validate input values.
 // Note that content-length-range is checked in the API handler function PostPolicyBucketHandler.
 // formValues is the already-canonicalized form values from the POST request.
-func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) error {
+func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm, fanOutEntries []minio.PutObjectFanOutEntry) error {
 	// Check if policy document expiry date is still not reached
 	if !postPolicyForm.Expiration.After(UTCNow()) {
 		return fmt.Errorf("Invalid according to Policy: Policy expired")
@@ -298,6 +299,10 @@ func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 		}
 		mustFindInPolicy[key] = values
 	}
+	if len(fanOutEntries) > 0 {
+		// The list is decoded separately and has no entry in formValues.
+		mustFindInPolicy[http.CanonicalHeaderKey(postPolicyFanOutList)] = nil
+	}
 
 	// Iterate over policy conditions and check them against received form fields
 	for _, policy := range postPolicyForm.Conditions.Policies {
@@ -311,6 +316,23 @@ func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 		// Multiple values are not allowed for a single form field
 		if len(mustFindInPolicy[formCanonicalName]) >= 2 {
 			return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s, %s]. FormValues have multiple values: [%s]", op, policy.Key, policy.Value, strings.Join(mustFindInPolicy[formCanonicalName], ", "))
+		}
+
+		if len(fanOutEntries) > 0 {
+			switch policy.Key {
+			case "$" + postPolicyFanOutList:
+				// The raw list is streamed, so only an unrestricted prefix is
+				// supported here. Enforce destination constraints through $key.
+				if op != policyCondStartsWith || policy.Value != "" {
+					return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
+				}
+			case "$key":
+				for i := range fanOutEntries {
+					if !checkPolicyCond(op, fanOutEntries[i].Key, policy.Value) {
+						return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
+					}
+				}
+			}
 		}
 
 		// If the current policy condition is known

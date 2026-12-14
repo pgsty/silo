@@ -75,6 +75,7 @@ const (
 	xMinIOErrDescHeader = "x-minio-error-desc"
 
 	postPolicyBucketTagging = "tagging"
+	postPolicyFanOutList    = "x-minio-fanout-list"
 )
 
 // Check if there are buckets on server without corresponding entry in etcd backend and
@@ -1154,7 +1155,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 		headerLen += int64(len(name)) + int64(len(fileName))
 		if name != "file" {
-			if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey("x-minio-fanout-list") {
+			if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(postPolicyFanOutList) {
 				dec := json.NewDecoder(part)
 
 				// while the array contains values
@@ -1299,20 +1300,20 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	action := policy.Action(policy.PutObjectAction)
-	if len(fanOutEntries) > 0 {
-		action = policy.PutObjectFanOutAction
-	}
-	if !globalIAMSys.IsAllowed(policy.Args{
+	authArgs := policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
-		Action:          action,
+		Action:          policy.PutObjectAction,
 		ConditionValues: getRequestConditionValues(r, "", cred, "", nil, formValues),
 		BucketName:      bucket,
 		ObjectName:      object,
 		IsOwner:         globalActiveCred.AccessKey == cred.AccessKey,
 		Claims:          cred.Claims,
-	}) {
+	}
+	if len(fanOutEntries) > 0 {
+		authArgs.Action = policy.PutObjectFanOutAction
+	}
+	if !globalIAMSys.IsAllowed(authArgs) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
@@ -1368,7 +1369,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 
 		// Make sure formValues adhere to policy restrictions.
-		if err = checkPostPolicy(formValues, postPolicyForm); err != nil {
+		if err = checkPostPolicy(formValues, postPolicyForm, fanOutEntries); err != nil {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), r.URL)
 			return
 		}
@@ -1379,6 +1380,19 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		if lengthRange.Valid {
 			hashReader.SetExpectedMin(lengthRange.Min)
 			hashReader.SetExpectedMax(lengthRange.Max)
+		}
+	} else if len(fanOutEntries) > 0 {
+		// Fan-out requires an explicit grant in a signed POST policy.
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+
+	// Authorize all destinations before starting the first batch of writes.
+	for i := range fanOutEntries {
+		authArgs.ObjectName = fanOutEntries[i].Key
+		if !globalIAMSys.IsAllowed(authArgs) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
 		}
 	}
 

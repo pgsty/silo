@@ -187,6 +187,86 @@ func TestPostPolicyBucketHandler(t *testing.T) {
 	ExecObjectLayerTest(t, testPostPolicyBucketHandler)
 }
 
+func TestPostPolicyFanOutUpload(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{
+				"Effect":"Allow","Action":"s3:PutObjectFanOut","Resource":"arn:aws:s3:::%s/reports/*"
+			}]}`, bucket))
+			now, region := UTCNow(), globalMinioDefaultRegion
+			const prefix = "reports/daily"
+			makePolicy := func(keyPrefix string) []byte {
+				t.Helper()
+				var form struct {
+					Expiration string     `json:"expiration"`
+					Conditions [][]string `json:"conditions"`
+				}
+				if err := json.Unmarshal(buildGenericPolicy(now, user.AccessKey, region, bucket, prefix, false), &form); err != nil {
+					t.Fatal(err)
+				}
+				for _, cond := range form.Conditions {
+					if cond[1] == "$key" {
+						cond[0], cond[2] = "starts-with", keyPrefix
+					}
+				}
+				form.Conditions = append(form.Conditions, []string{"starts-with", "$" + postPolicyFanOutList, ""})
+				doc, err := json.Marshal(form)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return doc
+			}
+
+			daily := makePolicy(prefix + "/")
+			for _, tc := range []struct {
+				name       string
+				policy     []byte
+				secondKey  string
+				wantStatus int
+			}{
+				{"policy required", nil, "reports/daily/empty.txt", http.StatusForbidden},
+				{"IAM requires reports", makePolicy(""), "summary.txt", http.StatusForbidden},
+				{"policy requires daily", daily, "reports/weekly.txt", http.StatusForbidden},
+				{"both permitted", daily, "reports/daily/two.txt", http.StatusOK},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					keys := []string{prefix + "/" + mustGetUUID(), tc.secondKey}
+					var list strings.Builder
+					enc := json.NewEncoder(&list)
+					for _, key := range keys {
+						if err := enc.Encode(map[string]string{"key": key}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"),
+						user.AccessKey, user.SecretKey, region, now, tc.policy,
+						map[string]string{postPolicyFanOutList: list.String()}, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.wantStatus {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
+					}
+					for _, key := range keys {
+						_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if tc.wantStatus == http.StatusOK {
+							if err != nil {
+								t.Errorf("expected %q to be stored: %v", key, err)
+							}
+						} else if !isErrObjectNotFound(err) {
+							t.Errorf("expected %q to be absent, got %v", key, err)
+						}
+					}
+				})
+			}
+		},
+	})
+}
+
 func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy"},

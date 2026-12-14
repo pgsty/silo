@@ -286,12 +286,46 @@ func TestPostPolicyForm(t *testing.T) {
 			}
 
 			errStr := ""
-			err = checkPostPolicy(tt.fv.Header, postPolicyForm)
+			err = checkPostPolicy(tt.fv.Header, postPolicyForm, nil)
 			if err != nil {
 				errStr = err.Error()
 			}
 			if errStr != tt.wantErr {
 				t.Errorf("test: '%s', want error: '%s', got error: '%s'", tt.name, tt.wantErr, errStr)
+			}
+		})
+	}
+}
+
+func TestPostPolicyFanOutConditions(t *testing.T) {
+	const (
+		optIn  = `["starts-with","$` + postPolicyFanOutList + `",""]`
+		prefix = `["starts-with","$key","reports/"]`
+		exact  = `{"key":"reports/day.txt"}`
+	)
+	form := newFormValues().Set("Key", "reports/day.txt")
+	for _, tc := range []struct {
+		name, conditions, destination string
+		wantErr                       bool
+	}{
+		{"exact match", exact + "," + optIn, "reports/day.txt", false},
+		{"prefix match", prefix + "," + optIn, "reports/week.txt", false},
+		{"all key conditions apply", prefix + "," + exact + "," + optIn, "reports/week.txt", true},
+		{"different prefix", prefix + "," + optIn, "summary.txt", true},
+		{"missing list condition", prefix, "reports/day.txt", true},
+		{"missing key condition", optIn, "reports/day.txt", true},
+		{"restricted list value", prefix + `,["eq","$` + postPolicyFanOutList + `",""]`, "reports/day.txt", true},
+		{"restricted list prefix", prefix + `,["starts-with","$` + postPolicyFanOutList + `","{"]`, "reports/day.txt", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"expiration":"` + UTCNow().AddDate(0, 0, 1).Format(iso8601TimeFormat) + `","conditions":[` + tc.conditions + `]}`
+			policy, err := parsePostPolicyForm(strings.NewReader(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries := []minio.PutObjectFanOutEntry{{Key: tc.destination}}
+			if err := checkPostPolicy(form.Header, policy, entries); (err != nil) != tc.wantErr {
+				t.Fatalf("checkPostPolicy() error = %v, want error %v", err, tc.wantErr)
 			}
 		})
 	}
