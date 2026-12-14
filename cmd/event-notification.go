@@ -104,10 +104,11 @@ func (evnot *EventNotifier) InitBucketTargets(ctx context.Context, objAPI Object
 
 // AddRulesMap - adds rules map for bucket name.
 func (evnot *EventNotifier) AddRulesMap(bucketName string, rulesMap event.RulesMap) {
+	// Prepare a private copy before taking the lock shared by all buckets.
+	rulesMap = rulesMap.Clone()
+
 	evnot.Lock()
 	defer evnot.Unlock()
-
-	rulesMap = rulesMap.Clone()
 
 	// Do not add for an empty rulesMap.
 	if len(rulesMap) == 0 {
@@ -137,11 +138,18 @@ func (evnot *EventNotifier) RemoveAllBucketTargets() {
 	evnot.targetList.Remove(targetIDSet)
 }
 
+// rulesForBucket returns a read-only snapshot. Updates replace or delete
+// the entire entry, so matching can run without holding the notifier lock.
+func (evnot *EventNotifier) rulesForBucket(bucketName string) event.RulesMap {
+	evnot.RLock()
+	defer evnot.RUnlock()
+
+	return evnot.bucketRulesMap[bucketName]
+}
+
 // Send - sends the event to all registered notification targets
 func (evnot *EventNotifier) Send(args eventArgs) {
-	evnot.RLock()
-	targetIDSet := evnot.bucketRulesMap[args.BucketName].Match(args.EventName, args.Object.Name)
-	evnot.RUnlock()
+	targetIDSet := evnot.rulesForBucket(args.BucketName).Match(args.EventName, args.Object.Name)
 
 	if len(targetIDSet) == 0 {
 		return
