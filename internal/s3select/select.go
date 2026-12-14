@@ -515,6 +515,8 @@ func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
 		getProgressFunc = nil
 	}
 	writer := newMessageWriter(w, getProgressFunc)
+	// The caller regains ownership of w even when evaluation panics.
+	defer writer.Close()
 
 	var outputQueue []sql.Record
 
@@ -529,7 +531,10 @@ func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
 		buf := bufPool.Get()
 		buf.Reset()
 
-		for _, outputRecord := range outputQueue {
+		// Consume each batch once, even if marshaling fails.
+		batch := outputQueue
+		outputQueue = outputQueue[:0]
+		for _, outputRecord := range batch {
 			if outputRecord == nil {
 				continue
 			}
@@ -551,7 +556,6 @@ func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
 			bufPool.Put(buf)
 			return false
 		}
-		outputQueue = outputQueue[:0]
 		return true
 	}
 
@@ -632,7 +636,7 @@ OuterLoop:
 				outputQueue[len(outputQueue)-1] = outputRecord
 				if s3Select.statement.LimitReached() {
 					if !sendRecord() {
-						break
+						break OuterLoop
 					}
 					if err = writer.Finish(s3Select.getProgress()); err != nil {
 						// FIXME: log this error.
@@ -655,9 +659,8 @@ OuterLoop:
 	if err != nil {
 		selectErr := err
 		if len(outputQueue) > 0 {
-			if !sendRecord() {
-				return
-			}
+			// Preserve the original error even if the pending batch cannot be encoded.
+			sendRecord()
 		}
 
 		var serr SelectError

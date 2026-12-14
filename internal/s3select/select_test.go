@@ -28,9 +28,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/klauspost/cpuid/v2"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio/internal/s3select/sql"
 	"github.com/minio/simdjson-go"
 )
 
@@ -148,6 +150,94 @@ func TestJSONLinesRejectsOversizedRecord(t *testing.T) {
 	if gotS := strings.TrimSpace(string(got)); gotS != `{"id":1}` {
 		t.Fatalf("expected records before oversized record to be returned, got %q", gotS)
 	}
+}
+
+type testRecordReader func(sql.Record) (sql.Record, error)
+
+func (r testRecordReader) Read(dst sql.Record) (sql.Record, error) { return r(dst) }
+func (testRecordReader) Close() error                              { return nil }
+
+type failingJSONRecord struct {
+	sql.Record
+	writes int
+}
+
+func (r *failingJSONRecord) Clone(sql.Record) sql.Record { return r }
+
+func (r *failingJSONRecord) WriteJSON(io.Writer) error {
+	r.writes++
+	return io.ErrShortWrite
+}
+
+func TestEvaluateMarshalError(t *testing.T) {
+	marshalEvent := NewErrorMessage("InternalError", io.ErrShortWrite.Error())
+	readErr := errTruncatedInput(io.ErrUnexpectedEOF)
+	readEvent := NewErrorMessage(readErr.ErrorCode(), readErr.ErrorMessage())
+	for _, tc := range []struct {
+		name    string
+		query   string
+		readErr error
+		want    []byte
+	}{
+		{"end of input", "SELECT * FROM S3Object", io.EOF, marshalEvent},
+		{"limit", "SELECT * FROM S3Object LIMIT 1", io.EOF, marshalEvent},
+		{"prior read error", "SELECT * FROM S3Object", readErr, readEvent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := sql.ParseSelectStatement(tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := &failingJSONRecord{}
+			s := &S3Select{
+				statement: &stmt,
+				Input:     InputSerialization{format: jsonFormat},
+				Output:    OutputSerialization{format: jsonFormat},
+				recordReader: testRecordReader(func(prev sql.Record) (sql.Record, error) {
+					if prev == nil {
+						return record, nil
+					}
+					return nil, tc.readErr
+				}),
+			}
+			w := &testResponseWriter{}
+			synctest.Test(t, func(t *testing.T) {
+				s.Evaluate(w)
+			})
+			if record.writes != 1 {
+				t.Fatalf("got %d marshal attempts, want one", record.writes)
+			}
+			if !bytes.Equal(w.response, tc.want) {
+				t.Fatalf("got %q, want a single error event %q", w.response, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluateStopsWriterOnPanic(t *testing.T) {
+	stmt, err := sql.ParseSelectStatement("SELECT * FROM S3Object")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// synctest requires all goroutines started in the test to exit.
+	synctest.Test(t, func(t *testing.T) {
+		s := &S3Select{
+			statement: &stmt,
+			recordReader: testRecordReader(func(sql.Record) (sql.Record, error) {
+				panic(io.ErrUnexpectedEOF)
+			}),
+		}
+		w := &testResponseWriter{}
+		defer func() {
+			if got := recover(); got != io.ErrUnexpectedEOF {
+				t.Fatalf("unexpected panic value %v", got)
+			}
+			if len(w.response) != 0 {
+				t.Fatalf("unexpected response %q", w.response)
+			}
+		}()
+		s.Evaluate(w)
+	})
 }
 
 func TestEvaluatePreservesSelectErrorEvents(t *testing.T) {
