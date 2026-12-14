@@ -397,6 +397,10 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
 		if values, ok := cloneHeader[objLock]; ok {
+			// Match the Object Lock parsers' uppercase mode and legal hold status.
+			if len(values) > 0 && objLock != xhttp.AmzObjectLockRetainUntilDate {
+				values[0] = strings.ToUpper(values[0])
+			}
 			args[strings.TrimPrefix(objLock, "X-Amz-")] = firstConditionValue(values)
 		}
 		cloneHeader.Del(objLock)

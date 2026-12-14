@@ -205,11 +205,12 @@ func TestGetConditionValuesScalarHeaders(t *testing.T) {
 	r.Header = http.Header{
 		xhttp.AmzCopySource:                {"/archive/a.csv", "/archive/b.csv"},
 		xhttp.AmzMetadataDirective:         {"COPY", "REPLACE"},
-		xhttp.AmzObjectLockMode:            {"GOVERNANCE", "COMPLIANCE"},
-		xhttp.AmzObjectLockLegalHold:       {"ON", "OFF"},
+		xhttp.AmzObjectLockMode:            {"governance", "COMPLIANCE"},
+		xhttp.AmzObjectLockLegalHold:       {"On", "OFF"},
 		xhttp.AmzObjectLockRetainUntilDate: {"2035-01-01T00:00:00Z", "2036-01-01T00:00:00Z"},
 		"X-Amz-Meta-Team":                  {"storage", "reports"},
 	}
+	original := r.Header.Clone()
 
 	got := getConditionValues(r, "", auth.Credentials{})
 	for key, want := range map[string][]string{
@@ -224,8 +225,30 @@ func TestGetConditionValuesScalarHeaders(t *testing.T) {
 			t.Errorf("%s condition = %q, want %q", key, got[key], want)
 		}
 	}
-	if !slices.Equal(r.Header.Values(xhttp.AmzMetadataDirective), []string{"COPY", "REPLACE"}) {
-		t.Errorf("request metadata directive changed to %q", r.Header.Values(xhttp.AmzMetadataDirective))
+	for key, want := range original {
+		if !slices.Equal(r.Header[key], want) {
+			t.Errorf("request header %s changed from %q to %q", key, want, r.Header[key])
+		}
+	}
+}
+
+func TestGetConditionValuesObjectLockCase(t *testing.T) {
+	mode, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockLegalHold.ToKey(), "OFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := condValuesForRequest(t, "http://silo.local/reports/daily.csv", map[string]string{
+		xhttp.AmzObjectLockMode:            "Compliance",
+		xhttp.AmzObjectLockRetainUntilDate: "2035-01-01T00:00:00Z",
+		xhttp.AmzObjectLockLegalHold:       "off",
+	})
+	if !condition.NewFunctions(mode, hold).Evaluate(got) {
+		t.Errorf("expected COMPLIANCE and OFF, got mode %q and legal hold %q", got["Object-Lock-Mode"], got["Object-Lock-Legal-Hold"])
 	}
 }
 
