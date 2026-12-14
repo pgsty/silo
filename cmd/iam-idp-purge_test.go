@@ -77,6 +77,18 @@ func TestIAMExternalParentUsers(t *testing.T) {
 	if info := parents[parent]; info.subClaimValue != subject || !info.roleArns.Equals(wantRoles) {
 		t.Errorf("expected both roles for %q, got %+v", subject, info)
 	}
+	// A legacy service account without a subject must not supply a role
+	// or replace the subject for another credential of the same parent.
+	legacyRole, err := arn.NewIAMRoleARN("legacy", "")
+	mustIAM(t, err)
+	_, _, err = sys.NewServiceAccount(ctx, parent, nil, newServiceAccountOpts{
+		claims: map[string]any{roleArnClaim: legacyRole.String()},
+	})
+	mustIAM(t, err)
+	oidc := sys.store.getOpenIDParentUsers()
+	if info := oidc[parent]; len(oidc) != 1 || info.subClaimValue != subject || !info.roleArns.Equals(wantRoles) {
+		t.Errorf("expected only the OpenID parent with both roles, got %+v", oidc)
+	}
 	users, err := sys.store.GetAllSTSUserMappings(func(name string) bool { return name == dn })
 	mustIAM(t, err)
 	if policy, ok := users[dn]; !ok || policy != "" || len(users) != 1 {
@@ -113,8 +125,8 @@ func (p *purgeProviderTransport) RoundTrip(req *http.Request) (*http.Response, e
 	return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
-func TestIAMOpenIDPurgeSTSSessions(t *testing.T) {
-	ctx, sys, _ := prepareIAMRevisionFixture(t)
+func configurePurgeProvider(t *testing.T, sys *IAMSys) *purgeProviderTransport {
+	t.Helper()
 	cfg := newServerConfig()
 	_, err := cfg.SetKVS(config.IdentityOpenIDSubSys+" config_url=https://idp.example/discovery client_id=example client_secret=example"+
 		" claim_name=policy vendor=keycloak keycloak_realm=test keycloak_admin_url=https://idp.example/admin", config.DefaultKVS)
@@ -122,6 +134,12 @@ func TestIAMOpenIDPurgeSTSSessions(t *testing.T) {
 	transport := &purgeProviderTransport{}
 	sys.OpenIDConfig, err = openid.LookupConfig(cfg, transport, xhttp.DrainBody, "")
 	mustIAM(t, err)
+	return transport
+}
+
+func TestIAMOpenIDPurgeSTSSessions(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	transport := configurePurgeProvider(t, sys)
 	directory := &sys.LDAPConfig.LDAP
 	directory.Enabled = true
 	directory.ServerAddr = "ldap.example:636"
@@ -155,5 +173,48 @@ func TestIAMOpenIDPurgeSTSSessions(t *testing.T) {
 	}
 	if _, ok := sys.store.GetUser(local.AccessKey); !ok {
 		t.Error("local parent should be retained")
+	}
+}
+
+func TestIAMOpenIDPurgeServiceAccounts(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	transport := configurePurgeProvider(t, sys)
+	service := func(parent string, claims map[string]any) string {
+		t.Helper()
+		cred, _, err := sys.NewServiceAccount(ctx, parent, nil, newServiceAccountOpts{claims: claims})
+		mustIAM(t, err)
+		return cred.AccessKey
+	}
+
+	const issuer = "https://idp.example"
+	const dn = "uid=member,ou=people,dc=example,dc=org"
+	local := iamAdminUser(ctx, t, sys, "local-member", "")
+	custom := "custom" + getKeySeparator() + "app"
+	keys := map[string]string{
+		"local":       service(local.AccessKey, nil),
+		"ldap":        service(dn, map[string]any{ldapUser: dn, ldapActualUser: dn, ldapUserN: "member"}),
+		"certificate": service("tls"+getKeySeparator()+"client", map[string]any{subClaim: "client", issClaim: "ca"}),
+		"custom":      service(custom, map[string]any{subClaim: custom}),
+		"active":      service(openIDParentUser("active", ""), map[string]any{subClaim: "active"}),
+		"disabled":    service(openIDParentUser("disabled", issuer), map[string]any{subClaim: "disabled", issClaim: issuer}),
+	}
+	// A regular user takes precedence over a virtual parent in older stores.
+	regular := iamAdminUser(ctx, t, sys, openIDParentUser("member", issuer), "")
+	keys["regular"] = service(regular.AccessKey, map[string]any{subClaim: "member", issClaim: issuer})
+
+	parents := sys.store.GetAllParentUsers()
+	if parents[local.AccessKey].subClaimValue != local.AccessKey || parents[dn].subClaimValue != dn {
+		t.Errorf("missing local or directory parent in the full inventory: %+v", parents)
+	}
+
+	sys.purgeExpiredCredentialsForExternalSSO(ctx)
+	slices.Sort(transport.lookups)
+	if !slices.Equal(transport.lookups, []string{"active", "disabled"}) {
+		t.Errorf("unexpected OpenID lookups %v", transport.lookups)
+	}
+	for name, key := range keys {
+		if _, ok := sys.store.GetUser(key); ok != (name != "disabled") {
+			t.Errorf("%s service account present = %t, only the disabled account should be removed", name, ok)
+		}
 	}
 }

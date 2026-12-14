@@ -1603,14 +1603,9 @@ func (sys *IAMSys) SetUserSecretKey(ctx context.Context, accessKey string, secre
 // purgeExpiredCredentialsForExternalSSO - validates if local credentials are still valid
 // by checking remote IDP if the relevant users are still active and present.
 func (sys *IAMSys) purgeExpiredCredentialsForExternalSSO(ctx context.Context) {
-	parentUsersMap := sys.store.GetAllParentUsers()
+	parentUsersMap := sys.store.getOpenIDParentUsers()
 	var expiredUsers []string
 	for parentUser, puInfo := range parentUsersMap {
-		// The LDAP purge checks directory users against their own provider.
-		if sys.LDAPConfig.IsLDAPUserDN(parentUser) {
-			continue
-		}
-
 		// There are multiple role ARNs for parent user only when there
 		// are multiple openid provider configurations with the same ID
 		// provider. We lookup the provider associated with some one of

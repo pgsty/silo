@@ -2439,11 +2439,18 @@ func (store *IAMStoreSys) GetAllParentUsers() map[string]ParentUserInfo {
 	cache := store.rlock()
 	defer store.runlock()
 
-	return store.getParentUsers(cache)
+	return store.getParentUsers(cache, false)
+}
+
+func (store *IAMStoreSys) getOpenIDParentUsers() map[string]ParentUserInfo {
+	cache := store.rlock()
+	defer store.runlock()
+
+	return store.getParentUsers(cache, true)
 }
 
 // assumes store is locked by caller.
-func (store *IAMStoreSys) getParentUsers(cache *iamCache) map[string]ParentUserInfo {
+func (store *IAMStoreSys) getParentUsers(cache *iamCache, openIDOnly bool) map[string]ParentUserInfo {
 	res := map[string]ParentUserInfo{}
 	for _, cred := range store.getSTSAndServiceAccounts(cache) {
 		if cred.SessionToken == "" || cred.ParentUser == "" || cred.ParentUser == globalActiveCred.AccessKey {
@@ -2472,12 +2479,23 @@ func (store *IAMStoreSys) getParentUsers(cache *iamCache) map[string]ParentUserI
 			continue
 		}
 
-		subClaimValue := cred.ParentUser
-		if v, ok := claims.Lookup(subClaim); ok {
-			subClaimValue = v
-		}
-		if v, ok := claims.Lookup(ldapActualUser); ok {
-			subClaimValue = v
+		subClaimValue, hasSubject := claims.Lookup(subClaim)
+		if openIDOnly {
+			// Bind each verified subject to its STS parent before combining
+			// roles. Other providers can also issue a subject and issuer.
+			issuer, _ := claims.Lookup(issClaim)
+			if subClaimValue == "" || cred.ParentUser != openIDParentUser(subClaimValue, issuer) {
+				continue
+			}
+			// As in policy resolution, a regular parent takes precedence
+			// over a virtual parent of the same name in older stores.
+			if _, local := cache.cachedRegularUser(cred.ParentUser); local {
+				continue
+			}
+		} else if dn, ok := claims.Lookup(ldapActualUser); ok {
+			subClaimValue = dn
+		} else if !hasSubject {
+			subClaimValue = cred.ParentUser
 		}
 
 		roleArn := openid.DummyRoleARN.String()
@@ -2523,7 +2541,7 @@ func (store *IAMStoreSys) GetAllSTSUserMappings(userPredicate func(string) bool)
 		return true
 	})
 
-	for user := range store.getParentUsers(cache) {
+	for user := range store.getParentUsers(cache, false) {
 		if _, ok := stsMap[user]; !ok {
 			if userPredicate != nil && !userPredicate(user) {
 				continue
