@@ -535,3 +535,72 @@ func TestPoolsMetadataUpdatePreservesAbsentTags(t *testing.T) {
 		})
 	}
 }
+
+func TestPoolsMetadataNameValidation(t *testing.T) {
+	ctx := t.Context()
+	for _, count := range []int{1, 2} {
+		// Validation must finish before any pool is used.
+		z := &erasureServerPools{serverPools: make([]*erasureSets, count)}
+		for _, test := range []struct {
+			name, bucket, object string
+			want                 error
+		}{
+			{"short-bucket", "ab", "report", BucketNameInvalid{Bucket: "ab"}},
+			{"empty-key", "bucket", "", ObjectNameInvalid{Bucket: "bucket"}},
+			{"repeated-slash", "bucket", "reports//", ObjectNameInvalid{Bucket: "bucket", Object: "reports//"}},
+		} {
+			t.Run(fmt.Sprintf("pools=%d/%s", count, test.name), func(t *testing.T) {
+				if _, err := z.PutObjectMetadata(ctx, test.bucket, test.object, ObjectOptions{}); err != test.want {
+					t.Errorf("PutObjectMetadata: got %v, want %v", err, test.want)
+				}
+				if _, err := z.PutObjectTags(ctx, test.bucket, test.object, "key=value", ObjectOptions{}); err != test.want {
+					t.Errorf("PutObjectTags: got %v, want %v", err, test.want)
+				}
+				if _, err := z.DeleteObjectTags(ctx, test.bucket, test.object, ObjectOptions{}); err != test.want {
+					t.Errorf("DeleteObjectTags: got %v, want %v", err, test.want)
+				}
+				if got, err := z.GetObjectTags(ctx, test.bucket, test.object, ObjectOptions{}); err != test.want || got != nil {
+					t.Errorf("GetObjectTags: got (%v, %v), want (nil, %v)", got, err, test.want)
+				}
+			})
+		}
+	}
+}
+
+func TestPoolsMetadataDirectoryObject(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	for _, pools := range []*erasureServerPools{{serverPools: z.serverPools[:1]}, z} {
+		t.Run(fmt.Sprintf("pools=%d", len(pools.serverPools)), func(t *testing.T) {
+			ctx := t.Context()
+			object := fmt.Sprintf("reports-%d/", len(pools.serverPools))
+			original := putConsistencyObject(t, pools, bucket, encodeDirObject(object), 0, "", ObjectOptions{Versioned: true})
+			opts := ObjectOptions{VersionID: original.VersionID}
+			if _, err := pools.PutObjectTags(ctx, bucket, object, "key=value", opts); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pools.PutObjectMetadata(ctx, bucket, object, ObjectOptions{
+				VersionID: original.VersionID, MTime: original.ModTime,
+				EvalMetadataFn: func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+					current.UserDefined["custom-update"] = "applied"
+					return ReplicateDecision{}, nil
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := pools.GetObjectTags(ctx, bucket, object, opts)
+			if err != nil || got == nil || got.String() != "key=value" {
+				t.Fatalf("directory tags: got %v, err=%v", got, err)
+			}
+			if _, err := pools.DeleteObjectTags(ctx, bucket, object, opts); err != nil {
+				t.Fatal(err)
+			}
+			after, err := pools.GetObjectInfo(ctx, bucket, object, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.UserTags != "" || after.UserDefined["custom-update"] != "applied" || after.VersionID != original.VersionID {
+				t.Errorf("after tag deletion: tags=%q metadata=%v version=%q", after.UserTags, after.UserDefined, after.VersionID)
+			}
+		})
+	}
+}
