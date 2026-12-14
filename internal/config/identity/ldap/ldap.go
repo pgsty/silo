@@ -20,6 +20,7 @@ package ldap
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,9 +67,166 @@ func IsAuthError(err error) bool {
 	return errors.Is(err, errAuthentication)
 }
 
-// LookupUserDN searches for the full DN and groups of a given short/login
-// username.
-func (l *Config) LookupUserDN(username string) (*xldap.DNSearchResult, []string, error) {
+// User pairs a directory entry with the short name to use in claims and group searches.
+type User struct {
+	xldap.DNSearchResult
+	Username string
+}
+
+type loginTerm struct {
+	attribute, prefix, suffix string
+}
+
+// Only positive equality terms with one placeholder can supply a login name.
+// Compile the template so that escaped values and nested filters follow LDAP syntax.
+func loginTerms(filter string) []loginTerm {
+	root, err := ldap.CompileFilter(filter)
+	if err != nil {
+		return nil
+	}
+	var terms []loginTerm
+	queue := root.Children[:0:0] // Keep the work queue independent of the filter tree.
+	queue = append(queue, root)
+	for i := 0; i < len(queue); i++ {
+		node := queue[i]
+		switch node.Tag {
+		case ldap.FilterAnd, ldap.FilterOr:
+			queue = append(queue, node.Children...)
+		case ldap.FilterEqualityMatch:
+			before, after, ok := strings.Cut(node.Children[1].Data.String(), "%s")
+			if ok && !strings.Contains(after, "%s") {
+				terms = append(terms, loginTerm{node.Children[0].Data.String(), before, after})
+			}
+		}
+	}
+	return terms
+}
+
+// name extracts the directory's spelling of the part substituted for %s.
+func (term loginTerm) name(value string) string {
+	start, end := len(term.prefix), len(value)-len(term.suffix)
+	if start >= end || !strings.EqualFold(value[:start], term.prefix) || !strings.EqualFold(value[end:], term.suffix) {
+		return ""
+	}
+	return value[start:end]
+}
+
+// Prefer an exact value, then a unique match ignoring case and insignificant spaces.
+// Always return the original directory value, including its case and spacing.
+func matchingLogin(login string, names []string) string {
+	if i := slices.Index(names, login); i >= 0 {
+		return names[i]
+	}
+	login = strings.Join(strings.Fields(login), " ")
+	var match string
+	for _, name := range names {
+		if strings.EqualFold(login, strings.Join(strings.Fields(name), " ")) {
+			if match != "" && match != name {
+				return ""
+			}
+			match = name
+		}
+	}
+	return match
+}
+
+// directoryUsername runs after LookupUsername has identified one entry. A login
+// attribute need not be in the DN or in the list of attributes exposed as claims.
+func directoryUsername(filter, login string, user *xldap.DNSearchResult, lookup func([]string) (*xldap.DNSearchResult, error)) (string, error) {
+	terms := loginTerms(filter)
+	if len(terms) == 0 {
+		return "", errors.New("LDAP user DN search filter requires a login name equality term")
+	}
+
+	var names, missing []string
+	add := func(term loginTerm, values ...string) {
+		for _, value := range values {
+			if name := term.name(value); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	dn, err := ldap.ParseDN(user.ActualDN)
+	if err != nil {
+		return "", err
+	}
+	for _, term := range terms {
+		if len(dn.RDNs) > 0 {
+			for _, attr := range dn.RDNs[0].Attributes {
+				if strings.EqualFold(attr.Type, term.attribute) {
+					add(term, attr.Value)
+				}
+			}
+		}
+		found := false
+		for key, values := range user.Attributes {
+			if strings.EqualFold(key, term.attribute) {
+				add(term, values...)
+				found = true
+			}
+		}
+		if !found && !slices.ContainsFunc(missing, func(key string) bool { return strings.EqualFold(key, term.attribute) }) {
+			missing = append(missing, term.attribute)
+		}
+	}
+	// With alternative login attributes, check for an exact match or a
+	// conflicting value before accepting a folded match.
+	if name := matchingLogin(login, names); name != "" && (name == login || len(terms) == 1 || len(missing) == 0) {
+		return name, nil
+	}
+
+	if len(missing) > 0 {
+		entry, err := lookup(missing)
+		if err != nil {
+			return "", err
+		}
+		if entry == nil {
+			return "", errors.New("LDAP user entry unavailable during login name lookup")
+		}
+		for key, values := range entry.Attributes {
+			// The directory may use a schema alias for the requested attribute.
+			if len(missing) == 1 && len(entry.Attributes) == 1 {
+				key = missing[0]
+			}
+			for _, term := range terms {
+				if strings.EqualFold(key, term.attribute) {
+					add(term, values...)
+				}
+			}
+		}
+		if name := matchingLogin(login, names); name != "" {
+			return name, nil
+		}
+	}
+
+	if len(names) == 0 {
+		return "", errors.New("LDAP login attribute is unavailable")
+	}
+	// A directory may apply additional matching rules, such as Unicode
+	// normalization. Only infer the name for a single term with one value.
+	// With alternative terms, some matching attributes may be unreadable.
+	if len(terms) == 1 && len(slices.Compact(names)) == 1 {
+		return names[0], nil
+	}
+	return "", wrapAuthError(errors.New("LDAP login does not identify a unique directory name"))
+}
+
+func (l *Config) userWithGroups(conn *ldap.Conn, login string, entry *xldap.DNSearchResult) (*User, []string, error) {
+	name, err := directoryUsername(l.LDAP.UserDNSearchFilter, login, entry, func(attrs []string) (*xldap.DNSearchResult, error) {
+		return xldap.LookupDN(conn, entry.ActualDN, attrs)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	groups, err := l.LDAP.SearchForUserGroups(conn, name, entry.ActualDN)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &User{DNSearchResult: *entry, Username: name}, groups, nil
+}
+
+// LookupUserDN resolves a short login name to a directory user and groups.
+func (l *Config) LookupUserDN(username string) (*User, []string, error) {
 	conn, err := l.LDAP.Connect()
 	if err != nil {
 		return nil, nil, err
@@ -87,12 +245,7 @@ func (l *Config) LookupUserDN(username string) (*xldap.DNSearchResult, []string,
 		return nil, nil, errRet
 	}
 
-	groups, err := l.LDAP.SearchForUserGroups(conn, username, lookupRes.ActualDN)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return lookupRes, groups, nil
+	return l.userWithGroups(conn, username, lookupRes)
 }
 
 // GetValidatedDNForUsername checks if the given username exists in the LDAP directory.
@@ -233,7 +386,6 @@ func (l *Config) GetValidatedDNWithGroups(username string) (*xldap.DNSearchResul
 	}
 
 	var lookupRes *xldap.DNSearchResult
-	shortUsername := ""
 	// Check if the passed in username is a valid DN.
 	if !l.ParsesAsDN(username) {
 		// We consider it as a login username and attempt to check it exists in
@@ -245,7 +397,13 @@ func (l *Config) GetValidatedDNWithGroups(username string) (*xldap.DNSearchResul
 			}
 			return nil, nil, fmt.Errorf("Unable to find user DN: %w", err)
 		}
-		shortUsername = username
+		if strings.Contains(l.LDAP.GroupSearchFilter, "%s") {
+			_, groups, err := l.userWithGroups(conn, username, lookupRes)
+			if err != nil {
+				return nil, nil, err
+			}
+			return lookupRes, groups, nil
+		}
 	} else {
 		// Since the username parses as a valid DN, check that it exists and is
 		// under a configured base DN in the LDAP directory.
@@ -256,16 +414,15 @@ func (l *Config) GetValidatedDNWithGroups(username string) (*xldap.DNSearchResul
 		}
 	}
 
-	groups, err := l.LDAP.SearchForUserGroups(conn, shortUsername, lookupRes.ActualDN)
+	groups, err := l.LDAP.SearchForUserGroups(conn, "", lookupRes.ActualDN)
 	if err != nil {
 		return nil, nil, err
 	}
 	return lookupRes, groups, nil
 }
 
-// Bind - binds to ldap, searches LDAP and returns the distinguished name of the
-// user and the list of groups.
-func (l *Config) Bind(username, password string) (*xldap.DNSearchResult, []string, error) {
+// Bind authenticates the login and returns the directory user and groups.
+func (l *Config) Bind(username, password string) (*User, []string, error) {
 	conn, err := l.LDAP.Connect()
 	if err != nil {
 		return nil, nil, err
@@ -299,13 +456,7 @@ func (l *Config) Bind(username, password string) (*xldap.DNSearchResult, []strin
 		return nil, nil, err
 	}
 
-	// User groups lookup.
-	groups, err := l.LDAP.SearchForUserGroups(conn, username, lookupResult.ActualDN)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return lookupResult, groups, nil
+	return l.userWithGroups(conn, username, lookupResult)
 }
 
 // GetExpiryDuration - return parsed expiry duration.

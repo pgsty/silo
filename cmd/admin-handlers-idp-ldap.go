@@ -27,8 +27,8 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/mux"
-	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -267,8 +267,7 @@ func (a adminAPIHandlers) AddServiceAccountLDAP(w http.ResponseWriter, r *http.R
 		// However, for now, we only support using the short username.
 
 		isDN := globalIAMSys.LDAPConfig.ParsesAsDN(targetUser)
-		opts.claims[ldapUserN] = targetUser // simple username
-		var lookupResult *xldap.DNSearchResult
+		var lookupResult *idldap.User
 		lookupResult, targetGroups, err = globalIAMSys.LDAPConfig.LookupUserDN(targetUser)
 		if err != nil {
 			// if not found, check if DN
@@ -283,6 +282,7 @@ func (a adminAPIHandlers) AddServiceAccountLDAP(w http.ResponseWriter, r *http.R
 			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 			return
 		}
+		opts.claims[ldapUserN] = lookupResult.Username
 		targetUser = lookupResult.NormDN
 		opts.claims[ldapUser] = targetUser // DN
 		opts.claims[ldapActualUser] = lookupResult.ActualDN

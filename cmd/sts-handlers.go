@@ -957,7 +957,7 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 	claims[expClaim] = UTCNow().Add(expiryDur).Unix()
 	claims[ldapUser] = ldapUserDN
 	claims[ldapActualUser] = ldapActualUserDN
-	claims[ldapUserN] = ldapUsername
+	claims[ldapUserN] = lookupResult.Username
 	// Add lookup up LDAP attributes as claims.
 	for attrib, value := range lookupResult.Attributes {
 		claims[ldapAttribPrefix+attrib] = value

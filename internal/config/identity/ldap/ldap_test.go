@@ -2,7 +2,10 @@ package ldap
 
 import (
 	"errors"
+	"slices"
 	"testing"
+
+	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 )
 
 func TestWrapAuthError(t *testing.T) {
@@ -81,5 +84,134 @@ func TestSetSTSTrustedProxiesRejectsCatchAll(t *testing.T) {
 		if err := cfg.SetSTSTrustedProxies(value); err == nil {
 			t.Fatalf("expected catch-all trusted proxy %q to be rejected", value)
 		}
+	}
+}
+
+func TestDirectoryUsernameLocalValues(t *testing.T) {
+	tests := []struct {
+		name, filter, dn, login, want string
+		attrs                         map[string][]string
+	}{
+		{
+			name: "leaf DN", filter: "(&(objectClass=person)(uid=%s))",
+			dn: "UID=ReAdEr,ou=people,dc=example", login: "reader", want: "ReAdEr",
+		},
+		{
+			name: "multi-valued RDN", filter: "(cn=%s)",
+			dn: `uid=12+CN=Smith\, Pat,dc=example`, login: "  smith,  pat ", want: "Smith, Pat",
+		},
+		{
+			name: "fixed prefix and suffix", filter: "(&(objectClass=user)(|(uid=%s)(userPrincipalName=dev-%s@example.org)))",
+			dn: "cn=Pat,dc=example", login: "pat", want: "Pat",
+			attrs: map[string][]string{"uid": {"employee42"}, "userprincipalname": {"DEV-Pat@EXAMPLE.ORG"}},
+		},
+		{
+			name: "exact value preferred", filter: "(uid=%s)",
+			dn: "cn=Reader,dc=example", login: "reader", want: "reader",
+			attrs: map[string][]string{"uid": {"Reader", "reader"}},
+		},
+		{
+			name: "directory matching rules", filter: "(uid=%s)",
+			dn: "cn=Reader,dc=example", login: "Mu\u0308ller", want: "Müller",
+			attrs: map[string][]string{"uid": {"Müller"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := &xldap.DNSearchResult{ActualDN: tt.dn, Attributes: tt.attrs}
+			cfg := Config{LDAP: xldap.Config{UserDNSearchFilter: tt.filter}}
+			// No connection is needed for a known name and a disabled group search.
+			user, groups, err := cfg.userWithGroups(nil, tt.login, entry)
+			if err != nil || user == nil || user.Username != tt.want || user.ActualDN != tt.dn || len(groups) != 0 {
+				t.Fatalf("got user %+v, groups %v, error %v, want username %q", user, groups, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDirectoryUsernameLookup(t *testing.T) {
+	entry := &xldap.DNSearchResult{
+		ActualDN:   "cn=Pat,uid=people,dc=example",
+		Attributes: map[string][]string{"displayName": {"Pat"}},
+	}
+	const filter = "(&(!(displayName=%s))(|(uid=%s)(UID=%s)(mail=%s@example.org)))"
+	got, err := directoryUsername(filter, "pat", entry, func(attrs []string) (*xldap.DNSearchResult, error) {
+		if !slices.Equal(attrs, []string{"uid", "mail"}) {
+			t.Fatalf("unexpected lookup attributes %v", attrs)
+		}
+		return &xldap.DNSearchResult{Attributes: map[string][]string{
+			"uid":  {"employee42"},
+			"MAIL": {"other@example.org", "PaT@example.org"},
+		}}, nil
+	})
+	if err != nil || got != "PaT" {
+		t.Fatalf("got %q, %v, want PaT", got, err)
+	}
+	if len(entry.Attributes) != 1 || !slices.Equal(entry.Attributes["displayName"], []string{"Pat"}) {
+		t.Fatalf("lookup changed claim attributes: %v", entry.Attributes)
+	}
+}
+
+func TestDirectoryUsernameAlternatives(t *testing.T) {
+	const filter = "(|(uid=%s)(mail=%s@example.org))"
+	entry := &xldap.DNSearchResult{
+		ActualDN:   "cn=Pat,dc=example",
+		Attributes: map[string][]string{"uid": {"Pat"}},
+	}
+	for _, tt := range []struct {
+		name, login, mail, want string
+	}{
+		{"exact second attribute", "pat", "pat@example.org", "pat"},
+		{"duplicate value", "pat", "Pat@example.org", "Pat"},
+		{"conflicting spellings", "pat", "PAT@example.org", ""},
+		{"unreadable alternative", "kim", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := directoryUsername(filter, tt.login, entry, func(attrs []string) (*xldap.DNSearchResult, error) {
+				if !slices.Equal(attrs, []string{"mail"}) {
+					t.Fatalf("unexpected lookup attributes %v", attrs)
+				}
+				if tt.mail == "" {
+					return &xldap.DNSearchResult{}, nil
+				}
+				return &xldap.DNSearchResult{Attributes: map[string][]string{"mail": {tt.mail}}}, nil
+			})
+			if got != tt.want || (err == nil) != (tt.want != "") || IsAuthError(err) != (tt.want == "") {
+				t.Fatalf("got %q, %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDirectoryUsernameConstraints(t *testing.T) {
+	entry := &xldap.DNSearchResult{ActualDN: "cn=Reader,dc=example"}
+	for _, filter := range []string{"(uid=%s", "(!(uid=%s))", "(uid=%s*)", "(uid~=%s)", "(uid=%s%s)", "(objectClass=*)"} {
+		got, err := directoryUsername(filter, "reader", entry, nil)
+		if err == nil || IsAuthError(err) || got != "" {
+			t.Errorf("filter %q: got %q, %v, want configuration error", filter, got, err)
+		}
+	}
+
+	unavailable := errors.New("directory unavailable")
+	for _, tt := range []struct {
+		name    string
+		values  []string
+		err     error
+		authErr bool
+	}{
+		{name: "lookup error", err: unavailable},
+		{name: "unreadable attribute"},
+		{name: "empty attribute", values: []string{""}},
+		{name: "ambiguous spelling", values: []string{"Reader", "READER"}, authErr: true},
+		{name: "no unique value", values: []string{"Pat", "Kim"}, authErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := directoryUsername("(sAMAccountName=%s)", "reader", entry, func(attrs []string) (*xldap.DNSearchResult, error) {
+				return &xldap.DNSearchResult{Attributes: map[string][]string{"sAMAccountName": tt.values}}, tt.err
+			})
+			if err == nil || got != "" || IsAuthError(err) != tt.authErr || (tt.err != nil && !errors.Is(err, tt.err)) {
+				t.Fatalf("got %q, %v, want failure with auth classification %t", got, err, tt.authErr)
+			}
+		})
 	}
 }

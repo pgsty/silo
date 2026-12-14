@@ -35,8 +35,8 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio/internal/auth"
+	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	xioutil "github.com/minio/minio/internal/ioutil"
-	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	"github.com/pgsty/silo-pkg/v3/mimedb"
 	ftp "goftp.io/server/v2"
 )
@@ -264,8 +264,8 @@ func (driver *ftpDriver) ListDir(ctx *ftp.Context, objPath string, callback func
 // ftpDirectory supplies the LDAP operations used by FTP and SFTP.
 type ftpDirectory interface {
 	Enabled() bool
-	Bind(username, password string) (*xldap.DNSearchResult, []string, error)
-	LookupUserDN(username string) (*xldap.DNSearchResult, []string, error)
+	Bind(username, password string) (*idldap.User, []string, error)
+	LookupUserDN(username string) (*idldap.User, []string, error)
 	GetExpiryDuration(string) (time.Duration, error)
 }
 
@@ -361,7 +361,7 @@ func (login ftpLogin) credentials(directory ftpDirectory) (*credentials.Credenti
 
 	claims[ldapUser] = lookupResult.NormDN
 	claims[ldapActualUser] = lookupResult.ActualDN
-	claims[ldapUserN] = login.username
+	claims[ldapUserN] = lookupResult.Username
 
 	// Add LDAP attributes that were looked up into the claims.
 	for attribKey, attribValue := range lookupResult.Attributes {

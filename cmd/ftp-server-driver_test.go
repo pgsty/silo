@@ -5,9 +5,11 @@ package cmd
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	ftp "goftp.io/server/v2"
 )
@@ -20,7 +22,7 @@ type ftpTestDirectory struct {
 
 func (d *ftpTestDirectory) Enabled() bool { return true }
 
-func (d *ftpTestDirectory) Bind(username, password string) (*xldap.DNSearchResult, []string, error) {
+func (d *ftpTestDirectory) Bind(username, password string) (*idldap.User, []string, error) {
 	d.binds++
 	if password != "directory-password" {
 		return nil, nil, errAuthentication
@@ -28,11 +30,14 @@ func (d *ftpTestDirectory) Bind(username, password string) (*xldap.DNSearchResul
 	return d.LookupUserDN(username)
 }
 
-func (d *ftpTestDirectory) LookupUserDN(username string) (*xldap.DNSearchResult, []string, error) {
-	if username != d.username {
+func (d *ftpTestDirectory) LookupUserDN(username string) (*idldap.User, []string, error) {
+	if !strings.EqualFold(username, d.username) {
 		return nil, nil, errNoSuchUser
 	}
-	return &xldap.DNSearchResult{NormDN: d.dn, ActualDN: d.dn}, nil, nil
+	return &idldap.User{
+		DNSearchResult: xldap.DNSearchResult{NormDN: d.dn, ActualDN: d.dn},
+		Username:       d.username,
+	}, nil, nil
 }
 
 func (d *ftpTestDirectory) GetExpiryDuration(string) (time.Duration, error) {
@@ -41,9 +46,11 @@ func (d *ftpTestDirectory) GetExpiryDuration(string) (time.Duration, error) {
 
 func TestFTPPasswordIdentities(t *testing.T) {
 	ctx, sys, _ := prepareIAMRevisionFixture(t)
-	sa, _, err := sys.NewServiceAccount(ctx, "ftp-parent", nil, newServiceAccountOpts{})
+	sa, _, err := sys.NewServiceAccount(ctx, "ftp-parent", nil, newServiceAccountOpts{
+		accessKey: "READER", secretKey: "service-password",
+	})
 	mustIAM(t, err)
-	dir := &ftpTestDirectory{username: sa.AccessKey, dn: "uid=reader,dc=example,dc=org"}
+	dir := &ftpTestDirectory{username: "reader", dn: "uid=reader,dc=example,dc=org"}
 	_, err = sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
 	mustIAM(t, err)
 
@@ -52,6 +59,9 @@ func TestFTPPasswordIdentities(t *testing.T) {
 		u, ok := sys.store.GetUser(key)
 		if !ok || !u.Credentials.IsTemp() || u.Credentials.ParentUser != dir.dn || token == "" || token != u.Credentials.SessionToken {
 			t.Fatal("expected temporary credentials for the directory user")
+		}
+		if got := u.Credentials.Claims[ldapUserN]; got != dir.username {
+			t.Fatalf("directory username = %v, want %q", got, dir.username)
 		}
 	}
 

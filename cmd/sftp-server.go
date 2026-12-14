@@ -30,8 +30,8 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/logger"
-	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	xsftp "github.com/pgsty/silo-pkg/v3/sftp"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -191,7 +191,7 @@ internalAuth:
 }
 
 func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, directory ftpDirectory) (perms *ssh.Permissions, err error) {
-	var lookupResult *xldap.DNSearchResult
+	var lookupResult *idldap.User
 	var targetGroups []string
 
 	if pass == nil && key == nil {
@@ -271,7 +271,7 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, dire
 	}
 
 	claims[expClaim] = UTCNow().Add(expiryDur).Unix()
-	claims[ldapUserN] = user
+	claims[ldapUserN] = lookupResult.Username
 	claims[ldapUser] = lookupResult.NormDN
 
 	cred, err := auth.GetNewCredentialsWithMetadata(claims, globalActiveCred.SecretKey)
