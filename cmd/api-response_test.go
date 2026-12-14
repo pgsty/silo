@@ -20,13 +20,86 @@ package cmd
 import (
 	"compress/gzip"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/klauspost/compress/gzhttp"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/pgsty/silo-pkg/v3/policy"
 )
+
+func TestListedObjectLockMetadata(t *testing.T) {
+	const mode = "x-amz-object-lock-mode"
+	plain := map[string]string{"X-Amz-Meta-Project": "archive"}
+	locked := maps.Clone(plain)
+	locked[mode] = "GOVERNANCE"
+	locked[xhttp.AmzObjectLockRetainUntilDate] = "2030-01-01T00:00:00Z"
+	locked[xhttp.AmzObjectLockLegalHold] = "OFF"
+
+	for _, tc := range []struct {
+		name                 string
+		retention, legalHold APIErrorCode
+	}{
+		{"ordinary metadata", ErrAccessDenied, ErrAccessDenied},
+		{"retention only", ErrNone, ErrAccessDenied},
+		{"legal hold only", ErrAccessDenied, ErrNone},
+		{"both", ErrNone, ErrNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := []ObjectInfo{
+				{Name: "record", VersionID: "v1", UserDefined: maps.Clone(locked)},
+				{Name: "index", UserDefined: maps.Clone(plain)},
+			}
+			check := func(obj ObjectInfo, action policy.Action) APIErrorCode {
+				if action == policy.GetObjectAction || action == policy.GetObjectTaggingAction {
+					return ErrNone
+				}
+				if obj.Name != "record" || obj.VersionID != "v1" {
+					t.Fatalf("unexpected %s check for %s version %q", action, obj.Name, obj.VersionID)
+				}
+				switch action {
+				case policy.GetObjectRetentionAction:
+					return tc.retention
+				case policy.GetObjectLegalHoldAction:
+					return tc.legalHold
+				default:
+					t.Fatalf("unexpected action %s", action)
+					return ErrAccessDenied
+				}
+			}
+			want := maps.Clone(plain)
+			if tc.retention == ErrNone {
+				want[mode] = locked[mode]
+				want[xhttp.AmzObjectLockRetainUntilDate] = locked[xhttp.AmzObjectLockRetainUntilDate]
+			}
+			if tc.legalHold == ErrNone {
+				want[xhttp.AmzObjectLockLegalHold] = locked[xhttp.AmzObjectLockLegalHold]
+			}
+
+			v2 := generateListObjectsV2Response(t.Context(), "bucket", "", "", "", "", "", "", false, false, 2, objects, nil, check)
+			versions := generateListVersionsResponse(t.Context(), "bucket", "", "", "", "", "", 2, ListObjectVersionsInfo{Objects: objects}, check)
+			for i, expected := range []map[string]string{want, plain} {
+				for list, meta := range map[string]*Metadata{"v2": v2.Contents[i].UserMetadata, "versions": versions.Versions[i].UserMetadata} {
+					if meta == nil {
+						t.Fatalf("%s: missing metadata for %s", list, objects[i].Name)
+					}
+					got := make(map[string]string)
+					for _, item := range meta.Items {
+						got[item.Key] = item.Value
+					}
+					if !maps.Equal(got, expected) {
+						t.Errorf("%s: metadata for %s = %v, want %v", list, objects[i].Name, got, expected)
+					}
+				}
+			}
+			if !maps.Equal(objects[0].UserDefined, locked) {
+				t.Error("listing modified stored metadata")
+			}
+		})
+	}
+}
 
 // Tests object location.
 func TestObjectLocation(t *testing.T) {

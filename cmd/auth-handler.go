@@ -446,6 +446,7 @@ func actionUsesObjectVersion(action policy.Action) bool {
 	switch action {
 	case policy.DeleteObjectAction, policy.DeleteObjectVersionAction,
 		policy.ReplicateDeleteAction, policy.BypassGovernanceRetentionAction,
+		policy.GetObjectRetentionAction, policy.GetObjectLegalHoldAction,
 		policy.GetObjectAction, policy.GetObjectVersionAction,
 		policy.GetObjectAttributesAction, policy.GetObjectVersionAttributesAction,
 		policy.GetObjectTaggingAction, policy.GetObjectVersionTaggingAction,

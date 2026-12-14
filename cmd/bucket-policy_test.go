@@ -465,6 +465,8 @@ func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
 			}))
 			check("object", buildAuthConditionValues(t.Context(), r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
 			check("shared", buildAuthConditionValues(ctx, r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
+			check("retention", buildAuthConditionValues(ctx, r, policy.GetObjectRetentionAction, tc.input, "", auth.Credentials{}, "", nil))
+			check("legal hold", buildAuthConditionValues(ctx, r, policy.GetObjectLegalHoldAction, tc.input, "", auth.Credentials{}, "", nil))
 			check("batch", p.conditionValues(batchAuthzRequest{versionID: tc.input}))
 		})
 	}
