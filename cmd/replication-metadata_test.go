@@ -108,6 +108,30 @@ func TestExtractReplicationMetadataPreservesNormalizedMetadata(t *testing.T) {
 	}
 }
 
+func TestExtractSnowballMetadataTags(t *testing.T) {
+	for _, trusted := range []bool{false, true} {
+		header := textproto.MIMEHeader{}
+		header.Set(ReplicationSsecChecksumHeader, "checksum")
+		for _, raw := range []string{"", "stage=in%20review", "stage=" + strings.Repeat("a", 256)} {
+			header.Set(xhttp.AmzObjectTagging, raw)
+			meta, err := extractSnowballMetadata(t.Context(), header, trusted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := meta[xhttp.AmzObjectTagging]; !ok || got != raw {
+				t.Errorf("trusted=%t: got tags %q, present=%t, want %q", trusted, got, ok, raw)
+			}
+			if got, ok := meta[ReplicationSsecChecksumHeader]; ok != trusted || (ok && got != "checksum") {
+				t.Errorf("trusted=%t: got replica checksum %q, present=%t", trusted, got, ok)
+			}
+		}
+		header.Set(xhttp.AmzObjectTagging, "stage="+strings.Repeat("a", 257))
+		if _, err := extractSnowballMetadata(t.Context(), header, trusted); err == nil {
+			t.Errorf("trusted=%t: accepted an overlong tag value", trusted)
+		}
+	}
+}
+
 func TestExtractReplicationMetadataNilHeader(t *testing.T) {
 	metadata := map[string]string{"content-type": "application/wasm"}
 	want := maps.Clone(metadata)

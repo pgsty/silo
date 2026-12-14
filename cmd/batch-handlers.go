@@ -871,7 +871,6 @@ func (r *BatchJobReplicateV1) finishReplicationAttempt(ctx context.Context, canc
 
 // toObjectInfo converts minio.ObjectInfo to ObjectInfo
 func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
-	tags, _ := tags.MapToObjectTags(objInfo.UserTags)
 	oi := ObjectInfo{
 		Bucket:                    bucket,
 		Name:                      object,
@@ -885,7 +884,6 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 		Expires:                   objInfo.Expires,
 		StorageClass:              objInfo.StorageClass,
 		ReplicationStatusInternal: objInfo.ReplicationStatus,
-		UserTags:                  tags.String(),
 	}
 
 	oi.UserDefined = make(map[string]string, len(objInfo.Metadata))
@@ -918,6 +916,16 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 	// Merging that copy would turn user fields into system headers.
 	if objInfo.Metadata == nil {
 		maps.Copy(oi.UserDefined, objInfo.UserMetadata)
+	}
+
+	// If the listed tag set is invalid, don't fall back to a second
+	// copy of the tagging header in the metadata.
+	if len(objInfo.UserTags) > 0 {
+		if t, err := tags.MapToObjectTags(objInfo.UserTags); err == nil {
+			oi.UserTags = t.String()
+		} else {
+			maps.DeleteFunc(oi.UserDefined, func(k, _ string) bool { return strings.EqualFold(k, xhttp.AmzObjectTagging) })
+		}
 	}
 
 	return oi

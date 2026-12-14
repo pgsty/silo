@@ -709,6 +709,33 @@ func TestBatchReplicatePushS3LiteralKeys(t *testing.T) {
 	}
 }
 
+func TestBatchReplicateListingTagLimits(t *testing.T) {
+	value := strings.Repeat("a", 256)
+	listed := minio.ObjectInfo{
+		UserTags:     minio.URLMap{"stage": value},
+		UserMetadata: minio.StringMap{"X-Amz-Meta-Origin": "source"},
+	}
+	if got := toObjectInfo("bucket", "object", listed).UserTags; got != "stage="+value {
+		t.Fatalf("tag at the value limit was not preserved: %q", got)
+	}
+
+	listed.UserTags["stage"] += "a"
+	listed.UserMetadata["x-amz-tagging"] = "stage=old"
+	for _, metadata := range []http.Header{
+		nil, // LIST
+		{"X-Amz-Tagging": {"stage=old"}, "X-Amz-Meta-Origin": {"source"}}, // HEAD
+	} {
+		listed.Metadata = metadata
+		oi := toObjectInfo("bucket", "object", listed)
+		if _, ok := caseInsensitiveMap(oi.UserDefined).Lookup(xhttp.AmzObjectTagging); ok || oi.UserTags != "" {
+			t.Errorf("kept tags for an invalid tag set (HEAD=%t)", metadata != nil)
+		}
+		if oi.UserDefined["X-Amz-Meta-Origin"] != "source" {
+			t.Errorf("lost unrelated metadata (HEAD=%t)", metadata != nil)
+		}
+	}
+}
+
 // LIST with metadata carries tags separately from user metadata. Each
 // version must keep its own tags through the pull and the destination write.
 func TestBatchReplicatePullVersionTags(t *testing.T) {

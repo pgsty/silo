@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -735,6 +736,52 @@ func newMatchingReplicationPair() (ObjectInfo, minio.ObjectInfo) {
 		Metadata:     http.Header{},
 	}
 	return src, tgt
+}
+
+func TestReplicationObjectTags(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		raw        string
+		wantTags   map[string]string
+		wantHeader bool
+	}{
+		{"empty", "", nil, true},
+		{"encoded", "stage=in%20review", map[string]string{"stage": "in review"}, true},
+		{"duplicate", "stage=one&stage=two", nil, false},
+		{"overlong", "stage=" + strings.Repeat("a", 257), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := newMatchingReplicationPair()
+			src.UserTags = tc.raw
+			src.UserDefined["x-amz-tagging"] = "stage=old"
+			opts, _, err := putReplicationOpts(t.Context(), "", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(opts.UserTags, tc.wantTags) {
+				t.Errorf("PUT tags = %v, want %v", opts.UserTags, tc.wantTags)
+			}
+			if _, ok := caseInsensitiveMap(opts.UserMetadata).Lookup(xhttp.AmzObjectTagging); ok {
+				t.Error("PUT retained a duplicate tagging header in user metadata")
+			}
+			meta := getCopyObjMetadata(src, "")
+			if got, ok := meta[xhttp.AmzObjectTagging]; ok != tc.wantHeader || (ok && got != tc.raw) {
+				t.Errorf("COPY tags = %q, present = %t, want original header present = %t", got, ok, tc.wantHeader)
+			}
+			if _, ok := meta["x-amz-tagging"]; ok || meta[xhttp.AmzTagDirective] != replaceDirective {
+				t.Errorf("unexpected COPY metadata: %v", meta)
+			}
+
+			dst.UserTags, dst.UserTagCount = tc.wantTags, len(tc.wantTags)
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateNone {
+				t.Errorf("matching tags: got %s, want %s", got, replicateNone)
+			}
+			dst.UserTags, dst.UserTagCount = minio.URLMap{"stage": "old"}, 1
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateMetadata {
+				t.Errorf("different tags: got %s, want %s", got, replicateMetadata)
+			}
+		})
+	}
 }
 
 // TestGetReplicationActionEmptyObjectLockValues covers the comparison of object lock entries

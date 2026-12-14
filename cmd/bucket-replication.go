@@ -818,7 +818,7 @@ func getCopyObjMetadata(oi ObjectInfo, sc string) map[string]string {
 			continue
 		}
 
-		if equals(k, xhttp.AmzBucketReplicationStatus) {
+		if equals(k, xhttp.AmzBucketReplicationStatus, xhttp.AmzObjectTagging) {
 			continue
 		}
 
@@ -837,7 +837,10 @@ func getCopyObjMetadata(oi ObjectInfo, sc string) map[string]string {
 		meta[xhttp.ContentType] = oi.ContentType
 	}
 
-	meta[xhttp.AmzObjectTagging] = oi.UserTags
+	// Keep the original encoding for valid tags, including an explicit removal.
+	if _, err := tags.ParseObjectTags(oi.UserTags); err == nil {
+		meta[xhttp.AmzObjectTagging] = oi.UserTags
+	}
 	meta[xhttp.AmzTagDirective] = "REPLACE"
 
 	if sc == "" {
@@ -918,6 +921,19 @@ func extractReplicationOrderingTimestamps(objInfo ObjectInfo) (tagTS, retTS, lho
 	return tagTS, retTS, lholdTS, nil
 }
 
+// replicationTagMap treats unreadable stored tags as absent for both the
+// comparison with the target and the full object upload.
+func replicationTagMap(raw string) map[string]string {
+	if raw == "" {
+		return nil
+	}
+	t, err := tags.ParseObjectTags(raw)
+	if err != nil {
+		return nil
+	}
+	return t.ToMap()
+}
+
 func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (putOpts minio.PutObjectOptions, isMP bool, err error) {
 	meta := make(map[string]string)
 	isSSEC := crypto.SSEC.IsEncrypted(objInfo.UserDefined)
@@ -971,6 +987,7 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 	}
 	putOpts = minio.PutObjectOptions{
 		UserMetadata:    meta,
+		UserTags:        replicationTagMap(objInfo.UserTags),
 		ContentType:     objInfo.ContentType,
 		ContentEncoding: objInfo.ContentEncoding,
 		Expires:         objInfo.Expires,
@@ -982,12 +999,6 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 			SourceETag:         objInfo.ETag,
 			ReplicationRequest: true, // always set this to distinguish between `mc mirror` replication and serverside
 		},
-	}
-	if objInfo.UserTags != "" {
-		tag, _ := tags.ParseObjectTags(objInfo.UserTags)
-		if tag != nil {
-			putOpts.UserTags = tag.ToMap()
-		}
 	}
 	putOpts.Internal.TaggingTimestamp, putOpts.Internal.RetentionTimestamp, putOpts.Internal.LegalholdTimestamp, err = extractReplicationOrderingTimestamps(objInfo)
 	if err != nil {
@@ -1102,10 +1113,8 @@ func getReplicationAction(oi1 ObjectInfo, oi2 minio.ObjectInfo, opType replicati
 		}
 	}
 
-	t, _ := tags.ParseObjectTags(oi1.UserTags)
-	oi2Map := make(map[string]string)
-	maps.Copy(oi2Map, oi2.UserTags)
-	if (oi2.UserTagCount > 0 && !reflect.DeepEqual(oi2Map, t.ToMap())) || (oi2.UserTagCount != len(t.ToMap())) {
+	sourceTags := replicationTagMap(oi1.UserTags)
+	if oi2.UserTagCount != len(sourceTags) || (oi2.UserTagCount > 0 && !maps.Equal(sourceTags, oi2.UserTags)) {
 		return replicateMetadata
 	}
 	// HEAD does not report the tag revision. Equal values can hide a newer

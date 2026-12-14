@@ -2858,6 +2858,26 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 }
 
+// extractSnowballMetadata applies the same tag validation as PutObject to
+// each entry before restoring any trusted replication fields.
+func extractSnowballMetadata(ctx context.Context, hdrs textproto.MIMEHeader, replicaTrusted bool) (map[string]string, error) {
+	meta, err := extractMetadata(ctx, hdrs)
+	if err != nil {
+		return nil, err
+	}
+	if raw := meta[xhttp.AmzObjectTagging]; raw != "" {
+		if _, err := tags.ParseObjectTags(raw); err != nil {
+			return nil, err
+		}
+	}
+	if replicaTrusted {
+		if err := extractReplicationMetadataFromMime(ctx, hdrs, meta); err != nil {
+			return nil, err
+		}
+	}
+	return meta, nil
+}
+
 // PutObjectExtractHandler - PUT Object extract is an extended API
 // based off from AWS Snowball feature to auto extract compressed
 // stream will be extracted in the same directory it is stored in
@@ -3104,14 +3124,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			if !entryTrusted {
 				stripReplicationRequestHeaders(hdrs)
 			}
-			m, err := extractMetadata(entryCtx, textproto.MIMEHeader(hdrs))
+			m, err := extractSnowballMetadata(entryCtx, textproto.MIMEHeader(hdrs), replicaTrusted)
 			if err != nil {
 				return err
-			}
-			if replicaTrusted {
-				if err = extractReplicationMetadataFromMime(entryCtx, textproto.MIMEHeader(hdrs), m); err != nil {
-					return err
-				}
 			}
 			maps.Copy(metadata, m)
 		} else {
