@@ -22,9 +22,54 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestUnsignedChunkedTrailerCompletion(t *testing.T) {
+	const body = "3\r\nabc\r\n0\r\n"
+	emptyMD5, dataMD5 := getMD5Hash(nil), getMD5Hash([]byte("abc"))
+	for _, tc := range []struct {
+		name     string
+		body     string
+		data     string
+		md5Hex   string
+		declared bool
+		want     APIErrorCode
+	}{
+		{"empty object", "0\r\n\r\n", "", emptyMD5, false, ErrNone},
+		{"empty trailers", body + "\r\n", "abc", dataMD5, false, ErrNone},
+		{"empty trailers verify digest", body + "\r\n", "abc", emptyMD5, false, ErrBadDigest},
+		{"declared field", body + "x-amz-checksum-crc32:" + crc32Base64([]byte("abc")) + "\r\n\r\n", "abc", dataMD5, true, ErrNone},
+		{"missing declared field", body + "\r\n", "abc", dataMD5, true, ErrIncompleteBody},
+		{"incomplete terminator", body + "\r", "abc", dataMD5, false, ErrIncompleteBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(tc.body))
+			if tc.declared {
+				req.Header.Set(awsTrailerHeader, "x-amz-checksum-crc32")
+			}
+			rd, code := newUnsignedV4ChunkedReader(req, true)
+			if code != ErrNone {
+				t.Fatal(code)
+			}
+			defer rd.Close()
+
+			r := mustGetPutObjReader(t, rd, int64(len(tc.data)), tc.md5Hex, "")
+			got, err := io.ReadAll(r)
+			if string(got) != tc.data || toAPIErrorCode(t.Context(), err) != tc.want {
+				t.Fatalf("read = %q, %v, want %q, %v", got, err, tc.data, tc.want)
+			}
+			if tc.want == ErrNone {
+				if n, err := rd.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+					t.Fatalf("read after completion = %d, %v, want 0, EOF", n, err)
+				}
+			}
+		})
+	}
+}
 
 // Test read chunk line.
 func TestReadChunkLine(t *testing.T) {

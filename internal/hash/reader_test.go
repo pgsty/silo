@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"testing/iotest"
 
 	"github.com/minio/minio/internal/ioutil"
 )
@@ -209,6 +210,44 @@ func TestHashReaderVerification(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHashReaderFinalBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+		end  error
+		want error
+	}{
+		{"complete", 3, io.EOF, io.ErrUnexpectedEOF},
+		{"complete unknown size", -1, io.EOF, io.ErrUnexpectedEOF},
+		{"incomplete", 3, io.ErrUnexpectedEOF, ErrIncompleteBody},
+		{"incomplete unknown size", -1, fmt.Errorf("read: %w", io.ErrUnexpectedEOF), ErrIncompleteBody},
+		{"other error", 3, io.ErrClosedPipe, io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := io.MultiReader(bytes.NewBufferString("abc"), iotest.ErrReader(tc.end))
+			r := mustReader(t, src, tc.size, "", "", tc.size)
+			var buf [4]byte
+			n, err := io.ReadFull(r, buf[:])
+			if string(buf[:n]) != "abc" || err != tc.want {
+				t.Fatalf("ReadFull = %q, %v, want abc, %v", buf[:n], err, tc.want)
+			}
+		})
+	}
+}
+
+func TestHashReaderFullBlockSourceError(t *testing.T) {
+	// Return the source error with the last bytes, then only EOF.
+	src := io.MultiReader(bytes.NewBufferString("abc"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	r := mustReader(t, io.LimitReader(iotest.DataErrReader(src), 3), 3, "", "", 3)
+	var buf [3]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil || string(buf[:]) != "abc" {
+		t.Fatalf("ReadFull = %q, %v", buf[:], err)
+	}
+	if n, err := r.Read(buf[:]); n != 0 || err != ErrIncompleteBody {
+		t.Fatalf("next read = %d, %v, want 0, %v", n, err, ErrIncompleteBody)
 	}
 }
 

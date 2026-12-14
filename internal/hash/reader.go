@@ -55,6 +55,7 @@ type Reader struct {
 	contentHash   Checksum
 	contentHasher hash.Hash
 	disableMD5    bool
+	incomplete    bool
 
 	// Server side computed checksum. In some cases, like CopyObject, a new checksum
 	// needs to be computed and saved on the destination object, but the client
@@ -192,6 +193,9 @@ func newReader(ctx context.Context, src io.Reader, size int64, md5Hex, sha256Hex
 // ErrInvalidChecksum is returned when an invalid checksum is provided in headers.
 var ErrInvalidChecksum = errors.New("invalid checksum")
 
+// ErrIncompleteBody indicates that the source ended before verification.
+var ErrIncompleteBody = errors.New("incomplete body")
+
 // SetExpectedMin set expected minimum data expected from reader
 func (r *Reader) SetExpectedMin(expectedMin int64) {
 	r.expectedMin = expectedMin
@@ -265,6 +269,9 @@ func (r *Reader) AddServerSideChecksumHasher(t ChecksumType) {
 }
 
 func (r *Reader) Read(p []byte) (int, error) {
+	if r.incomplete {
+		return 0, ErrIncompleteBody
+	}
 	n, err := r.src.Read(p)
 	r.bytesRead += int64(n)
 	if r.sha256 != nil {
@@ -319,6 +326,13 @@ func (r *Reader) Read(p []byte) (int, error) {
 		}
 	}
 	if err != nil && err != io.EOF {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			// io.ReadFull uses ErrUnexpectedEOF for a valid short final block
+			// and drops errors on a full block. Keep source failures distinct
+			// and report them again on the next read.
+			r.incomplete = true
+			return n, ErrIncompleteBody
+		}
 		if v, ok := err.(etag.VerifyError); ok {
 			return n, BadDigest{
 				ExpectedMD5:   v.Expected.String(),

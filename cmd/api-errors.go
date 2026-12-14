@@ -2308,6 +2308,8 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrBucketMetadataNotInitialized
 	case hash.ErrInvalidChecksum:
 		apiErr = ErrInvalidChecksum
+	case hash.ErrIncompleteBody:
+		apiErr = ErrIncompleteBody
 	}
 
 	// Compression errors
