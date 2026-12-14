@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -14,18 +15,42 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/auth"
+	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/mux"
 )
 
 type removalPeer struct {
 	mu      sync.Mutex
+	t       *testing.T
+	id      string
+	group   []string
 	key     string
 	calls   []string
 	legacy  bool
 	failAck bool
+}
+
+// Each loopback peer has its own test account. The server's ordinary
+// signature verifier looks up the coordinator's account in global IAM.
+func (p *removalPeer) signedRequest(r *http.Request) bool {
+	sig, code := parseSignV4(r.Header.Get(xhttp.Authorization), "", serviceS3)
+	if code != ErrNone || sig.Credential.accessKey != siteReplicatorSvcAcc {
+		return false
+	}
+	headers, code := extractSignedHeaders(sig.SignedHeaders, r)
+	at, err := time.Parse(iso8601Format, r.Header.Get(xhttp.AmzDate))
+	if code != ErrNone || err != nil {
+		return false
+	}
+	req := getCanonicalRequest(headers, r.Header.Get(xhttp.AmzContentSha256), r.URL.Query().Encode(), r.URL.Path, r.Method)
+	scope := sig.Credential.scope
+	key := getSigningKey(p.key, scope.date, scope.region, serviceS3)
+	return compareSignatureV4(sig.Signature, getSignature(key, getStringToSign(req, at, sig.Credential.getScope())))
 }
 
 func (p *removalPeer) serve(w http.ResponseWriter, r *http.Request) {
@@ -33,10 +58,20 @@ func (p *removalPeer) serve(w http.ResponseWriter, r *http.Request) {
 	defer p.mu.Unlock()
 	_, op, _ := strings.Cut(r.URL.Path, "/site-replication/")
 	p.calls = append(p.calls, op)
+	if !p.signedRequest(r) {
+		p.t.Errorf("%s: expected %s to use the peer's current account", p.id, op)
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	switch op {
 	case "peer/join":
 		var req madmin.SRPeerJoinReq
 		if p.legacy || parseJSONBody(r.Context(), r.Body, &req, p.key) != nil || req.SvcAcctAccessKey != siteReplicatorSvcAcc {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.SvcAcctParent != "" || !slices.Equal(slices.Sorted(maps.Keys(req.Peers)), p.group) {
+			p.t.Errorf("%s: expected key-only update listing the other remaining members", p.id)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -108,14 +143,25 @@ func newRemovalFixture(t *testing.T, names ...string) *removalFixture {
 		target.Arn = generateARN(&target, id)
 		targets.Targets = append(targets.Targets, target)
 	}
-	add("independent", "independent.invalid", "independent", "independent-test-key")
+	// The last site is the departing one in the rotation tests.
 	for _, id := range names {
-		peer := &removalPeer{key: account.SecretKey}
+		group := []string{globalDeploymentID()}
+		for _, other := range names[:len(names)-1] {
+			if other != id {
+				group = append(group, other)
+			}
+		}
+		slices.Sort(group)
+		peer := &removalPeer{t: t, id: id, key: account.SecretKey, group: group}
 		server := httptest.NewServer(replicationTestPeerHandler(peer.serve))
 		t.Cleanup(server.Close)
 		peers[id] = peer
 		state.Peers[id] = madmin.PeerInfo{Name: id, DeploymentID: id, Endpoint: server.URL}
 		add(id, server.Listener.Addr().String(), account.AccessKey, account.SecretKey)
+		if id == names[len(names)-1] {
+			// Independent replication can use the same endpoint.
+			add("independent", server.Listener.Addr().String(), "independent", "independent-test-key")
+		}
 	}
 	data, err := json.Marshal(&targets)
 	mustIAM(t, err)
@@ -209,7 +255,8 @@ func TestSiteReplicationRotateOnly(t *testing.T) {
 	const next = "new-replication-test-key"
 	req := madmin.SRPeerJoinReq{
 		SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctSecretKey: next,
-		Peers: map[string]madmin.PeerInfo{"b": f.state.Peers["b"]},
+		// Resolve the ID from local state even when the sender has a stale address.
+		Peers: map[string]madmin.PeerInfo{"b": {DeploymentID: "b", Endpoint: "http://old.invalid"}},
 	}
 	mustIAM(t, client.SRPeerJoin(f.ctx, req))
 	c := &globalSiteReplicationSys
@@ -292,6 +339,11 @@ func TestSiteReplicationReplicatorSetup(t *testing.T) {
 	setObjectLayer(obj)
 	original, err := replicatorAccount(ctx, globalActiveCred.AccessKey, true)
 	mustIAM(t, err)
+	// The local cache missed a notification, but storage still has the account.
+	store := globalIAMSys.store
+	cache := store.lock()
+	delete(cache.iamUsersMap, siteReplicatorSvcAcc)
+	store.unlock()
 	extended, err := replicatorAccount(ctx, globalActiveCred.AccessKey, false)
 	mustIAM(t, err)
 	if original.SecretKey != extended.SecretKey {
@@ -335,4 +387,93 @@ func TestSiteReplicationRotateStorageFailure(t *testing.T) {
 	f.checkKeys(t, f.key, map[string]string{"b": f.key, "c": f.key})
 	f.peers["b"].check(t, f.key, "peer/join", "peer/idp-settings", "peer/join", "peer/idp-settings")
 	f.peers["c"].check(t, f.key)
+}
+
+func TestSiteReplicationRotateMembershipChecks(t *testing.T) {
+	f := newRemovalFixture(t, "b", "c")
+	c := &globalSiteReplicationSys
+	for _, tc := range []struct {
+		name, caller string
+		members      []string
+		want         error
+	}{
+		{"other-account", "independent", []string{"b"}, errSRRequestorNotFound},
+		{"no-members", siteReplicatorSvcAcc, nil, errInvalidArgument},
+		{"includes-receiver", siteReplicatorSvcAcc, []string{"b", globalDeploymentID()}, errSRPeerNotFound},
+		{"unknown-member", siteReplicatorSvcAcc, []string{"unknown"}, errSRPeerNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := madmin.SRPeerJoinReq{
+				SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctSecretKey: "replacement-test-key",
+				Peers: make(map[string]madmin.PeerInfo),
+			}
+			for _, id := range tc.members {
+				req.Peers[id] = madmin.PeerInfo{DeploymentID: id}
+			}
+			caller := auth.Credentials{AccessKey: tc.caller, SecretKey: f.key}
+			if err := c.peerRotateReplicator(f.ctx, req, caller); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			f.checkKeys(t, f.key, map[string]string{"b": f.key, "c": f.key})
+		})
+	}
+}
+
+func TestSiteReplicationRemoveSelectsOwnedTargets(t *testing.T) {
+	sys := &BucketTargetSys{targetsMap: map[string][]madmin.BucketTarget{
+		"bucket": {
+			{Arn: "incomplete", Endpoint: "peer.invalid", Type: madmin.ReplicationService},
+			{Arn: "independent", Endpoint: "peer.invalid", Type: madmin.ReplicationService, Credentials: &madmin.Credentials{AccessKey: "independent"}},
+			{Arn: "member", Endpoint: "peer.invalid", Type: madmin.ReplicationService, Credentials: &madmin.Credentials{AccessKey: siteReplicatorSvcAcc}},
+		},
+	}}
+	destinations := set.NewStringSet()
+	destinations.Add("http://peer.invalid")
+	for _, self := range []bool{false, true} {
+		got := sys.siteTargetsForRemoval(siteReplicatorSvcAcc, destinations, self)
+		if !maps.Equal(got, map[string]string{"member": "bucket"}) {
+			t.Fatalf("self=%v, unexpected targets %v", self, got)
+		}
+	}
+}
+
+// Simulate the first bucket being deleted between enumeration and the
+// physical bucket check inside the locked metadata save.
+type removalBucketLayer struct {
+	ObjectLayer
+	deleted, live string
+}
+
+func (o removalBucketLayer) ListBuckets(context.Context, BucketOptions) ([]BucketInfo, error) {
+	return []BucketInfo{{Name: o.deleted}, {Name: o.live}}, nil
+}
+
+func (o removalBucketLayer) GetBucketInfo(ctx context.Context, bucket string, opts BucketOptions) (BucketInfo, error) {
+	if bucket == o.deleted && opts.NoMetadata {
+		return BucketInfo{}, BucketNotFound{Bucket: bucket}
+	}
+	return o.ObjectLayer.GetBucketInfo(ctx, bucket, opts)
+}
+
+func TestSiteReplicationRotateSkipsDeletedBucket(t *testing.T) {
+	f := newRemovalFixture(t, "b", "c")
+	obj := removalBucketLayer{ObjectLayer: f.obj, deleted: getRandomBucketName(), live: f.bucket}
+	mustIAM(t, f.obj.MakeBucket(f.ctx, obj.deleted, MakeBucketOptions{}))
+	targets, err := globalBucketTargetSys.ListBucketTargets(f.ctx, f.bucket)
+	mustIAM(t, err)
+	target := targets.Targets[0]
+	target.SourceBucket, target.TargetBucket = obj.deleted, obj.deleted
+	target.Arn = generateARN(&target, target.DeploymentID)
+	data, err := json.Marshal(madmin.BucketTargets{Targets: []madmin.BucketTarget{target}})
+	mustIAM(t, err)
+	_, err = globalBucketMetadataSys.Update(f.ctx, obj.deleted, bucketTargetsFile, data)
+	mustIAM(t, err)
+	setObjectLayer(obj)
+	defer setObjectLayer(f.obj)
+	const next = "replacement-test-key"
+	peers := map[string]madmin.PeerInfo{"b": f.state.Peers["b"]}
+	mustIAM(t, replaceReplicatorSecret(f.ctx, peers, f.key, next))
+	f.checkKeys(t, next, map[string]string{"b": next, "c": f.key})
+	mustIAM(t, replaceReplicatorSecret(f.ctx, peers, next, f.key))
+	f.checkKeys(t, f.key, map[string]string{"b": f.key, "c": f.key})
 }

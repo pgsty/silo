@@ -19,15 +19,14 @@ import (
 // An extension keeps the current group's account. A new group must get a
 // fresh account even if an earlier teardown left the reserved name in use.
 func replicatorAccount(ctx context.Context, parent string, fresh bool) (auth.Credentials, error) {
-	sa, _, err := globalIAMSys.getServiceAccount(ctx, siteReplicatorSvcAcc)
-	if err == nil {
-		if !fresh {
-			return sa.Credentials, nil
-		}
-		if err = removeReplicatorAccount(ctx, siteReplicatorSvcAcc); err != nil {
+	if !fresh {
+		if err := reloadReplicatorAccount(ctx); err != nil {
 			return auth.Credentials{}, err
 		}
-	} else if !errors.Is(err, errNoSuchServiceAccount) {
+		sa, _, err := globalIAMSys.getServiceAccount(ctx, siteReplicatorSvcAcc)
+		return sa.Credentials, err
+	}
+	if err := removeReplicatorAccount(ctx, siteReplicatorSvcAcc); err != nil {
 		return auth.Credentials{}, err
 	}
 	_, key, err := auth.GenerateCredentials()
@@ -40,6 +39,15 @@ func replicatorAccount(ctx context.Context, parent string, fresh bool) (auth.Cre
 	return creds, err
 }
 
+// Service accounts share the IAM cache with users. A service account reload
+// for an absent key must not evict a different kind of identity.
+func reloadReplicatorAccount(ctx context.Context) error {
+	if account, ok := globalIAMSys.store.GetUser(siteReplicatorSvcAcc); ok && !account.Credentials.IsServiceAccount() {
+		return errIAMServiceAccountNotAllowed
+	}
+	return globalIAMSys.LoadServiceAccount(ctx, siteReplicatorSvcAcc)
+}
+
 func removeReplicatorAccount(ctx context.Context, accessKey string) error {
 	defer globalSiteReplicatorCred.Set("")
 	if accessKey != siteReplicatorSvcAcc {
@@ -47,7 +55,7 @@ func removeReplicatorAccount(ctx context.Context, accessKey string) error {
 	}
 	// DeleteServiceAccount uses the local IAM cache to check for existence.
 	// A node that missed an earlier notification must still retire the account.
-	if err := globalIAMSys.LoadServiceAccount(ctx, siteReplicatorSvcAcc); err != nil {
+	if err := reloadReplicatorAccount(ctx); err != nil {
 		return err
 	}
 	return globalIAMSys.DeleteServiceAccount(ctx, siteReplicatorSvcAcc, true)
@@ -102,6 +110,9 @@ func updateReplicatorTargets(ctx context.Context, obj ObjectLayer, peers map[str
 			}
 			return true, meta.setBucketTargets(ctx, data, UTCNow())
 		})
+		if isErrBucketNotFound(err) {
+			continue // Deleted after ListBuckets, including during rollback.
+		}
 		if err != nil {
 			return err
 		}

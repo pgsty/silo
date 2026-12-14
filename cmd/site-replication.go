@@ -2635,22 +2635,21 @@ func (c *SiteReplicationSys) InternalRemoveReq(ctx context.Context, objectAPI Ob
 
 // RemoveRemoteTargetsForEndpoint removes replication targets corresponding to endpoint
 func (c *SiteReplicationSys) RemoveRemoteTargetsForEndpoint(ctx context.Context, objectAPI ObjectLayer, endpoints []string, unlinkSelf bool) (err error) {
-	targets := globalBucketTargetSys.ListTargets(ctx, "", string(madmin.ReplicationService))
-	m := make(map[string]madmin.BucketTarget)
-	for _, t := range targets {
-		for _, endpoint := range endpoints {
-			ep, _ := url.Parse(endpoint)
-			if t.Endpoint == ep.Host &&
-				t.Secure == (ep.Scheme == "https") &&
-				t.Type == madmin.ReplicationService {
-				m[t.Arn] = t
-			}
+	destinations := set.NewStringSet()
+	for _, endpoint := range endpoints {
+		ep, err := url.Parse(endpoint)
+		if err != nil {
+			return err
 		}
-		// Leaving a group should not remove independent bucket targets.
-		if unlinkSelf && t.Credentials.AccessKey == siteReplicatorSvcAcc {
-			m[t.Arn] = t
-		}
+		destinations.Add(ep.Scheme + "://" + ep.Host)
 	}
+	// Independent targets may share an endpoint with a site. Snapshot
+	// only the ARN and bucket of targets owned by this group. ListTargets
+	// would also clone entries that have no credentials.
+	c.RLock()
+	accessKey := c.state.ServiceAccountAccessKey
+	c.RUnlock()
+	m := globalBucketTargetSys.siteTargetsForRemoval(accessKey, destinations, unlinkSelf)
 	buckets, err := objectAPI.ListBuckets(ctx, BucketOptions{})
 	if err != nil {
 		return errSRBackendIssue(err)
@@ -2670,6 +2669,9 @@ func (c *SiteReplicationSys) RemoveRemoteTargetsForEndpoint(ctx context.Context,
 				nRules = append(nRules, r)
 			}
 		}
+		if len(nRules) == len(config.Rules) {
+			continue
+		}
 		if len(nRules) > 0 {
 			config.Rules = nRules
 			configData, err := xml.Marshal(config)
@@ -2685,14 +2687,14 @@ func (c *SiteReplicationSys) RemoveRemoteTargetsForEndpoint(ctx context.Context,
 			}
 		}
 	}
-	for arn, t := range m {
-		if err := globalBucketTargetSys.RemoveTarget(ctx, t.SourceBucket, arn); err != nil {
-			if errors.Is(err, BucketRemoteTargetNotFound{Bucket: t.SourceBucket}) {
+	for arn, bucket := range m {
+		if err := globalBucketTargetSys.RemoveTarget(ctx, bucket, arn); err != nil {
+			if errors.Is(err, BucketRemoteTargetNotFound{Bucket: bucket}) {
 				continue
 			}
 			return err
 		}
-		targets, terr := globalBucketTargetSys.ListBucketTargets(ctx, t.SourceBucket)
+		targets, terr := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
 		if terr != nil {
 			return terr
 		}
@@ -2700,11 +2702,28 @@ func (c *SiteReplicationSys) RemoveRemoteTargetsForEndpoint(ctx context.Context,
 		if terr != nil {
 			return terr
 		}
-		if _, err = globalBucketMetadataSys.Update(ctx, t.SourceBucket, bucketTargetsFile, tgtBytes); err != nil {
+		if _, err = globalBucketMetadataSys.Update(ctx, bucket, bucketTargetsFile, tgtBytes); err != nil {
 			return err
 		}
 	}
 	return err
+}
+
+func (sys *BucketTargetSys) siteTargetsForRemoval(accessKey string, destinations set.StringSet, unlinkSelf bool) map[string]string {
+	sys.RLock()
+	defer sys.RUnlock()
+	targets := make(map[string]string)
+	for bucket, entries := range sys.targetsMap {
+		for _, t := range entries {
+			if t.Type != madmin.ReplicationService || t.Credentials == nil || accessKey == "" || t.Credentials.AccessKey != accessKey {
+				continue
+			}
+			if unlinkSelf || destinations.Contains(t.URL().String()) {
+				targets[t.Arn] = bucket
+			}
+		}
+	}
+	return targets
 }
 
 // Other helpers
