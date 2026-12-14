@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio/internal/amztime"
@@ -187,6 +188,55 @@ func TestParseObjectLockConfig(t *testing.T) {
 			} else if tt.expectedErr.Error() != err.Error() {
 				t.Fatalf("error: expected = %v, got = %v", tt.expectedErr, err)
 			}
+		})
+	}
+}
+
+func TestToRetention(t *testing.T) {
+	saved := ntpServer
+	t.Cleanup(func() { ntpServer = saved })
+
+	// The synctest clock starts on January 1, 2000, so one year includes February 29.
+	const day = 24 * time.Hour
+	for _, tt := range []struct {
+		name string
+		rule string
+		want Retention
+	}{
+		{
+			name: "no default",
+			want: Retention{LockEnabled: true},
+		},
+		{
+			name: "days",
+			rule: `<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>30</Days></DefaultRetention></Rule>`,
+			want: Retention{LockEnabled: true, Mode: RetCompliance, Validity: 30 * day},
+		},
+		{
+			name: "years",
+			rule: `<Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Years>1</Years></DefaultRetention></Rule>`,
+			want: Retention{LockEnabled: true, Mode: RetGovernance, Validity: 366 * day},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config, err := ParseObjectLockConfig(strings.NewReader(`<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>` + tt.rule + `</ObjectLockConfiguration>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ntpServer = ""
+				if got := config.ToRetention(); got != tt.want {
+					t.Errorf("local clock: got %+v, want %+v", got, tt.want)
+				}
+
+				ntpServer = "127.0.0.1:65536" // Invalid port fails locally without sending a packet.
+				if got := config.ToRetention(); got != tt.want {
+					t.Errorf("NTP error: got %+v, want %+v", got, tt.want)
+				}
+				if _, err := UTCNowNTP(); err == nil {
+					t.Fatal("UTCNowNTP must still report the clock error")
+				}
+			})
 		})
 	}
 }

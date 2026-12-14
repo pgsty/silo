@@ -289,9 +289,10 @@ func (config *Config) ToRetention() Retention {
 		t, err := UTCNowNTP()
 		if err != nil {
 			lockLogIf(context.Background(), err)
-			// Do not change any configuration
-			// upon NTP failure.
-			return r
+			// Use local UTC only to convert the rule to a duration. A zero
+			// duration means no default. Writes still require UTCNowNTP
+			// to determine the retain-until date.
+			t = time.Now().UTC()
 		}
 
 		if config.Rule.DefaultRetention.Days != nil {
