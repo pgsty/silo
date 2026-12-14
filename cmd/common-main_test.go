@@ -20,11 +20,14 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	consoleapi "github.com/minio/console/api"
 	"github.com/minio/minio/internal/config"
@@ -422,6 +425,67 @@ func TestConsoleMinIOServerEnv(t *testing.T) {
 			}
 			if skipVerify != tt.wantSkipVerify {
 				t.Fatalf("skipVerify = %v, want %v", skipVerify, tt.wantSkipVerify)
+			}
+		})
+	}
+}
+
+func TestEmbeddedConsoleLDAPLogin(t *testing.T) {
+	previousConfig, previousIAM, previousBrowser := consoleapi.GlobalMinIOConfig, globalIAMSys, globalBrowserEnabled
+	t.Cleanup(func() {
+		consoleapi.GlobalMinIOConfig, globalIAMSys, globalBrowserEnabled = previousConfig, previousIAM, previousBrowser
+	})
+	globalIAMSys = &IAMSys{}
+	globalBrowserEnabled = true
+	t.Setenv("CONSOLE_LDAP_ENABLED", "on")
+
+	// Return the resolved address in a test response to exercise Console's
+	// real LDAP provider and both of its endpoint transports without a bind.
+	handler := consoleLDAPLoginMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue(stsAction) != ldapIdentity || r.Header.Get(consoleLDAPLoginHeader) != "" {
+			t.Error("expected an LDAP request with the internal header removed")
+		}
+		var resp AssumeRoleWithLDAPResponse
+		resp.Result.Credentials.AccessKey = getSTSLDAPLoginSourceIP(r)
+		resp.Result.Credentials.Expiration = UTCNow().Add(time.Hour)
+		writeSuccessResponseXML(w, encodeResponse(&resp))
+	}))
+
+	for _, tt := range []struct {
+		name          string
+		tls, explicit bool
+		want          string
+	}{
+		{"default HTTP", false, false, "2001:db8::1"},
+		{"default TLS", true, false, "2001:db8::1"},
+		{"explicit loopback", false, true, "127.0.0.1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(handler)
+			if tt.tls {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			endpoint := ""
+			if tt.explicit {
+				endpoint = server.URL
+			}
+			consoleapi.GlobalMinIOConfig = embeddedConsoleConfig(endpoint)
+			t.Setenv(consoleapi.ConsoleMinIOServer, server.URL)
+			t.Setenv(consoleapi.ConsoleMinIOServerTLSSkipVerify, "off")
+			if tt.tls {
+				t.Setenv(consoleapi.ConsoleMinIOServerTLSSkipVerify, "on")
+			}
+			client := consoleapi.GetMinIOHTTPClient("[2001:0db8::1]:4321")
+			creds, err := consoleapi.NewConsoleCredentials("example", "example-key", "", client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, err := creds.GetWithContext(nil)
+			if err != nil || value.AccessKeyID != tt.want {
+				t.Fatalf("source = %q, err = %v, want %q", value.AccessKeyID, err, tt.want)
 			}
 		})
 	}

@@ -2311,6 +2311,100 @@ func TestGetSTSLDAPLoginSourceIPTrustedProxyFallsBackToPeerWithoutForwardingHead
 	})
 }
 
+func TestConsoleLDAPLoginSource(t *testing.T) {
+	const clientIP = "203.0.113.10"
+	previous := globalBrowserEnabled
+	t.Cleanup(func() { globalBrowserEnabled = previous })
+	globalBrowserEnabled = true
+
+	request := func() *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.RemoteAddr = "127.0.0.1:9000"
+		r.Header.Set("X-Forwarded-For", clientIP)
+		return r
+	}
+	check := func(r *http.Request, want string) {
+		t.Helper()
+		_, trace := recordHTTPTrace(t, r, consoleLDAPLoginMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := getSTSLDAPLoginSourceIP(r); got != want {
+				t.Errorf("source = %q, want %q", got, want)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})))
+		if trace.ReqInfo.Headers.Get(consoleLDAPLoginHeader) != "" {
+			t.Error("local login ID in trace")
+		}
+	}
+
+	withLDAPSTSTrustedProxiesForTest(t, "", func() {
+		check(request(), "127.0.0.1")
+		r := request()
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		second := r.Clone(r.Context())
+		check(r, clientIP)
+		check(second, "127.0.0.1")
+
+		r = request()
+		finish := beginConsoleLDAPLogin(clientIP, r.Header)
+		finish()
+		check(r, "127.0.0.1")
+
+		r = request()
+		r.RemoteAddr = "192.0.2.10:9000"
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		check(r, "192.0.2.10")
+
+		r = request()
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		globalBrowserEnabled = false
+		check(r, "127.0.0.1")
+		globalBrowserEnabled = true
+	})
+	withLDAPSTSTrustedProxiesForTest(t, clientIP, func() {
+		r := request()
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		check(r, "127.0.0.1")
+	})
+	withLDAPSTSTrustedProxiesForTest(t, "127.0.0.1", func() {
+		r := request()
+		r.Header.Set("X-Real-IP", "192.0.2.20")
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		check(r, "192.0.2.20")
+	})
+}
+
+func TestReserveSTSLDAPLoginFromConsole(t *testing.T) {
+	previous := globalBrowserEnabled
+	t.Cleanup(func() { globalBrowserEnabled = previous })
+	globalBrowserEnabled = true
+	limiter := newSTSLDAPLoginRateLimiter(time.Hour, 1, time.Minute)
+	withGlobalSTSLDAPLoginRateLimiterForTest(limiter, func() {
+		withLDAPSTSTrustedProxiesForTest(t, "", func() {
+			reserve := func(ip string) bool {
+				r := httptest.NewRequest(http.MethodPost, "/", nil)
+				r.RemoteAddr = "127.0.0.1:9000"
+				r.Header.Set("X-Forwarded-For", ip)
+				defer beginConsoleLDAPLogin(ip, r.Header)()
+				var reservation *stsLDAPLoginReservation
+				consoleLDAPLoginMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					reservation = reserveSTSLDAPLogin(r)
+				})).ServeHTTP(httptest.NewRecorder(), r)
+				if reservation == nil {
+					return false
+				}
+				reservation.Commit()
+				return true
+			}
+			if !reserve("192.0.2.10") || !reserve("192.0.2.11") || reserve("192.0.2.10") {
+				t.Error("expected separate budgets per browser address and a shared budget for the same address")
+			}
+			if !limiter.Allow("127.0.0.1") {
+				t.Error("unexpected use of the loopback budget")
+			}
+		})
+	})
+}
+
 func TestReserveSTSLDAPLoginUsesPeerAddressBuckets(t *testing.T) {
 	tests := []struct {
 		name        string

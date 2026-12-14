@@ -258,6 +258,16 @@ func buildOpenIDConsoleConfig() consoleoauth2.OpenIDPCfg {
 	return m
 }
 
+func embeddedConsoleConfig(endpoint string) consoleapi.MinIOConfig {
+	cfg := consoleapi.MinIOConfig{OpenIDProviders: buildOpenIDConsoleConfig()}
+	// Only the implicit loopback endpoint is local to this process. An
+	// explicit endpoint may route to a different node or through a proxy.
+	if endpoint == "" {
+		cfg.BeginLDAPLogin = beginConsoleLDAPLogin
+	}
+	return cfg
+}
+
 // resetConsoleEnvironment preserves the embedded Console's supported resource
 // settings verbatim. Server derives all other Console settings itself.
 func resetConsoleEnvironment() {
@@ -316,9 +326,7 @@ func initConsoleServer() (*consoleapi.Server, error) {
 
 	// Pass in console application config. This needs to happen before the
 	// ConfigureAPI() call.
-	consoleapi.GlobalMinIOConfig = consoleapi.MinIOConfig{
-		OpenIDProviders: buildOpenIDConsoleConfig(),
-	}
+	consoleapi.GlobalMinIOConfig = embeddedConsoleConfig(globalMinioEndpoint)
 
 	server := consoleapi.NewServer(api)
 	// register all APIs
