@@ -32,6 +32,7 @@ import (
 	"github.com/shirou/gopsutil/v3/mem"
 
 	"github.com/minio/minio/internal/config/api"
+	xhttp "github.com/minio/minio/internal/http"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/minio/internal/mcontext"
@@ -41,6 +42,7 @@ type apiConfig struct {
 	mu sync.RWMutex
 
 	requestsPool           chan struct{}
+	preAuthPool            chan struct{}
 	clusterDeadline        time.Duration
 	listQuorum             string
 	corsAllowOrigins       []string
@@ -153,14 +155,7 @@ func (t *apiConfig) init(cfg api.Config, setDriveCounts []int, legacy bool) {
 		logger.Info("Configured max API requests per node based on available memory: %d", apiRequestsMaxPerNode)
 	}
 
-	if cap(t.requestsPool) != apiRequestsMaxPerNode {
-		// Only replace if needed.
-		// Existing requests will use the previous limit,
-		// but new requests will use the new limit.
-		// There will be a short overlap window,
-		// but this shouldn't last long.
-		t.requestsPool = make(chan struct{}, apiRequestsMaxPerNode)
-	}
+	t.setRequestLimitLocked(apiRequestsMaxPerNode)
 	listQuorum := cfg.ListQuorum
 	if listQuorum == "" {
 		listQuorum = "strict"
@@ -295,19 +290,44 @@ func (t *apiConfig) getRequestsPoolCapacity() int {
 	return cap(t.requestsPool)
 }
 
-func (t *apiConfig) getRequestsPool() chan struct{} {
+// Keep both pools together on reload. In-flight requests finish on the old
+// pools, and an unchanged limit preserves the slots already in use.
+func (t *apiConfig) setRequestLimitLocked(limit int) {
+	if cap(t.requestsPool) == limit {
+		return
+	}
+	t.requestsPool = make(chan struct{}, limit)
+	// Limit bodies without upfront S3 credentials to a quarter of the slots,
+	// allowing at least one such request even on small deployments.
+	t.preAuthPool = make(chan struct{}, max(1, limit/4))
+}
+
+func (t *apiConfig) getRequestPools() (all, preAuth chan struct{}) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	if t.requestsPool == nil {
-		return nil
-	}
-
-	return t.requestsPool
+	return t.requestsPool, t.preAuthPool
 }
 
-// maxClients throttles the S3 API calls
-func maxClients(f http.HandlerFunc) http.HandlerFunc {
+// Form uploads carry credentials in the body. Anonymous requests can also
+// require reading the body before checking bucket policy conditions.
+func needsPreAuthSlot(r *http.Request) bool {
+	if r.ContentLength == 0 {
+		return false
+	}
+	switch getRequestAuthType(r) {
+	case authTypeAnonymous, authTypePostPolicy, authTypeJWT, authTypeSTS:
+		// JWT and STS do not supply S3 credentials.
+		return true
+	case authTypeStreamingUnsignedTrailer:
+		// An unsigned payload can still have a signed request header.
+		return r.Header.Get(xhttp.Authorization) == ""
+	}
+	return false
+}
+
+// maxClients throttles the S3 API calls.
+func (t *apiConfig) maxClients(f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		globalHTTPStats.incS3RequestsIncoming()
 
@@ -326,7 +346,7 @@ func maxClients(f http.HandlerFunc) http.HandlerFunc {
 		}
 
 		globalHTTPStats.addRequestsInQueue(1)
-		pool := globalAPIConfig.getRequestsPool()
+		pool, preAuthPool := t.getRequestPools()
 		if pool == nil {
 			globalHTTPStats.addRequestsInQueue(-1)
 			f.ServeHTTP(w, r)
@@ -341,6 +361,16 @@ func maxClients(f http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(cap(pool)-len(pool)))
 
 		ctx := r.Context()
+		if needsPreAuthSlot(r) {
+			select {
+			case preAuthPool <- struct{}{}:
+				defer func() { <-preAuthPool }()
+			default:
+				// Disable admission below and use the usual cancellation
+				// or throttling response without taking a shared slot.
+				pool = nil
+			}
+		}
 		select {
 		case pool <- struct{}{}:
 			defer func() { <-pool }()

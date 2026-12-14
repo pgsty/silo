@@ -31,3 +31,4 @@ mc admin service restart mysilo/
 
 > NOTE: A zero value of `requests_max` means Silo will automatically calculate requests based on available RAM size and that is the default behavior.
 
+Requests with a body and no S3 signature in the headers or query string share up to one quarter of each node's request limit, rounded down with a minimum of one slot. This includes anonymous uploads and browser POST uploads signed in the form itself. Each request also counts toward the overall limit. When either limit is full, the server returns HTTP 429 (`TooManyRequests`).
