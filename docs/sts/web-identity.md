@@ -115,12 +115,12 @@ The OAuth 2.0 id_token that is provided by the web identity provider. Applicatio
 
 ### WebIdentityAccessToken (Silo Extension)
 
-There are situations when identity provider does not provide user claims in `id_token` instead it needs to be retrieved from UserInfo endpoint, this extension is only useful in this scenario. This is rare so use it accordingly depending on your Identity provider implementation. `access_token` is available as part of the OIDC authentication flow similar to `id_token`.
+If your provider supplies additional claims through UserInfo, pass the `access_token` from the same OIDC sign-in as the `id_token`. When `claim_userinfo` is enabled, Silo requires the `sub` claims in the UserInfo response and the ID token to be identical, non-empty strings.
 
-| Params     | Value    |
-| :--        | :--      |
-| *Type*     | *String* |
-| *Required* | *No*     |
+| Params     | Value                                  |
+| :--        | :--                                    |
+| *Type*     | *String*                               |
+| *Required* | Only when `claim_userinfo` is enabled  |
 
 ### RoleArn
 

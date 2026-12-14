@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -388,6 +389,57 @@ func TestJWTRetryStillRejectsHMACType(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected one JWKS refresh before retry rejection, got %d requests", hits.Load())
+	}
+}
+
+func TestUpdateUserinfoClaims(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		tokenSub, userInfoSub any
+		wantErr               bool
+	}{
+		{"matching subjects", "user", "user", false},
+		{"case differs", "user", "User", true},
+		{"missing ID token subject", nil, "user", true},
+		{"missing UserInfo subject", "user", nil, true},
+		{"empty subjects", "", "", true},
+		{"numeric ID token subject", 42, "42", true},
+		{"numeric UserInfo subject", "42", 42, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				info := map[string]any{"name": "profile name", "locale": "en"}
+				if tc.userInfoSub != nil {
+					info["sub"] = tc.userInfoSub
+				}
+				if err := json.NewEncoder(w).Encode(info); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+
+			cfg := newTestOpenIDConfig(t, server.URL, "client-id", "")
+			provider := cfg.arnProviderCfgsMap[DummyRoleARN]
+			provider.ClaimUserinfo = true
+			provider.DiscoveryDoc.UserInfoEndpoint = server.URL
+
+			claims := map[string]any{"name": "token name"}
+			if tc.tokenSub != nil {
+				claims["sub"] = tc.tokenSub
+			}
+			want := maps.Clone(claims)
+			if !tc.wantErr {
+				want["locale"] = "en"
+			}
+
+			err := cfg.updateUserinfoClaims(t.Context(), DummyRoleARN, "access-token", claims)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("updateUserinfoClaims returned %v, wantErr %v", err, tc.wantErr)
+			}
+			if !maps.Equal(claims, want) {
+				t.Errorf("got claims %v, want %v", claims, want)
+			}
+		})
 	}
 }
 

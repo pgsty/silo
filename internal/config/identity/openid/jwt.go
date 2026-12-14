@@ -139,6 +139,7 @@ func updateClaimsExpiry(dsecs string, claims map[string]any) error {
 const (
 	audClaim = "aud"
 	azpClaim = "azp"
+	subClaim = "sub"
 )
 
 // Validate - validates the id_token.
@@ -231,8 +232,6 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 
 func (r *Config) updateUserinfoClaims(ctx context.Context, arn arn.ARN, accessToken string, claims map[string]any) error {
 	pCfg, ok := r.arnProviderCfgsMap[arn]
-	// If claim user info is enabled, get claims from userInfo
-	// and overwrite them with the claims from JWT.
 	if ok && pCfg.ClaimUserinfo {
 		if accessToken == "" {
 			return errors.New("access_token is mandatory if user_info claim is enabled")
@@ -241,8 +240,16 @@ func (r *Config) updateUserinfoClaims(ctx context.Context, arn arn.ARN, accessTo
 		if err != nil {
 			return err
 		}
+		// OpenID Connect Core 5.3.2 requires an exact subject match before using any UserInfo claims.
+		tokenSub, _ := claims[subClaim].(string)
+		userInfoSub, _ := uclaims[subClaim].(string)
+		if tokenSub == "" || userInfoSub != tokenSub {
+			return errors.New("UserInfo and ID token must have the same non-empty `sub` claim")
+		}
+
+		// UserInfo only supplies claims missing from the ID token.
 		for k, v := range uclaims {
-			if _, ok := claims[k]; !ok { // only add to claims not update it.
+			if _, ok := claims[k]; !ok {
 				claims[k] = v
 			}
 		}
