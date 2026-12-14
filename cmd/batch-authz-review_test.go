@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -25,6 +26,72 @@ func batchPullJob(bucket string) BatchJobReplicateV1 {
 	return BatchJobReplicateV1{
 		Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: "remote"},
 		Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: bucket},
+	}
+}
+
+func TestBatchPullSourceModTime(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	const plain, suspended = "batch-authz-plain", "batch-authz-suspended"
+	mustIAM(t, f.obj.MakeBucket(f.ctx, plain, MakeBucketOptions{}))
+	makeVersionedBucket(t, f.obj, suspended)
+	_, err := globalBucketMetadataSys.Update(f.ctx, suspended, bucketVersioningConfig, []byte(`<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`))
+	mustIAM(t, err)
+
+	// The same writer has replication permission only under replica/.
+	batchAuthzPolicy(f.ctx, t, f.sys, "pull-time", `
+{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::batch-authz*/*"]},
+{"Effect":"Allow","Action":["s3:ReplicateObject"],"Resource":["arn:aws:s3:::batch-authz*/replica/*"]}`)
+	cred := iamAdminUser(f.ctx, t, f.sys, "pull-time-user", "pull-time")
+	sub, err := newBatchJobSubmitter(cred)
+	mustIAM(t, err)
+	core := batchLockRemote(t, "payload")
+	now := UTCNow().Truncate(time.Second)
+	past, ahead := now.Add(-time.Hour), now.Add(time.Hour)
+	for _, tc := range []struct {
+		key, bucket string
+		mtime       time.Time
+		keepTime    bool
+	}{
+		{"enabled", f.bucket, past, false},
+		{"suspended", suspended, past, false},
+		{"unversioned", plain, past, true},
+		{"clock-ahead", plain, ahead, false},
+		{"missing-time", f.bucket, time.Time{}, false},
+		{"replica/enabled", f.bucket, past, true},
+		{"replica/suspended", suspended, past, true},
+		{"replica/clock-ahead", plain, ahead, true},
+	} {
+		job := batchPullJob(tc.bucket)
+		job.Source.Type = BatchJobReplicateResourceS3
+		for _, etag := range []string{"batchetag", "batchetag-1"} {
+			t.Run(tc.key+"/"+etag, func(t *testing.T) {
+				src := ObjectInfo{Name: tc.key + "/" + etag, ModTime: tc.mtime, ETag: etag, UserDefined: map[string]string{}}
+				start := UTCNow()
+				mustIAM(t, job.ReplicateFromSource(f.ctx, f.obj, core, src, false, sub))
+				end := UTCNow()
+				got, err := f.obj.GetObjectInfo(f.ctx, tc.bucket, src.Name, ObjectOptions{})
+				mustIAM(t, err)
+				if tc.keepTime {
+					if !got.ModTime.Equal(tc.mtime) {
+						t.Errorf("modification time = %v, want source time %v", got.ModTime, tc.mtime)
+					}
+				} else if got.ModTime.Before(start) || got.ModTime.After(end) {
+					t.Errorf("modification time = %v, want write time in [%v, %v]", got.ModTime, start, end)
+				}
+			})
+		}
+	}
+
+	// Falling back to write time cannot substitute for permission to
+	// preserve an explicit version ID or to copy tags.
+	job := batchPullJob(f.bucket)
+	for _, src := range []ObjectInfo{
+		{Name: "version", VersionID: mustGetUUID(), ModTime: past, ETag: "batchetag"},
+		{Name: "tagged", UserTags: "stage=test", ModTime: past, ETag: "batchetag", UserDefined: map[string]string{}},
+	} {
+		if err := job.ReplicateFromSource(f.ctx, f.obj, core, src, false, sub); !isBatchJobAuthzError(err) {
+			t.Errorf("pull of %s returned %v, want a refusal", src.Name, err)
+		}
 	}
 }
 

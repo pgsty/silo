@@ -226,12 +226,13 @@ func batchPullObjectLock(bucket string, meta map[string]string) (retention, lega
 
 // pullAuthzRequests are the writes of one version that a pull makes to the
 // destination key: the version, with the tags, retention and legal hold it
-// copies, and the replication permission for a version ID it keeps.
+// copies, plus replication permission to preserve a source version ID
+// or a source modification time when required.
 //
 // The pull does not encrypt what it writes, so it supplies no encryption
 // values, whatever the source reports; and it does not read the destination
 // version it may replace, so the tags of that version are unknown.
-func pullAuthzRequests(bucket, object, versionID string, keepsVersion bool, opts ObjectOptions, retention, legalHold bool) []batchAuthzRequest {
+func pullAuthzRequests(bucket, object, versionID string, checkReplication bool, opts ObjectOptions, retention, legalHold bool) []batchAuthzRequest {
 	values := map[string][]string{}
 	meta := caseInsensitiveMap(opts.UserDefined)
 	if retention {
@@ -257,7 +258,7 @@ func pullAuthzRequests(bucket, object, versionID string, keepsVersion bool, opts
 		}
 	}
 	actions := []policy.Action{policy.PutObjectAction}
-	if keepsVersion {
+	if checkReplication {
 		actions = append(actions, policy.ReplicateObjectAction)
 	}
 	if hasTags && tagStr != "" {
@@ -396,8 +397,17 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	if writeVersion == "" && !opts.Versioned {
 		writeVersion = nullVersionID
 	}
-	for _, req := range pullAuthzRequests(tgtBucket, tgtObject, writeVersion, versionID != "", opts, retention, legalHold) {
+	// As with Snowball imports, ordinary writers can keep past times on
+	// unversioned keys. Even suspended keys use time to order versions.
+	checkTime := !opts.MTime.IsZero() && (opts.Versioned || opts.VersionSuspended || opts.MTime.After(UTCNow()))
+	for _, req := range pullAuthzRequests(tgtBucket, tgtObject, writeVersion, versionID != "" || checkTime, opts, retention, legalHold) {
 		if err := p.authorize(req); err != nil {
+			// Only the source time is optional. Without a version ID to
+			// preserve, let the object layer date the write on denial.
+			if req.action == policy.ReplicateObjectAction && versionID == "" && isBatchJobAuthzError(err) {
+				opts.MTime = time.Time{}
+				continue
+			}
 			return err
 		}
 	}
