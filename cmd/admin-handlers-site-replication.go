@@ -31,6 +31,7 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/madmin-go/v3"
+	xhttp "github.com/minio/minio/internal/http"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -615,17 +616,42 @@ func (a adminAPIHandlers) SiteReplicationResyncOp(w http.ResponseWriter, r *http
 	writeSuccessResponseJSON(w, body)
 }
 
+// The site performance handlers run without the object layer. Use the same
+// authorization as other site replication peer operations.
+func validateSiteNetPerfReq(w http.ResponseWriter, r *http.Request) bool {
+	ctx := r.Context()
+	if _, code := checkAdminRequestAuth(ctx, r, policy.SiteReplicationOperationAction, ""); code != ErrNone {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+		return false
+	}
+	if !globalSiteReplicationSys.isEnabled() {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
+		return false
+	}
+	return true
+}
+
 // SiteReplicationDevNull - everything goes to io.Discard
 // [POST] /minio/admin/v3/site-replication/devnull
 func (a adminAPIHandlers) SiteReplicationDevNull(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+
+	body := r.Body
+	if !validateSiteNetPerfReq(w, r) {
+		return
+	}
+	// Authentication adds a hashing reader. Avoid measuring its overhead for
+	// the unsigned data stream, but honor any supplied payload checksums.
+	if r.Header.Get(xhttp.AmzContentSha256) != unsignedPayload || r.Header.Get(xhttp.ContentMD5) != "" {
+		body = r.Body
+	}
 
 	globalSiteNetPerfRX.Connect()
 	defer globalSiteNetPerfRX.Disconnect()
 
 	connectTime := time.Now()
 	for {
-		n, err := io.CopyN(xioutil.Discard, r.Body, 128*humanize.KiByte)
+		n, err := io.CopyN(xioutil.Discard, body, 128*humanize.KiByte)
 		atomic.AddUint64(&globalSiteNetPerfRX.RX, uint64(n))
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			// If there is a disconnection before globalNetPerfMinDuration (we give a margin of error of 1 sec)
@@ -645,9 +671,13 @@ func (a adminAPIHandlers) SiteReplicationDevNull(w http.ResponseWriter, r *http.
 	}
 }
 
-// SiteReplicationNetPerf - everything goes to io.Discard
+// SiteReplicationNetPerf runs the local part of a site throughput test.
 // [POST] /minio/admin/v3/site-replication/netperf
 func (a adminAPIHandlers) SiteReplicationNetPerf(w http.ResponseWriter, r *http.Request) {
+	if !validateSiteNetPerfReq(w, r) {
+		return
+	}
+
 	durationStr := r.Form.Get(peerRESTDuration)
 	duration, _ := time.ParseDuration(durationStr)
 	if duration < globalNetPerfMinDuration {
