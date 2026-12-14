@@ -380,6 +380,9 @@ type MultipartInfo struct {
 
 	// Any metadata set during InitMultipartUpload, including encryption headers.
 	UserDefined map[string]string
+
+	// Destination version of a trusted upload, including "null". Local to GetMultipartInfo.
+	replicationVersionID string
 }
 
 // ListPartsInfo - represents list of all parts.

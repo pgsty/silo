@@ -50,6 +50,8 @@ const (
 	multipartMetaObject = ReservedMetadataPrefixLower + "multipart-v1-object"
 	// Only decommission and rebalance may modify their staged copies.
 	multipartMetaDataMovement = ReservedMetadataPrefixLower + "multipart-v1-data-movement"
+	// A signed replication marker need not carry REPLICA status.
+	multipartMetaReplication = ReservedMetadataPrefixLower + "multipart-v1-replication"
 
 	// ponytail: keep scan concurrency fixed until the multipart-list benchmark
 	// establishes a better adaptive limit.
@@ -567,6 +569,11 @@ func (er erasureObjects) newMultipartUpload(ctx context.Context, bucket string, 
 	} else {
 		delete(userDefined, multipartMetaDataMovement)
 	}
+	if opts.ReplicationRequest {
+		userDefined[multipartMetaReplication] = "true"
+	} else {
+		delete(userDefined, multipartMetaReplication)
+	}
 	if opts.PreserveETag != "" {
 		userDefined["etag"] = opts.PreserveETag
 	}
@@ -996,6 +1003,10 @@ func (er erasureObjects) GetMultipartInfo(ctx context.Context, bucket, object, u
 	}
 
 	result.UserDefined = cloneMSS(fi.Metadata)
+	// Older replica uploads have the status but no separate marker.
+	if fi.Metadata[multipartMetaReplication] == "true" || isReplicaUpload(fi.Metadata) {
+		result.replicationVersionID = normalizeVersionID(fi.VersionID)
+	}
 	return result, nil
 }
 
@@ -1315,6 +1326,11 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		return oi, err
 	}
 
+	// Also covers pre-upgrade replicas without multipartMetaReplication.
+	if opts.rejectReplicaUpload && isReplicaUpload(fi.Metadata) {
+		return oi, errAuthentication
+	}
+
 	// Reconcile against the upload's persisted version, under the object lock.
 	// Multi-pool callers supply a resolver spanning all pools, including those
 	// draining their contents; the upload itself stays in its original pool.
@@ -1336,6 +1352,12 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 			VersionSuspended: opts.VersionSuspended,
 			NoLock:           true,
 		})
+		// Multipart completion evaluates metadata only during replica reconciliation.
+		if opts.EvalMetadataFn != nil {
+			if _, err := opts.EvalMetadataFn(&curr, gerr); err != nil {
+				return oi, err
+			}
+		}
 		switch {
 		case gerr == nil:
 			opts.reconcileStoredObjectLock(fi.Metadata, &curr)
@@ -1630,6 +1652,7 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	delete(fi.Metadata, multipartMetaBucket)
 	delete(fi.Metadata, multipartMetaObject)
 	delete(fi.Metadata, multipartMetaDataMovement)
+	delete(fi.Metadata, multipartMetaReplication)
 	// Uploads started on older servers may still carry the source layout.
 	delete(fi.Metadata, ReservedMetadataPrefixLower+"inline-data")
 

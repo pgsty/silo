@@ -170,7 +170,7 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, replicationRequestVersion(r), policy.ReplicateObjectAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -428,16 +428,32 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	if hasReplicaStatus(r.Header) &&
-		!replicationPermissionAllowed(ctx, r, dstBucket, dstObject, policy.ReplicateObjectAction) {
+	uploadID := r.Form.Get(xhttp.UploadID)
+	var mi MultipartInfo
+	remoteCopy := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
+	if remoteCopy && hasReplicaStatus(r.Header) {
+		// A forwarded part has no local upload to authorize as a replica.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
+	}
+	checkReplication := !remoteCopy && (hasReplicaStatus(r.Header) || hasReplicationMarker(r.Header))
+	if checkReplication {
+		// Check the destination before opening the source reader, which
+		// may itself hold a read lock on the same object.
+		mi, err = objectAPI.GetMultipartInfo(ctx, dstBucket, dstObject, uploadID, ObjectOptions{})
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		if _, code := authorizeMultipartReplication(ctx, r, dstBucket, dstObject, mi, objectAPI.GetObjectInfo); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
 	}
 	if hasReplicationRequestHeaders(r.Header) {
 		ctx, r = applyReplicationTrust(ctx, r, false, false)
 	}
 
-	uploadID := r.Form.Get(xhttp.UploadID)
 	partIDString := r.Form.Get(xhttp.PartNumber)
 
 	partID, err := strconv.Atoi(partIDString)
@@ -588,7 +604,7 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
-	if isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI) {
+	if remoteCopy {
 		var dstRecords []dns.SrvRecord
 		dstRecords, err = globalDNSConfig.Get(dstBucket)
 		if err != nil {
@@ -634,10 +650,16 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 	var reader io.Reader = etag.NewReader(ctx, gr, nil, nil)
 	var checksumReader *hash.Reader
 
-	mi, err := objectAPI.GetMultipartInfo(ctx, dstBucket, dstObject, uploadID, dstOpts)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
+	if !checkReplication {
+		mi, err = objectAPI.GetMultipartInfo(ctx, dstBucket, dstObject, uploadID, dstOpts)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		if isReplicaUpload(mi.UserDefined) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
 	}
 	if _, ok := multipartChecksumType(mi.UserDefined); ok {
 		checksumReader, err = hash.NewReader(ctx, reader, length, "", "", actualPartSize)
@@ -916,13 +938,12 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	trustedReplication, _, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	trustedReplication, trustErr := authorizeMultipartReplication(ctx, r, bucket, object, mi, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
 	}
-	storedReplica := mi.UserDefined[xhttp.AmzBucketReplicationStatus] == replication.Replica.String()
-	replicaTrusted := trustedReplication && storedReplica
+	replicaTrusted := trustedReplication && isReplicaUpload(mi.UserDefined)
 	if hasReplicationRequestHeaders(r.Header) {
 		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
 	}
@@ -1172,14 +1193,28 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	ctx, r, trustedReplication, _, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
-	if trustErr != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
-		return
-	}
 
 	// Get upload id.
 	uploadID, _, _, _, s3Error := getObjectResources(r.Form)
+	if s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+		return
+	}
+
+	var trustedReplication bool
+	var replicationVersionID string
+	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
+		s3Error = authorizeMirrorReplay(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	} else if hasReplicationRequestHeaders(r.Header) {
+		mi, err := objectAPI.GetMultipartInfo(ctx, bucket, object, uploadID, ObjectOptions{NoAuditLog: true})
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		replicationVersionID = mi.replicationVersionID
+		trustedReplication, s3Error = authorizeMultipartReplication(ctx, r, bucket, object, mi, objectAPI.GetObjectInfo)
+		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, trustedReplication && isReplicaUpload(mi.UserDefined))
+	}
 	if s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
@@ -1234,10 +1269,14 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 	opts.Versioned = versioned
 	opts.VersionSuspended = suspended
 	opts.checkMultipartQuota = enforceBucketQuotaHard
-	// Reconcile Object Lock against the destination version under the write lock
-	// for trusted SSE-C multipart replication completions (see CompleteMultipartUpload).
+	opts.rejectReplicaUpload = !trustedReplication
+	// Recheck the same destination tags used for replica reconciliation
+	// under the object write lock, before committing the parts.
 	if trustedReplication {
 		opts.enableReplicaLockReconcile(ctx, r, bucket, object)
+		opts.SetEvalMetadataFn(func(oi *ObjectInfo, readErr error) (ReplicateDecision, error) {
+			return ReplicateDecision{}, recheckReplicationPermission(ctx, r, policy.ReplicateObjectAction, bucket, object, replicationVersionID, *oi, readErr)
+		})
 	}
 
 	// First, we compute the ETag of the multipart object.

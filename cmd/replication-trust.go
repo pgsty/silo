@@ -59,18 +59,86 @@ func isReplicaTrusted(ctx context.Context) bool {
 	return trusted
 }
 
-// replicationPermissionAllowed must be called only after the request's
-// existing authentication/signature path has succeeded and populated ReqInfo.
-// Replication peers are authenticated principals; an anonymous bucket-policy
-// grant must not turn client-controlled internal headers into trusted state.
-func replicationPermissionAllowed(ctx context.Context, r *http.Request, bucket, object string, action policy.Action) bool {
-	reqInfo := logger.GetReqInfo(ctx)
-	if reqInfo == nil || reqInfo.Cred.AccessKey == "" || !replicationHeadersSigned(r) {
-		return false
+// Missing versions and delete markers have no tags. Preserve other errors so
+// an unreadable tag set cannot grant trust and peers can retry storage failures.
+func replicationTargetTags(oi ObjectInfo, err error) (string, error) {
+	switch {
+	case err == nil && !oi.DeleteMarker:
+		return oi.UserTags, nil
+	case oi.DeleteMarker && (err == nil || isErrMethodNotAllowed(err)),
+		isErrObjectNotFound(err), isErrVersionNotFound(err), isErrBucketNotFound(err):
+		return "", nil
+	default:
+		return "", err
 	}
-	reqInfo.BucketName = bucket
-	reqInfo.ObjectName = object
-	return authorizeRequest(ctx, r, action) == ErrNone
+}
+
+func replicationTargetInfo(ctx context.Context, getObjectInfo GetObjectInfoFn, bucket, object, versionID string) (ObjectInfo, error) {
+	return getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID, NoAuditLog: true})
+}
+
+// Only call after authentication. An anonymous bucket-policy grant cannot
+// turn client-controlled internal headers into trusted state.
+func signedReplicationPeer(ctx context.Context, r *http.Request) bool {
+	reqInfo := logger.GetReqInfo(ctx)
+	return reqInfo != nil && reqInfo.Cred.AccessKey != "" && replicationHeadersSigned(r)
+}
+
+// Match getOpts and putOptsFromReq even when CopyObject clears ReqInfo.VersionID.
+func replicationRequestVersion(r *http.Request) string {
+	return strings.TrimSpace(r.Form.Get(xhttp.VersionID))
+}
+
+// Reads and continuations of an existing upload select just one version.
+func authorizeReplicationObject(ctx context.Context, r *http.Request, bucket, object, versionID string, getObjectInfo GetObjectInfoFn) APIErrorCode {
+	if !signedReplicationPeer(ctx, r) {
+		return ErrAccessDenied
+	}
+	existingTags, err := replicationTargetTags(replicationTargetInfo(ctx, getObjectInfo, bucket, object, versionID))
+	if err != nil {
+		return toAPIErrorCode(ctx, err)
+	}
+	return authorizeTargetWithTags(ctx, r, policy.ReplicateObjectAction, bucket, object, versionID, existingTags, nil)
+}
+
+// A write without a version selector must pass the checks for both the
+// current object and the version it will write. Only the stored tags change
+// between checks. The request's version condition stays the same.
+func authorizeReplicationWriteTargets(ctx context.Context, getObjectInfo GetObjectInfoFn, bucket, object, versionID string, allow func(existingTags string) APIErrorCode) APIErrorCode {
+	oi, readErr := replicationTargetInfo(ctx, getObjectInfo, bucket, object, versionID)
+	existingTags, err := replicationTargetTags(oi, readErr)
+	if err != nil {
+		return toAPIErrorCode(ctx, err)
+	}
+	if code := allow(existingTags); code != ErrNone || versionID != "" {
+		return code
+	}
+	// A federated copy can have no local destination bucket.
+	if isErrBucketNotFound(readErr) {
+		return ErrNone
+	}
+	vc, err := globalBucketVersioningSys.Get(bucket)
+	if err != nil {
+		return toAPIErrorCode(ctx, err)
+	}
+	switch {
+	case isDirObject(object) || vc.PrefixSuspended(object):
+		// putOpts and delOpts explicitly select null for directories.
+		// A suspended key's null version can differ from the current one.
+		if readErr == nil && normalizeVersionID(oi.VersionID) == nullVersionID {
+			return ErrNone
+		}
+		nullTags, err := replicationTargetTags(replicationTargetInfo(ctx, getObjectInfo, bucket, object, nullVersionID))
+		if err != nil {
+			return toAPIErrorCode(ctx, err)
+		}
+		return allow(nullTags)
+	case vc.PrefixEnabled(object) && existingTags != "":
+		// A newly allocated version or delete marker has no stored tags.
+		return allow("")
+	default:
+		return ErrNone
+	}
 }
 
 // replicationHeadersSigned binds every internal control to the authenticated
@@ -147,49 +215,52 @@ func authorizeMirrorReplay(ctx context.Context, r *http.Request, bucket, object 
 	return authorizeTargetWithTags(ctx, r, action, bucket, object, "", "", nil)
 }
 
-// evaluateReplicationTrust decides whether a request may carry replication
-// semantics for the given action. A request declaring REPLICA without holding
-// the replication permission is rejected with ErrAccessDenied.
-func evaluateReplicationTrust(ctx context.Context, r *http.Request, bucket, object string, action policy.Action) (trusted, replica bool, s3Err APIErrorCode) {
-	return evaluateReplicationTrustFn(r, func() bool {
-		return replicationPermissionAllowed(ctx, r, bucket, object, action)
-	})
-}
-
 // evaluateReplicationTrustWithCred evaluates replication trust using a
 // pre-captured credential snapshot (e.g., per-entry Snowball extraction) while
 // enforcing the same SigV4 signed-header guard.
-func evaluateReplicationTrustWithCred(r *http.Request, bucket, object string, cred auth.Credentials, owner bool, action policy.Action) (trusted, replica bool, s3Err APIErrorCode) {
-	return evaluateReplicationTrustFn(r, func() bool {
-		return cred.AccessKey != "" &&
-			replicationHeadersSigned(r) &&
-			isPutActionAllowedWithCred(bucket, object, r, action, nil, cred, owner) == ErrNone
+func evaluateReplicationTrustWithCred(r *http.Request, bucket, object, versionID string, cred auth.Credentials, owner bool, getObjectInfo GetObjectInfoFn) (trusted, replica bool, s3Err APIErrorCode) {
+	return evaluateReplicationTrustFn(r, func() APIErrorCode {
+		if cred.AccessKey == "" || !replicationHeadersSigned(r) {
+			return ErrAccessDenied
+		}
+		return authorizeReplicationWriteTargets(r.Context(), getObjectInfo, bucket, object, versionID, func(existingTags string) APIErrorCode {
+			conditions := getConditionValuesWithExistingTags(r, "", cred, existingTags)
+			return isPutActionAllowedWithConditions(bucket, object, policy.ReplicateObjectAction, conditions, cred, owner)
+		})
 	})
 }
 
-func evaluateReplicationTrustFn(r *http.Request, allowed func() bool) (trusted, replica bool, s3Err APIErrorCode) {
+func evaluateReplicationTrustFn(r *http.Request, authorize func() APIErrorCode) (trusted, replica bool, s3Err APIErrorCode) {
 	rawReplica := hasReplicaStatus(r.Header)
 	markerExact := hasReplicationMarker(r.Header)
-	permitted := false
-	if rawReplica || markerExact {
-		permitted = allowed()
+	if !rawReplica && !markerExact {
+		return false, false, ErrNone
 	}
-	if rawReplica && !permitted {
-		return false, false, ErrAccessDenied
+	if code := authorize(); code != ErrNone {
+		// An unprivileged marker alone still means an ordinary request.
+		if !rawReplica && code == ErrAccessDenied {
+			return false, false, ErrNone
+		}
+		return false, false, code
 	}
-	trusted = markerExact && permitted
-	return trusted, trusted && rawReplica, ErrNone
+	return markerExact, markerExact && rawReplica, ErrNone
 }
 
 // resolveWriteReplicationTrust evaluates replication trust for a write handler
 // and applies or strips internal headers when any are present.
-func resolveWriteReplicationTrust(ctx context.Context, r *http.Request, bucket, object string, action policy.Action) (context.Context, *http.Request, bool, bool, APIErrorCode) {
+func resolveWriteReplicationTrust(ctx context.Context, r *http.Request, bucket, object, versionID string, action policy.Action, getObjectInfo GetObjectInfoFn) (context.Context, *http.Request, bool, bool, APIErrorCode) {
 	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
-		// Check both initiation (before allocating parts) and completion.
-		// The signed completion request alone determines notification origin.
+		// Multipart completion independently checks its own signed grant.
 		return ctx, r, false, false, authorizeMirrorReplay(ctx, r, bucket, object, action)
 	}
-	trusted, replica, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, action)
+	trusted, replica, trustErr := evaluateReplicationTrustFn(r, func() APIErrorCode {
+		if !signedReplicationPeer(ctx, r) {
+			return ErrAccessDenied
+		}
+		return authorizeReplicationWriteTargets(ctx, getObjectInfo, bucket, object, versionID, func(existingTags string) APIErrorCode {
+			return authorizeTargetWithTags(ctx, r, action, bucket, object, versionID, existingTags, nil)
+		})
+	})
 	if trustErr != ErrNone {
 		return ctx, r, false, false, trustErr
 	}
@@ -197,6 +268,39 @@ func resolveWriteReplicationTrust(ctx context.Context, r *http.Request, bucket, 
 		ctx, r = applyReplicationTrust(ctx, r, trusted, replica)
 	}
 	return ctx, r, trusted, replica, ErrNone
+}
+
+func isReplicaUpload(metadata map[string]string) bool {
+	return metadata[xhttp.AmzBucketReplicationStatus] == objectreplication.Replica.String()
+}
+
+// UploadPart, UploadPartCopy and CompleteMultipartUpload address the version
+// persisted at initiation. That version selects the tags. ReplicateObject
+// keeps the request's policy conditions. A stored replica requires an
+// authorized peer even when the sender only repeats the signed marker.
+func authorizeMultipartReplication(ctx context.Context, r *http.Request, bucket, object string, mi MultipartInfo, getObjectInfo GetObjectInfoFn) (bool, APIErrorCode) {
+	replica := isReplicaUpload(mi.UserDefined)
+	if mi.replicationVersionID == "" || !hasReplicationMarker(r.Header) {
+		if replica || hasReplicaStatus(r.Header) {
+			return false, ErrAccessDenied
+		}
+		return false, ErrNone
+	}
+	code := authorizeReplicationObject(ctx, r, bucket, object, mi.replicationVersionID, getObjectInfo)
+	return code == ErrNone, code
+}
+
+// Reuse the object already selected under the write lock. A failed lookup
+// must not become permission to complete a replica or perform a blind delete.
+func recheckReplicationPermission(ctx context.Context, r *http.Request, action policy.Action, bucket, object, versionID string, oi ObjectInfo, readErr error) error {
+	existingTags, err := replicationTargetTags(oi, readErr)
+	if err != nil {
+		return err
+	}
+	if authorizeTargetWithTags(ctx, r, action, bucket, object, versionID, existingTags, nil) != ErrNone {
+		return errAuthentication
+	}
+	return nil
 }
 
 // enableReplicaLockReconcile is for trusted replica writes. Peers send no
@@ -211,12 +315,12 @@ func (opts *ObjectOptions) enableReplicaLockReconcile(ctx context.Context, r *ht
 
 // resolveReadReplicationTrust evaluates the replication marker on read handlers
 // (GET, HEAD, GetObjectAttributes) and applies/strips trust when the marker header is present.
-func resolveReadReplicationTrust(ctx context.Context, r *http.Request, bucket, object string) (context.Context, *http.Request, bool) {
+func resolveReadReplicationTrust(ctx context.Context, r *http.Request, bucket, object string, getObjectInfo GetObjectInfoFn) (context.Context, *http.Request, bool) {
 	if !hasReplicationMarkerHeader(r.Header) {
 		return ctx, r, false
 	}
 	trusted := hasReplicationMarker(r.Header) &&
-		replicationPermissionAllowed(ctx, r, bucket, object, policy.ReplicateObjectAction)
+		authorizeReplicationObject(ctx, r, bucket, object, replicationRequestVersion(r), getObjectInfo) == ErrNone
 	ctx, r = applyReplicationTrust(ctx, r, trusted, trusted)
 	return ctx, r, trusted
 }

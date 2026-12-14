@@ -89,6 +89,8 @@ type ObjectOptions struct {
 	// S3 completion checks the selected parts as one logical object.
 	// Internal moves of existing data do not consume bucket quota again.
 	checkMultipartQuota func(context.Context, string, int64) error
+	// Ordinary S3 completion cannot commit an upload staged as a replica.
+	rejectReplicaUpload bool
 	// Multi-pool PUT acquires the shared write lock after staging the body.
 	// The pools layer releases it after retiring any replaced replicas.
 	lockPutObject func(context.Context) (context.Context, error)

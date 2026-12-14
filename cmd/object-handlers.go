@@ -403,7 +403,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 		return
 	}
 	var trustedRead bool
-	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object); trustedRead {
+	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object, objectAPI.GetObjectInfo); trustedRead {
 		opts, err = getOpts(ctx, r, bucket, object)
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -680,7 +680,7 @@ func (api objectAPIHandlers) getObjectAttributesHandler(ctx context.Context, obj
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	ctx, r, opts.ReplicationRequest = resolveReadReplicationTrust(ctx, r, bucket, object)
+	ctx, r, opts.ReplicationRequest = resolveReadReplicationTrust(ctx, r, bucket, object, objectAPI.GetObjectInfo)
 
 	objInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, opts)
 	// Both actions must be authorized with the stored tags. Authorizing first
@@ -946,7 +946,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		return
 	}
 	var trustedRead bool
-	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object); trustedRead {
+	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object, objectAPI.GetObjectInfo); trustedRead {
 		opts, err = getOpts(ctx, r, bucket, object)
 		if err != nil {
 			writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
@@ -1554,7 +1554,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
 		return
 	}
-	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, dstBucket, dstObject, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, dstBucket, dstObject, replicationRequestVersion(r), policy.ReplicateObjectAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -2647,7 +2647,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, replicationRequestVersion(r), policy.ReplicateObjectAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -3178,10 +3178,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		size := info.Size()
 
 		// Read PAX records once so policy and storage use the same values.
-		var versionID string
+		versionID := replicationRequestVersion(authRequestBase)
 		var hdrs http.Header
 		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
-			versionID = tarHdrs.PAXRecords["minio.versionId"]
+			versionID = strings.TrimSpace(tarHdrs.PAXRecords["minio.versionId"])
 			hdrs = make(http.Header)
 			for key, value := range tarHdrs.PAXRecords {
 				if name, ok := strings.CutPrefix(key, "minio.metadata."); ok {
@@ -3209,7 +3209,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			setTarS3Err(entryS3Err)
 			return errors.New(errorCodes.ToAPIErr(entryS3Err).Code)
 		}
-		entryTrusted, replicaTrusted, trustErr := evaluateReplicationTrustWithCred(entryAuthReq, bucket, object, tarCred, tarOwner, policy.ReplicateObjectAction)
+		entryTrusted, replicaTrusted, trustErr := evaluateReplicationTrustWithCred(entryAuthReq, bucket, object, versionID, tarCred, tarOwner, getObjectInfo)
 		if trustErr != ErrNone {
 			setTarS3Err(trustErr)
 			return errors.New(errorCodes.ToAPIErr(trustErr).Code)
@@ -3276,7 +3276,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			}
 			maps.Copy(metadata, m)
 		} else {
-			versionID = entryReq.Form.Get(xhttp.VersionID)
 			hdrs = entryReq.Header
 		}
 
@@ -3490,7 +3489,8 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateDeleteAction)
+	requestVersionID := reqInfo.VersionID
+	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, requestVersionID, policy.ReplicateDeleteAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -3499,7 +3499,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	if trustedReplication {
 		s3Error = authorizeReplicationDelete(ctx, r)
 	} else {
-		s3Error = authorizeRequest(ctx, r, deleteObjectAction(reqInfo.VersionID))
+		s3Error = authorizeRequest(ctx, r, deleteObjectAction(requestVersionID))
 	}
 	if s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -3569,6 +3569,12 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	os := newObjSweeper(bucket, object).WithVersion(opts.VersionID).WithVersioning(opts.Versioned, opts.VersionSuspended)
 
 	opts.SetEvalMetadataFn(func(oi *ObjectInfo, gerr error) (dsc ReplicateDecision, err error) {
+		// Recheck the tags under the delete lock before accepting the replica.
+		if trustedReplication {
+			if err := recheckReplicationPermission(ctx, r, policy.ReplicateDeleteAction, bucket, object, requestVersionID, *oi, gerr); err != nil {
+				return dsc, err
+			}
+		}
 		if replica { // no need to check replication on receiver
 			return dsc, nil
 		}
