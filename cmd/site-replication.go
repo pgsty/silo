@@ -963,8 +963,10 @@ const (
 // on remote clusters, and creating replication rules on local and peer
 // clusters.
 func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, opts MakeBucketOptions) error {
-	// At this point, the local bucket is created.
+	return c.makeBucketWithPeers(ctx, bucket, opts, nil)
+}
 
+func (c *SiteReplicationSys) makeBucketWithPeers(ctx context.Context, bucket string, opts MakeBucketOptions, lockForPeer map[string]madmin.SRBucketMeta) error {
 	state, ok := c.stateSnapshot()
 	if !ok {
 		return nil
@@ -987,7 +989,19 @@ func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, 
 		if err != nil {
 			return err
 		}
-		return state.annotatePeerErr(p.Name, makeBucketWithVersion, client.SRPeerBucketOps(ctx, bucket, madmin.MakeWithVersioningBktOp, optsMap))
+		if err := client.SRPeerBucketOps(ctx, bucket, madmin.MakeWithVersioningBktOp, optsMap); err != nil {
+			return state.annotatePeerErr(p.Name, makeBucketWithVersion, err)
+		}
+		// A healed peer must accept its default retention before it can
+		// participate in replication. Keep this part of make confirmation.
+		if item, ok := lockForPeer[id]; ok {
+			if err := verifySRSource(ctx, obj, bucket, opts.CreatedAt); err != nil {
+				return err
+			}
+			err := sendSRBucketMeta(withSRCreation(ctx, opts.CreatedAt), client, item)
+			return state.annotatePeerErr(p.Name, replicateBucketMetadata, err)
+		}
+		return nil
 	}, makeBucketWithVersion)
 	// An explicit rejection can indicate a different bucket. On transport
 	// failure alone, let the sites that confirmed this creation replicate
@@ -4800,7 +4814,7 @@ func (c *SiteReplicationSys) healBucket(ctx context.Context, objAPI ObjectLayer,
 	if err := verifySRSource(ctx, objAPI, bucket, at); err != nil {
 		return err
 	}
-	missing := false
+	var missing []string
 	for id, peer := range bs {
 		if id == "" || id == local {
 			continue
@@ -4814,16 +4828,30 @@ func (c *SiteReplicationSys) healBucket(ctx context.Context, objAPI ObjectLayer,
 		if peer.BucketMarkedDeleted && !at.After(peer.meta.DeletedAt) {
 			return errSRBucketConflict
 		}
-		missing = true
+		missing = append(missing, id)
 	}
-	if !missing {
+	if len(missing) == 0 {
 		return nil
 	}
-	// Use the hook's checked source and receiver paths. Never replace a
-	// live generation just because another site's timestamp is newer.
-	return c.MakeBucketHook(ctx, bucket, MakeBucketOptions{
-		CreatedAt: at, LockEnabled: here.meta.ObjectLockConfig != nil && *here.meta.ObjectLockConfig != "", srScope: state.bucketScope,
-	})
+	lock, err := bucketConfigStateFromInfo(bucket, objectLockConfig, here.meta.SRBucketInfo)
+	if err != nil {
+		return err
+	}
+	opts := MakeBucketOptions{CreatedAt: at, LockEnabled: len(lock.data) != 0, srScope: state.bucketScope}
+	var lockForPeer map[string]madmin.SRBucketMeta
+	// Make already installs the plain Enabled document. Missing peers have
+	// no creation time in this snapshot, so normal metadata heal skips them.
+	if opts.LockEnabled && !bytes.Equal(lock.data, enabledBucketObjectLockConfig) {
+		if !lock.candidate() {
+			return errSRBucketConflict
+		}
+		item := newBucketConfigReplicationEvent(bucket, objectLockConfig, lock)
+		lockForPeer = make(map[string]madmin.SRBucketMeta, len(missing))
+		for _, id := range missing {
+			lockForPeer[id] = item
+		}
+	}
+	return c.makeBucketWithPeers(ctx, bucket, opts, lockForPeer)
 }
 
 func (c *SiteReplicationSys) healBucketReplicationConfig(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo, opts *validateReplicationDestinationOptions) error {
