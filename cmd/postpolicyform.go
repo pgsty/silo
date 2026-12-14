@@ -338,22 +338,16 @@ func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm, fanO
 			}
 		}
 
-		// If the current policy condition is known
-		if startsWithSupported, condFound := startsWithConds[policy.Key]; condFound {
-			// Check if the current condition supports starts-with operator
-			if op == policyCondStartsWith && !startsWithSupported {
+		// The table restricts prefix matching. Every field must satisfy its conditions.
+		startsWithSupported, known := startsWithConds[policy.Key]
+		if known && op == policyCondStartsWith && !startsWithSupported {
+			return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
+		}
+		if !checkPolicyCond(op, formValues.Get(formCanonicalName), policy.Value) {
+			if known {
 				return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
 			}
-			// Check if current policy condition is satisfied
-			if !checkPolicyCond(op, formValues.Get(formCanonicalName), policy.Value) {
-				return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
-			}
-		} else if strings.HasPrefix(policy.Key, "$x-amz-meta-") || strings.HasPrefix(policy.Key, "$x-amz-") {
-			// This covers all conditions X-Amz-Meta-* and X-Amz-*
-			// Check if policy condition is satisfied
-			if !checkPolicyCond(op, formValues.Get(formCanonicalName), policy.Value) {
-				return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s, %s]", op, policy.Key, policy.Value)
-			}
+			return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s, %s]", op, policy.Key, policy.Value)
 		}
 		delete(mustFindInPolicy, formCanonicalName)
 	}

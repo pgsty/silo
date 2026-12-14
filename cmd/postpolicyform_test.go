@@ -351,3 +351,39 @@ func TestPostPolicyFanOutConditions(t *testing.T) {
 		})
 	}
 }
+
+func TestPostPolicyFormFieldConditions(t *testing.T) {
+	const (
+		digest   = `{"Content-MD5":"1B2M2Y8AsgTpgAmY7PhCfg=="}`
+		metadata = `["eq","$X-Minio-Meta-Appid","reports"]`
+		language = `["starts-with","$Content-Language","en-"]`
+	)
+	for _, tc := range []struct {
+		name, conditions string
+		form             formValues
+		wantErr          bool
+	}{
+		{"matching digest", digest, newFormValues().Set(xhttp.ContentMD5, "1B2M2Y8AsgTpgAmY7PhCfg=="), false},
+		{"missing digest", digest, newFormValues(), true},
+		{"different digest", digest, newFormValues().Set(xhttp.ContentMD5, "XUFAKrxLKna5cZ2REBfFkg=="), true},
+		{"matching metadata", metadata, newFormValues().Set("X-Minio-Meta-Appid", "reports"), false},
+		{"different metadata", metadata, newFormValues().Set("X-Minio-Meta-Appid", "photos"), true},
+		{"matching prefix", language, newFormValues().Set(xhttp.ContentLanguage, "en-GB"), false},
+		{"different prefix", language, newFormValues().Set(xhttp.ContentLanguage, "fr-FR"), true},
+		{"both conditions apply", language + `,{"Content-Language":"en-US"}`, newFormValues().Set(xhttp.ContentLanguage, "en-GB"), true},
+		{"empty prefix", `["starts-with","$Content-Language",""]`, newFormValues(), false},
+		{"explicit condition on optional field", `{"X-Ignore-Note":"draft"}`, newFormValues().Set("X-Ignore-Note", "final"), true},
+		{"prefix unsupported", `["starts-with","$bucket","test"]`, newFormValues().Set("Bucket", "testbucket"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"expiration":"` + UTCNow().AddDate(0, 0, 1).Format(iso8601TimeFormat) + `","conditions":[` + tc.conditions + `]}`
+			policy, err := parsePostPolicyForm(strings.NewReader(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := checkPostPolicy(tc.form.Header, policy, nil); (err != nil) != tc.wantErr {
+				t.Fatalf("checkPostPolicy() error = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
