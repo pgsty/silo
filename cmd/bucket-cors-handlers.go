@@ -223,9 +223,17 @@ func applyBucketCors(w http.ResponseWriter, r *http.Request, cfg *cors.Config) (
 
 	if isPreflight {
 		method := r.Header.Get("Access-Control-Request-Method")
-		reqHeaders := splitAndTrim(r.Header.Get("Access-Control-Request-Headers"))
 		h.Add("Vary", "Access-Control-Request-Method")
 		h.Add("Vary", "Access-Control-Request-Headers")
+
+		// Bucket preflights finish before setRequestLimitMiddleware. Bound
+		// the list of requested names before splitting it or matching rules.
+		rawHeaders := r.Header.Get("Access-Control-Request-Headers")
+		if len(rawHeaders) > maxHeaderSize {
+			writeResponse(w, http.StatusForbidden, nil, mimeNone)
+			return true
+		}
+		reqHeaders := splitAndTrim(rawHeaders)
 		rule, allowedOrigin, allowedHeaders, maxAgeSeconds, ok := cfg.MatchPreflight(origin, method, reqHeaders)
 		if !ok {
 			writeResponse(w, http.StatusForbidden, nil, mimeNone)

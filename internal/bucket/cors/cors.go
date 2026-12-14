@@ -317,12 +317,47 @@ func (r Rule) FilterAllowedHeaders(reqHeaders []string) ([]string, bool) {
 }
 
 func (r Rule) headerAllowed(header string) bool {
-	for _, h := range r.AllowedHeaders {
-		if matchSingleWildcard(strings.ToLower(h), strings.ToLower(header)) {
+	for _, pattern := range r.AllowedHeaders {
+		if matchHeader(pattern, header) {
 			return true
 		}
 	}
 	return false
+}
+
+func matchHeader(pattern, header string) bool {
+	// Only '*' can match zero bytes. Check the length before scanning
+	// the pattern so the literal parts always fit without overlapping.
+	if len(pattern) > len(header)+1 {
+		return false
+	}
+	prefix, suffix, wildcard := strings.Cut(pattern, "*")
+	if !wildcard {
+		return equalFoldASCII(pattern, header)
+	}
+	return equalFoldASCII(prefix, header[:len(prefix)]) &&
+		equalFoldASCII(suffix, header[len(header)-len(suffix):])
+}
+
+// HTTP field names use ASCII case folding. Compare in place to avoid
+// allocating lowercase copies for each requested name and allowed pattern.
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if lowerASCII(a[i]) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
 }
 
 // MatchRule returns the first rule whose origin and method both match, along

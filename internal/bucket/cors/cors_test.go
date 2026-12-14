@@ -158,6 +158,44 @@ func TestMatchAllowedOriginReturnsFirstMatchingPattern(t *testing.T) {
 	}
 }
 
+func TestHeaderAllowed(t *testing.T) {
+	for _, tt := range []struct {
+		pattern string
+		header  string
+		want    bool
+	}{
+		{"Content-Type", "CONTENT-type", true},
+		{"Content-Type", "content-typ", false},
+		{"Content-Type", "content-type2", false},
+		{"*", "Range", true},
+		{"X-Amz-*", "x-AMZ-Date", true},
+		{"*-ID", "x-Request-id", true},
+		{"X-*-ID", "x-Request-Id", true},
+		{"X-*-ID", "x--id", true},
+		{"X-*-ID", "x-id", false},
+		{"X-*-ID", "x-request-time", false},
+		{"X-*-ID", "y-request-id", false},
+		{"X-^", "x-~", false},
+	} {
+		rule := Rule{AllowedHeaders: []string{tt.pattern}}
+		if got := rule.headerAllowed(tt.header); got != tt.want {
+			t.Errorf("pattern %q, header %q: got %v, want %v", tt.pattern, tt.header, got, tt.want)
+		}
+	}
+}
+
+func TestHeaderAllowedAllocations(t *testing.T) {
+	rule := Rule{AllowedHeaders: []string{"Content-Type", "X-Amz-Meta-*", "X-*-ID"}}
+	allocs := testing.AllocsPerRun(100, func() {
+		if !rule.headerAllowed("x-Request-Id") {
+			t.Fatal("expected the final pattern to match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("header matching allocated %v times, want zero", allocs)
+	}
+}
+
 func TestFilterAllowedHeadersPreservesRequestedNames(t *testing.T) {
 	rule := Rule{AllowedHeaders: []string{"x-amz-*"}}
 	allowed, ok := rule.FilterAllowedHeaders([]string{"X-Amz-Date", " X-AMZ-Meta-Test "})

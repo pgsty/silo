@@ -125,6 +125,40 @@ func TestPerBucketCorsPreflightNoMatch(t *testing.T) {
 	requireCorsVary(t, rec.Header())
 }
 
+func TestPerBucketCorsPreflightHeaderListSize(t *testing.T) {
+	cfg := &cors.Config{CORSRules: []cors.Rule{{
+		AllowedOrigins: []string{"*"},
+		AllowedMethods: []string{"GET"},
+		AllowedHeaders: []string{"X-*"},
+	}}}
+	const prefix = "X-Date, X-"
+	atLimit := prefix + strings.Repeat("a", maxHeaderSize-len(prefix))
+	for _, tt := range []struct {
+		headers string
+		status  int
+	}{
+		{atLimit, http.StatusOK},
+		{atLimit + "b", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(http.MethodOptions, "/mybucket/obj", nil)
+		req.Header.Set("Origin", "https://app.example.com")
+		req.Header.Set("Access-Control-Request-Method", "GET")
+		req.Header.Set("Access-Control-Request-Headers", tt.headers)
+		rec := httptest.NewRecorder()
+		if !applyBucketCors(rec, req, cfg) || rec.Code != tt.status {
+			t.Fatalf("preflight with %d bytes: expected handled status %d, got %d", len(tt.headers), tt.status, rec.Code)
+		}
+		requireCorsVary(t, rec.Header())
+		if tt.status == http.StatusOK {
+			if rec.Header().Get("Access-Control-Allow-Headers") != tt.headers {
+				t.Fatal("preflight at the limit did not preserve the requested headers")
+			}
+		} else if rec.Header().Get("Access-Control-Allow-Origin") != "" || rec.Header().Get("Access-Control-Allow-Headers") != "" {
+			t.Fatal("rejected preflight returned CORS permissions")
+		}
+	}
+}
+
 func TestPerBucketCorsPreflightWildcardOriginAndZeroMaxAge(t *testing.T) {
 	doc := `<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>0</MaxAgeSeconds></CORSRule></CORSConfiguration>`
 	cfg, err := cors.ParseBucketCorsConfig(strings.NewReader(doc))
