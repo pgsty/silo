@@ -139,8 +139,19 @@ func updateClaimsExpiry(dsecs string, claims map[string]any) error {
 const (
 	audClaim = "aud"
 	azpClaim = "azp"
+	issClaim = "iss"
 	subClaim = "sub"
 )
+
+func (p *providerCfg) matchesIssuer(issuer string) bool {
+	expected := p.DiscoveryDoc.Issuer
+	if expected == "" {
+		return false
+	}
+	// Google also issues ID tokens with the scheme omitted. Keep the signed
+	// spelling intact because it is part of the user's identity.
+	return issuer == expected || (expected == "https://accounts.google.com" && issuer == "accounts.google.com")
+}
 
 // Validate - validates the id_token.
 func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, dsecs string, claims map[string]any) error {
@@ -170,6 +181,8 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 	}
 
 	mclaims := jwtgo.MapClaims(claims)
+	// Parsing into a reused map must not supply an issuer absent from the token.
+	delete(mclaims, issClaim)
 	jwtToken, err := jp.ParseWithClaims(token, &mclaims, keyFuncCallback)
 	if err != nil {
 		// Re-populate the public key in-case the JWKS
@@ -185,6 +198,11 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 
 	if !jwtToken.Valid {
 		return ErrTokenExpired
+	}
+
+	// Check the signed issuer before merging any claims from UserInfo.
+	if issuer, ok := mclaims[issClaim].(string); !ok || !pCfg.matchesIssuer(issuer) {
+		return errors.New("STS JWT token `iss` claim must match the configured OpenID issuer")
 	}
 
 	if err = updateClaimsExpiry(dsecs, mclaims); err != nil {
