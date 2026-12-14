@@ -44,14 +44,14 @@ import (
 //     batch expiry needs the version it matched to be the latest still;
 //   - it deletes exactly the versions it approved, with every copy of them
 //     in every pool and the older writes of their IDs, and nothing else;
+//   - a batch expiry authorizes every copy and drive revision of the
+//     approved versions before reporting a refusal for a transition or
+//     Object Lock. A denial stops the job and leaves the whole key intact;
 //   - before it deletes anything it reads every drive of every set that
 //     holds a copy, and refuses the whole key when a drive cannot be read or
 //     when any revision of an approved version there is transitioned or,
 //     when the bucket has Object Lock, protected by retention or a legal
 //     hold. It deletes on exactly the drives it read;
-//   - a batch expiry then authorizes every copy of every approved version,
-//     and every revision of one that a drive holds, for the submitter of the
-//     job, and the purge deletes nothing unless all of them are allowed;
 //   - it deletes the oldest version first and the latest version last and
 //     alone, once every older version is gone from every pool. A purge that
 //     stops early keeps the latest version, so it never exposes an older
@@ -289,34 +289,37 @@ func (z *erasureServerPools) deleteAllVersions(ctx context.Context, bucket, obje
 	}
 	res.Latest.Bucket, res.Latest.Name = bucket, name
 
-	// Check every write before deleting any: accepted revisions and every
-	// per-drive revision captured in the snapshot.
 	ids := make(map[string]bool, len(history))
 	for _, v := range history {
 		ids[v.id] = true
+	}
+	if opts.deleteAllAuthorize != nil {
+		writes := deleteAllWrites{bucket: bucket, name: name, seen: make(map[[2]string]bool, len(history))}
+		for _, v := range history {
+			for _, c := range v.copies {
+				writes.add(c.fi)
+			}
+		}
+		if err := snap.addDeleteAllWrites(ctx, ids, &writes); err != nil {
+			return fail(err)
+		}
+		if err := opts.deleteAllAuthorize(writes.versions); err != nil {
+			return fail(err)
+		}
+	}
+
+	// Authorization deduplicates by version ID and tags. Protection can
+	// differ even between revisions with the same tags, so check them all.
+	for _, v := range history {
 		for _, c := range v.copies {
 			if err := deleteAllRefuses(ctx, bucket, object, c.fi, lr.LockEnabled); err != nil {
 				return fail(err)
 			}
 		}
 	}
-	var writes *deleteAllWrites
-	if opts.deleteAllAuthorize != nil {
-		writes = &deleteAllWrites{bucket: bucket, name: name, seen: make(map[[2]string]bool, len(history))}
-		for _, v := range history {
-			for _, c := range v.copies {
-				writes.add(c.fi)
-			}
-		}
-	}
-	drives, err := snap.checkDeleteAllDrives(ctx, ids, lr.LockEnabled, writes)
+	drives, err := snap.checkDeleteAllDrives(ctx, ids, lr.LockEnabled)
 	if err != nil {
 		return fail(err)
-	}
-	if opts.deleteAllAuthorize != nil {
-		if err := opts.deleteAllAuthorize(writes.versions); err != nil {
-			return fail(err)
-		}
 	}
 
 	// Delete the oldest version first. The latest one is the last and is
@@ -349,12 +352,8 @@ type deleteAllWrites struct {
 	versions     []ObjectInfo
 }
 
-// add adds the write fi unless w is nil or holds one with its version ID and
-// tags.
+// add records the first write with this version ID and tags.
 func (w *deleteAllWrites) add(fi FileInfo) {
-	if w == nil {
-		return
-	}
 	key := [2]string{normalizeVersionID(fi.VersionID), fi.Metadata[xhttp.AmzObjectTagging]}
 	if w.seen[key] {
 		return

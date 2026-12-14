@@ -1047,7 +1047,26 @@ func TestPurgeAllVersionsChecksEveryDrive(t *testing.T) {
 	rewrite(locked, "lk/minority", v.VersionID, map[string]string{
 		strings.ToLower(xhttp.AmzObjectLockLegalHold): string(objectlock.LegalHoldOn),
 	})
-	locked.batch(locked.matched("lk/minority"))
+	// A batch decision covers both versions before the drive-only hold
+	// can refuse the key. A denial must leave the purge unstarted.
+	exp := locked.matched("lk/minority")
+	denied := errors.New("purge denied")
+	var res deleteAllResult
+	_, err := z.DeleteObject(t.Context(), locked.bucket, exp.Name, ObjectOptions{
+		DeleteAllVersions: true,
+		DeleteAllLatest:   &deleteAllMatch{VersionID: exp.VersionID, ModTime: exp.ModTime},
+		DeleteAllResult:   &res,
+		deleteAllAuthorize: func(versions []ObjectInfo) error {
+			if len(versions) != 2 {
+				t.Errorf("authorized %d versions, want 2", len(versions))
+			}
+			return denied
+		},
+	})
+	if !errors.Is(err, denied) || res.Started || res.Complete || res.Removed != 0 {
+		t.Errorf("denied purge: err=%v result=%+v", err, res)
+	}
+	locked.batch(exp)
 	if got := locked.get("lk/minority"); got != "v2" {
 		t.Errorf("a key with a legal hold on one drive reads %s, want v2", got)
 	}

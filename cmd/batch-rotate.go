@@ -248,8 +248,8 @@ func (r *BatchJobKeyRotateV1) rotateAuthzRequests(oi ObjectInfo) []batchAuthzReq
 	}
 }
 
-// KeyRotate rotates encryption key of an object. A version that Object Lock
-// protects is not rewritten: it returns ObjectLocked.
+// KeyRotate rotates the encryption key of an object. An authorized rotation
+// returns ObjectLocked without rewriting a protected version.
 func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, objInfo ObjectInfo, sub *batchJobSubmitter) error {
 	srcBucket := r.Bucket
 	srcObject := objInfo.Name
@@ -293,21 +293,21 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	if err != nil {
 		return err
 	}
-	if enforceRetentionForDeletion(ctx, logical) {
-		return ObjectLocked{Bucket: r.Bucket, Object: obj.Name, VersionID: obj.VersionID}
-	}
 	p, err := sub.principal(ctx)
 	if err != nil {
 		return err
 	}
-	// Authorize the copy that is read and rewritten, and the version as all
-	// its copies describe it.
+	// Authorize both the copy being rewritten and the logical version
+	// before reporting an Object Lock skip.
 	for _, v := range batchUniqueVersions(obj, logical) {
 		for _, req := range r.rotateAuthzRequests(v) {
 			if err := p.authorize(req); err != nil {
 				return err
 			}
 		}
+	}
+	if enforceRetentionForDeletion(ctx, logical) {
+		return ObjectLocked{Bucket: r.Bucket, Object: obj.Name, VersionID: obj.VersionID}
 	}
 	oi := obj.Clone()
 	var (

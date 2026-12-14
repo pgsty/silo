@@ -596,10 +596,35 @@ func (m multiPoolSnapshot) deleteAllHistory(ctx context.Context) ([]deleteAllVer
 	return history, nil
 }
 
+// addDeleteAllWrites includes drive revisions missing from the quorum view
+// in batch authorization. It uses only the captured snapshot. Missing or
+// unreadable metadata is handled by checkDeleteAllDrives before any delete.
+func (m multiPoolSnapshot) addDeleteAllWrites(ctx context.Context, ids map[string]bool, writes *deleteAllWrites) error {
+	for _, s := range m.pools {
+		for _, d := range s.drives {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !d.hasMeta {
+				continue
+			}
+			versions, err := d.xl.ListVersions(m.bucket, m.object, false)
+			if err != nil {
+				return errDeleteAllHistoryUnavailable
+			}
+			for _, fi := range versions {
+				if !fi.TierFreeVersion() && ids[normalizeVersionID(fi.VersionID)] {
+					writes.add(fi)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // checkDeleteAllDrives verifies every revision on every drive in the snapshot
-// against deleteAllRefuses and collects writes for batch authorization,
-// returning the exact drive handles captured during the snapshot.
-func (m multiPoolSnapshot) checkDeleteAllDrives(ctx context.Context, ids map[string]bool, lockEnabled bool, writes *deleteAllWrites) ([][]StorageAPI, error) {
+// against deleteAllRefuses, returning the exact handles captured in the snapshot.
+func (m multiPoolSnapshot) checkDeleteAllDrives(ctx context.Context, ids map[string]bool, lockEnabled bool) ([][]StorageAPI, error) {
 	drives := make([][]StorageAPI, len(m.pools))
 	for p, s := range m.pools {
 		if s.ctxErr != nil {
@@ -634,7 +659,6 @@ func (m multiPoolSnapshot) checkDeleteAllDrives(ctx context.Context, ids map[str
 				if err := deleteAllRefuses(ctx, m.bucket, m.object, fi, lockEnabled); err != nil {
 					return nil, err
 				}
-				writes.add(fi)
 			}
 		}
 		drives[p] = s.disks()

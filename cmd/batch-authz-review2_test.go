@@ -265,7 +265,11 @@ func TestBatchReviewBindingAndExpiringServiceControls(t *testing.T) {
 // An interrupted cross-pool copy can leave the same version in both pools.
 // A newer legal-hold field in either copy must prevent key rotation.
 func TestBatchReviewRotationUsesAuthoritativePoolHold(t *testing.T) {
+	resetTestGlobals()
+	t.Cleanup(resetTestGlobals)
 	z, bucket := consistencyPools(t)
+	globalIAMSys.initStore(z, nil)
+	mustIAM(t, globalIAMSys.Load(t.Context(), true))
 	const name = "rotation/split-hold"
 	previousKMS := GlobalKMS
 	GlobalKMS = kms.NewStub("batch-rotation-key")

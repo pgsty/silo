@@ -161,6 +161,44 @@ func TestBatchExpireObjectLock(t *testing.T) {
 	})
 }
 
+// A submitter allowed to expire the latest version but not the older one
+// must get a job failure even when the older version would be skipped.
+func TestBatchExpireAuthorizesBeforeRefusal(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	enableBucketObjectLock(t, f.bucket)
+	cred, _ := batchContextUser(t, f, "expire-latest", batchAuthzFullAccess+`,
+{"Effect":"Deny","Action":["s3:DeleteObjectVersion"],"Resource":["arn:aws:s3:::batch-authz/*"],"Condition":{"StringEquals":{"s3:versionid":"`+batchPurgeDeniedVersion+`"}}}`)
+	for retain, jobYAML := range []func(string) string{f.purgeYAML, f.expireYAML} {
+		kinds := append([]string{"plain"}, batchLockKinds...)
+		if retain == 0 {
+			kinds = append(kinds, "tiered")
+		}
+		for _, kind := range kinds {
+			prefix := fmt.Sprintf("retain-%d/%s/", retain, kind)
+			key := prefix + "key"
+			latest := batchPutVersion(t, f.obj, f.bucket, key, nil)
+			f.putOlder(t, key, batchPurgeDeniedVersion, batchLockMeta(kind))
+			if kind == "tiered" {
+				f.transition(t, key, batchPurgeDeniedVersion)
+			}
+			rec, job := f.submit(t, cred, jobYAML(prefix))
+			if job == nil {
+				t.Fatalf("%s: submission status %d: %s", key, rec.Code, rec.Body.String())
+			}
+			f.run(t, job)
+			ri := f.jobInfo(t, job)
+			if ri.Complete || !ri.Failed || !strings.Contains(ri.FailureReason, batchPurgeDeniedVersion) ||
+				ri.KeysRefused != 0 || ri.VersionsSkippedLocked != 0 || ri.Objects != 0 {
+				t.Errorf("%s: complete=%v failed=%v reason=%q refused=%d skipped=%d removed=%d", key,
+					ri.Complete, ri.Failed, ri.FailureReason, ri.KeysRefused, ri.VersionsSkippedLocked, ri.Objects)
+			}
+			if !f.versionExists(t, key, batchPurgeDeniedVersion) || !f.versionExists(t, key, latest.VersionID) {
+				t.Errorf("%s: denied expiry must keep both versions", key)
+			}
+		}
+	}
+}
+
 type batchLockTransport func(*http.Request) (*http.Response, error)
 
 func (f batchLockTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -329,6 +367,10 @@ func TestBatchKeyRotationObjectLock(t *testing.T) {
 			GlobalKMS = kms.NewStub("batch-lock-key")
 			defer func() { GlobalKMS = oldKMS }()
 			sub := batchRootSubmitter(t)
+			batchAuthzPolicy(t.Context(), t, globalIAMSys, "rotate-read", fmt.Sprintf(
+				`{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":["arn:aws:s3:::%s/*"]}`, bucket))
+			reader, err := newBatchJobSubmitter(iamAdminUser(t.Context(), t, globalIAMSys, "rotate-reader", "rotate-read"))
+			mustIAM(t, err)
 			job := BatchJobKeyRotateV1{Bucket: bucket, Encryption: BatchJobKeyRotateEncryption{Type: sses3}}
 			for _, kind := range append([]string{"none"}, batchLockKinds...) {
 				key := "rotate/" + kind
@@ -345,6 +387,16 @@ func TestBatchKeyRotationObjectLock(t *testing.T) {
 				if err != nil || !crypto.S3.IsEncrypted(before.UserDefined) {
 					t.Fatalf("%s: %s: encrypted control: %v", instance, key, err)
 				}
+				// A reader needs write permission even when rotation would skip the version.
+				if err := job.KeyRotate(t.Context(), obj, before, reader); !isBatchJobAuthzError(err) || !strings.Contains(err.Error(), "s3:PutObject") {
+					t.Errorf("%s: %s: read-only rotation returned %v, want write denial", instance, key, err)
+				}
+				unchanged, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
+				mustIAM(t, err)
+				if !unchanged.ModTime.Equal(before.ModTime) || unchanged.UserDefined[crypto.MetaSealedKeyS3] != before.UserDefined[crypto.MetaSealedKeyS3] {
+					t.Errorf("%s: %s: denied rotation changed the version", instance, key)
+				}
+
 				err = job.KeyRotate(t.Context(), obj, before, sub)
 				after, gerr := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
 				if gerr != nil {
