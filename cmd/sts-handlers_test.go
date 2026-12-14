@@ -1621,6 +1621,52 @@ func TestAssumeRolePolicyDuration(t *testing.T) {
 	}
 }
 
+func TestSSOPolicyDuration(t *testing.T) {
+	p, err := policy.ParseConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Deny","Action":["sts:AssumeRoleWithWebIdentity"],
+		 "Condition":{"NumericGreaterThan":{"sts:DurationSeconds":"1800"}}}]}`))
+	mustIAM(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		requested  string
+		configured string
+		remaining  time.Duration
+		seconds    string
+		allowed    bool
+	}{
+		{"short token", "", "", 15 * time.Minute, "900", true},
+		{"long token", "", "", time.Hour, "3600", false},
+		{"token expiry retained with configuration", "", "15m", time.Hour, "3600", false},
+		{"at limit", "1800", "", 1800*time.Second - time.Millisecond, "1800", true},
+		{"one second above limit", "1801", "", 1801*time.Second - time.Millisecond, "1801", false},
+		{"shorter configured lifetime", "3600", "15m", 15 * time.Minute, "900", true},
+		{"longer configured lifetime", "900", "1h", time.Hour, "3600", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvMinioStsDuration, tc.configured)
+			values, err := getSSOConditionValues(tc.requested, tc.remaining)
+			mustIAM(t, err)
+			if got := values[stsDurationSeconds]; !slices.Equal(got, []string{tc.seconds}) {
+				t.Fatalf("got duration %v, want %s seconds", got, tc.seconds)
+			}
+			allowed := p.IsAllowed(policy.Args{
+				Action:          policy.AssumeRoleWithWebIdentityAction,
+				DenyOnly:        true,
+				ConditionValues: values,
+			})
+			if allowed != tc.allowed {
+				t.Errorf("got allowed=%v, want %v", allowed, tc.allowed)
+			}
+		})
+	}
+
+	t.Setenv(config.EnvMinioStsDuration, "")
+	if _, err := getSSOConditionValues("899", time.Hour); !errors.Is(err, auth.ErrInvalidDuration) {
+		t.Errorf("got %v, want invalid duration", err)
+	}
+}
+
 func TestSTSDirectoryPolicyConditions(t *testing.T) {
 	ctx, sys := iamAdminFixture(t)
 	batchAuthzPolicy(ctx, t, sys, "sts-directory", `{"Effect":"Deny","Action":["sts:AssumeRoleLDAPIdentity"],

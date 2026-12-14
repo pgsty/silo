@@ -620,6 +620,23 @@ func (sts *stsAPIHandlers) AssumeRole(w http.ResponseWriter, r *http.Request) {
 	writeSuccessResponseXML(w, encodeResponse(assumeRoleResponse))
 }
 
+// getSSOConditionValues mirrors OpenID's expiry selection. An omitted duration
+// keeps the token's remaining lifetime. For an explicit duration, use the same
+// configured or requested interval as validation, since the credential expiry
+// is rounded down to a Unix second.
+func getSSOConditionValues(requested string, duration time.Duration) (map[string][]string, error) {
+	if requested != "" {
+		var err error
+		duration, err = openid.GetDefaultExpiration(requested)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return map[string][]string{
+		stsDurationSeconds: {strconv.FormatInt(int64(duration/time.Second), 10)},
+	}, nil
+}
+
 func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Request) {
 	ctx := newContext(r, w, "AssumeRoleSSOCommon")
 
@@ -695,7 +712,8 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Validate JWT; check clientID in claims matches the one associated with the roleArn
-	if err := globalIAMSys.OpenIDConfig.Validate(r.Context(), roleArn, token, accessToken, r.Form.Get(stsDurationSeconds), claims); err != nil {
+	durationParam := r.Form.Get(stsDurationSeconds)
+	if err := globalIAMSys.OpenIDConfig.Validate(r.Context(), roleArn, token, accessToken, durationParam, claims); err != nil {
 		switch err {
 		case openid.ErrTokenExpired:
 			switch action {
@@ -797,8 +815,7 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 	// filename characters and needs to have bounded length.
 	cred.ParentUser = openIDParentUser(subFromToken, issFromToken)
 
-	// Deny this assume role request if the policy that the user intends to bind
-	// has a sts:DurationSeconds condition, which is not satisfied as well
+	// Evaluate explicit denies against the lifetime granted to this session.
 	{
 		p := policyName
 		if p == "" {
@@ -823,10 +840,15 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 			}
 		}
 
+		values, err := getSSOConditionValues(durationParam, time.Until(cred.Expiration))
+		if err != nil {
+			writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, err)
+			return
+		}
 		if !globalIAMSys.doesPolicyAllow(p, policy.Args{
 			DenyOnly:        true,
 			Action:          policy.AssumeRoleWithWebIdentityAction,
-			ConditionValues: getSTSConditionValues(r, "", cred),
+			ConditionValues: values,
 			Claims:          cred.Claims,
 		}) {
 			writeSTSErrorResponse(ctx, w, ErrSTSAccessDenied, errors.New("this user does not have enough permission"))
