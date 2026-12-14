@@ -279,11 +279,18 @@ func extractReplicationMetadataFromMime(ctx context.Context, v textproto.MIMEHea
 	return nil
 }
 
-// Returns access credentials in the request Authorization header.
+// getReqAccessCred follows the V2/V4 precedence of getRequestAuthType using
+// the already parsed request. A failed lookup can return a nonempty credential.
 func getReqAccessCred(r *http.Request, region string) (cred auth.Credentials) {
-	cred, _, _ = getReqAccessKeyV4(r, region, serviceS3)
-	if cred.AccessKey == "" {
-		cred, _, _ = getReqAccessKeyV2(r)
+	var code APIErrorCode
+	switch {
+	case isRequestSignatureV2(r), isRequestPresignedSignatureV2(r):
+		cred, _, code = getReqAccessKeyV2(r)
+	case isRequestSignatureV4(r), isRequestPresignedSignatureV4(r):
+		cred, _, code = getReqAccessKeyV4(r, region, serviceS3)
+	}
+	if code != ErrNone {
+		return auth.Credentials{}
 	}
 	return cred
 }
@@ -295,8 +302,12 @@ func extractReqParams(r *http.Request) map[string]string {
 	}
 
 	region := globalSite.Region()
-	cred := getReqAccessCred(r, region)
+	return extractReqParamsWithCred(r, region, getReqAccessCred(r, region))
+}
 
+// extractReqParamsWithCred also serves POST uploads, whose signer is known
+// only after verifying the form policy.
+func extractReqParamsWithCred(r *http.Request, region string, cred auth.Credentials) map[string]string {
 	principalID := cred.AccessKey
 	if cred.ParentUser != "" {
 		principalID = cred.ParentUser

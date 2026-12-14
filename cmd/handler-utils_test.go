@@ -31,6 +31,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/config"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/mux"
@@ -431,6 +432,71 @@ func TestBucketHostRouting(t *testing.T) {
 		if bucket, object := request2BucketObjectName(r); bucket != tc.bucket || object != tc.object {
 			t.Errorf("resource for %s %s: got %s/%s, want %s/%s", tc.host, tc.target, bucket, object, tc.bucket, tc.object)
 		}
+	}
+}
+
+func TestExtractReqParamsPrincipalID(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	obj, dir, err := prepareFS(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	defer obj.Shutdown(ctx)
+	if err := newTestConfig(globalMinioDefaultRegion, obj); err != nil {
+		t.Fatal(err)
+	}
+
+	const target = "http://localhost/bucket/object"
+	cred := globalActiveCred
+	for _, tc := range []struct {
+		name    string
+		signer  signerType
+		presign func(*http.Request, string, string, int64) error
+	}{
+		{"V2", signerV2, preSignV2},
+		{"V4", signerV4, preSignV4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signed, err := newTestSignedRequest(http.MethodGet, target, 0, nil, cred.AccessKey, cred.SecretKey, tc.signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := extractReqParams(signed)["principalId"]; got != cred.AccessKey {
+				t.Errorf("signed principal = %q, want %q", got, cred.AccessKey)
+			}
+
+			presigned := httptest.NewRequest(http.MethodGet, target, nil)
+			if err := tc.presign(presigned, cred.AccessKey, cred.SecretKey, 60); err != nil {
+				t.Fatal(err)
+			}
+			presigned.Form = presigned.URL.Query()
+			if got := extractReqParams(presigned)["principalId"]; got != cred.AccessKey {
+				t.Errorf("presigned principal = %q, want %q", got, cred.AccessKey)
+			}
+
+			missing, err := newTestSignedRequest(http.MethodGet, target, 0, nil, "retired-user", "retired-secret", tc.signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := getReqAccessCred(missing, globalSite.Region()); !reflect.DeepEqual(got, auth.Credentials{}) {
+				t.Error("expected empty credentials after a failed lookup")
+			}
+		})
+	}
+}
+
+func TestExtractReqParamsWithCred(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/bucket/object", nil)
+	r.Header.Set(xhttp.Range, "bytes=1-5")
+	if got := extractReqParams(r)["principalId"]; got != "" {
+		t.Errorf("anonymous principal = %q, want empty", got)
+	}
+	cred := auth.Credentials{AccessKey: "service", ParentUser: "parent"}
+	params := extractReqParamsWithCred(r, "test-region", cred)
+	if params["principalId"] != cred.ParentUser || params["region"] != "test-region" || params["range"] != "bytes=1-5" {
+		t.Errorf("unexpected event parameters: %v", params)
 	}
 }
 

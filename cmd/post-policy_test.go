@@ -38,8 +38,12 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/crypto"
+	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/kms"
+	"github.com/minio/minio/internal/logger"
+	"github.com/minio/minio/internal/pubsub"
+	"github.com/minio/mux"
 )
 
 const (
@@ -248,6 +252,90 @@ func TestFanOutMetadata(t *testing.T) {
 	}
 }
 
+// Capture the request info used by the deferred audit log on a single upload.
+type postPolicyAuditLayer struct {
+	ObjectLayer
+	info *logger.ReqInfo
+}
+
+func (l *postPolicyAuditLayer) PutObject(ctx context.Context, bucket, object string, data *PutObjReader, opts ObjectOptions) (ObjectInfo, error) {
+	l.info = logger.GetReqInfo(ctx)
+	return l.ObjectLayer.PutObject(ctx, bucket, object, data, opts)
+}
+
+func subscribePostEvents(t *testing.T, bucket string) <-chan event.Event {
+	t.Helper()
+	events := make(chan event.Event, 2)
+	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectCreatedPost), events, t.Context().Done(), func(e event.Event) bool {
+		return e.S3.Bucket.Name == bucket
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func checkPostEventPrincipal(t *testing.T, events <-chan event.Event, want string) {
+	t.Helper()
+	select {
+	case e := <-events:
+		if e.UserIdentity.PrincipalID != want || e.RequestParameters["principalId"] != want {
+			t.Errorf("POST event for %q: expected principal %q, got %q in identity and %q in parameters",
+				e.S3.Object.Key, want, e.UserIdentity.PrincipalID, e.RequestParameters["principalId"])
+		}
+	default:
+		t.Fatal("missing POST event")
+	}
+}
+
+func TestPostPolicyUploadPrincipal(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, _ http.Handler, root auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{
+				"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/reports/*"
+			}]}`, bucket))
+			v2, err := newPostRequestV2("", bucket, "archive", root.SecretKey, map[string]string{xhttp.AmzAccessKeyID: root.AccessKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v4, err := newPostRequestV4("", bucket, "reports", []byte("report"), user.AccessKey, user.SecretKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name  string
+				req   *http.Request
+				key   string
+				owner bool
+			}{
+				{"V2", v2, root.AccessKey, true},
+				{"V4", v4, user.AccessKey, false},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					events := subscribePostEvents(t, bucket)
+					layer := &postPolicyAuditLayer{ObjectLayer: obj}
+					api := objectAPIHandlers{ObjectAPI: func() ObjectLayer { return layer }}
+					rec := httptest.NewRecorder()
+					api.PostPolicyBucketHandler(rec, mux.SetURLVars(tc.req, map[string]string{"bucket": bucket}))
+					if rec.Code != http.StatusNoContent {
+						t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+					}
+					checkPostEventPrincipal(t, events, tc.key)
+					if layer.info == nil {
+						t.Fatal("missing audit context")
+					}
+					layer.info.RLock()
+					defer layer.info.RUnlock()
+					if layer.info.Cred.AccessKey != tc.key || layer.info.Owner != tc.owner {
+						t.Errorf("audit principal = %q, owner = %v, want %q, %v", layer.info.Cred.AccessKey, layer.info.Owner, tc.key, tc.owner)
+					}
+				})
+			}
+		},
+	})
+}
+
 func TestPostPolicyFanOutUpload(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy"},
@@ -366,6 +454,7 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					events := subscribePostEvents(t, bucket)
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
 					if rec.Code != tc.wantStatus {
@@ -374,6 +463,7 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					for _, key := range keys {
 						_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
 						if tc.wantStatus == http.StatusOK {
+							checkPostEventPrincipal(t, events, user.AccessKey)
 							if err != nil {
 								t.Errorf("expected %q to be stored: %v", key, err)
 							}

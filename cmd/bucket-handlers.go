@@ -1290,6 +1290,16 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
+	// Audit and notify using the same form signer as the policy check.
+	owner := globalActiveCred.AccessKey == cred.AccessKey
+	region := globalSite.Region()
+	reqInfo := logger.GetReqInfo(ctx)
+	reqInfo.Lock()
+	reqInfo.Cred = cred
+	reqInfo.Owner = owner
+	reqInfo.Region = region
+	reqInfo.Unlock()
+
 	fanOutEntries, err := decodeFanOutEntries(fanOutLists)
 	if err != nil {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, err), r.URL)
@@ -1303,7 +1313,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		ConditionValues: getRequestConditionValues(r, "", cred, "", nil, formValues),
 		BucketName:      bucket,
 		ObjectName:      object,
-		IsOwner:         globalActiveCred.AccessKey == cred.AccessKey,
+		IsOwner:         owner,
 		Claims:          cred.Claims,
 	}
 	if len(fanOutEntries) > 0 {
@@ -1567,7 +1577,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 						EventName:    event.ObjectCreatedPost,
 						BucketName:   objInfo.Bucket,
 						Object:       ObjectInfo{Name: objInfo.Name},
-						ReqParams:    extractReqParams(r),
+						ReqParams:    extractReqParamsWithCred(r, region, cred),
 						RespElements: extractRespElements(w),
 						UserAgent:    fmt.Sprintf("%s Silo-Fan-Out (failed: %v)", r.UserAgent(), errs[i]),
 						Host:         handlers.GetSourceIP(r),
@@ -1586,7 +1596,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 					EventName:    event.ObjectCreatedPost,
 					BucketName:   objInfo.Bucket,
 					Object:       objInfo,
-					ReqParams:    extractReqParams(r),
+					ReqParams:    extractReqParamsWithCred(r, region, cred),
 					RespElements: extractRespElements(w),
 					UserAgent:    r.UserAgent() + " " + "Silo-Fan-Out",
 					Host:         handlers.GetSourceIP(r),
@@ -1614,7 +1624,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 					EventName:    event.ObjectManyVersions,
 					BucketName:   eventArgsList[i].Object.Bucket,
 					Object:       eventArgsList[i].Object,
-					ReqParams:    extractReqParams(r),
+					ReqParams:    extractReqParamsWithCred(r, region, cred),
 					RespElements: extractRespElements(w),
 					UserAgent:    r.UserAgent() + " " + "Silo-Fan-Out",
 					Host:         handlers.GetSourceIP(r),
@@ -1674,7 +1684,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		EventName:    event.ObjectCreatedPost,
 		BucketName:   objInfo.Bucket,
 		Object:       objInfo,
-		ReqParams:    extractReqParams(r),
+		ReqParams:    extractReqParamsWithCred(r, region, cred),
 		RespElements: extractRespElements(w),
 		UserAgent:    r.UserAgent(),
 		Host:         handlers.GetSourceIP(r),
@@ -1685,7 +1695,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			EventName:    event.ObjectManyVersions,
 			BucketName:   objInfo.Bucket,
 			Object:       objInfo,
-			ReqParams:    extractReqParams(r),
+			ReqParams:    extractReqParamsWithCred(r, region, cred),
 			RespElements: extractRespElements(w),
 			UserAgent:    r.UserAgent(),
 			Host:         handlers.GetSourceIP(r),
