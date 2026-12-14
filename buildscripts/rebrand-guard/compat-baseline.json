@@ -635,6 +635,7 @@
     "x-minio-lifecycleconfig-updatedat",
     "x-minio-meta",
     "x-minio-meta-appid",
+    "x-minio-meta-week",
     "x-minio-multipart-checksum",
     "x-minio-multipart-checksum-type",
     "x-minio-origin-endpoint",
