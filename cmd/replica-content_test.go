@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -245,6 +246,40 @@ func TestLockedSSECReplicaRejectsChangedSeal(t *testing.T) {
 	}
 	if err := verifyLockedReplica(t.Context(), incoming, stored, open, open); err == nil {
 		t.Fatal("changed SSE-C seal accepted")
+	}
+}
+
+func TestReplicaReferenceCopyETag(t *testing.T) {
+	z, bucket := bulkDeletePools(t, 1)
+	body := []byte("reference copy")
+	for _, multipart := range []bool{false, true} {
+		key := fmt.Sprintf("reference-multipart-%t", multipart)
+		var src ObjectInfo
+		if multipart {
+			src = putVersionedMultipartObject(t, z, bucket, key, body)
+		} else {
+			src = putVersionedObjectBytes(t, z, bucket, key, body)
+		}
+		src.metadataOnly = true
+		var checked ObjectInfo
+		dst := ObjectOptions{
+			Versioned: true, VersionID: mustGetUUID(), ReplicationRequest: true, ReplicaLockReconcile: true,
+			replicaContentGuard: func(_ context.Context, _, _ string, incoming ObjectInfo, _ func() (*GetObjectReader, error)) error {
+				checked = incoming
+				return nil
+			},
+		}
+		copied, err := z.CopyObject(t.Context(), bucket, key, bucket, key, src, ObjectOptions{VersionID: src.VersionID}, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, stored := readVersionedObjectBytes(t, z, bucket, key, dst.VersionID)
+		if checked.VersionID != dst.VersionID || checked.isMultipart() != multipart {
+			t.Fatalf("%s: checked version %q, multipart=%t, want version %q, multipart=%t", key, checked.VersionID, checked.isMultipart(), dst.VersionID, multipart)
+		}
+		if src.ETag == "" || checked.ETag != src.ETag || copied.ETag != src.ETag || stored.ETag != src.ETag || !bytes.Equal(got, body) {
+			t.Fatalf("%s: ETags source=%q checked=%q copied=%q stored=%q, body=%q", key, src.ETag, checked.ETag, copied.ETag, stored.ETag, got)
+		}
 	}
 }
 

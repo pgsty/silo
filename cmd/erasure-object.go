@@ -165,6 +165,10 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 			fi.IsLatest = true // we are creating a new version so this is latest.
 		}
 	}
+
+	// The replica check must see the same ETag as the stored reference.
+	// ObjectInfo.isMultipart uses it to select the read layout.
+	srcInfo.UserDefined["etag"] = srcInfo.ETag
 	if srcInfo.versionOnly && (dstOpts.ReplicaLockReconcile || dstOpts.ReplicationRequest) && !dstOpts.DataMovement {
 		candidate := slices.Clone(metaArr)
 		for i := range candidate {
@@ -194,7 +198,6 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 	inlineData := fi.InlineData()
 
 	fi.Metadata = srcInfo.UserDefined
-	srcInfo.UserDefined["etag"] = srcInfo.ETag
 
 	freeVersionID := fi.TierFreeVersionID()
 	freeVersionMarker := fi.TierFreeVersion()
