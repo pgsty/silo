@@ -442,6 +442,19 @@ func TestPostPolicyUploadPrincipal(t *testing.T) {
 	})
 }
 
+type fanOutResponseRecorder struct {
+	*httptest.ResponseRecorder
+	events             <-chan event.Event
+	eventsAtFirstWrite int
+}
+
+func (r *fanOutResponseRecorder) Write(p []byte) (int, error) {
+	if r.Body.Len() == 0 {
+		r.eventsAtFirstWrite = len(r.events)
+	}
+	return r.ResponseRecorder.Write(p)
+}
+
 func TestPostPolicyFanOutUpload(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy"},
@@ -533,10 +546,13 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 				if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectCreatedPost), events, t.Context().Done(), nil); err != nil {
 					t.Fatal(err)
 				}
-				rec := httptest.NewRecorder()
+				rec := &fanOutResponseRecorder{ResponseRecorder: httptest.NewRecorder(), events: events}
 				router.ServeHTTP(rec, req)
 				if rec.Code != http.StatusOK {
 					t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+				}
+				if rec.eventsAtFirstWrite != 2 {
+					t.Errorf("got %d POST events before the first response write, want 2", rec.eventsAtFirstWrite)
 				}
 
 				dec := json.NewDecoder(rec.Body)

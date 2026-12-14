@@ -1669,8 +1669,6 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 						Key:   objInfo.Name,
 						Error: errs[i].Error(),
 					})
-					// Keep responses and events aligned. Failed writes have no event.
-					eventArgsList = append(eventArgsList, eventArgs{})
 					continue
 				}
 
@@ -1697,16 +1695,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			}
 		}
 
-		enc := json.NewEncoder(w)
-		for i, fanOutResp := range fanOutResp {
-			if err = enc.Encode(&fanOutResp); err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-
-			if eventArgsList[i].EventName != event.ObjectCreatedPost {
-				continue
-			}
+		// Notify all successful writes before streaming any responses.
+		// A response write error must not skip notifications for stored objects.
+		for i := range eventArgsList {
 			sendEvent(eventArgsList[i])
 
 			if eventArgsList[i].Object.NumVersions > int(scannerExcessObjectVersions.Load()) {
@@ -1732,6 +1723,13 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			}
 		}
 
+		enc := json.NewEncoder(w)
+		for i := range fanOutResp {
+			if err := enc.Encode(&fanOutResp[i]); err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
+			}
+		}
 		return
 	}
 
