@@ -1476,6 +1476,25 @@ func cloneMetadataForDataWrite(src map[string]string) map[string]string {
 	return metadata
 }
 
+// applyReplicaChecksum consumes the opaque checksum sent with raw SSE-C data.
+// A peer may supply it at multipart initiation or completion. Call before
+// assigning checksums computed from the object or its parts.
+func (fi *FileInfo) applyReplicaChecksum(headers map[string]string, ssec bool) {
+	encoded, ok := headers[ReplicationSsecChecksumHeader]
+	if ok {
+		delete(headers, ReplicationSsecChecksumHeader)
+	}
+	switch {
+	case !ssec:
+		// An upload started on an older server may already carry this field.
+		fi.Checksum = nil
+	case encoded != "":
+		if sum, err := base64.StdEncoding.DecodeString(encoded); err == nil {
+			fi.Checksum = sum
+		}
+	}
+}
+
 // putObject wrapper for erasureObjects PutObject
 func (er erasureObjects) putObject(ctx context.Context, bucket string, object string, r *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
 	if !opts.NoAuditLog {
@@ -1566,12 +1585,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	}
 
 	fi.DataDir = mustGetUUID()
-	if ckSum := userDefined[ReplicationSsecChecksumHeader]; ckSum != "" {
-		if v, err := base64.StdEncoding.DecodeString(ckSum); err == nil {
-			fi.Checksum = v
-		}
-		delete(userDefined, ReplicationSsecChecksumHeader)
-	}
+	fi.applyReplicaChecksum(userDefined, crypto.SSEC.IsEncrypted(userDefined))
 	uniqueID := mustGetUUID()
 	tempObj := uniqueID
 

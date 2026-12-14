@@ -691,14 +691,7 @@ func (er erasureObjects) newMultipartUpload(ctx context.Context, bucket string, 
 		fi.VersionID = mustGetUUID()
 	}
 	fi.DataDir = mustGetUUID()
-
-	if ckSum := userDefined[ReplicationSsecChecksumHeader]; ckSum != "" {
-		v, err := base64.StdEncoding.DecodeString(ckSum)
-		if err == nil {
-			fi.Checksum = v
-		}
-		delete(userDefined, ReplicationSsecChecksumHeader)
-	}
+	fi.applyReplicaChecksum(userDefined, crypto.SSEC.IsEncrypted(userDefined))
 
 	// Initialize erasure metadata.
 	for index := range partsMetadata {
@@ -1686,13 +1679,8 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 	}
 
-	// Accept encrypted checksum from incoming request.
-	if opts.UserDefined[ReplicationSsecChecksumHeader] != "" {
-		if v, err := base64.StdEncoding.DecodeString(opts.UserDefined[ReplicationSsecChecksumHeader]); err == nil {
-			fi.Checksum = v
-		}
-		delete(opts.UserDefined, ReplicationSsecChecksumHeader)
-	}
+	// The persisted upload determines the encryption mode at completion.
+	fi.applyReplicaChecksum(opts.UserDefined, kind == crypto.SSEC)
 
 	if checksumType.IsSet() {
 		checksumType |= hash.ChecksumMultipart | hash.ChecksumIncludesMultipart

@@ -30,9 +30,9 @@ import (
 
 type replicaContentGuardFn func(context.Context, string, string, ObjectInfo, func() (*GetObjectReader, error)) error
 
-// verifyLockedReplica compares the actual data, never a sender's ETag or
-// checksum assertion. A peer may retransmit a protected version to update its
-// metadata, but may not replace its content. Call under the object write lock.
+// verifyLockedReplica compares the actual data even when ETags and checksums
+// match. A peer may retransmit a protected version to update its metadata,
+// but may not replace its content. Call under the object write lock.
 func verifyLockedReplica(ctx context.Context, incoming, stored ObjectInfo, openIncoming, openStored func() (*GetObjectReader, error)) error {
 	if !enforceRetentionForDeletion(ctx, stored) {
 		return nil
@@ -61,6 +61,11 @@ func verifyLockedReplica(ctx context.Context, incoming, stored ObjectInfo, openI
 			if incoming.UserDefined[key] != stored.UserDefined[key] {
 				return locked
 			}
+		}
+		// The customer key is unavailable to verify a new encrypted checksum.
+		// Preserve any existing one across retransmits.
+		if len(stored.Checksum) != 0 && !bytes.Equal(stored.Checksum, incoming.Checksum) {
+			return locked
 		}
 		if crypto.IsMultiPart(incoming.UserDefined) != crypto.IsMultiPart(stored.UserDefined) || incoming.isMultipart() != stored.isMultipart() {
 			return locked
