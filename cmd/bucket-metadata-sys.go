@@ -59,19 +59,35 @@ type BucketMetadataSys struct {
 	// name that is not a bucket at all. It never holds a resident bucket, is
 	// bounded by the number of failed loads, and is empty in normal operation.
 	loadFailed map[string]struct{}
+	// Keep confirmed misses separate from resident metadata. Repeated lookups
+	// can reuse the defaults briefly without retaining every name indefinitely.
+	absent map[string]bucketMetadataMiss
 }
 
-// noteLoadFailure and clearLoadFailure maintain loadFailed; both expect the
-// caller to hold sys.Lock. A bucket that is resident keeps its last loaded
-// metadata through a failed refresh, exactly like every other bucket
-// configuration, so the set only ever holds non-resident buckets.
+const (
+	bucketMetadataMissTTL   = time.Second
+	maxBucketMetadataMisses = 1024
+)
+
+type bucketMetadataMiss struct {
+	meta    BucketMetadata
+	expires time.Time
+}
+
+// noteLoadFailure and clearLoadState expect the caller to hold sys.Lock.
+// A resident bucket keeps its last loaded metadata through a failed refresh,
+// so loadFailed only ever holds non-resident buckets.
 func (sys *BucketMetadataSys) noteLoadFailure(bucket string) {
+	delete(sys.absent, bucket)
 	if _, resident := sys.metadataMap[bucket]; !resident {
 		sys.loadFailed[bucket] = struct{}{}
 	}
 }
 
-func (sys *BucketMetadataSys) clearLoadFailure(bucket string) { delete(sys.loadFailed, bucket) }
+func (sys *BucketMetadataSys) clearLoadState(bucket string) {
+	delete(sys.loadFailed, bucket)
+	delete(sys.absent, bucket)
+}
 
 // Count returns number of bucket metadata map entries.
 func (sys *BucketMetadataSys) Count() int {
@@ -87,7 +103,7 @@ func (sys *BucketMetadataSys) Remove(buckets ...string) {
 	for _, bucket := range buckets {
 		sys.group.Forget(bucket)
 		delete(sys.metadataMap, bucket)
-		sys.clearLoadFailure(bucket)
+		sys.clearLoadState(bucket)
 		globalBucketMonitor.DeleteBucket(bucket)
 		prefixUsageCache.Delete(bucket)
 	}
@@ -109,7 +125,7 @@ func (sys *BucketMetadataSys) RemoveStaleBuckets(diskBuckets set.StringSet) {
 	}
 	for bucket := range sys.loadFailed {
 		if !diskBuckets.Contains(bucket) {
-			sys.clearLoadFailure(bucket)
+			sys.clearLoadState(bucket)
 			prefixUsageCache.Delete(bucket)
 		}
 	}
@@ -124,7 +140,7 @@ func (sys *BucketMetadataSys) Set(bucket string, meta BucketMetadata) {
 	if !isMinioMetaBucketName(bucket) {
 		sys.Lock()
 		sys.metadataMap[bucket] = meta
-		sys.clearLoadFailure(bucket)
+		sys.clearLoadState(bucket)
 		sys.Unlock()
 	}
 }
@@ -674,35 +690,56 @@ var errBucketMetadataNotInitialized = errors.New("bucket metadata not initialize
 
 // GetConfig returns a specific configuration from the bucket metadata.
 // The returned object may not be modified.
-// reloaded will be true if metadata refreshed from disk
+// reloaded is true when this call publishes metadata loaded from disk.
 func (sys *BucketMetadataSys) GetConfig(ctx context.Context, bucket string) (meta BucketMetadata, reloaded bool, err error) {
-	objAPI := newObjectLayerFn()
+	return sys.getConfig(ctx, newObjectLayerFn(), bucket)
+}
+
+func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer, bucket string) (BucketMetadata, bool, error) {
 	if objAPI == nil {
-		return newBucketMetadata(bucket), reloaded, errServerNotInitialized
+		return newBucketMetadata(bucket), false, errServerNotInitialized
 	}
 
 	if isMinioMetaBucketName(bucket) {
-		return newBucketMetadata(bucket), reloaded, errInvalidArgument
+		return newBucketMetadata(bucket), false, errInvalidArgument
 	}
 
 	sys.RLock()
 	meta, ok := sys.metadataMap[bucket]
+	if !ok {
+		if miss, found := sys.absent[bucket]; found && time.Now().Before(miss.expires) {
+			meta, ok = miss.meta, true
+		}
+	}
 	sys.RUnlock()
 	if ok {
-		return meta, reloaded, nil
+		return meta, false, nil
 	}
 
-	val, err, _ := sys.group.Do(bucket, func() (val any, err error) {
+	type loadResult struct {
+		meta        BucketMetadata
+		found       bool
+		absentUntil time.Time
+	}
+	val, err, _ := sys.group.Do(bucket, func() (any, error) {
 		meta, err := loadBucketMetadata(ctx, objAPI, bucket)
-		if err != nil {
-			if !sys.Initialized() {
-				// bucket metadata not yet initialized
-				return newBucketMetadata(bucket), errBucketMetadataNotInitialized
+		if err != nil && !sys.Initialized() {
+			return loadResult{meta: newBucketMetadata(bucket)}, errBucketMetadataNotInitialized
+		}
+		result := loadResult{meta: meta, found: !meta.Created.IsZero()}
+		if err == nil && !result.found {
+			// The loader also returns defaults for buckets without a metadata
+			// file. Share the physical bucket check with all waiting callers.
+			_, infoErr := objAPI.GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true})
+			result.found = infoErr == nil
+			if isErrBucketNotFound(infoErr) {
+				result.absentUntil = time.Now().Add(bucketMetadataMissTTL)
 			}
 		}
-		return meta, err
+		return result, err
 	})
-	meta, _ = val.(BucketMetadata)
+	result, _ := val.(loadResult)
+	meta = result.meta
 	sys.Lock()
 	defer sys.Unlock()
 	// A writer may have published a newer configuration while the disk read
@@ -713,8 +750,19 @@ func (sys *BucketMetadataSys) GetConfig(ctx context.Context, bucket string) (met
 	if err != nil {
 		return meta, false, err
 	}
+	if !result.found {
+		// Preserve the loader's answer, but only remember definite absence.
+		// Retry transient errors and known buckets with failed loads immediately.
+		if _, failed := sys.loadFailed[bucket]; !failed && !result.absentUntil.IsZero() {
+			if len(sys.absent) >= maxBucketMetadataMisses {
+				clear(sys.absent)
+			}
+			sys.absent[bucket] = bucketMetadataMiss{meta: meta, expires: result.absentUntil}
+		}
+		return meta, false, nil
+	}
 	sys.metadataMap[bucket] = meta
-	sys.clearLoadFailure(bucket)
+	sys.clearLoadState(bucket)
 
 	return meta, true, nil
 }
@@ -770,7 +818,7 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []stri
 			sys.noteLoadFailure(buckets[i])
 			continue
 		}
-		sys.clearLoadFailure(buckets[i])
+		sys.clearLoadState(buckets[i])
 		sys.metadataMap[buckets[i]] = meta
 	}
 	sys.Unlock()
@@ -833,7 +881,7 @@ func (sys *BucketMetadataSys) refreshBucketsMetadataLoop(ctx context.Context) {
 					updated = true
 					sys.metadataMap[bucket] = meta
 				}
-				sys.clearLoadFailure(bucket)
+				sys.clearLoadState(bucket)
 				sys.Unlock()
 
 				if updated {
@@ -882,6 +930,7 @@ func (sys *BucketMetadataSys) Reset() {
 	sys.Lock()
 	clear(sys.metadataMap)
 	clear(sys.loadFailed)
+	clear(sys.absent)
 	sys.Unlock()
 }
 
@@ -890,6 +939,7 @@ func NewBucketMetadataSys() *BucketMetadataSys {
 	return &BucketMetadataSys{
 		metadataMap: make(map[string]BucketMetadata),
 		loadFailed:  make(map[string]struct{}),
+		absent:      make(map[string]bucketMetadataMiss),
 		group:       &singleflight.Group{},
 	}
 }
