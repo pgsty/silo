@@ -191,6 +191,20 @@ func replaceObjectLockMetadata(metadata map[string]string, state objectLockState
 	state.restoreLegalHold(metadata)
 }
 
+// copiesOfLatestWrite takes the copies of one version, sorted newest first.
+// A UUID identifies a single write. The null version is reused on overwrite,
+// but copies made by data movement preserve the original modification time.
+func copiesOfLatestWrite(copies []PoolObjInfo) []PoolObjInfo {
+	if normalizeVersionID(copies[0].ObjInfo.VersionID) != nullVersionID {
+		return copies
+	}
+	n := 1
+	for n < len(copies) && copies[n].ObjInfo.ModTime.Equal(copies[0].ObjInfo.ModTime) {
+		n++
+	}
+	return copies[:n]
+}
+
 func mergedPoolObjectInfo(copies []PoolObjInfo) ObjectInfo {
 	oi := copies[0].ObjInfo
 	oi.UserDefined = maps.Clone(oi.UserDefined)
@@ -198,7 +212,8 @@ func mergedPoolObjectInfo(copies []PoolObjInfo) ObjectInfo {
 		oi.UserDefined = make(map[string]string)
 	}
 	replaceObjectLockMetadata(oi.UserDefined, mergePoolLockState(copies))
-	for _, copy := range copies[1:] {
+	// Unlike Object Lock, tag revisions only apply to the same write.
+	for _, copy := range copiesOfLatestWrite(copies)[1:] {
 		ts := copy.ObjInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp]
 		stamp, _ := time.Parse(time.RFC3339Nano, ts)
 		if olderThan(oi.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp], stamp) {
@@ -296,7 +311,8 @@ func (z *erasureServerPools) updatePoolMetadata(ctx context.Context, bucket, obj
 		return ReplicateDecision{}, nil
 	}
 	var primary ObjectInfo
-	for _, copy := range copies {
+	// Do not give an earlier write the current object's metadata or MTime.
+	for _, copy := range copiesOfLatestWrite(copies) {
 		oi, err := z.serverPools[copy.Index].PutObjectMetadata(ctx, bucket, object, opts)
 		if err != nil {
 			return ObjectInfo{}, err

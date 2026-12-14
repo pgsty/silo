@@ -23,6 +23,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	xhttp "github.com/minio/minio/internal/http"
 )
@@ -113,6 +114,83 @@ func TestPoolsMetadataUpdatePreservesTags(t *testing.T) {
 				if got.UserDefined["unrelated-update"] != "preserved" || got.UserDefined["copy-local"] != fmt.Sprint(pool) {
 					t.Errorf("pool %d lost unrelated metadata: %v", pool, got.UserDefined)
 				}
+			}
+		})
+	}
+}
+
+func TestPoolsMetadataUpdateWriteSelection(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	const (
+		timestamp = ReservedMetadataPrefixLower + TaggingTimestamp
+		stamp     = "2026-09-09T09:30:00Z"
+	)
+	firstTime := time.Date(2026, 9, 9, 9, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name     string
+		opts     ObjectOptions
+		sameTime bool
+		wantBoth bool
+	}{
+		{name: "unversioned"},
+		{name: "explicit-null", opts: ObjectOptions{VersionID: nullVersionID, VersionSuspended: true}},
+		{name: "copied-null", sameTime: true, wantBoth: true},
+		{name: "same-uuid", opts: ObjectOptions{Versioned: true}, wantBoth: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Identical content can belong to separate writes of the same key.
+			opts := test.opts
+			first := putConsistencyObject(t, z, bucket, test.name, 0, "data", ObjectOptions{
+				Versioned: opts.Versioned, MTime: firstTime,
+				UserDefined: map[string]string{xhttp.AmzObjectTagging: "key=first", timestamp: stamp},
+			})
+			if opts.Versioned {
+				opts.VersionID = first.VersionID
+			}
+			opts.MTime = firstTime.Add(time.Hour)
+			if test.sameTime {
+				opts.MTime = firstTime
+			}
+			putConsistencyObject(t, z, bucket, test.name, 1, "data", ObjectOptions{
+				Versioned: opts.Versioned, VersionID: first.VersionID, MTime: opts.MTime,
+			})
+
+			wantTags, wantStamp := "", ""
+			if test.wantBoth {
+				wantTags, wantStamp = "key=first", stamp
+			}
+			opts.EvalMetadataFn = func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+				if current.UserTags != wantTags || current.UserDefined[timestamp] != wantStamp {
+					t.Errorf("callback tags=%q timestamp=%q; want %q %q", current.UserTags, current.UserDefined[timestamp], wantTags, wantStamp)
+				}
+				current.UserDefined["custom-update"] = "applied"
+				return ReplicateDecision{}, nil
+			}
+			checkUpdated := func(where string, got ObjectInfo) {
+				t.Helper()
+				if !got.ModTime.Equal(opts.MTime) || got.UserDefined["custom-update"] != "applied" ||
+					got.UserTags != wantTags || got.UserDefined[timestamp] != wantStamp {
+					t.Errorf("%s: mtime=%v tags=%q metadata=%v", where, got.ModTime, got.UserTags, got.UserDefined)
+				}
+			}
+			updated, err := z.PutObjectMetadata(t.Context(), bucket, test.name, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkUpdated("response", updated)
+			for i, pool := range z.serverPools {
+				got, err := pool.GetObjectInfo(t.Context(), bucket, test.name, ObjectOptions{VersionID: opts.VersionID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 && !test.wantBoth {
+					if !got.ModTime.Equal(firstTime) || got.UserDefined["custom-update"] != "" ||
+						got.UserTags != "key=first" || got.UserDefined[timestamp] != stamp {
+						t.Errorf("earlier write changed: mtime=%v tags=%q metadata=%v", got.ModTime, got.UserTags, got.UserDefined)
+					}
+					continue
+				}
+				checkUpdated(fmt.Sprintf("pool %d", i), got)
 			}
 		})
 	}
