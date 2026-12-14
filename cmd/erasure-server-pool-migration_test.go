@@ -673,12 +673,11 @@ func migrationTestWalk(t *testing.T, z *erasureServerPools, bucket string, sourc
 	return z.poolMeta.Pools[source].Decommission.ItemsDecommissionFailed
 }
 
-// migrationTestTiered stores a null version whose data is in a remote tier, in
-// the form decommission moves it.
-func migrationTestTiered(t *testing.T, z *erasureServerPools, bucket, object string, pool int, mtime time.Time) ObjectInfo {
+// migrationTestTiered stores a tiered version and returns the walker's snapshot.
+func migrationTestTiered(t *testing.T, z *erasureServerPools, bucket, object string, pool int, opts ObjectOptions) FileInfo {
 	t.Helper()
-	oi := putConsistencyObject(t, z, bucket, object, pool, "old", ObjectOptions{MTime: mtime})
-	infos, errs := readAllFileInfo(t.Context(), z.serverPools[pool].getHashedSet(oi.Name).getDisks(), "", bucket, oi.Name, nullVersionID, false, false)
+	oi := putConsistencyObject(t, z, bucket, object, pool, "old", opts)
+	infos, errs := readAllFileInfo(t.Context(), z.serverPools[pool].getHashedSet(oi.Name).getDisks(), "", bucket, oi.Name, migrationTestVersion(oi), false, false)
 	if errs[0] != nil {
 		t.Fatal(errs[0])
 	}
@@ -687,7 +686,7 @@ func migrationTestTiered(t *testing.T, z *erasureServerPools, bucket, object str
 	if err := z.serverPools[pool].DecomTieredObject(t.Context(), bucket, oi.Name, fi, ObjectOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	return oi
+	return fi
 }
 
 // A cross-pool overwrite can leave copies of one version in several pools.
@@ -871,7 +870,7 @@ func TestPoolsMigrationRetiresSupersededCopy(t *testing.T) {
 			if kind == "decommission" {
 				// Rebalance leaves tiered versions in place; decommission moves
 				// their metadata.
-				migrationTestTiered(t, z, bucket, "stale-tiered", 0, stale)
+				migrationTestTiered(t, z, bucket, "stale-tiered", 0, ObjectOptions{MTime: stale})
 				put("stale-tiered", 1, "new", false, ObjectOptions{MTime: recent})
 				objects = append(objects, "stale-tiered")
 			}
@@ -996,7 +995,7 @@ func TestPoolsMigrationAfterCompleteRemoval(t *testing.T) {
 // its source like any other failed version.
 func TestPoolsMigrationTieredFailureKeepsSource(t *testing.T) {
 	z, bucket := migrationTestPools(t)
-	tiered := migrationTestTiered(t, z, bucket, t.Name(), 0, UTCNow().Add(-time.Hour))
+	tiered := migrationTestTiered(t, z, bucket, t.Name(), 0, ObjectOptions{MTime: UTCNow().Add(-time.Hour)})
 	set := z.serverPools[1].getHashedSet(tiered.Name)
 	original := set.getDisks
 	disks := append([]StorageAPI(nil), original()...)
@@ -1010,5 +1009,117 @@ func TestPoolsMigrationTieredFailureKeepsSource(t *testing.T) {
 	}
 	if _, err := z.serverPools[0].GetObjectInfo(t.Context(), bucket, tiered.Name, ObjectOptions{VersionID: nullVersionID}); err != nil {
 		t.Fatalf("failed move removed its source: %v", err)
+	}
+}
+
+func TestPoolsMigrationTieredCurrentMetadata(t *testing.T) {
+	z, bucket := migrationTestPools(t)
+	ctx, key := t.Context(), t.Name()
+	listed := migrationTestTiered(t, z, bucket, key, 0, ObjectOptions{Versioned: true, MTime: UTCNow().Add(-time.Hour)})
+	before := maps.Clone(listed.Metadata)
+	// The listed version need not be the latest version of the key.
+	putConsistencyObject(t, z, bucket, key, 0, "latest", ObjectOptions{Versioned: true})
+	migrationTestMover(t, z, 0, "decommission")
+
+	const stamp = "2026-09-16T10:00:00Z"
+	lock := poolLockMetadata("GOVERNANCE", "ON", stamp, stamp)
+	_, err := z.PutObjectMetadata(ctx, bucket, key, ObjectOptions{
+		VersionID: listed.VersionID,
+		EvalMetadataFn: func(oi *ObjectInfo, _ error) (ReplicateDecision, error) {
+			maps.Copy(oi.UserDefined, lock)
+			oi.UserDefined["x-amz-meta-team"] = "storage"
+			return ReplicateDecision{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = z.PutObjectTags(ctx, bucket, key, "state=current", ObjectOptions{
+		VersionID: listed.VersionID, UserDefined: map[string]string{migrationTagRevision: stamp},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = z.DecomTieredObject(ctx, bucket, key, listed, ObjectOptions{
+		DataMovement: true, SrcPoolIdx: 0, VersionID: listed.VersionID, MTime: listed.ModTime, UserDefined: listed.Metadata,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(listed.Metadata, before) {
+		t.Error("move changed the walker's snapshot")
+	}
+	got, err := z.serverPools[1].GetObjectInfo(ctx, bucket, key, ObjectOptions{VersionID: listed.VersionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsRemote() || got.TransitionedObject.Name != listed.TransitionedObjName || got.TransitionedObject.Tier != listed.TransitionTier ||
+		!got.ModTime.Equal(listed.ModTime) || got.ETag != extractETag(before) || got.Size != listed.Size {
+		t.Errorf("changed tiered version identity: %+v", got)
+	}
+	if storedObjectLockState(got.UserDefined) != storedObjectLockState(lock) || got.UserDefined["x-amz-meta-team"] != "storage" ||
+		got.UserTags != "state=current" || got.UserDefined[migrationTagRevision] != stamp {
+		t.Errorf("destination metadata = %v, tags = %q", got.UserDefined, got.UserTags)
+	}
+}
+
+func TestPoolsMigrationTieredReconcilesCopies(t *testing.T) {
+	z, bucket := migrationTestPools(t)
+	const old, recent = "2026-09-16T09:00:00Z", "2026-09-16T10:00:00Z"
+	metadata := poolLockMetadata("GOVERNANCE", "OFF", recent, old)
+	metadata[xhttp.AmzObjectTagging], metadata[migrationTagRevision] = "team=storage", old
+	fi := migrationTestTiered(t, z, bucket, t.Name(), 0, ObjectOptions{UserDefined: metadata})
+	// A prior move left a copy with a newer hold and tag removal.
+	maps.Copy(fi.Metadata, poolLockMetadata("GOVERNANCE", "ON", old, recent))
+	delete(fi.Metadata, xhttp.AmzObjectTagging)
+	fi.Metadata[migrationTagRevision] = recent
+	if err := z.serverPools[1].DecomTieredObject(t.Context(), bucket, fi.Name, fi, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if failed := migrationTestWalk(t, z, bucket, 0, "decommission"); failed != 0 {
+		t.Fatalf("failed moves: %d", failed)
+	}
+	opts := ObjectOptions{VersionID: nullVersionID}
+	if _, err := z.serverPools[0].GetObjectInfo(t.Context(), bucket, fi.Name, opts); !isErrVersionNotFound(err) {
+		t.Fatalf("source was not retired: %v", err)
+	}
+	got, err := z.serverPools[1].GetObjectInfo(t.Context(), bucket, fi.Name, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := storedObjectLockState(poolLockMetadata("GOVERNANCE", "ON", recent, recent))
+	if storedObjectLockState(got.UserDefined) != want || got.UserTags != "" || got.UserDefined[migrationTagRevision] != recent {
+		t.Errorf("destination metadata = %v, tags = %q", got.UserDefined, got.UserTags)
+	}
+}
+
+func TestPoolsMigrationTieredRequiresRemoteSource(t *testing.T) {
+	z, bucket := migrationTestPools(t)
+	ctx, key := t.Context(), t.Name()
+	listed := migrationTestTiered(t, z, bucket, key, 0, ObjectOptions{})
+	migrationTestMover(t, z, 0, "decommission")
+	_, err := z.PutObjectMetadata(ctx, bucket, key, ObjectOptions{
+		VersionID: nullVersionID,
+		EvalMetadataFn: func(oi *ObjectInfo, _ error) (ReplicateDecision, error) {
+			oi.UserDefined[xhttp.AmzRestore] = completedRestoreObj(UTCNow().Add(time.Hour)).String()
+			return ReplicateDecision{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = z.DecomTieredObject(ctx, bucket, key, listed, ObjectOptions{
+		DataMovement: true, SrcPoolIdx: 0, VersionID: nullVersionID, MTime: listed.ModTime, UserDefined: listed.Metadata,
+	})
+	if !isErrPreconditionFailed(err) {
+		t.Fatalf("metadata-only move of a restored version returned %v", err)
+	}
+	opts := ObjectOptions{VersionID: nullVersionID}
+	if got, err := z.serverPools[0].GetObjectInfo(ctx, bucket, key, opts); err != nil || got.IsRemote() || got.RestoreExpires.IsZero() {
+		t.Fatalf("expected restored version on source: expiry=%v, err=%v", got.RestoreExpires, err)
+	}
+	if _, err := z.serverPools[1].GetObjectInfo(ctx, bucket, key, opts); !isErrVersionNotFound(err) {
+		t.Fatalf("expected no destination version, got %v", err)
 	}
 }

@@ -3830,9 +3830,34 @@ func (z *erasureServerPools) DecomTieredObject(ctx context.Context, bucket, obje
 		opts.NoLock = true
 	}
 	if opts.DataMovement {
-		if _, err := z.checkDataMovementCopies(ctx, bucket, object, opts); err != nil {
+		resolve, err := z.checkDataMovementCopies(ctx, bucket, object, opts)
+		if err != nil {
 			return err
 		}
+
+		// The walk predates the write lock. Read the addressed source version
+		// again for its raw metadata, which ObjectInfo only exposes in part.
+		readOpts := ObjectOptions{VersionID: normalizeVersionID(opts.VersionID), NoLock: true}
+		set := z.serverPools[opts.SrcPoolIdx].getHashedSet(object)
+		src, _, _, err := set.getObjectFileInfo(ctx, bucket, object, readOpts, false)
+		if err != nil {
+			return err
+		}
+		if !src.ModTime.Equal(opts.MTime) || !src.IsRemote() {
+			// A restored version needs a fresh walk to move its local data.
+			return PreConditionFailed{}
+		}
+
+		// An interrupted move may have left another copy with newer revisions.
+		stored, err := resolve(ctx, bucket, object, readOpts)
+		if err != nil {
+			return err
+		}
+		fi = src
+		fi.Metadata = cloneMSS(src.Metadata)
+		opts.reconcileStoredObjectLock(fi.Metadata, &stored)
+		reconcileStoredObjectTags(fi.Metadata, stored.UserTags, stored.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
+		opts.UserDefined = fi.Metadata
 	}
 	idx, err := z.getPoolIdxNoLock(ctx, bucket, object, fi.Size)
 	if err != nil {
