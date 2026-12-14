@@ -26,6 +26,7 @@ var (
 	errIAMRevocationRetained = errors.New("IAM revocation recorded without deleting the record")
 	errIAMIdentityGone       = errors.New("IAM identity is absent or deleted in storage")
 	errIAMIdentityUnchanged  = errors.New("IAM identity edit changes nothing")
+	errIAMLocalCredential    = errors.New("site-local credentials cannot be replicated")
 )
 
 type iamUserRevocation struct {
@@ -65,12 +66,13 @@ func (e *iamCommittedCleanupError) Unwrap() error { return e.err }
 // iamReplicationMeta consolidates the per-request IAM replication metadata
 // carried in context across site-replication handlers and revision storage.
 type iamReplicationMeta struct {
-	at            time.Time
-	hasTime       bool
-	boundary      time.Time
-	groupGrants   map[string]time.Time
-	hasGrants     bool
-	groupSnapshot bool
+	at                 time.Time
+	hasTime            bool
+	boundary           time.Time
+	groupGrants        map[string]time.Time
+	hasGrants          bool
+	groupSnapshot      bool
+	peerServiceAccount bool
 }
 
 type iamReplicationMetaKey struct{}
@@ -114,6 +116,9 @@ func iamGroupSnapshot(ctx context.Context) bool {
 }
 
 func iamReplicationError(err error) error {
+	if errors.Is(err, errIAMLocalCredential) {
+		return errSRInvalidRequest(err)
+	}
 	if errors.Is(err, errIAMStaleUpdate) {
 		return nil
 	}
@@ -429,6 +434,13 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		previous, err := loadIAMRevision(ctx, store, path)
 		if err != nil {
 			return err
+		}
+		// Check the live owner under the same lock as the snapshot, edit
+		// or deletion. A sibling may have recreated the key for root since
+		// this node last refreshed its cache. Local cleanup also uses
+		// replication timestamps, so restrict this check to peer changes.
+		if iamReplicationMetaOf(ctx).peerServiceAccount && !previous.Deleted && previous.Credentials.ParentUser == globalActiveCred.AccessKey {
+			return errIAMLocalCredential
 		}
 		retained := false
 		switch op := item.(type) {

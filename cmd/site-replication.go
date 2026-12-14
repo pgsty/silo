@@ -102,6 +102,7 @@ var (
 		Cause: errors.New("no resync in progress"),
 		Code:  ErrSiteReplicationInvalidRequest,
 	}
+	errSRJoinOwner    = errSRInvalidRequest(errors.New("the joining site's service account must belong to the caller"))
 	errSRResyncToSelf = SRError{
 		Cause: errors.New("invalid peer specified - cannot resync to self"),
 		Code:  ErrSiteReplicationInvalidRequest,
@@ -610,13 +611,23 @@ func (c *SiteReplicationSys) AddPeerClusters(ctx context.Context, psites []madmi
 }
 
 // PeerJoinReq - internal API handler to respond to a peer cluster's request to join.
-func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJoinReq) error {
+func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJoinReq, caller auth.Credentials) error {
 	ourName := arg.Peers[globalDeploymentID()].Name
 	if ourName == "" {
 		return errSRSelfNotFound
 	}
 
 	previous, enabled := c.stateSnapshot()
+	// AddPeerClusters signs a new join as the local parent. An existing
+	// member signs an extension with the group's account and keeps its
+	// stored parent. Check before clearing an inactive group's account.
+	extending := enabled && caller.AccessKey == previous.ServiceAccountAccessKey && caller.AccessKey == arg.SvcAcctAccessKey
+	if !extending && arg.SvcAcctParent != caller.AccessKey {
+		return errSRJoinOwner
+	}
+	if arg.SvcAcctAccessKey == globalActiveCred.AccessKey {
+		return errSRInvalidRequest(errIAMLocalCredential)
+	}
 	reserved := arg.SvcAcctAccessKey == siteReplicatorSvcAcc
 	if reserved {
 		if !auth.IsSecretKeyValid(arg.SvcAcctSecretKey) {
@@ -641,7 +652,11 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 	creating := err == errNoSuchServiceAccount
 	switch {
 	case creating:
-		account.Credentials, _, err = globalIAMSys.NewServiceAccount(ctx, arg.SvcAcctParent, nil, newServiceAccountOpts{
+		if extending {
+			return errSRJoinOwner
+		}
+		account.Credentials, _, err = globalIAMSys.NewServiceAccount(ctx, caller.AccessKey, nil, newServiceAccountOpts{
+			issuer:                     &caller,
 			accessKey:                  arg.SvcAcctAccessKey,
 			secretKey:                  arg.SvcAcctSecretKey,
 			allowSiteReplicatorAccount: reserved,
@@ -650,6 +665,8 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 			// Incomplete cleanup may also have left targets for these peers.
 			err = updateReplicatorTargets(ctx, newObjectLayerFn(), arg.Peers, arg.SvcAcctSecretKey)
 		}
+	case err == nil && !extending && account.Credentials.ParentUser != caller.AccessKey:
+		return errSRJoinOwner
 	case err == nil && reserved && account.Credentials.SecretKey != arg.SvcAcctSecretKey:
 		// A retry after a partial join may supply a new key.
 		err = replaceReplicatorSecret(ctx, arg.Peers, account.Credentials.SecretKey, arg.SvcAcctSecretKey)
@@ -1369,11 +1386,26 @@ func (c *SiteReplicationSys) PeerAddPolicyHandler(ctx context.Context, policyNam
 	return nil
 }
 
+// Root and the separately provisioned site replicator are never IAM
+// replication targets. Compare the same key that storage will use.
+func checkPeerIAMKey(key string) error {
+	if !isCanonicalIAMAccessKey(key) {
+		return errSRInvalidRequest(errInvalidArgument)
+	}
+	if key == globalActiveCred.AccessKey || key == siteReplicatorSvcAcc {
+		return errSRInvalidRequest(errIAMLocalCredential)
+	}
+	return nil
+}
+
 // PeerIAMUserChangeHandler - copies IAM user to local.
 func (c *SiteReplicationSys) PeerIAMUserChangeHandler(ctx context.Context, change *madmin.SRIAMUser, updatedAt time.Time) error {
 	ctx = withIAMReplicationTime(ctx, updatedAt)
 	if change == nil {
 		return errSRInvalidRequest(errInvalidArgument)
+	}
+	if err := checkPeerIAMKey(change.AccessKey); err != nil {
+		return err
 	}
 	// skip overwrite of local update if peer sent stale info
 	if !change.IsDeleteReq && !updatedAt.IsZero() {
@@ -1453,12 +1485,21 @@ func (c *SiteReplicationSys) PeerGroupInfoChangeHandler(ctx context.Context, cha
 
 // PeerSvcAccChangeHandler - copies service-account change to local.
 func (c *SiteReplicationSys) PeerSvcAccChangeHandler(ctx context.Context, change *madmin.SRSvcAccChange, updatedAt time.Time) error {
-	ctx = withIAMReplicationTime(ctx, updatedAt)
 	if change == nil {
 		return errSRInvalidRequest(errInvalidArgument)
 	}
+	ctx = withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
+		m.at, m.hasTime = updatedAt, true
+		m.peerServiceAccount = true
+	})
 	switch {
 	case change.Create != nil:
+		if err := checkPeerIAMKey(change.Create.AccessKey); err != nil {
+			return err
+		}
+		if change.Create.Parent == globalActiveCred.AccessKey {
+			return errSRInvalidRequest(errIAMLocalCredential)
+		}
 		var sp *policy.Policy
 		var err error
 		if len(change.Create.SessionPolicy) > 0 {
@@ -1493,6 +1534,9 @@ func (c *SiteReplicationSys) PeerSvcAccChangeHandler(ctx context.Context, change
 		}
 
 	case change.Update != nil:
+		if err := checkPeerIAMKey(change.Update.AccessKey); err != nil {
+			return err
+		}
 		var sp *policy.Policy
 		var err error
 		if len(change.Update.SessionPolicy) > 0 {
@@ -1525,6 +1569,9 @@ func (c *SiteReplicationSys) PeerSvcAccChangeHandler(ctx context.Context, change
 		}
 
 	case change.Delete != nil:
+		if err := checkPeerIAMKey(change.Delete.AccessKey); err != nil {
+			return err
+		}
 		// skip overwrite of local update if peer sent stale info
 		if !updatedAt.IsZero() {
 			if sa, _, err := globalIAMSys.getServiceAccount(ctx, change.Delete.AccessKey); err == nil && sa.UpdatedAt.After(updatedAt) {
@@ -1590,6 +1637,12 @@ func (c *SiteReplicationSys) PeerSTSAccHandler(ctx context.Context, stsCred *mad
 	ctx = withIAMReplicationTime(ctx, updatedAt)
 	if stsCred == nil {
 		return errSRInvalidRequest(errInvalidArgument)
+	}
+	if err := checkPeerIAMKey(stsCred.AccessKey); err != nil {
+		return err
+	}
+	if stsCred.ParentUser == globalActiveCred.AccessKey {
+		return errSRInvalidRequest(errIAMLocalCredential)
 	}
 	// skip overwrite of local update if peer sent stale info
 	if !updatedAt.IsZero() {

@@ -297,7 +297,9 @@ func applyIAMReplicationItem(ctx context.Context, item iamReplicationItem) error
 		if item.UserRevocation == nil || item.UserRevocation.User == "" || item.UserRevocation.Before.IsZero() {
 			return errSRInvalidRequest(errInvalidArgument)
 		}
-		return iamReplicationError(globalIAMSys.DeleteUser(withIAMReplicationTime(ctx, item.UserRevocation.Before), item.UserRevocation.User, true))
+		return globalSiteReplicationSys.PeerIAMUserChangeHandler(ctx, &madmin.SRIAMUser{
+			AccessKey: item.UserRevocation.User, IsDeleteReq: true,
+		}, item.UserRevocation.Before)
 	case iamGroupBoundaryType:
 		if item.GroupRevocation == nil || item.GroupRevocation.Group == "" || item.GroupRevocation.Before.IsZero() {
 			return errSRInvalidRequest(errInvalidArgument)

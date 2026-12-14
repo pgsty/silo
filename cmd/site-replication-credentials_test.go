@@ -363,13 +363,49 @@ func TestSiteReplicationReplicatorJoinRetry(t *testing.T) {
 		SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctParent: globalActiveCred.AccessKey,
 		Peers: f.state.Peers, UpdatedAt: UTCNow(),
 	}
-	if err := c.PeerJoinReq(f.ctx, req); !errors.Is(err, auth.ErrInvalidSecretKeyLength) {
+	if err := c.PeerJoinReq(f.ctx, req, globalActiveCred); !errors.Is(err, auth.ErrInvalidSecretKeyLength) {
 		t.Fatalf("expected invalid key error, got %v", err)
 	}
 	f.checkKeys(t, f.key, map[string]string{"b": f.key})
 	req.SvcAcctSecretKey = "updated-join-test-key"
-	mustIAM(t, c.PeerJoinReq(f.ctx, req))
-	mustIAM(t, c.PeerJoinReq(f.ctx, req))
+	mustIAM(t, c.PeerJoinReq(f.ctx, req, globalActiveCred))
+	mustIAM(t, c.PeerJoinReq(f.ctx, req, globalActiveCred))
+	f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
+}
+
+func TestSiteReplicationJoinOwner(t *testing.T) {
+	f := newRemovalFixture(t, "b")
+	c := &globalSiteReplicationSys
+	owner := iamAdminUser(f.ctx, t, globalIAMSys, "joining-owner", "")
+	req := madmin.SRPeerJoinReq{
+		SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctSecretKey: "fresh-join-test-key",
+		SvcAcctParent: owner.AccessKey, Peers: f.state.Peers, UpdatedAt: UTCNow(),
+	}
+
+	// A retry by a different owner cannot replace an active account.
+	if err := c.PeerJoinReq(f.ctx, req, owner); !errors.Is(err, errSRJoinOwner) {
+		t.Fatalf("unexpected retry result: %v", err)
+	}
+	f.checkKeys(t, f.key, map[string]string{"b": f.key})
+
+	// Reject a mismatched parent before cleaning up the previous group.
+	mustIAM(t, c.saveToDisk(f.ctx, srState{}))
+	if err := c.PeerJoinReq(f.ctx, req, globalActiveCred); !errors.Is(err, errSRJoinOwner) {
+		t.Fatalf("unexpected join result: %v", err)
+	}
+	key, err := globalIAMSys.store.loadSecretKey(f.ctx, siteReplicatorSvcAcc, svcUser)
+	mustIAM(t, err)
+	if key != f.key || c.isEnabled() {
+		t.Fatal("rejected join changed the old account or membership")
+	}
+
+	mustIAM(t, c.PeerJoinReq(f.ctx, req, owner))
+	account, ok := globalIAMSys.store.GetUser(siteReplicatorSvcAcc)
+	if !ok || account.Credentials.ParentUser != owner.AccessKey {
+		t.Fatal("new account must belong to the joining user")
+	}
+	// AddPeerClusters uses this account when extending an existing group.
+	mustIAM(t, c.PeerJoinReq(f.ctx, req, account.Credentials))
 	f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
 }
 
@@ -506,7 +542,7 @@ func TestSiteReplicationReplicatorJoinReloadsAccount(t *testing.T) {
 				SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctSecretKey: "retry-join-test-key",
 				SvcAcctParent: globalActiveCred.AccessKey, Peers: f.state.Peers, UpdatedAt: UTCNow(),
 			}
-			mustIAM(t, globalSiteReplicationSys.PeerJoinReq(f.ctx, req))
+			mustIAM(t, globalSiteReplicationSys.PeerJoinReq(f.ctx, req, globalActiveCred))
 			f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
 		})
 	}
@@ -547,7 +583,7 @@ func TestSiteReplicationReplicatorFreshPeer(t *testing.T) {
 				SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctSecretKey: "fresh-join-test-key",
 				SvcAcctParent: globalActiveCred.AccessKey, Peers: f.state.Peers, UpdatedAt: UTCNow(),
 			}
-			mustIAM(t, c.PeerJoinReq(f.ctx, req))
+			mustIAM(t, c.PeerJoinReq(f.ctx, req, globalActiveCred))
 			mustIAM(t, sys.LoadServiceAccount(f.ctx, siteReplicatorSvcAcc))
 			account, ok := sys.store.GetUser(siteReplicatorSvcAcc)
 			if !ok || account.Credentials.ParentUser != req.SvcAcctParent || account.Credentials.Status != auth.AccountOn {

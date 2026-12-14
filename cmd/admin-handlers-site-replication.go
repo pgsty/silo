@@ -96,7 +96,7 @@ func (a adminAPIHandlers) SRPeerJoin(w http.ResponseWriter, r *http.Request) {
 	if joinArg.SvcAcctAccessKey == siteReplicatorSvcAcc && joinArg.SvcAcctParent == "" {
 		err = globalSiteReplicationSys.peerRotateReplicator(ctx, joinArg, cred)
 	} else {
-		err = globalSiteReplicationSys.PeerJoinReq(ctx, joinArg)
+		err = globalSiteReplicationSys.PeerJoinReq(ctx, joinArg, cred)
 	}
 	if err != nil {
 		adminLogIf(ctx, err)
