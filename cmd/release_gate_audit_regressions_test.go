@@ -939,3 +939,96 @@ func TestObjectTagAndVersionAuthSymmetry(t *testing.T) {
 		},
 	})
 }
+
+func TestCopyObjectSourceTagAuthorization(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject"},
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig, enabledBucketVersioningConfig); err != nil {
+				t.Fatal(err)
+			}
+			put := func(key, tags string) string {
+				t.Helper()
+				src, err := obj.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{
+					Versioned: true, UserDefined: map[string]string{xhttp.AmzObjectTagging: tags},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return src.VersionID
+			}
+			version := "src-tagged?versionId=" + put("src-tagged", "env=old")
+			put("src-tagged", "env=current")
+			put("src-plain", "")
+
+			// All callers can read the data and write the destination. Vary only
+			// the tag permissions on the source.
+			user := func(extra string) auth.Credentials {
+				t.Helper()
+				return createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+					{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::%[1]s/src-*"},
+					{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/dst-*"}
+					%[2]s]}`, bucket, extra))
+			}
+			resource := "arn:aws:s3:::" + bucket + "/src-*"
+			dataOnly := user("")
+			current := user(fmt.Sprintf(`,
+				{"Effect":"Allow","Action":"s3:GetObjectTagging","Resource":%[1]q},
+				{"Effect":"Deny","Action":"s3:GetObjectVersionTagging","Resource":%[1]q}`, resource))
+			historical := user(fmt.Sprintf(`,
+				{"Effect":"Allow","Action":"s3:GetObjectVersionTagging","Resource":%q,
+				"Condition":{"StringEquals":{"s3:ExistingObjectTag/env":"old"}}}`, resource))
+			replicator := user(fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:ReplicateTags","Resource":%q}`, resource))
+
+			for _, tc := range []struct {
+				name, source, directive string
+				creds                   auth.Credentials
+				status                  int
+				wantTags                string
+			}{
+				{"default-denied", "src-tagged", "", dataOnly, http.StatusForbidden, ""},
+				{"copy-denied", "src-tagged", "COPY", dataOnly, http.StatusForbidden, ""},
+				{"current", "src-tagged", "", current, http.StatusOK, "env=current"},
+				{"version-denied", version, "COPY", current, http.StatusForbidden, ""},
+				{"version", version, "COPY", historical, http.StatusOK, "env=old"},
+				{"replicate", "src-tagged", "COPY", replicator, http.StatusOK, "env=current"},
+				{"untagged", "src-plain", "", dataOnly, http.StatusOK, ""},
+				{"replace", "src-tagged", "REPLACE", dataOnly, http.StatusOK, "env=new"},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					dst := "dst-" + tc.name
+					headers := map[string]string{xhttp.AmzCopySource: "/" + bucket + "/" + tc.source}
+					if tc.directive != "" {
+						headers[xhttp.AmzTagDirective] = tc.directive
+					}
+					if tc.directive == "REPLACE" {
+						headers[xhttp.AmzObjectTagging] = "env=new"
+					}
+					req, err := newTestSignedRequestV4(http.MethodPut, "/"+bucket+"/"+dst, 0, nil, tc.creds.AccessKey, tc.creds.SecretKey, headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("CopyObject status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+					}
+					got, err := obj.GetObjectInfo(t.Context(), bucket, dst, ObjectOptions{})
+					if tc.status == http.StatusForbidden {
+						if !isErrObjectNotFound(err) {
+							t.Fatalf("expected no destination after denial, got %v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got.UserTags != tc.wantTags {
+						t.Errorf("destination tags = %q, want %q", got.UserTags, tc.wantTags)
+					}
+				})
+			}
+		},
+	})
+}

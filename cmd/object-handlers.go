@@ -1681,6 +1681,19 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 	if !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
 		copiedTags := srcInfo.UserTags
+		// Carrying tags to the destination requires the same source access
+		// as returning them on GET or HEAD.
+		if copiedTags != "" {
+			if s3Error := withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
+				if canReturnObjectTagsHeader(ctx, authReq, vid, copiedTags) {
+					return ErrNone
+				}
+				return ErrAccessDenied
+			}); s3Error != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+				return
+			}
+		}
 		if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
 			return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &copiedTags)
 		}); s3Error != ErrNone {
