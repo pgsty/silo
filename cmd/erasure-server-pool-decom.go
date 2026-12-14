@@ -295,6 +295,7 @@ var (
 	errDecommissionAlreadyRunning = errors.New("decommission is already in progress")
 	errDecommissionComplete       = errors.New("decommission is complete, please remove the servers from command-line")
 	errDecommissionNotStarted     = errors.New("decommission is not in progress")
+	errDecommissionLastActivePool = errors.New("at least one pool must remain active during decommissioning")
 )
 
 func (p *poolMeta) Decommission(idx int, pi poolSpaceInfo) error {
@@ -1617,6 +1618,22 @@ func (z *erasureServerPools) StartDecommission(ctx context.Context, indices ...i
 
 	z.poolMetaMutex.Lock()
 	defer z.poolMetaMutex.Unlock()
+
+	// Check the entire batch before suspending any pool. Canceled and failed
+	// decommissions leave their pools suspended, even when resumed later.
+	var active, selected int
+	for idx := range z.serverPools {
+		if z.poolMeta.IsSuspended(idx) {
+			continue
+		}
+		active++
+		if slices.Contains(indices, idx) {
+			selected++
+		}
+	}
+	if active > 0 && selected == active {
+		return errDecommissionLastActivePool
+	}
 
 	for _, idx := range indices {
 		pi, err := z.getDecommissionPoolSpaceInfo(idx)

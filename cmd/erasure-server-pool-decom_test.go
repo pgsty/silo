@@ -19,6 +19,8 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"testing"
 )
 
@@ -222,4 +224,55 @@ func TestPoolMetaDecommissionCancellationIsTerminal(t *testing.T) {
 	if got := failed.returnResumablePools(); len(got) != 1 {
 		t.Fatalf("failed decommission is not resumable: %+v", got)
 	}
+}
+
+func TestStartDecommissionKeepsActivePool(t *testing.T) {
+	z, _ := migrationTestPools(t)
+	ctx := t.Context()
+	wantRefused := func(indices ...int) {
+		t.Helper()
+		err := z.StartDecommission(ctx, indices...)
+		if !errors.Is(err, errDecommissionLastActivePool) {
+			t.Fatalf("decommission %v: got %v, want %v", indices, err, errDecommissionLastActivePool)
+		}
+		if got := toAdminAPIErr(ctx, err); got.HTTPStatusCode != http.StatusBadRequest || got.Code != "XMinioDecommissionNotAllowed" {
+			t.Fatalf("unexpected admin error: %+v", got)
+		}
+		if z.IsSuspended(1) || z.IsDecommissionRunning() {
+			t.Fatalf("decommission %v changed pool state on refusal", indices)
+		}
+	}
+
+	wantRefused(0, 1)
+	if z.IsSuspended(0) {
+		t.Fatal("first pool was suspended despite refusal of the batch")
+	}
+
+	// An existing source may be retried, but cannot serve as a destination.
+	if err := z.StartDecommission(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.DecommissionFailed(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(1)
+	if err := z.StartDecommission(ctx, 0); err != nil {
+		t.Fatalf("retry after failure: %v", err)
+	}
+
+	z.poolMetaMutex.Lock()
+	canceled := z.poolMeta.DecommissionCancel(0)
+	z.poolMetaMutex.Unlock()
+	if !canceled {
+		t.Fatal("expected to cancel the restarted decommission")
+	}
+	wantRefused(1)
+	wantRefused(0, 1)
+	if err := z.StartDecommission(ctx, 0); err != nil {
+		t.Fatalf("restart after cancellation: %v", err)
+	}
+	if err := z.CompleteDecommission(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(1)
 }

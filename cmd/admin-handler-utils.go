@@ -197,7 +197,7 @@ func toAdminAPIErr(ctx context.Context, err error) APIError {
 				Description:    err.Error(),
 				HTTPStatusCode: http.StatusBadRequest,
 			}
-		case errors.Is(err, errDecommissionComplete):
+		case errors.Is(err, errDecommissionComplete), errors.Is(err, errDecommissionLastActivePool):
 			apiErr = APIError{
 				Code:           "XMinioDecommissionNotAllowed",
 				Description:    err.Error(),
