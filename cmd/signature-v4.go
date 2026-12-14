@@ -151,10 +151,17 @@ func getSignature(signingKey []byte, stringToSign string) string {
 	return hex.EncodeToString(sumHMAC(signingKey, []byte(stringToSign)))
 }
 
-// Check to see if Policy is signed correctly.
-func doesPolicySignatureMatch(formValues http.Header) (auth.Credentials, APIErrorCode) {
-	// For SignV2 - Signature field will be valid
+// postPolicySignatureVersion keeps verification and policy conditions in sync.
+// The presence of the Signature field selects V2.
+func postPolicySignatureVersion(formValues http.Header) string {
 	if _, ok := formValues[xhttp.AmzSignatureV2]; ok {
+		return signV2Algorithm
+	}
+	return signV4Algorithm
+}
+
+func doesPolicySignatureMatch(formValues http.Header) (auth.Credentials, APIErrorCode) {
+	if postPolicySignatureVersion(formValues) == signV2Algorithm {
 		return doesPolicySignatureV2Match(formValues)
 	}
 	return doesPolicySignatureV4Match(formValues)

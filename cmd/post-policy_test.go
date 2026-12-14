@@ -642,6 +642,50 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 	})
 }
 
+func TestPostPolicyUploadSignatureConditions(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(_ ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/archive/*",
+				 "Condition":{"StringEquals":{"s3:authType":"POST","s3:signatureversion":"AWS"}}},
+				{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/reports/*",
+				 "Condition":{"StringEquals":{"s3:authType":"POST","s3:signatureversion":"AWS4-HMAC-SHA256"}}}
+			]}`, bucket))
+
+			for _, tc := range []struct {
+				prefix  string
+				version string
+				want    int
+			}{
+				{"archive", "V2", http.StatusNoContent},
+				{"reports", "V4", http.StatusNoContent},
+				{"archive", "V4", http.StatusForbidden},
+				{"reports", "V2", http.StatusForbidden},
+			} {
+				t.Run(backend+"/"+tc.prefix+"/"+tc.version, func(t *testing.T) {
+					var req *http.Request
+					var err error
+					if tc.version == "V2" {
+						req, err = newPostRequestV2("", bucket, tc.prefix, user.SecretKey, map[string]string{xhttp.AmzAccessKeyID: user.AccessKey})
+					} else {
+						req, err = newPostRequestV4("", bucket, tc.prefix, []byte("report"), user.AccessKey, user.SecretKey)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.want {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+					}
+				})
+			}
+		},
+	})
+}
+
 func TestPostPolicyUploadConditions(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy"},

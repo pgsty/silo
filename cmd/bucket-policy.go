@@ -356,7 +356,7 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 	case authTypeSignedV2, authTypePresignedV2:
 		signatureVersion = signV2Algorithm
 	case authTypeSigned, authTypePresigned, authTypeStreamingSigned,
-		authTypeStreamingSignedTrailer, authTypePostPolicy:
+		authTypeStreamingSignedTrailer:
 		signatureVersion = signV4Algorithm
 	case authTypeStreamingUnsignedTrailer:
 		// This form is also valid for a genuinely anonymous request. Only
@@ -377,7 +377,12 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 			authtype = "REST-HEADER"
 		}
 	case authTypePostPolicy:
-		authtype = "POST"
+		// Multipart POSTs can be anonymous. The upload handler supplies
+		// the signer and form fields after verifying the policy signature.
+		if cred.AccessKey != "" {
+			authtype = "POST"
+			signatureVersion = postPolicySignatureVersion(uploadFields)
+		}
 	}
 
 	args := map[string][]string{

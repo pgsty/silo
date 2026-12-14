@@ -741,6 +741,36 @@ func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
 	}
 }
 
+func TestPostUploadAuthConditions(t *testing.T) {
+	signer := auth.Credentials{AccessKey: "uploader"}
+	for _, tc := range []struct {
+		name                      string
+		cred                      auth.Credentials
+		form                      http.Header
+		wantAuthType, wantVersion string
+	}{
+		{"anonymous", auth.Credentials{}, nil, "", ""},
+		{"V2", signer, http.Header{xhttp.AmzSignatureV2: {"signature"}}, "POST", signV2Algorithm},
+		{"V4", signer, http.Header{xhttp.AmzSignature: {"signature"}}, "POST", signV4Algorithm},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/bucket", nil)
+			r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
+			fields := tc.form
+			if fields == nil {
+				fields = r.Header
+			}
+			values := getRequestConditionValues(r, "", tc.cred, "", nil, fields)
+			if got := values["authType"]; !slices.Equal(got, []string{tc.wantAuthType}) {
+				t.Errorf("authType = %q, want [%q]", got, tc.wantAuthType)
+			}
+			if got := values["signatureversion"]; !slices.Equal(got, []string{tc.wantVersion}) {
+				t.Errorf("signatureversion = %q, want [%q]", got, tc.wantVersion)
+			}
+		})
+	}
+}
+
 func TestPostUploadConditionValues(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
 	r.Header.Set(xhttp.AmzObjectTagging, "source=header")
