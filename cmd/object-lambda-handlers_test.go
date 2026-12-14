@@ -135,7 +135,7 @@ func runObjectLambdaTest(t *testing.T, lambdaStatus int, lambdaBody, contentType
 			body := []byte{}
 			req := httptest.NewRequest("GET", "/objectlambda/"+bucketName+"/"+objectName+"?lambdaArn="+url.QueryEscape(lambdaARN), bytes.NewReader(body))
 			req.Form = url.Values{"lambdaArn": []string{lambdaARN}}
-			req.Header.Set("Host", "localhost")
+			req.Host = "localhost"
 			req.Header.Set("X-Amz-Date", time.Now().UTC().Format("20060102T150405Z"))
 			sum := sha256.Sum256(body)
 			req.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(sum[:]))

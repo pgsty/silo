@@ -208,9 +208,14 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 	}
 	extractedSignedHeaders := make(http.Header)
 	for _, header := range signedHeaders {
-		// `host` will not be found in the headers, can be found in r.Host.
-		// but its always necessary that the list of signed headers containing host in it.
-		val, ok := reqHeaders[http.CanonicalHeaderKey(header)]
+		key := http.CanonicalHeaderKey(header)
+		// Sign the authority used for routing, even when a header or query
+		// parameter is also named Host.
+		if key == "Host" {
+			extractedSignedHeaders.Set(key, r.Host)
+			continue
+		}
+		val, ok := reqHeaders[key]
 		if ok {
 			// Canonicalization comma-joins repeated header fields, so a signature
 			// over the single value "/src/a,tail" also verifies a request carrying
@@ -225,7 +230,7 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 			val, ok = reqQueries[header]
 		}
 		if ok {
-			extractedSignedHeaders[http.CanonicalHeaderKey(header)] = val
+			extractedSignedHeaders[key] = val
 			continue
 		}
 		switch header {
@@ -247,12 +252,8 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 			// Adding a *TODO* to remove this later when Golang server
 			// doesn't filter out the 'Expect' header.
 			extractedSignedHeaders.Set(header, "100-continue")
-		case "host":
-			// Go http server removes "host" from Request.Header
-			extractedSignedHeaders.Set(header, r.Host)
 		case "transfer-encoding":
-			// Go http server removes "host" from Request.Header
-			extractedSignedHeaders[http.CanonicalHeaderKey(header)] = r.TransferEncoding
+			extractedSignedHeaders[key] = r.TransferEncoding
 		case "content-length":
 			// Signature-V4 spec excludes Content-Length from signed headers list for signature calculation.
 			// But some clients deviate from this rule. Hence we consider Content-Length for signature

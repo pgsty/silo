@@ -61,6 +61,41 @@ func setupSignatureBoundaryTest(t *testing.T) {
 	}
 }
 
+// A query parameter named host must remain part of the signed query while
+// the signed Host header continues to include the request's port.
+func TestV4HostQueryParameter(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	for _, tc := range []struct {
+		name      string
+		presigned bool
+	}{
+		{name: "signed"},
+		{name: "presigned", presigned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := newTestRequest(http.MethodGet, "https://storage.example.org:9000/bucket/object?host=archive", 0, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cred := globalActiveCred
+			if tc.presigned {
+				err = preSignV4(r, cred.AccessKey, cred.SecretKey, 600)
+			} else {
+				err = signRequestV4(r, cred.AccessKey, cred.SecretKey)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			if code := reqSignatureV4Verify(r, globalSite.Region(), serviceS3); code != ErrNone {
+				t.Fatal(niceError(code))
+			}
+		})
+	}
+}
+
 // Canonicalization comma-joins repeated header fields, so a signature over one
 // x-amz-copy-source value containing a comma also covers the same text split
 // into two fields, while the copy handlers act on Header.Get alone. A single

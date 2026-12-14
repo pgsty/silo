@@ -303,6 +303,22 @@ func TestExtractSignedHeaders(t *testing.T) {
 	}
 }
 
+func TestExtractSignedHeadersRequestHost(t *testing.T) {
+	r := &http.Request{
+		Host:   "storage.example.org:9000",
+		Header: http.Header{"Host": {"storage.example.org"}},
+	}
+	for _, signed := range [][]string{{"host"}, {"host", "Host"}} {
+		headers, code := extractSignedHeaders(signed, r)
+		if code != ErrNone {
+			t.Fatalf("signed headers %v: %s", signed, niceError(code))
+		}
+		if got := headers.Values("Host"); len(got) != 1 || got[0] != r.Host {
+			t.Errorf("signed headers %v: got Host %q, want [%q]", signed, got, r.Host)
+		}
+	}
+}
+
 // TestSignV4TrimAll - tests the logic of TrimAll() function
 func TestSignV4TrimAll(t *testing.T) {
 	testCases := []struct {
