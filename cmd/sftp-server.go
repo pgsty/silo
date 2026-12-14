@@ -363,6 +363,25 @@ func (s *sftpLogger) Error(tag xsftp.LogType, err error) {
 	}
 }
 
+// sftpAcceptRetry returns a BeforeHandle hook for one listener. Listen calls
+// it serially and retries Accept when the hook returns false.
+func sftpAcceptRetry(log xsftp.Logger) func(net.Conn, error) bool {
+	const initialDelay = 5 * time.Millisecond
+	delay := initialDelay
+	return func(_ net.Conn, err error) bool {
+		// Match net/http's retry policy for temporary listener errors.
+		if ne, ok := errors.AsType[net.Error](err); !ok || !ne.Temporary() {
+			delay = initialDelay
+			return true
+		}
+
+		log.Error(xsftp.AcceptNetworkError, fmt.Errorf("error accepting connections: %w", err))
+		time.Sleep(delay)
+		delay = min(2*delay, time.Second)
+		return false
+	}
+}
+
 func filterAlgos(arg string, want []string, allowed []string) []string {
 	var filteredAlgos []string
 	found := false
@@ -500,12 +519,14 @@ func startSFTPServer(args []string) {
 		server.Serve()
 	}
 
+	sftpLog := new(sftpLogger)
 	sftpServer, err := xsftp.NewServer(&xsftp.Options{
 		PublicIP: publicIP,
 		Port:     port,
 		// OpensSSH default handshake timeout is 2 minutes.
 		SSHHandshakeDeadline: 2 * time.Minute,
-		Logger:               new(sftpLogger),
+		Logger:               sftpLog,
+		BeforeHandle:         sftpAcceptRetry(sftpLog),
 		SSHConfig:            sshConfig,
 		HandleSFTPSession:    handleSFTPSession,
 	})

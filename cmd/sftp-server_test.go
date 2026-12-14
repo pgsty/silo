@@ -23,9 +23,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/minio/madmin-go/v3"
+	xsftp "github.com/pgsty/silo-pkg/v3/sftp"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -346,4 +350,53 @@ func (s *TestSuiteIAM) SFTPValidLDAPLoginWithPassword(c *check) {
 			c.Fatal("Password authentication failed for user (fahim):", err)
 		}
 	}
+}
+
+type sftpAcceptTestLogger struct {
+	sftpLogger
+	tag xsftp.LogType
+	err error
+}
+
+func (l *sftpAcceptTestLogger) Error(tag xsftp.LogType, err error) {
+	l.tag, l.err = tag, err
+}
+
+func TestSFTPAcceptRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := new(sftpAcceptTestLogger)
+		beforeHandle := sftpAcceptRetry(log)
+		check := func(err error, wantDelay time.Duration) {
+			t.Helper()
+			log.err = nil
+			start := time.Now()
+			pass := beforeHandle(nil, err)
+			if elapsed := time.Since(start); elapsed != wantDelay {
+				t.Fatalf("delay for %v = %v, want %v", err, elapsed, wantDelay)
+			}
+			if wantDelay == 0 {
+				if !pass || log.err != nil {
+					t.Fatalf("expected %v to pass through, got pass=%v, log=%v", err, pass, log.err)
+				}
+				return
+			}
+			if pass || log.tag != xsftp.AcceptNetworkError || !errors.Is(log.err, err) {
+				t.Fatalf("expected retry for %v, got pass=%v, log=%s %v", err, pass, log.tag, log.err)
+			}
+		}
+
+		temporary := &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+		for delay := 5 * time.Millisecond; delay < time.Second; delay *= 2 {
+			check(temporary, delay)
+		}
+		check(temporary, time.Second)
+		check(temporary, time.Second)
+
+		check(nil, 0)
+		check(fmt.Errorf("listener: %w", temporary), 5*time.Millisecond)
+		check(&net.OpError{Op: "accept", Net: "tcp", Err: net.ErrClosed}, 0)
+		check(temporary, 5*time.Millisecond)
+		check(&net.OpError{Op: "accept", Net: "tcp", Err: syscall.EINVAL}, 0)
+		check(errors.New("listener stopped"), 0)
+	})
 }
