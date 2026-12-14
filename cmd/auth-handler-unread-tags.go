@@ -130,6 +130,10 @@ func authorizeVersionedRequestWithTags(ctx context.Context, r *http.Request, bas
 	}
 	if verAction, ok := objectVersionAction(baseAction, versionID); ok {
 		if authorizeTargetWithTags(ctx, r, verAction, reqInfo.BucketName, reqInfo.ObjectName, versionID, existingTags, requestTags) == ErrNone {
+			// Either action can grant access, but an explicit Deny on either takes precedence.
+			if isActionExplicitlyDenied(ctx, r, baseAction, versionID, existingTags, requestTags) {
+				return ErrAccessDenied
+			}
 			return ErrNone
 		}
 		if isActionExplicitlyDenied(ctx, r, verAction, versionID, existingTags, requestTags) {

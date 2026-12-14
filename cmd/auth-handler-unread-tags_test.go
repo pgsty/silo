@@ -36,6 +36,7 @@ import (
 	"github.com/minio/minio/internal/arn"
 	"github.com/minio/minio/internal/auth"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/policy"
 	"github.com/pgsty/silo-pkg/v3/policy/condition"
 )
@@ -58,6 +59,40 @@ func objectReadFault(z *erasureServerPools, bucket, object string, n int) func()
 		pool.erasureDisksMu.Lock()
 		pool.erasureDisks[setIndex] = previous
 		pool.erasureDisksMu.Unlock()
+	}
+}
+
+func TestVersionedRequestActionGrants(t *testing.T) {
+	ctx, _, _ := prepareIAMRevisionFixture(t)
+	cred := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Resource":"arn:aws:s3:::bucket/*",
+		 "Action":["s3:GetObjectVersion","s3:GetObjectVersionTagging","s3:PutObjectVersionTagging","s3:DeleteObjectVersionTagging"]},
+		{"Effect":"Deny","Resource":"arn:aws:s3:::bucket/*",
+		 "Action":["s3:GetObject","s3:GetObjectTagging","s3:PutObjectTagging","s3:DeleteObjectTagging"],
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/state":"held","s3:versionid":["v1","null"]}}}
+	]}`)
+	ctx = logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: "bucket", ObjectName: "item"})
+	req := httptest.NewRequest(http.MethodGet, "/bucket/item", nil)
+
+	for _, action := range []policy.Action{
+		policy.GetObjectAction, policy.GetObjectTaggingAction, policy.PutObjectTaggingAction, policy.DeleteObjectTaggingAction,
+	} {
+		for _, tc := range []struct {
+			version, tags string
+			want          APIErrorCode
+		}{
+			// Without a version, preserve the policy engine's ordinary action matching.
+			{"", "state=held", authorizeRequestWithExistingTags(ctx, req, action, "state=held")},
+			{"v1", "state=open", ErrNone},
+			{"v2", "state=held", ErrNone},
+			{"v1", "state=held", ErrAccessDenied},
+			{nullVersionID, "state=open", ErrNone},
+			{nullVersionID, "state=held", ErrAccessDenied},
+		} {
+			if got := authorizeVersionedRequestWithExistingTags(ctx, req, action, tc.version, tc.tags); got != tc.want {
+				t.Errorf("%s version=%q tags=%q: got %v, want %v", action, tc.version, tc.tags, got, tc.want)
+			}
+		}
 	}
 }
 
