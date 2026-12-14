@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
@@ -975,11 +976,84 @@ func TestLockDomainCopyHandlerDestinationLookups(t *testing.T) {
 	}
 }
 
+const ldSelectRequest = `<SelectObjectContentRequest><Expression>SELECT * FROM S3Object</Expression><ExpressionType>SQL</ExpressionType>` +
+	`<InputSerialization><CSV><FileHeaderInfo>NONE</FileHeaderInfo></CSV></InputSerialization>` +
+	`<OutputSerialization><CSV/></OutputSerialization></SelectObjectContentRequest>`
+
+type ldSelectLockObserver struct {
+	ObjectLayer
+	onLock func()
+}
+
+func (o ldSelectLockObserver) NewObjectNSLock(bucket, object string) RWLocker {
+	o.onLock()
+	return o.ObjectLayer.NewObjectNSLock(bucket, object)
+}
+
+func TestLockDomainSelectRequestBody(t *testing.T) {
+	z, bucket, router := ldAPI(t, ldShared)
+	const key = "rows.csv"
+	ldMustPut(t, z, bucket, key, "seed,1\n")
+	full := ldSelectRequest + strings.Repeat(" ", maxSelectRequestSize-len(ldSelectRequest))
+	for _, tc := range []struct {
+		name, body string
+		size       int64
+		readErr    error
+		want       APIErrorCode
+	}{
+		{"at limit", full, maxSelectRequestSize, nil, ErrNone},
+		{"empty", "", 0, nil, ErrEmptyRequestBody},
+		{"declared over limit", ldSelectRequest, maxSelectRequestSize + 1, nil, ErrEntityTooLarge},
+		{"body over limit", full + "  ", maxSelectRequestSize, nil, ErrEntityTooLarge},
+		{"read error at limit", full, maxSelectRequestSize, context.DeadlineExceeded, ErrRequestTimedout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := strings.NewReader(tc.body)
+			req, err := newTestSignedRequestV4(http.MethodPost, "/"+bucket+"/"+key+"?select&select-type=2",
+				tc.size, src, globalActiveCred.AccessKey, globalActiveCred.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.readErr != nil {
+				req.Body = io.NopCloser(io.MultiReader(src, iotest.ErrReader(tc.readErr)))
+			}
+
+			// Observe ordering synchronously, without relying on lock wait times.
+			locked := false
+			setObjectLayer(ldSelectLockObserver{ObjectLayer: z, onLock: func() {
+				locked = true
+				if src.Len() != 0 {
+					t.Errorf("requested object lock with %d unread bytes", src.Len())
+				}
+			}})
+			defer setObjectLayer(z)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if tc.want == ErrNone {
+				if !locked || rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("seed,1")) {
+					t.Fatalf("lock requested: %t, select: %d %q", locked, rec.Code, rec.Body.String())
+				}
+				return
+			}
+			if locked {
+				t.Error("requested object lock for a rejected body")
+			}
+			if tc.size > maxSelectRequestSize && src.Len() != len(tc.body) {
+				t.Error("read a body with an oversized declared length")
+			}
+			if n := len(tc.body) - src.Len(); n > maxSelectRequestSize+1 {
+				t.Errorf("read %d bytes, want at most %d", n, maxSelectRequestSize+1)
+			}
+			want := errorCodes[tc.want]
+			if got := apiErrorCode(t, rec); rec.Code != want.HTTPStatusCode || got != want.Code {
+				t.Fatalf("got %d %s, want %d %s", rec.Code, got, want.HTTPStatusCode, want.Code)
+			}
+		})
+	}
+}
+
 // SelectObjectContent reads under the lock of the object's writes.
 func TestLockDomainSelectWaitsForWriter(t *testing.T) {
-	const request = `<SelectObjectContentRequest><Expression>SELECT * FROM S3Object</Expression><ExpressionType>SQL</ExpressionType>` +
-		`<InputSerialization><CSV><FileHeaderInfo>NONE</FileHeaderInfo></CSV></InputSerialization>` +
-		`<OutputSerialization><CSV/></OutputSerialization></SelectObjectContentRequest>`
 	for _, mode := range ldModes {
 		t.Run(mode, func(t *testing.T) {
 			z, bucket, router := ldAPI(t, mode)
@@ -989,7 +1063,7 @@ func TestLockDomainSelectWaitsForWriter(t *testing.T) {
 			waited, holdErr, _ := ldOverlapRun(t,
 				func(ctx context.Context) error { return ldPut(ctx, z, bucket, key, "written,2\n") },
 				func(ctx context.Context) error {
-					rec = ldRequest(ctx, t, router, http.MethodPost, "/"+bucket+"/"+key+"?select&select-type=2", request, nil)
+					rec = ldRequest(ctx, t, router, http.MethodPost, "/"+bucket+"/"+key+"?select&select-type=2", ldSelectRequest, nil)
 					return nil
 				})
 			if !waited {

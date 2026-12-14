@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/xml"
@@ -87,6 +88,9 @@ const (
 
 	// minCompressibleSize is the minimum size at which we enable compression.
 	minCompressibleSize = 4096
+
+	// Allow room for XML escaping of a 256 KiB expression and serialization options.
+	maxSelectRequestSize = 2 << 20
 )
 
 // setHeadGetRespHeaders - set any requested parameters as response headers.
@@ -186,6 +190,22 @@ func (api objectAPIHandlers) SelectObjectContentHandler(w http.ResponseWriter, r
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEmptyRequestBody), r.URL)
 		return
 	}
+	if r.ContentLength > maxSelectRequestSize {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
+		return
+	}
+
+	// Finish reading and verifying the document before locking the object.
+	// Read one extra byte so even a document at the limit must reach EOF.
+	document, err := io.ReadAll(io.LimitReader(requestBodyStream(r), maxSelectRequestSize+1))
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	if len(document) > maxSelectRequestSize {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
+		return
+	}
 
 	// Take read lock on object, here so subsequent lower-level
 	// calls do not need to.
@@ -262,7 +282,7 @@ func (api objectAPIHandlers) SelectObjectContentHandler(w http.ResponseWriter, r
 		actualSize,
 	)
 	defer objectRSC.Close()
-	s3Select, err := s3select.NewS3Select(r.Body)
+	s3Select, err := s3select.NewS3Select(bytes.NewReader(document))
 	if err != nil {
 		if serr, ok := err.(s3select.SelectError); ok {
 			encodedErrorResponse := encodeResponse(APIErrorResponse{
