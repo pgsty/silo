@@ -512,7 +512,26 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		delay = batchKeyRotateJobDefaultRetryDelay
 	}
 
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	defer cancelCause(nil)
+	// refuse ends the job for its submitter: record why before stopping.
+	refuse := func(err error) {
+		if isBatchJobUnavailable(err) {
+			ri.pause(err)
+		} else {
+			ri.refuse(err)
+		}
+		cancelCause(err)
+	}
+
+	reads := batchWalkFilterReads(r.Flags.Filter.Tags, r.Flags.Filter.Metadata)
+	if r.Flags.Filter.KMSKeyID != "" {
+		reads.object = true
+	}
 	selectObj := func(info FileInfo) (ok bool) {
+		if ctx.Err() != nil || !batchResumeAfter(lastObject, decodeDirObject(info.Name)) {
+			return false
+		}
 		if r.Flags.Filter.OlderThan > 0 && time.Since(info.ModTime) < r.Flags.Filter.OlderThan {
 			// skip all objects that are newer than specified older duration
 			return false
@@ -530,6 +549,11 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 		if !r.Flags.Filter.CreatedBefore.IsZero() && r.Flags.Filter.CreatedBefore.After(info.ModTime) {
 			// skip all objects that are created after the specified time.
+			return false
+		}
+
+		if err := reads.authorizeFile(ctx, job.Submitter, r.Bucket, &info); err != nil {
+			refuse(err)
 			return false
 		}
 
@@ -592,17 +616,6 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		return err
 	}
 
-	ctx, cancelCause := context.WithCancelCause(ctx)
-	defer cancelCause(nil)
-	// refuse ends the job for its submitter: record why before stopping.
-	refuse := func(err error) {
-		if isBatchJobUnavailable(err) {
-			ri.pause(err)
-		} else {
-			ri.refuse(err)
-		}
-		cancelCause(err)
-	}
 	progress := newBatchProgress(ri, r.Bucket)
 
 	results := make(chan itemOrErr[ObjectInfo], 100)

@@ -147,6 +147,10 @@ func (ef *BatchJobExpireFilter) UnmarshalYAML(value *yaml.Node) error {
 
 // Matches returns true if obj matches the filter conditions specified in ef.
 func (ef BatchJobExpireFilter) Matches(obj ObjectInfo, now time.Time) bool {
+	return ef.matchesListing(obj, now) && ef.matchesMetadata(obj)
+}
+
+func (ef BatchJobExpireFilter) matchesListing(obj ObjectInfo, now time.Time) bool {
 	switch ef.Type {
 	case BatchJobExpireObject:
 		if obj.DeleteMarker {
@@ -173,6 +177,10 @@ func (ef BatchJobExpireFilter) Matches(obj ObjectInfo, now time.Time) bool {
 		return false
 	}
 
+	return ef.Size.InRange(obj.Size)
+}
+
+func (ef BatchJobExpireFilter) matchesMetadata(obj ObjectInfo) bool {
 	if len(ef.Tags) > 0 && !obj.DeleteMarker {
 		// Only parse object tags if tags filter is specified.
 		var tagMap map[string]string
@@ -220,7 +228,40 @@ func (ef BatchJobExpireFilter) Matches(obj ObjectInfo, now time.Time) bool {
 		}
 	}
 
-	return ef.Size.InRange(obj.Size)
+	return true
+}
+
+// matchRule authorizes all reads that can affect the first matching rule
+// before comparing any tags or metadata. A listing-only match ends the
+// candidate list, since no later rule can be selected.
+func (r *BatchJobExpire) matchRule(ctx context.Context, sub *batchJobSubmitter, obj ObjectInfo, now time.Time) (*BatchJobExpireFilter, error) {
+	var reads batchFilterReads
+	var fallback *BatchJobExpireFilter
+	candidates := make([]*BatchJobExpireFilter, 0, maxBatchRules)
+	for i := range r.Rules {
+		rule := &r.Rules[i]
+		if !rule.matchesListing(obj, now) {
+			continue
+		}
+		if obj.DeleteMarker || len(rule.Tags) == 0 && len(rule.Metadata) == 0 {
+			fallback = rule
+			break
+		}
+		reads.add(rule.Tags, rule.Metadata)
+		candidates = append(candidates, rule)
+	}
+	if len(candidates) == 0 {
+		return fallback, nil
+	}
+	if err := sub.authorize(ctx, reads.requests(r.Bucket, obj.Name, obj.VersionID, obj.UserTags)...); err != nil {
+		return nil, err
+	}
+	for _, rule := range candidates {
+		if rule.matchesMetadata(obj) {
+			return rule, nil
+		}
+	}
+	return fallback, nil
 }
 
 const (
@@ -807,16 +848,13 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 			// actions accordingly.
 			// nolint:gocritic
 			if result.Item.IsLatest {
-				var match BatchJobExpireFilter
-				var found bool
-				for _, rule := range r.Rules {
-					if rule.Matches(result.Item, now) {
-						match = rule
-						found = true
-						break
-					}
+				match, err := r.matchRule(ctx, job.Submitter, result.Item, now)
+				if err != nil {
+					refuse(err)
+					done = true
+					break
 				}
-				if !found {
+				if match == nil {
 					continue
 				}
 
@@ -826,7 +864,7 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 				}
 
 				prevObj = result.Item
-				matchedFilter = match
+				matchedFilter = *match
 				versionsCount = 1
 				// Include the latest version
 				if matchedFilter.Purge.RetainVersions == 0 {

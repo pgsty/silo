@@ -527,10 +527,30 @@ func batchStorageClass(oi *ObjectInfo) string {
 	return globalMinioDefaultStorageClass
 }
 
-func (r *BatchJobReplicateV1) selectFile(info FileInfo) bool {
-	return r.selectVersion(&ObjectInfo{
-		ModTime:      info.ModTime,
-		IsLatest:     info.IsLatest,
+// selectVersion applies the same inclusion filters on a remote source
+// as the local walk, using the fields read with the source credentials.
+func (r *BatchJobReplicateV1) selectVersion(oi *ObjectInfo) bool {
+	return r.matchesListing(oi.IsLatest, oi.ModTime) && r.Flags.Filter.matchesMetadata(oi)
+}
+
+// Generic S3 jobs only copy the current object. A matching older version
+// must never replace a nonmatching current version or a delete marker.
+func (r *BatchJobReplicateV1) matchesListing(latest bool, modTime time.Time) bool {
+	if !latest && (r.Source.Type == BatchJobReplicateResourceS3 || r.Target.Type == BatchJobReplicateResourceS3) {
+		return false
+	}
+	f := &r.Flags.Filter
+	if f.OlderThan > 0 && time.Since(modTime) < f.OlderThan.D() ||
+		f.NewerThan > 0 && time.Since(modTime) >= f.NewerThan.D() ||
+		!f.CreatedAfter.IsZero() && modTime.Before(f.CreatedAfter) ||
+		!f.CreatedBefore.IsZero() && modTime.After(f.CreatedBefore) {
+		return false
+	}
+	return true
+}
+
+func (f *BatchReplicateFilter) matchesFileMetadata(info *FileInfo) bool {
+	return f.matchesMetadata(&ObjectInfo{
 		DeleteMarker: info.Deleted,
 		StorageClass: info.TransitionTier,
 		UserTags:     info.Metadata[xhttp.AmzObjectTagging],
@@ -538,21 +558,7 @@ func (r *BatchJobReplicateV1) selectFile(info FileInfo) bool {
 	})
 }
 
-// selectVersion applies the same inclusion filters in both directions.
-// Generic S3 jobs only copy the current object. A matching older version
-// must never replace a nonmatching current version or a delete marker.
-func (r *BatchJobReplicateV1) selectVersion(oi *ObjectInfo) bool {
-	if !oi.IsLatest && (r.Source.Type == BatchJobReplicateResourceS3 || r.Target.Type == BatchJobReplicateResourceS3) {
-		return false
-	}
-	f := &r.Flags.Filter
-	modTime := oi.ModTime
-	if f.OlderThan > 0 && time.Since(modTime) < f.OlderThan.D() ||
-		f.NewerThan > 0 && time.Since(modTime) >= f.NewerThan.D() ||
-		!f.CreatedAfter.IsZero() && modTime.Before(f.CreatedAfter) ||
-		!f.CreatedBefore.IsZero() && modTime.After(f.CreatedBefore) {
-		return false
-	}
+func (f *BatchReplicateFilter) matchesMetadata(oi *ObjectInfo) bool {
 	// Preserve the push path's precedence and any-match semantics.
 	if len(f.Tags) != 0 {
 		if oi.UserTags == "" {
@@ -1591,6 +1597,7 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 	c.SetAppInfo("silo-"+batchJobPrefix, r.APIVersion+" "+job.ID)
 
+	reads := batchWalkFilterReads(r.Flags.Filter.Tags, r.Flags.Filter.Metadata)
 	retry := false
 	for attempts := 1; attempts <= retryAttempts; attempts++ {
 		attempts := attempts
@@ -1680,6 +1687,16 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		// one of source/target is s3, skip delete marker and all versions under the same object name.
 		s3Type := r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3
 
+		selectFile := func(info FileInfo) bool {
+			if ctx.Err() != nil || !r.matchesListing(info.IsLatest, info.ModTime) {
+				return false
+			}
+			if err := reads.authorizeFile(ctx, job.Submitter, r.Source.Bucket, &info); err != nil {
+				stop(err)
+				return false
+			}
+			return r.Flags.Filter.matchesFileMetadata(&info)
+		}
 		go func() {
 			prefixes := r.Source.Prefix.F()
 			if len(prefixes) == 0 {
@@ -1688,7 +1705,7 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 			for _, prefix := range prefixes {
 				prefixWalkCh := make(chan itemOrErr[ObjectInfo], 100)
 				if err := api.Walk(ctx, r.Source.Bucket, prefix, prefixWalkCh, WalkOptions{
-					Filter:   r.selectFile,
+					Filter:   selectFile,
 					AskDisks: walkQuorum,
 				}); err != nil {
 					cancelCause(batchListingError(err))

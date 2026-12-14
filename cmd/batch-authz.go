@@ -22,6 +22,7 @@ import (
 
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/minio/internal/auth"
+	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/policy"
 	"github.com/pgsty/silo-pkg/v3/policy/condition"
 	"github.com/puzpuzpuz/xsync/v3"
@@ -834,6 +835,73 @@ func batchStatementMayApply(st policy.Statement, args policy.Args) bool {
 		return true
 	}
 	return false
+}
+
+// batchFilterReads describes the permissions needed to evaluate a filter.
+// Derive them from the configured fields, even when a version lacks those fields.
+type batchFilterReads struct {
+	object, tagging, retention, legalHold bool
+}
+
+func (r *batchFilterReads) add(tags, metadata []BatchJobKV) {
+	if len(tags) > 0 {
+		r.tagging = true
+	}
+	if len(tags) > 0 || len(metadata) > 0 {
+		r.object = true
+	}
+	for _, kv := range metadata {
+		switch {
+		case equals(kv.Key, xhttp.AmzObjectTagging, xhttp.AmzTagCount):
+			r.tagging = true
+		case equals(kv.Key, xhttp.AmzObjectLockMode, xhttp.AmzObjectLockRetainUntilDate):
+			r.retention = true
+		case strings.EqualFold(kv.Key, xhttp.AmzObjectLockLegalHold):
+			r.legalHold = true
+		}
+	}
+}
+
+// Push and rotation stop at the tag filter when one is configured.
+func batchWalkFilterReads(tags, metadata []BatchJobKV) batchFilterReads {
+	if len(tags) > 0 {
+		metadata = nil
+	}
+	var reads batchFilterReads
+	reads.add(tags, metadata)
+	return reads
+}
+
+func (r batchFilterReads) requests(bucket, object, versionID, userTags string) []batchAuthzRequest {
+	if !r.object {
+		return nil
+	}
+	if versionID == "" {
+		versionID = nullVersionID
+	}
+	actions := []policy.Action{policy.GetObjectAction, policy.GetObjectVersionAction}
+	if r.tagging {
+		actions = append(actions, policy.GetObjectTaggingAction, policy.GetObjectVersionTaggingAction)
+	}
+	if r.retention {
+		actions = append(actions, policy.GetObjectRetentionAction)
+	}
+	if r.legalHold {
+		actions = append(actions, policy.GetObjectLegalHoldAction)
+	}
+	reqs := make([]batchAuthzRequest, 0, len(actions))
+	for _, action := range actions {
+		reqs = append(reqs, batchAuthzRequest{action: action, bucket: bucket, object: object, versionID: versionID, tags: userTags})
+	}
+	return reqs
+}
+
+// Walk filters run before FileInfo.ToObjectInfo decodes the stored name.
+func (r batchFilterReads) authorizeFile(ctx context.Context, sub *batchJobSubmitter, bucket string, fi *FileInfo) error {
+	if !r.object || fi.Deleted {
+		return nil
+	}
+	return sub.authorize(ctx, r.requests(bucket, decodeDirObject(fi.Name), fi.VersionID, fi.Metadata[xhttp.AmzObjectTagging])...)
 }
 
 func (s *batchJobSubmitter) authorize(ctx context.Context, reqs ...batchAuthzRequest) error {

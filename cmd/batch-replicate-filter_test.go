@@ -74,7 +74,7 @@ func TestBatchReplicateWalkStorageClass(t *testing.T) {
 			for _, class := range []string{storageclass.STANDARD, storageclass.RRS, "COLD", "*"} {
 				job.Flags.Filter.Metadata = []BatchJobKV{{Key: xhttp.AmzStorageClass, Value: class}}
 				want := tc.want != "" && (class == "*" || class == tc.want)
-				if got := job.selectFile(tc.info); got != want {
+				if got := job.Flags.Filter.matchesFileMetadata(&tc.info); got != want {
 					t.Errorf("class %q selected=%v, want %v", class, got, want)
 				}
 			}
