@@ -41,14 +41,14 @@ func TestAPISSEKMSHTTPContext(t *testing.T) {
 		// Specific PUT routes must precede the generic PutObject route.
 		endpoints: []string{"CopyObject", "NewMultipart", "PutObjectPart", "CompleteMultipart", "PutObject", "GetObject"},
 		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
-			previousKMS, previousTLS := GlobalKMS, globalIsTLS
+			previousKMS, previousTLS, previousAuto := GlobalKMS, globalIsTLS, globalAutoEncryption
 			var err error
 			GlobalKMS, err = kms.NewBuiltin("context-key", bytes.Repeat([]byte{0x42}, 32))
 			if err != nil {
 				t.Fatal(err)
 			}
-			globalIsTLS = true
-			defer func() { GlobalKMS, globalIsTLS = previousKMS, previousTLS }()
+			globalIsTLS, globalAutoEncryption = true, false
+			defer func() { GlobalKMS, globalIsTLS, globalAutoEncryption = previousKMS, previousTLS, previousAuto }()
 			request := func(t *testing.T, method, target string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
 				t.Helper()
 				req, err := newTestSignedRequestV4(method, target, int64(len(body)), bytes.NewReader(body), cred.AccessKey, cred.SecretKey, headers)
@@ -178,6 +178,55 @@ func TestAPISSEKMSHTTPContext(t *testing.T) {
 							if err != nil || !maps.Equal(got, want) {
 								t.Fatalf("stored context=%v error=%v, want %v", got, err, want)
 							}
+						}
+					})
+				}
+			}
+
+			// COPY preserves user metadata, but only the destination request
+			// supplies the encryption context for the newly written bytes.
+			for _, tc := range []struct {
+				name    string
+				headers map[string]string
+				want    crypto.Type
+			}{
+				{"kms-no-context", map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionKMS}, crypto.S3KMS},
+				{"kms-empty-context", encryption(`{}`), crypto.S3KMS},
+				{"sse-s3", map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionAES}, crypto.S3},
+				{"plain", map[string]string{}, nil},
+			} {
+				for _, operation := range []string{"self-copy", "cross-key-copy"} {
+					t.Run(backend+"/"+operation+"/"+tc.name, func(t *testing.T) {
+						src := operation + "-" + tc.name
+						dst := src
+						if operation == "cross-key-copy" {
+							dst += "-copy"
+						}
+						data := []byte("copy with user metadata")
+						seed := encryption(`{"tenant":"source"}`)
+						seed["X-Amz-Meta-Project"] = "archive"
+						expectStatus(t, request(t, http.MethodPut, getPutObjectURL("", bucket, src), data, seed), http.StatusOK)
+
+						headers := maps.Clone(tc.headers)
+						headers[xhttp.AmzCopySource] = "/" + bucket + "/" + src
+						expectStatus(t, request(t, http.MethodPut, getCopyObjectURL("", bucket, dst), nil, headers), http.StatusOK)
+						info, err := obj.GetObjectInfo(t.Context(), bucket, dst, ObjectOptions{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if got := info.UserDefined["X-Amz-Meta-Project"]; got != "archive" {
+							t.Errorf("copied project=%q, want archive", got)
+						}
+						if _, ok := info.UserDefined[crypto.MetaContext]; ok {
+							t.Error("copy retained the source KMS context")
+						}
+						if kind, encrypted := crypto.IsEncrypted(info.UserDefined); kind != tc.want || encrypted != (tc.want != nil) {
+							t.Errorf("copy encryption=%v (encrypted=%v), want %v", kind, encrypted, tc.want)
+						}
+						get := request(t, http.MethodGet, getGetObjectURL("", bucket, dst), nil, nil)
+						expectStatus(t, get, http.StatusOK)
+						if !bytes.Equal(get.Body.Bytes(), data) {
+							t.Fatalf("GET returned %q, want %q", get.Body.Bytes(), data)
 						}
 					})
 				}

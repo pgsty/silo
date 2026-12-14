@@ -376,7 +376,6 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 			return err
 		}
 		crypto.RemoveInternalEntries(oi.UserDefined)
-		delete(oi.UserDefined, crypto.MetaContext)
 		delete(oi.UserDefined, ReservedMetadataPrefix+"compression")
 		delete(oi.UserDefined, ReservedMetadataPrefix+"actual-size")
 		maps.Copy(oi.UserDefined, encMetadata)
