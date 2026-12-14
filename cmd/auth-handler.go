@@ -38,6 +38,7 @@ import (
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/minio/internal/mcontext"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"github.com/pgsty/silo-pkg/v3/policy/condition"
 )
 
 // Verify if request has JWT.
@@ -452,7 +453,19 @@ func authorizeBucketRequest(ctx context.Context, r *http.Request, action policy.
 	if reqInfo == nil {
 		return ErrAccessDenied
 	}
-	return authorizeTargetWithTags(ctx, r, action, reqInfo.BucketName, "", reqInfo.VersionID, "", nil)
+	if action != policy.ListBucketAction {
+		return authorizeTargetWithTags(ctx, r, action, reqInfo.BucketName, "", reqInfo.VersionID, "", nil)
+	}
+
+	// An object request has no listing scope. Omit the list parameters
+	// from this permission check while leaving actual listings unchanged.
+	return authorizeTarget(reqInfo, action, reqInfo.BucketName, "", func(region string, cred auth.Credentials) map[string][]string {
+		values := getConditionValues(r, region, cred)
+		delete(values, condition.S3Prefix.Name())
+		delete(values, condition.S3Delimiter.Name())
+		delete(values, condition.S3MaxKeys.Name())
+		return values
+	})
 }
 
 func deleteObjectAction(versionID string) policy.Action {
@@ -537,56 +550,39 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 		return ErrAccessDenied
 	}
 
-	cred := reqInfo.Cred
-	owner := reqInfo.Owner
-	region := reqInfo.Region
 	conditionValuesForAuth := func(locationConstraint string, credentials auth.Credentials) map[string][]string {
 		return buildAuthConditionValues(ctx, r, action, versionID, locationConstraint, credentials, existingTags, requestTags)
 	}
-
-	// Keep the legacy ListBucket grant for version listings unless a local
-	// policy explicitly denies ListBucketVersions on this target.
-	canFallbackToListBucket := func() bool {
-		if action != policy.ListBucketVersionsAction {
-			return false
-		}
-		// Plugins return only a boolean, so keep their two ordinary checks.
-		if cred.AccessKey != "" && newGlobalAuthZPluginFn() != nil {
-			return true
-		}
-		return !isTargetActionExplicitlyDenied(ctx, r, action, bucket, object, versionID, existingTags, requestTags)
+	code := authorizeTarget(reqInfo, action, bucket, object, conditionValuesForAuth)
+	if code == ErrNone || action != policy.ListBucketVersionsAction {
+		return code
 	}
 
+	// Keep the legacy ListBucket grant for version listings unless a local
+	// policy explicitly denies ListBucketVersions on this target. Plugins
+	// return only a boolean, so keep their two ordinary checks.
+	if reqInfo.Cred.AccessKey == "" || newGlobalAuthZPluginFn() == nil {
+		if isTargetActionExplicitlyDenied(ctx, r, action, bucket, object, versionID, existingTags, requestTags) {
+			return ErrAccessDenied
+		}
+	}
+	return authorizeTarget(reqInfo, policy.ListBucketAction, bucket, object, conditionValuesForAuth)
+}
+
+func authorizeTarget(reqInfo *logger.ReqInfo, action policy.Action, bucket, object string, conditions func(string, auth.Credentials) map[string][]string) APIErrorCode {
+	cred := reqInfo.Cred
 	if action != policy.ListAllMyBucketsAction && cred.AccessKey == "" {
-		// Anonymous checks are not meant for ListAllBuckets action
 		if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
 			Action:          action,
 			BucketName:      bucket,
-			ConditionValues: conditionValuesForAuth(region, auth.AnonymousCredentials),
+			ConditionValues: conditions(reqInfo.Region, auth.AnonymousCredentials),
 			IsOwner:         false,
 			ObjectName:      object,
 		}) {
-			// Request is allowed return the appropriate access key.
 			return ErrNone
 		}
-
-		if canFallbackToListBucket() {
-			if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
-				AccountName:     cred.AccessKey,
-				Groups:          cred.Groups,
-				Action:          policy.ListBucketAction,
-				BucketName:      bucket,
-				ConditionValues: conditionValuesForAuth(region, auth.AnonymousCredentials),
-				IsOwner:         false,
-				ObjectName:      object,
-			}) {
-				// Request is allowed return the appropriate access key.
-				return ErrNone
-			}
-		}
-
 		return ErrAccessDenied
 	}
 	if globalIAMSys.IsAllowed(policy.Args{
@@ -594,31 +590,13 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 		Groups:          cred.Groups,
 		Action:          action,
 		BucketName:      bucket,
-		ConditionValues: conditionValuesForAuth("", cred),
+		ConditionValues: conditions("", cred),
 		ObjectName:      object,
-		IsOwner:         owner,
+		IsOwner:         reqInfo.Owner,
 		Claims:          cred.Claims,
 	}) {
-		// Request is allowed return the appropriate access key.
 		return ErrNone
 	}
-
-	if canFallbackToListBucket() {
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.ListBucketAction,
-			BucketName:      bucket,
-			ConditionValues: conditionValuesForAuth("", cred),
-			ObjectName:      object,
-			IsOwner:         owner,
-			Claims:          cred.Claims,
-		}) {
-			// Request is allowed return the appropriate access key.
-			return ErrNone
-		}
-	}
-
 	return ErrAccessDenied
 }
 

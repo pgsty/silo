@@ -712,6 +712,54 @@ func TestValidateAdminSignature(t *testing.T) {
 	}
 }
 
+func TestObjectRequestListBucketConditions(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	// Each list field independently permits a listing when present. A
+	// separate grant exercises a condition shared with object requests.
+	const grants = `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"Null":{"s3:prefix":"false"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"Null":{"s3:delimiter":"false"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"Null":{"s3:max-keys":"false"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"StringEquals":{"aws:UserAgent":"catalog-reader"}}}
+	]}`
+	user := createTestPolicyUser(t, grants)
+	doc := strings.ReplaceAll(grants, `"Effect":`, `"Principal":"*","Effect":`)
+	meta := newBucketMetadata("catalog")
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	for name, cred := range map[string]auth.Credentials{"iam": user, "anonymous": auth.AnonymousCredentials} {
+		t.Run(name, func(t *testing.T) {
+			objectCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: meta.Name, ObjectName: "item"})
+			listCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: meta.Name})
+			for key, value := range map[string]string{"prefix": "daily/", "delimiter": "/", "max-keys": "25"} {
+				query := url.Values{key: {value}}.Encode()
+				list := httptest.NewRequest(http.MethodGet, "/catalog?"+query, nil)
+				if got := authorizeRequest(listCtx, list, policy.ListBucketAction); got != ErrNone {
+					t.Errorf("listing with %s: got %v, want allowed", key, got)
+				}
+				req := httptest.NewRequest(http.MethodGet, "/catalog/item?"+query, nil)
+				if got := authorizeBucketRequest(objectCtx, req, policy.ListBucketAction); got != ErrAccessDenied {
+					t.Errorf("bucket check for object with %s: got %v, want access denied", key, got)
+				}
+				if req.Form.Get(key) != value {
+					t.Errorf("bucket check changed request field %s", key)
+				}
+				req.Header.Set("User-Agent", "catalog-reader")
+				if got := authorizeBucketRequest(objectCtx, req, policy.ListBucketAction); got != ErrNone {
+					t.Errorf("bucket check with matching user agent: got %v, want allowed", got)
+				}
+			}
+		})
+	}
+}
+
 func TestListBucketVersionsAuthorization(t *testing.T) {
 	ctx, _ := iamAdminFixture(t)
 	const grants = `{"Version":"2012-10-17","Statement":[
