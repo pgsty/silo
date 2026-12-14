@@ -58,19 +58,31 @@ func encodeMultipartUploadID(uploadUUID string) string {
 	return base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, "%s.%s", globalDeploymentID(), uploadUUID))
 }
 
+// validMultipartUploadName accepts generated names even on case-insensitive
+// storage. Older uploads used the UUID alone. An explicit MTime can produce
+// any signed UnixNano value, including zero.
+func validMultipartUploadName(name string) bool {
+	rawID, suffix, hasTime := strings.Cut(name, "x")
+	id, err := uuid.Parse(rawID)
+	if err != nil || id.String() != rawID {
+		return false
+	}
+	if !hasTime {
+		return true
+	}
+	ns, err := strconv.ParseInt(suffix, 10, 64)
+	return err == nil && strconv.FormatInt(ns, 10) == suffix
+}
+
 // getUploadIDDir returns an empty string for invalid IDs. The lock key uses
 // the wire ID, so accept only the exact encoding issued by this deployment.
-// Older uploads may have a directory name without a timestamp.
 func (er erasureObjects) getUploadIDDir(bucket, object, uploadID string) string {
 	decoded, err := base64.RawURLEncoding.DecodeString(uploadID)
 	if err != nil {
 		return ""
 	}
 	_, name, ok := strings.Cut(string(decoded), ".")
-	if !ok || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
-		return ""
-	}
-	if encodeMultipartUploadID(name) != uploadID {
+	if !ok || !validMultipartUploadName(name) || encodeMultipartUploadID(name) != uploadID {
 		return ""
 	}
 	return pathJoin(er.getMultipartSHADir(bucket, object), name)
@@ -107,10 +119,6 @@ func (er erasureObjects) checkUploadIDExists(ctx context.Context, bucket, object
 		return fi, nil, err
 	}
 
-	if invalidID {
-		return fi, nil, errUploadIDNotFound
-	}
-
 	if readQuorum < 0 {
 		return fi, nil, errErasureReadQuorum
 	}
@@ -134,6 +142,10 @@ func (er erasureObjects) checkUploadIDExists(ctx context.Context, bucket, object
 	}
 	if err != nil {
 		return fi, nil, err
+	}
+
+	if invalidID {
+		return fi, nil, errUploadIDNotFound
 	}
 
 	// Pick one from the first valid metadata.
@@ -709,8 +721,6 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 		return pi, toObjectErr(errInvalidArgument)
 	}
 
-	uploadIDPath := er.getUploadIDDir(bucket, object, uploadID)
-	// Validates if upload ID exists.
 	fi, _, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, true)
 	if err != nil {
 		if errors.Is(err, errVolumeNotFound) {
@@ -719,6 +729,7 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 		return pi, toObjectErr(err, bucket, object, uploadID)
 	}
 
+	uploadIDPath := er.getUploadIDDir(bucket, object, uploadID)
 	onlineDisks := er.getDisks()
 	writeQuorum := fi.WriteQuorum(er.defaultWQuorum())
 

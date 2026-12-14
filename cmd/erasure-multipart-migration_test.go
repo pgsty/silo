@@ -134,7 +134,7 @@ func TestMultipartUploadIDRoundTrip(t *testing.T) {
 	const bucket, key = "multipart-test", "object"
 	const uuid = "01234567-89ab-4cde-8123-456789abcdef"
 	var er erasureObjects
-	for _, name := range []string{uuid, uuid + "x1700000000000000000"} {
+	for _, name := range []string{uuid, uuid + "x1700000000000000000", uuid + "x0", uuid + "x-1"} {
 		wantID := base64.RawURLEncoding.EncodeToString([]byte(globalDeploymentID() + "." + name))
 		info := multipartUploadInfo(bucket, key, name, time.Time{})
 		if info.UploadID != wantID {
@@ -152,6 +152,11 @@ func TestMultipartUploadIDValidation(t *testing.T) {
 	const key = "object"
 	const name = "01234567-89ab-4cde-8123-456789abcdef"
 	id := encodeMultipartUploadID(name)
+	// For an empty or UUID deployment ID the final 'f' encodes as "Zg".
+	prefix, ok := strings.CutSuffix(id, "Zg")
+	if !ok {
+		t.Fatalf("unexpected ID suffix in %q", id)
+	}
 	for _, tc := range []struct {
 		label, id string
 		wantErr   error
@@ -161,8 +166,13 @@ func TestMultipartUploadIDValidation(t *testing.T) {
 		{"missing deployment separator", base64.RawURLEncoding.EncodeToString([]byte(name)), InvalidUploadID{}},
 		{"other deployment", base64.RawURLEncoding.EncodeToString([]byte("other." + name)), InvalidUploadID{}},
 		{"line break", id + "\n", InvalidUploadID{}},
-		// For an empty or UUID deployment ID the final 'f' encodes as "Zg".
-		{"nonzero trailing bits", strings.TrimSuffix(id, "Zg") + "Zh", InvalidUploadID{}},
+		{"nonzero trailing bits", prefix + "Zh", InvalidUploadID{}},
+		{"uppercase UUID", encodeMultipartUploadID(strings.ToUpper(name)), InvalidUploadID{}},
+		{"uppercase separator", encodeMultipartUploadID(name + "X1"), InvalidUploadID{}},
+		{"missing timestamp", encodeMultipartUploadID(name + "x"), InvalidUploadID{}},
+		{"leading zero", encodeMultipartUploadID(name + "x01"), InvalidUploadID{}},
+		{"explicit plus", encodeMultipartUploadID(name + "x+1"), InvalidUploadID{}},
+		{"negative zero", encodeMultipartUploadID(name + "x-0"), InvalidUploadID{}},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			if got := er.getUploadIDDir(bucket, key, tc.id); got != "" {
@@ -176,6 +186,61 @@ func TestMultipartUploadIDValidation(t *testing.T) {
 				t.Fatalf("abort error = %T, want %T", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestMultipartUploadIDMissingBucket(t *testing.T) {
+	for _, drives := range []int{1, 4} {
+		t.Run(fmt.Sprintf("drives=%d", drives), func(t *testing.T) {
+			obj, dirs, err := prepareErasure(t.Context(), drives)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { obj.Shutdown(context.Background()); removeRoots(dirs) })
+			er := obj.(*erasureServerPools).serverPools[0].getHashedSet("key")
+			for _, write := range []bool{false, true} {
+				for _, id := range []string{"", "abc"} {
+					_, _, err := er.checkUploadIDExists(t.Context(), "missing-bucket", "key", id, write)
+					if !errors.Is(err, errVolumeNotFound) {
+						t.Errorf("write=%v id=%q: got %v, want %v", write, id, err, errVolumeNotFound)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMultipartUploadIDLegacyDirectory(t *testing.T) {
+	z, er, bucket := multipartListingFixture(t)
+	const key = "a"
+	ctx := t.Context()
+	mp, err := z.NewMultipartUpload(ctx, bucket, key, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Store an independent copy under the original UUID-only layout.
+	fi, metadata, err := er.checkUploadIDExists(ctx, bucket, key, mp.UploadID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := mustGetUUID()
+	dir := pathJoin(er.getMultipartSHADir(bucket, key), name)
+	if _, err := writeAllMetadata(ctx, er.getDisks(), bucket, minioMetaMultipartBucket, dir,
+		metadata, fi.WriteQuorum(er.defaultWQuorum())); err != nil {
+		t.Fatal(err)
+	}
+	id := encodeMultipartUploadID(name)
+	if _, err := z.GetMultipartInfo(ctx, bucket, key, id, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.ListObjectParts(ctx, bucket, key, id, 0, 10, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.AbortMultipartUpload(ctx, bucket, key, id, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.AbortMultipartUpload(ctx, bucket, key, mp.UploadID, ObjectOptions{}); err != nil {
+		t.Fatal(err)
 	}
 }
 
