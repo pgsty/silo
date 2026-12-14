@@ -417,6 +417,88 @@ func TestBatchKeyRotationObjectLock(t *testing.T) {
 	})
 }
 
+func TestBatchReplicationRetentionOptions(t *testing.T) {
+	past := UTCNow().Add(-time.Hour).Truncate(time.Second)
+	for _, mode := range []string{"GOVERNANCE", "COMPLIANCE", "", "UNKNOWN"} {
+		oi := ObjectInfo{UserDefined: map[string]string{
+			objectLockModeKey: mode, objectLockRetainUntilKey: amztime.ISO8601Format(past),
+			objectLockLegalHoldKey: "OFF",
+		}}
+		opts, _, err := batchReplicationOpts(t.Context(), "", oi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if opts.LegalHold != "OFF" {
+			t.Errorf("mode %q: legal hold = %q, want OFF", mode, opts.LegalHold)
+		}
+		if mode == "GOVERNANCE" || mode == "COMPLIANCE" {
+			if opts.Mode != "" || !opts.RetainUntilDate.IsZero() {
+				t.Errorf("expired %q: got %q until %s", mode, opts.Mode, opts.RetainUntilDate)
+			}
+		} else if string(opts.Mode) != mode || !opts.RetainUntilDate.Equal(past) {
+			t.Errorf("changed unrecognized retention %q to %q until %s", mode, opts.Mode, opts.RetainUntilDate)
+		}
+	}
+}
+
+func TestBatchSnowballObjectLock(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	const dst = "lock-destination"
+	makeVersionedBucket(t, f.obj, dst)
+	enableBucketObjectLock(t, f.bucket)
+	enableBucketObjectLock(t, dst)
+
+	handler, err := configureServerHandler(globalEndpoints)
+	mustIAM(t, err)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	client, err := minio.New(srv.Listener.Addr().String(), &minio.Options{
+		Region: "us-east-1",
+		Creds:  credentials.NewStaticV4(globalActiveCred.AccessKey, globalActiveCred.SecretKey, ""),
+	})
+	mustIAM(t, err)
+
+	// Send a mixed archive directly so a per-object retry cannot mask an
+	// extraction error. An expired retention must leave the hold intact.
+	now := UTCNow().Truncate(time.Second)
+	until := amztime.ISO8601Format(now.Add(24 * time.Hour))
+	entries := []ObjectInfo{
+		batchPutVersion(t, f.obj, f.bucket, "retained", map[string]string{
+			objectLockModeKey: "COMPLIANCE", objectLockRetainUntilKey: until,
+		}),
+		batchPutVersion(t, f.obj, f.bucket, "held", map[string]string{
+			objectLockModeKey: "GOVERNANCE", objectLockRetainUntilKey: amztime.ISO8601Format(now.Add(-24 * time.Hour)),
+			objectLockLegalHoldKey: "ON",
+		}),
+		batchPutVersion(t, f.obj, f.bucket, "plain", nil),
+	}
+	job := BatchJobReplicateV1{
+		Source: BatchJobReplicateSource{Bucket: f.bucket, Snowball: BatchJobSnowball{
+			InMemory: ptr(true), Compress: ptr(false), SkipErrs: ptr(false),
+		}},
+		Target: BatchJobReplicateTarget{Bucket: dst},
+	}
+	if err := job.writeAsArchive(f.ctx, f.obj, client, entries, "", batchRootSubmitter(t)); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]objectLockState{
+		"retained": {mode: "COMPLIANCE", retainUntil: until},
+		"held":     {legalHold: "ON"},
+		"plain":    {},
+	}
+	for _, entry := range entries {
+		info, err := f.obj.GetObjectInfo(f.ctx, dst, entry.Name, ObjectOptions{VersionID: entry.VersionID})
+		if err != nil {
+			t.Fatalf("%s: %v", entry.Name, err)
+		}
+		got := storedObjectLockState(info.UserDefined)
+		w := want[entry.Name]
+		if got.mode != w.mode || got.retainUntil != w.retainUntil || got.legalHold != w.legalHold {
+			t.Errorf("%s: got %+v, want %+v", entry.Name, got, w)
+		}
+	}
+}
+
 // A push reads locked versions as any authorized read does, and a submitter
 // that may not read a version does not send it.
 func TestBatchPushReads(t *testing.T) {

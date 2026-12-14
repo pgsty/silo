@@ -240,7 +240,6 @@ func TestAPISnowballEntryPolicy(t *testing.T) {
 }
 
 func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
-	enableBucketObjectLock(t, bucket)
 	// Admit the upload prefix separately from the objects under it.
 	user := createTestPolicyUser(t, fmt.Sprintf(`{
 		"Version":"2012-10-17",
@@ -250,7 +249,10 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 			 "Condition":{"StringEquals":{"s3:RequestObjectTag/stage":"ready"}}},
 			{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/import/reduced/*",
 			 "Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}},
-			{"Effect":"Allow","Action":["s3:PutObjectRetention","s3:PutObjectLegalHold"],"Resource":"arn:aws:s3:::%[1]s/import/docs/locked/*"}
+			{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/import/records/*",
+			 "Condition":{"StringEquals":{"s3:object-lock-mode":"GOVERNANCE","s3:object-lock-legal-hold":"ON"}}},
+			{"Effect":"Allow","Action":["s3:PutObjectRetention","s3:PutObjectLegalHold"],
+			 "Resource":["arn:aws:s3:::%[1]s/import/docs/locked/*","arn:aws:s3:::%[1]s/import/records/*"]}
 		]
 	}`, bucket))
 
@@ -281,6 +283,14 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 		return info
 	}
 
+	const pax = "minio.metadata."
+	t.Run(instance+"/lock-disabled", func(t *testing.T) {
+		put(t, "archive.tar", tar.Header{Name: "docs/locked/disabled", PAXRecords: map[string]string{
+			pax + xhttp.AmzObjectLockLegalHold: "ON",
+		}}, map[string]string{}, ErrInvalidBucketObjectLockConfiguration)
+	})
+	enableBucketObjectLock(t, bucket)
+
 	for _, tc := range []struct {
 		name, field, archive, entry string
 		wantErr                     APIErrorCode
@@ -296,7 +306,7 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 		t.Run(instance+"/"+tc.name, func(t *testing.T) {
 			entry := tar.Header{Name: tc.name}
 			if tc.entry != "" {
-				entry.PAXRecords = map[string]string{"minio.metadata." + tc.field: tc.entry}
+				entry.PAXRecords = map[string]string{pax + tc.field: tc.entry}
 			}
 			info := put(t, "archive.tar", entry, map[string]string{tc.field: tc.archive}, tc.wantErr)
 			if tc.wantErr != ErrNone {
@@ -312,6 +322,39 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 	}
 
 	until := UTCNow().Add(24 * time.Hour).Truncate(time.Second)
+	t.Run(instance+"/entry-lock", func(t *testing.T) {
+		locks := map[string]string{
+			pax + xhttp.AmzObjectLockMode:            "GOVERNANCE",
+			pax + xhttp.AmzObjectLockRetainUntilDate: until.Format(time.RFC3339),
+			pax + xhttp.AmzObjectLockLegalHold:       "ON",
+		}
+		headers := map[string]string{
+			xhttp.AmzObjectLockMode:            "COMPLIANCE",
+			xhttp.AmzObjectLockRetainUntilDate: until.Add(time.Hour).Format(time.RFC3339),
+			xhttp.AmzObjectLockLegalHold:       "OFF",
+		}
+		info := put(t, "archive.tar", tar.Header{Name: "records/report", PAXRecords: locks}, headers, ErrNone)
+		ret := objectlock.GetObjectRetentionMeta(info.UserDefined)
+		hold := objectlock.GetObjectLegalHoldMeta(info.UserDefined)
+		if ret.Mode != objectlock.RetGovernance || !ret.RetainUntilDate.Equal(until) || hold.Status != objectlock.LegalHoldOn {
+			t.Errorf("stored retention = %+v, hold = %q, want GOVERNANCE until %s and ON", ret, hold.Status, until)
+		}
+
+		holdOnly := map[string]string{pax + xhttp.AmzObjectLockLegalHold: "ON"}
+		info = put(t, "archive.tar", tar.Header{Name: "docs/locked/combined", PAXRecords: holdOnly}, headers, ErrNone)
+		ret = objectlock.GetObjectRetentionMeta(info.UserDefined)
+		hold = objectlock.GetObjectLegalHoldMeta(info.UserDefined)
+		if ret.Mode != objectlock.RetCompliance || !ret.RetainUntilDate.Equal(until.Add(time.Hour)) || hold.Status != objectlock.LegalHoldOn {
+			t.Errorf("expected archive retention and entry hold, got %+v and %q", ret, hold.Status)
+		}
+
+		put(t, "archive.tar", tar.Header{Name: "docs/entry-hold", PAXRecords: holdOnly}, map[string]string{}, ErrAccessDenied)
+		delete(locks, pax+xhttp.AmzObjectLockLegalHold)
+		put(t, "archive.tar", tar.Header{Name: "docs/entry-retain", PAXRecords: locks}, map[string]string{}, ErrAccessDenied)
+		delete(locks, pax+xhttp.AmzObjectLockRetainUntilDate)
+		put(t, "archive.tar", tar.Header{Name: "docs/locked/incomplete", PAXRecords: locks}, map[string]string{}, ErrObjectLockInvalidHeaders)
+	})
+
 	for _, tc := range []struct {
 		name, archive string
 		retain, hold  bool

@@ -2973,8 +2973,9 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 }
 
-// setSnowballEntryConditions mirrors the metadata merge on the entry's private
-// authorization request. Only storage class falls back to the archive value.
+// setSnowballEntryConditions mirrors the tag and storage class merge on the
+// entry's authorization request. Tags belong to the entry, while storage
+// class defaults to the archive value.
 func setSnowballEntryConditions(authHeader, hdrs http.Header) error {
 	authHeader.Del(xhttp.AmzObjectTagging)
 	if raw := hdrs.Get(xhttp.AmzObjectTagging); raw != "" {
@@ -3193,6 +3194,16 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if err := setSnowballEntryConditions(entryAuthReq.Header, hdrs); err != nil {
 			return err
 		}
+
+		// Use the same Object Lock values for policy and storage. Each PAX
+		// field overrides its archive header only for this entry.
+		entryStorageReq := entryRequestBase.Clone(ctx)
+		for _, name := range []string{xhttp.AmzObjectLockMode, xhttp.AmzObjectLockRetainUntilDate, xhttp.AmzObjectLockLegalHold} {
+			if values, ok := hdrs[name]; ok {
+				entryAuthReq.Header[name] = values
+				entryStorageReq.Header[name] = values
+			}
+		}
 		entryS3Err := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectAction, nil, tarCred, tarOwner)
 		if entryS3Err != ErrNone {
 			setTarS3Err(entryS3Err)
@@ -3203,7 +3214,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			setTarS3Err(trustErr)
 			return errors.New(errorCodes.ToAPIErr(trustErr).Code)
 		}
-		entryStorageReq := entryRequestBase.Clone(ctx)
 		entryCtx := cleanRequestCtx
 		entryReq := cloneRequestWithoutReplicationHeaders(cleanRequestCtx, entryStorageReq)
 		reqParams := cleanReqParams

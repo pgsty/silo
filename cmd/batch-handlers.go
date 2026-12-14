@@ -2055,6 +2055,15 @@ func batchReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (p
 		SourceETag:         objInfo.ETag,
 		ReplicationRequest: true,
 	}
+	// Batch uploads use ordinary PUT retention rules, which require a
+	// future date. Omit expired retention independently of any legal hold.
+	// Leave incomplete or unknown settings for the target to validate.
+	if !putOpts.RetainUntilDate.IsZero() && objectlock.RetMode(putOpts.Mode).Valid() {
+		if now, clockErr := objectlock.UTCNowNTP(); clockErr == nil && putOpts.RetainUntilDate.Before(now) {
+			putOpts.Mode = ""
+			putOpts.RetainUntilDate = time.Time{}
+		}
+	}
 	return putOpts, isMP, nil
 }
 
