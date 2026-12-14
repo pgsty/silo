@@ -220,10 +220,10 @@ func (brs BucketReplicationStats) Clone() (c BucketReplicationStats) {
 			Failed:                           st.Failed,
 			FailStats:                        st.FailStats,
 		}
-		if s.Failed.ErrCounts == nil {
-			s.Failed.ErrCounts = make(map[string]int)
-			maps.Copy(s.Failed.ErrCounts, st.Failed.ErrCounts)
-		}
+		// The cache can update these counts after the caller releases its read lock.
+		s.FailStats.ErrCounts = maps.Clone(st.FailStats.ErrCounts)
+		s.Failed.ErrCounts = make(map[string]int, len(st.Failed.ErrCounts))
+		maps.Copy(s.Failed.ErrCounts, st.Failed.ErrCounts)
 		c.Stats[arn] = &s
 	}
 	return c

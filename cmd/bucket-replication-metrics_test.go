@@ -62,3 +62,36 @@ func TestReplicationWorkerMetricsWithoutPool(t *testing.T) {
 		t.Fatalf("disabled pool metrics = %+v, want current 0, average 4, maximum 8", got)
 	}
 }
+
+func TestReplicationErrorCountSnapshots(t *testing.T) {
+	const code = "AccessDenied"
+	target := &BucketReplicationStat{XferRateLrg: newXferStats(), XferRateSml: newXferStats()}
+	bucket := newBucketReplicationStats()
+	bucket.Stats["target"] = target
+	stats := ReplicationStats{Cache: map[string]*BucketReplicationStats{"bucket": bucket}}
+
+	empty := stats.Get("bucket").Stats["target"]
+	if empty.FailStats.ErrCounts != nil {
+		t.Errorf("initial FailStats.ErrCounts = %#v, want nil", empty.FailStats.ErrCounts)
+	}
+	if empty.Failed.ErrCounts == nil || len(empty.Failed.ErrCounts) != 0 {
+		t.Errorf("initial Failed.ErrCounts = %#v, want an empty map", empty.Failed.ErrCounts)
+	}
+
+	target.FailStats.ErrCounts = map[string]int{code: 2}
+	target.Failed.ErrCounts = map[string]int{code: 1}
+	single := stats.Get("bucket").Stats["target"]
+	all := stats.GetAll()["bucket"].Stats["target"]
+
+	// Later updates must leave both snapshots at their original counts.
+	target.FailStats.ErrCounts[code]++
+	target.Failed.ErrCounts[code]++
+	for name, snapshot := range map[string]*BucketReplicationStat{"Get": single, "GetAll": all} {
+		if got := snapshot.FailStats.ErrCounts[code]; got != 2 {
+			t.Errorf("%s FailStats count = %d, want 2", name, got)
+		}
+		if got := snapshot.Failed.ErrCounts[code]; got != 1 {
+			t.Errorf("%s Failed count = %d, want 1", name, got)
+		}
+	}
+}
