@@ -31,6 +31,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	jsoniter "github.com/json-iterator/go"
 	"github.com/klauspost/compress/zip"
 	"github.com/minio/kms-go/kes"
@@ -49,6 +50,10 @@ import (
 const (
 	bucketQuotaConfigFile = "quota.json"
 	bucketTargetsFile     = "bucket-targets.json"
+
+	// Quota JSON is stored verbatim, whether set directly or imported.
+	maxBucketQuotaConfigSize         = 4 * humanize.KiByte
+	maxBucketMetadataImportEntrySize = 4 * humanize.MiByte
 )
 
 // PutBucketQuotaConfigHandler - PUT Bucket quota configuration.
@@ -70,9 +75,18 @@ func (a adminAPIHandlers) PutBucketQuotaConfigHandler(w http.ResponseWriter, r *
 		return
 	}
 
-	data, err := io.ReadAll(r.Body)
+	if r.ContentLength > maxBucketQuotaConfigSize {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
+		return
+	}
+	// Read through EOF for signature verification even at the exact limit.
+	data, err := io.ReadAll(io.LimitReader(requestBodyStream(r), maxBucketQuotaConfigSize+1))
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+		return
+	}
+	if len(data) > maxBucketQuotaConfigSize {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
 		return
 	}
 
@@ -729,19 +743,28 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 
 	updatedAt := UTCNow()
 
+	// Filter once before any import pass can open an entry or create a bucket.
+	// The ZIP reader enforces UncompressedSize64 while reading each entry.
+	files := zr.File[:0]
 	for _, file := range zr.File {
 		slc := strings.Split(file.Name, slashSeparator)
 		if len(slc) != 2 { // expecting bucket/configfile in the zipfile
 			rpt.SetStatus(file.Name, "", fmt.Errorf("malformed zip - expecting format bucket/<config.json>"))
 			continue
 		}
-		bucket := slc[0]
+		bucket, fileName := slc[0], slc[1]
 		// All subsequent import passes skip blocked buckets, including creation.
 		if code := checkBucket(bucket); code != ErrNone {
 			rpt.SetStatus(bucket, "", errors.New(errorCodes[code].Description))
 			blockedBuckets[bucket] = struct{}{}
 			continue
 		}
+		if file.UncompressedSize64 > maxBucketMetadataImportEntrySize ||
+			(fileName == bucketQuotaConfigFile && file.UncompressedSize64 > maxBucketQuotaConfigSize) {
+			rpt.SetStatus(bucket, fileName, errors.New(ErrEntityTooLarge.String()))
+			continue
+		}
+		files = append(files, file)
 		meta, err := readBucketMetadata(ctx, objectAPI, bucket)
 		if err == nil {
 			bucketMap[bucket] = &meta
@@ -752,13 +775,8 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 	}
 
 	// import object lock config if any - order of import matters here.
-	for _, file := range zr.File {
-		slc := strings.Split(file.Name, slashSeparator)
-		if len(slc) != 2 { // expecting bucket/configfile in the zipfile
-			rpt.SetStatus(file.Name, "", fmt.Errorf("malformed zip - expecting format bucket/<config.json>"))
-			continue
-		}
-		bucket, fileName := slc[0], slc[1]
+	for _, file := range files {
+		bucket, fileName, _ := strings.Cut(file.Name, slashSeparator)
 		if _, blocked := blockedBuckets[bucket]; blocked {
 			continue
 		}
@@ -801,13 +819,8 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 	}
 
 	// import versioning metadata
-	for _, file := range zr.File {
-		slc := strings.Split(file.Name, slashSeparator)
-		if len(slc) != 2 { // expecting bucket/configfile in the zipfile
-			rpt.SetStatus(file.Name, "", fmt.Errorf("malformed zip - expecting format bucket/<config.json>"))
-			continue
-		}
-		bucket, fileName := slc[0], slc[1]
+	for _, file := range files {
+		bucket, fileName, _ := strings.Cut(file.Name, slashSeparator)
 		if _, blocked := blockedBuckets[bucket]; blocked {
 			continue
 		}
@@ -860,19 +873,14 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 		}
 	}
 
-	for _, file := range zr.File {
+	for _, file := range files {
 		reader, err := file.Open()
 		if err != nil {
 			rpt.SetStatus(file.Name, "", err)
 			continue
 		}
 		sz := file.FileInfo().Size()
-		slc := strings.Split(file.Name, slashSeparator)
-		if len(slc) != 2 { // expecting bucket/configfile in the zipfile
-			rpt.SetStatus(file.Name, "", fmt.Errorf("malformed zip - expecting format bucket/<config.json>"))
-			continue
-		}
-		bucket, fileName := slc[0], slc[1]
+		bucket, fileName, _ := strings.Cut(file.Name, slashSeparator)
 		if _, blocked := blockedBuckets[bucket]; blocked {
 			continue
 		}
@@ -1035,7 +1043,8 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 			markImported(bucket, fileName)
 			rpt.SetStatus(bucket, fileName, nil)
 		case bucketQuotaConfigFile:
-			data, err := io.ReadAll(reader)
+			// Allow the ZIP reader to check the checksum at EOF.
+			data, err := io.ReadAll(io.LimitReader(reader, sz+1))
 			if err != nil {
 				rpt.SetStatus(bucket, fileName, err)
 				continue
