@@ -231,7 +231,9 @@ func (a adminAPIHandlers) GetUserInfo(w http.ResponseWriter, r *http.Request) {
 func (a adminAPIHandlers) UpdateGroupMembers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.AddUserToGroupAdminAction)
+	// Require a membership permission before reading the body. The decoded
+	// operation determines which permission to enforce below.
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.AddUserToGroupAdminAction, policy.RemoveUserFromGroupAdminAction)
 	if objectAPI == nil {
 		return
 	}
@@ -246,6 +248,16 @@ func (a adminAPIHandlers) UpdateGroupMembers(w http.ResponseWriter, r *http.Requ
 	err = json.Unmarshal(data, &updReq)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+		return
+	}
+
+	var action policy.AdminAction = policy.AddUserToGroupAdminAction
+	if updReq.IsRemove {
+		// This also covers deleting an empty group when no members are named.
+		action = policy.RemoveUserFromGroupAdminAction
+	}
+	if !adminActionAllowed(r, cred, logger.GetReqInfo(ctx).Owner, action, "") {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
 

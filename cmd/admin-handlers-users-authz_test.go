@@ -8,10 +8,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -144,6 +146,62 @@ func TestIAMAdminUserCredentialRotation(t *testing.T) {
 	mustIAM(t, sys.DeleteUser(ctx, caller.AccessKey, false))
 	if sys.isCredentialCurrent(ctx, caller) {
 		t.Error("deleted user's credential is still current")
+	}
+}
+
+func TestIAMAdminGroupMembershipActions(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "group-add", `{"Effect":"Allow","Action":"admin:AddUserToGroup"}`)
+	batchAuthzPolicy(ctx, t, sys, "group-remove", `{"Effect":"Allow","Action":"admin:RemoveUserFromGroup"}`)
+	adder := iamAdminUser(ctx, t, sys, "group-adder", "group-add")
+	remover := iamAdminUser(ctx, t, sys, "group-remover", "group-remove")
+	member := iamAdminUser(ctx, t, sys, "group-member", "")
+
+	router := mux.NewRouter()
+	registerAdminRouter(router, true)
+	update := func(name string, caller auth.Credentials, change madmin.GroupAddRemove, want int) {
+		t.Helper()
+		body, err := json.Marshal(change)
+		mustIAM(t, err)
+		req, err := newTestSignedRequestV4(http.MethodPut, adminPathPrefix+adminAPIVersionPrefix+"/update-group-members",
+			int64(len(body)), bytes.NewReader(body), caller.AccessKey, caller.SecretKey, nil)
+		mustIAM(t, err)
+		mustIAM(t, req.ParseForm())
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assertIAMAdminStatus(t, name, rec, want)
+	}
+
+	const group = "test-group"
+	checkMembers := func(want ...string) {
+		t.Helper()
+		desc, err := sys.GetGroupDescription(group)
+		mustIAM(t, err)
+		if !slices.Equal(desc.Members, want) {
+			t.Fatalf("group members = %v, want %v", desc.Members, want)
+		}
+	}
+
+	add := madmin.GroupAddRemove{Group: group, Members: []string{member.AccessKey}}
+	remove := add
+	remove.IsRemove = true
+	deleteGroup := madmin.GroupAddRemove{Group: group, IsRemove: true}
+
+	update("create empty group", globalActiveCred, madmin.GroupAddRemove{Group: group}, http.StatusOK)
+	update("no membership permissions", member, add, http.StatusForbidden)
+	update("remove-only user adding", remover, add, http.StatusForbidden)
+	checkMembers()
+	update("add member", adder, add, http.StatusOK)
+	checkMembers(member.AccessKey)
+	update("add-only user removing", adder, remove, http.StatusForbidden)
+	checkMembers(member.AccessKey)
+	update("remove member", remover, remove, http.StatusOK)
+	checkMembers()
+	update("add-only user deleting", adder, deleteGroup, http.StatusForbidden)
+	checkMembers()
+	update("delete empty group", remover, deleteGroup, http.StatusOK)
+	if _, err := sys.GetGroupDescription(group); !errors.Is(err, errNoSuchGroup) {
+		t.Fatalf("group lookup after deletion = %v, want %v", err, errNoSuchGroup)
 	}
 }
 
