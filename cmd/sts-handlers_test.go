@@ -47,8 +47,10 @@ import (
 	"github.com/minio/minio-go/v7"
 	cr "github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/set"
+	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/ldap"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
@@ -1631,6 +1633,41 @@ func TestAssumeRoleWithCertificateChain(t *testing.T) {
 				t.Errorf("got %d %s, want %d %s", rec.Code, resp.Error.Code, want.HTTPStatusCode, want.Code)
 			}
 		})
+	}
+}
+
+func TestSTSTraceBodies(t *testing.T) {
+	iamAdminFixture(t)
+	router := mux.NewRouter()
+	registerSTSRouter(router)
+
+	form := url.Values{stsAction: {assumeRole}, stsVersion: {stsAPIVersion}}.Encode()
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/", strings.NewReader(form))
+	req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+	req.Header.Set(xhttp.AmzContentSha256, getSHA256Hash([]byte(form)))
+	req = signer.SignV4STS(*req, globalActiveCred.AccessKey, globalActiveCred.SecretKey, globalSite.Region())
+	rec, trace := recordHTTPTrace(t, req, router)
+	if rec.Code != http.StatusOK || trace.RespInfo.StatusCode != rec.Code {
+		t.Fatalf("AssumeRole status = %d, trace status = %d", rec.Code, trace.RespInfo.StatusCode)
+	}
+	var response AssumeRoleResponse
+	mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &response))
+	if response.Result.Credentials.SessionToken == "" {
+		t.Error("expected the client to receive a session token")
+	}
+	if string(trace.ReqInfo.Body) != "<BLOB>" || string(trace.RespInfo.Body) != "<BLOB>" {
+		t.Error("expected placeholders for both STS bodies")
+	}
+
+	// The form handler still records the error response for a missing version.
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader("Action="+webIdentity))
+	req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+	rec, trace = recordHTTPTrace(t, req, router)
+	if rec.Code != http.StatusBadRequest || trace.RespInfo.StatusCode != rec.Code {
+		t.Fatalf("missing version status = %d, trace status = %d", rec.Code, trace.RespInfo.StatusCode)
+	}
+	if string(trace.ReqInfo.Body) != "<BLOB>" || !bytes.Equal(trace.RespInfo.Body, rec.Body.Bytes()) {
+		t.Error("expected only the STS error response in the trace")
 	}
 }
 

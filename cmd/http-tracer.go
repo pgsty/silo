@@ -21,8 +21,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/url"
 	"reflect"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,15 +34,46 @@ import (
 	"github.com/minio/minio/internal/mcontext"
 )
 
-var ldapPwdRegex = regexp.MustCompile("(^.*?)LDAPPassword=([^&]*?)(&(.*?))?$")
-
-// redact LDAP password if part of string
-func redactLDAPPwd(s string) string {
-	parts := ldapPwdRegex.FindStringSubmatch(s)
-	if len(parts) > 3 {
-		return parts[1] + "LDAPPassword=*REDACTED*" + parts[3]
+// Trace only known authorization schemes, never the credentials that follow.
+func redactTraceAuthorization(value string) string {
+	value = strings.TrimLeft(value, " \t")
+	if end := strings.IndexAny(value, " \t"); end >= 0 {
+		for _, scheme := range []string{jwtAlgorithm, signV4Algorithm, signV2Algorithm} {
+			if strings.EqualFold(value[:end], scheme) {
+				return scheme + " " + redactedText
+			}
+		}
 	}
-	return s
+	return redactedText
+}
+
+// redactTraceQuery matches decoded names but preserves the original order,
+// spelling and escaping of the other fields in the trace.
+func redactTraceQuery(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	fields := strings.Split(raw, "&")
+	for i, field := range fields {
+		key, _, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		name, err := url.QueryUnescape(key)
+		if err != nil {
+			continue
+		}
+		for _, secret := range []string{
+			stsLDAPPassword, stsToken, stsWebIdentityToken, stsWebIdentityAccessToken,
+			xhttp.AmzSecurityToken, xhttp.AmzSignature, xhttp.AmzSignatureV2,
+		} {
+			if strings.EqualFold(name, secret) {
+				fields[i] = key + "=*REDACTED*"
+				break
+			}
+		}
+	}
+	return strings.Join(fields, "&")
 }
 
 // getOpName sanitizes the operation name for mc
@@ -110,8 +141,16 @@ func httpTracerMiddleware(h http.Handler) http.Handler {
 		inputBytes := reqRecorder.Size()
 		for k, v := range reqHeaders {
 			inputBytes += len(k) + len(v)
-			if strings.EqualFold(k, xhttp.Authorization) {
-				reqHeaders[k] = xhttp.RedactAuthorization(v)
+			switch http.CanonicalHeaderKey(k) {
+			case xhttp.Authorization:
+				for i, value := range v {
+					v[i] = redactTraceAuthorization(value)
+				}
+			case xhttp.AmzSecurityToken, xhttp.AmzServerSideEncryptionCustomerKey,
+				xhttp.AmzServerSideEncryptionCopyCustomerKey, "Cookie":
+				for i := range v {
+					v[i] = redactedText
+				}
 			}
 		}
 
@@ -151,7 +190,7 @@ func httpTracerMiddleware(h http.Handler) http.Handler {
 					Time:     reqStartTime,
 					Proto:    r.Proto,
 					Method:   r.Method,
-					RawQuery: redactLDAPPwd(r.URL.RawQuery),
+					RawQuery: redactTraceQuery(r.URL.RawQuery),
 					Client:   handlers.GetSourceIP(r),
 					Headers:  reqHeaders,
 					Path:     reqPath,
