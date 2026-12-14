@@ -525,7 +525,8 @@ func (er *erasureObjects) healErasureSet(ctx context.Context, buckets []string, 
 			bucket:    bucket,
 		}
 
-		err = listPathRaw(ctx, listPathRawOptions{
+		var quorumErr error
+		listErr := listPathRaw(ctx, listPathRawOptions{
 			disks:          disks,
 			bucket:         bucket,
 			recursive:      true,
@@ -549,20 +550,25 @@ func (er *erasureObjects) healErasureSet(ctx context.Context, buckets []string, 
 			finished: func(errs []error) {
 				success := countErrs(errs, nil)
 				if success < len(disks)/2+1 {
-					retErr = fmt.Errorf("one or more errors reported during listing: %v", errors.Join(errs...))
+					quorumErr = fmt.Errorf("one or more errors reported during listing: %v", errors.Join(errs...))
 				}
 			},
 		})
 		jt.Wait() // synchronize all the concurrent heal jobs
-		if err != nil {
-			// Set this such that when we return this function
-			// we let the caller retry this disk again for the
-			// buckets it failed to list.
-			retErr = err
+		if errors.Is(listErr, errVolumeNotFound) && !isMinioMetaBucketName(bucket) {
+			// A queued bucket may have been deleted. A missing volume in
+			// this set alone does not establish absence across all pools.
+			if absent, checkErr := srVolumesAbsent(ctx, objAPI, bucket); checkErr == nil && absent {
+				listErr = nil
+			}
 		}
-
-		if retErr != nil {
-			healingLogIf(ctx, fmt.Errorf("listing failed with: %v on bucket: %v", retErr, bucket))
+		if listErr == nil {
+			listErr = quorumErr
+		}
+		if listErr != nil {
+			// Request a drive retry but let later buckets finish independently.
+			retErr = listErr
+			healingLogIf(ctx, fmt.Errorf("listing failed with: %v on bucket: %v", listErr, bucket))
 			continue
 		}
 

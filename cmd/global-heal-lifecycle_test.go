@@ -19,6 +19,9 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"io"
+	"slices"
 	"testing"
 
 	"github.com/minio/minio/internal/bucket/versioning"
@@ -202,5 +205,96 @@ func TestHealDriveDoesNotRestoreStaleMinority(t *testing.T) {
 	}
 	if tracker.ItemsFailed != 0 {
 		t.Errorf("heal failures: %d", tracker.ItemsFailed)
+	}
+}
+
+func TestHealDriveDeletedBucket(t *testing.T) {
+	z, bucket := migrationTestPools(t)
+	startTestBackgroundHeal(t, z)
+	ctx := t.Context()
+	er := z.serverPools[0].sets[0]
+	tracker := initHealingTracker(er.getDisks()[0], mustGetUUID())
+	tracker.setQueuedBuckets([]BucketInfo{{Name: bucket}})
+	if err := z.DeleteBucket(ctx, bucket, DeleteBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := er.healErasureSet(ctx, tracker.QueuedBuckets, tracker); err != nil {
+		t.Fatal(err)
+	}
+	if !tracker.isHealed(bucket) || len(tracker.QueuedBuckets) != 0 {
+		t.Fatalf("healed %v, queued %v", tracker.HealedBuckets, tracker.QueuedBuckets)
+	}
+	if _, err := z.GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true}); !isErrBucketNotFound(err) {
+		t.Fatalf("expected bucket to remain deleted, got %v", err)
+	}
+}
+
+type healListingDisk struct {
+	StorageAPI
+	bucket string
+	err    error
+}
+
+func (d healListingDisk) WalkDir(ctx context.Context, opts WalkDirOptions, w io.Writer) error {
+	if opts.Bucket == d.bucket {
+		return d.err
+	}
+	return d.StorageAPI.WalkDir(ctx, opts, w)
+}
+
+func TestHealDriveListingRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		walkErr error
+		half    bool
+	}{
+		{name: "all walks failed", walkErr: errFaultyDisk},
+		{name: "no majority", walkErr: errFaultyDisk, half: true},
+		{name: "bucket still exists", walkErr: errVolumeNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSplitILM(t, "", "")
+			startTestBackgroundHeal(t, s.z)
+			ctx := t.Context()
+			const first, key = "retry-listing", "next-object"
+			if err := s.z.MakeBucket(ctx, first, MakeBucketOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			s.write(key, splitVersion{pools: []int{0}, label: "v1", null: true, size: 1 << 20})
+
+			// Only change the local copy of the set used for listing.
+			er := *s.z.serverPools[0].getHashedSet(key)
+			disks := er.getDisks()
+			disk := disks[len(disks)-1]
+			if err := disk.Delete(ctx, s.bucket, key, DeleteOptions{Recursive: true, Immediate: true}); err != nil {
+				t.Fatal(err)
+			}
+			n := len(disks)
+			if tc.half {
+				// listPathRaw can finish with a nil return and report errors
+				// through its callback when some walks succeed.
+				n /= 2
+			}
+			for i := range n {
+				disks[i] = healListingDisk{StorageAPI: disks[i], bucket: first, err: tc.walkErr}
+			}
+			er.getDisks = func() []StorageAPI { return disks }
+			tracker := initHealingTracker(disk, mustGetUUID())
+			tracker.setQueuedBuckets([]BucketInfo{{Name: first}, {Name: s.bucket}})
+			err := er.healErasureSet(ctx, tracker.QueuedBuckets, tracker)
+			if err == nil || tc.walkErr == errVolumeNotFound && !errors.Is(err, errVolumeNotFound) {
+				t.Fatalf("expected listing error for %s, got %v", first, err)
+			}
+			s.requireVersionOn(disk, key, nullVersionID)
+
+			saved, err := loadHealingTracker(ctx, disk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(saved.QueuedBuckets, []string{first}) || !slices.Equal(saved.HealedBuckets, []string{s.bucket}) {
+				t.Fatalf("healed %v, queued %v", saved.HealedBuckets, saved.QueuedBuckets)
+			}
+		})
 	}
 }
