@@ -200,6 +200,50 @@ func TestLoadIAMRevisionFilesystemNameTooLong(t *testing.T) {
 	}
 }
 
+func TestIAMConfigComponentTooLong(t *testing.T) {
+	limit := strings.Repeat("界", 85) // 255 UTF-8 bytes
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			if iamConfigComponentTooLong(limit, goos) {
+				t.Error("rejected a 255-byte Unicode component")
+			}
+			if got, want := iamConfigComponentTooLong(limit+"x", goos), goos == "linux"; got != want {
+				t.Errorf("256-byte Unicode component: got %t, want %t", got, want)
+			}
+			if !iamConfigComponentTooLong(strings.Repeat("x", 256), goos) {
+				t.Error("accepted a 256-byte ASCII component")
+			}
+		})
+	}
+}
+
+func TestLoadIAMCacheUnicodeParentMapping(t *testing.T) {
+	ctx, sys, obj := prepareIAMRevisionFixture(t)
+	// Both parent names fit. The .json suffix brings their mapping names
+	// to 255 and 256 bytes respectively, with fewer than 255 characters.
+	atLimit := strings.Repeat("界", 83) + "a"
+	parent := atLimit + "b"
+	saveMapping := func(name string) error {
+		return saveIAMRevision(ctx, sys.store.IAMStorageAPI, getMappedPolicyPath(name, stsUser, false), &MappedPolicy{Version: 1, Policies: "readwrite"})
+	}
+	mustIAM(t, saveMapping(atLimit))
+	child, _, err := sys.NewServiceAccount(ctx, parent, nil, newServiceAccountOpts{})
+	mustIAM(t, err)
+
+	fresh := &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, sys.store.getUsersSysType())}
+	mustIAM(t, fresh.LoadIAMCache(ctx, false))
+	if u, ok := fresh.GetUser(child.AccessKey); !ok || u.Credentials.ParentUser != parent {
+		t.Fatal("service account missing or parent changed after cache reload")
+	}
+
+	err = saveMapping(parent)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		mustIAM(t, err)
+	} else if !iamConfigNameTooLong(getMappedPolicyPath(parent, stsUser, false), err) {
+		t.Fatalf("expected mapping name length error, got %v", err)
+	}
+}
+
 func TestIAMConfigNameTooLong(t *testing.T) {
 	long := iamConfigUsersPrefix + strings.Repeat("x", 256) + "/" + iamIdentityFile
 	short := iamConfigUsersPrefix + strings.Repeat("x", 200) + "/" + iamIdentityFile
@@ -218,7 +262,7 @@ func TestIAMConfigNameTooLong(t *testing.T) {
 		{"escaped DN", escaped, ObjectNameInvalid{Bucket: minioMetaBucket, Object: escaped}, runtime.GOOS != "windows"},
 		{"short component", short, ObjectNameInvalid{Bucket: minioMetaBucket, Object: short}, false},
 		{"exact component limit", limit, ObjectNameInvalid{Bucket: minioMetaBucket, Object: limit}, false},
-		{"unicode byte length", unicode, ObjectNameInvalid{Bucket: minioMetaBucket, Object: unicode}, false},
+		{"unicode byte length", unicode, ObjectNameInvalid{Bucket: minioMetaBucket, Object: unicode}, runtime.GOOS != "darwin" && runtime.GOOS != "windows"},
 		{"total path length", deep, ObjectNameInvalid{Bucket: minioMetaBucket, Object: deep}, false},
 		{"short drive path", short, errFileNameTooLong, false},
 		{"policy suffix at limit", getMappedPolicyPath(strings.Repeat("x", 250), stsUser, false), errFileNameTooLong, false},

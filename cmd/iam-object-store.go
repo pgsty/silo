@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -145,24 +146,37 @@ func decryptData(ctx context.Context, data []byte, objPath string) ([]byte, erro
 	return nil, err
 }
 
-// iamConfigNameUnstorable identifies valid keys with an ASCII component that
-// cannot be stored. Normalized LDAP DNs escape non-ASCII bytes. Byte length
-// alone is insufficient for Unicode filenames on macOS/Windows, and a
-// total-path limit can make an existing record unreadable after a move.
+// iamConfigNameUnstorable reports whether a valid key has a component
+// too long to store. Ignore total path length because a drive move may
+// put an existing record over that limit.
 //
-// The drives must not be asked about such a key: on an erasure set each one
-// fails with its own ENAMETOOLONG path error, the errors never agree, and the
-// object layer reports a read or write quorum failure instead of the length.
+// Check before contacting the drives. Their individual ENAMETOOLONG
+// errors include different paths and can surface as a quorum failure.
 func iamConfigNameUnstorable(objPath string) bool {
 	if checkBucketAndObjectNames(context.Background(), minioMetaBucket, objPath) != nil {
 		return false
 	}
 	for component := range strings.SplitSeq(objPath, SlashSeparator) {
-		if len(component) > 255 && utf8.RuneCountInString(component) == len(component) {
+		if iamConfigComponentTooLong(component, runtime.GOOS) {
 			return true
 		}
 	}
 	return false
+}
+
+// iamConfigComponentTooLong applies the drive's byte limit even when
+// checkPathLength counts fewer characters. On macOS and Windows, UTF-8
+// byte length alone only proves that an ASCII name is too long.
+func iamConfigComponentTooLong(component, goos string) bool {
+	if len(component) <= 255 {
+		return false
+	}
+	switch goos {
+	case globalMacOSName, globalWindowsOSName:
+		return utf8.RuneCountInString(component) == len(component)
+	default:
+		return true
+	}
 }
 
 // iamConfigNameTooLong identifies length errors for unstorable keys.
