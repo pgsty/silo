@@ -28,6 +28,7 @@ import (
 	"math/rand"
 	"net/http"
 	"path"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,7 @@ type TierConfigMgr struct {
 
 	Tiers           map[string]madmin.TierConfig `json:"tiers"`
 	lastRefreshedAt time.Time                    `msg:"-"`
+	generation      uint64                       `msg:"-"`
 }
 
 type tierMetrics struct {
@@ -479,33 +481,116 @@ func (config *TierConfigMgr) configReader(ctx context.Context) (*PutObjReader, *
 	return pReader, opts, nil
 }
 
+// publishLocked takes ownership of a private snapshot and its matching drivers.
+// A missing config object only advances the last successful refresh time.
+func (config *TierConfigMgr) publishLocked(next *TierConfigMgr) {
+	if next != nil {
+		config.Tiers = next.Tiers
+		config.drivercache = next.drivercache
+	}
+	config.generation++
+	config.lastRefreshedAt = UTCNow()
+}
+
 // Reload updates config by reloading remote tier config from config store.
 func (config *TierConfigMgr) Reload(ctx context.Context, objAPI ObjectLayer) error {
-	newConfig, err := loadTierConfig(ctx, objAPI)
+	return config.reload(ctx, objAPI, nil)
+}
 
-	config.Lock()
-	defer config.Unlock()
+// reload optionally prepares an empty private manager for an update. Publish
+// missed peer changes even if the caller's subsequent validation or save fails.
+func (config *TierConfigMgr) reload(ctx context.Context, objAPI ObjectLayer, draft *TierConfigMgr) error {
+	for {
+		config.RLock()
+		generation := config.generation
+		config.RUnlock()
 
-	switch err {
-	case nil:
-		break
-	case errConfigNotFound: // nothing to reload
-		// To maintain the invariance that lastRefreshedAt records the
-		// timestamp of last successful refresh
-		config.lastRefreshedAt = UTCNow()
+		next, err := loadTierConfig(ctx, objAPI)
+		if err != nil && err != errConfigNotFound {
+			return err
+		}
+		config.Lock()
+		if config.generation != generation {
+			// A commit or another refresh overtook this read.
+			config.Unlock()
+			continue
+		}
+		if draft == nil {
+			config.publishLocked(next)
+		} else {
+			config.prepareUpdateLocked(next, draft)
+		}
+		config.Unlock()
 		return nil
-	default:
+	}
+}
+
+func (config *TierConfigMgr) prepareUpdateLocked(stored, draft *TierConfigMgr) {
+	if stored != nil && !reflect.DeepEqual(config.Tiers, stored.Tiers) {
+		// Keep working drivers for tiers that the peer did not change.
+		for name, driver := range config.drivercache {
+			if tier, ok := stored.Tiers[name]; ok && reflect.DeepEqual(config.Tiers[name], tier) {
+				stored.drivercache[name] = driver
+			}
+		}
+		config.publishLocked(stored)
+	}
+	// Add and Remove change only the map. Edit copies its backend first.
+	maps.Copy(draft.Tiers, config.Tiers)
+}
+
+// update stages a single tier change against the stored configuration, including
+// any edits missed from peers. Remote probes run on a private manager, outside
+// both the live manager lock and the namespace lock protecting the shared file.
+func (config *TierConfigMgr) update(ctx context.Context, objAPI ObjectLayer, name string, change func(*TierConfigMgr) error) error {
+	next := NewTierConfigMgr()
+	if err := config.reload(ctx, objAPI, next); err != nil {
 		return err
 	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		before, existed := next.Tiers[name]
+		if err := change(next); err != nil {
+			return err
+		}
 
-	// Reset drivercache built using current config
-	clear(config.drivercache)
-	// Remove existing tier configs
-	clear(config.Tiers)
-	// Copy over the new tier configs
-	maps.Copy(config.Tiers, newConfig.Tiers)
-	config.lastRefreshedAt = UTCNow()
-	return nil
+		// GetObject and PutObject already lock the config object itself.
+		lock := objAPI.NewNSLock(minioMetaBucket, tierConfigPath+".lock")
+		held, err := lock.GetLock(ctx, globalOperationTimeout)
+		if err != nil {
+			return err
+		}
+		latest := NewTierConfigMgr()
+		if err := config.reload(held.Context(), objAPI, latest); err != nil {
+			lock.Unlock(held)
+			return err
+		}
+		if current, ok := latest.Tiers[name]; ok != existed || !reflect.DeepEqual(current, before) {
+			// Revalidate against the new target, including omitted credentials.
+			lock.Unlock(held)
+			next = latest
+			continue
+		}
+		defer lock.Unlock(held)
+
+		// Keep concurrent changes to other tiers. Only the probed tier has a
+		// cached driver in the private manager.
+		if tier, ok := next.Tiers[name]; ok {
+			latest.Tiers[name] = tier
+			latest.drivercache[name] = next.drivercache[name]
+		} else {
+			delete(latest.Tiers, name)
+		}
+		if err := latest.Save(held.Context(), objAPI); err != nil {
+			return err
+		}
+		config.Lock()
+		config.publishLocked(latest)
+		config.Unlock()
+		return nil
+	}
 }
 
 // Save saves tier configuration onto objAPI
@@ -514,7 +599,7 @@ func (config *TierConfigMgr) Save(ctx context.Context, objAPI ObjectLayer) error
 		return errServerNotInitialized
 	}
 
-	pr, opts, err := globalTierConfigMgr.configReader(ctx)
+	pr, opts, err := config.configReader(ctx)
 	if err != nil {
 		return err
 	}

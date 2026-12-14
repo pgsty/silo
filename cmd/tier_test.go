@@ -187,12 +187,18 @@ func TestListTiersAzureCopy(t *testing.T) {
 
 type tierConfigStore struct {
 	ObjectLayer
-	writes int
+	writes    int
+	beforePut func() error
 }
 
 func (s *tierConfigStore) PutObject(ctx context.Context, bucket, object string, data *PutObjReader, opts ObjectOptions) (ObjectInfo, error) {
 	if bucket == minioMetaBucket && object == tierConfigPath {
 		s.writes++
+		if s.beforePut != nil {
+			if err := s.beforePut(); err != nil {
+				return ObjectInfo{}, err
+			}
+		}
 	}
 	return s.ObjectLayer.PutObject(ctx, bucket, object, data, opts)
 }
@@ -304,8 +310,8 @@ func TestListTierHandlerRedaction(t *testing.T) {
 }
 
 func TestListTiersPersistence(t *testing.T) {
-	previousMgr, previousKMS := globalTierConfigMgr, GlobalKMS
-	t.Cleanup(func() { globalTierConfigMgr, GlobalKMS = previousMgr, previousKMS })
+	previousKMS := GlobalKMS
+	t.Cleanup(func() { GlobalKMS = previousKMS })
 	GlobalKMS = nil
 	src, dst := configPools(t, 1), configPools(t, 1)
 	for _, tc := range []struct {
@@ -324,9 +330,7 @@ func TestListTiersPersistence(t *testing.T) {
 				GlobalKMS = k
 				t.Cleanup(func() { GlobalKMS = nil })
 			}
-			// Save reads from globalTierConfigMgr. Bind the manager being listed.
 			mgr := NewTierConfigMgr()
-			globalTierConfigMgr = mgr
 			mgr.Tiers = tierListFixture(tc.secret)
 			want := tierListFixture(tc.secret)
 			if tc.legacy {
@@ -426,21 +430,37 @@ func mockTierProbe(t *testing.T, reject string) {
 	// A configured GCS emulator would skip validation of the malformed JSON.
 	t.Setenv("STORAGE_EMULATOR_HOST", "")
 	prev := globalRemoteTargetTransport
-	t.Cleanup(func() { globalRemoteTargetTransport = prev })
+	var mu sync.Mutex
+	objects := make(map[string]bool)
+	t.Cleanup(func() {
+		globalRemoteTargetTransport = prev
+		if reject != http.MethodDelete && len(objects) != 0 {
+			t.Error("tier probe left objects on the remote backend")
+		}
+	})
 	globalRemoteTargetTransport = batchLockTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Body != nil {
 			_, _ = io.Copy(io.Discard, r.Body)
 			r.Body.Close()
 		}
+		// An unversioned backend loses a key when any probe deletes it.
+		mu.Lock()
+		defer mu.Unlock()
+		key := r.URL.Host + r.URL.Path
 		code, body := http.StatusOK, ""
 		switch {
 		case r.URL.Query().Has("location"):
 			body = `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`
 		case r.Method == reject:
 			code, body = http.StatusForbidden, `<Error><Code>AccessDenied</Code></Error>`
+		case r.Method == http.MethodPut:
+			objects[key] = true
+		case r.Method == http.MethodGet && !objects[key]:
+			code, body = http.StatusNotFound, `<Error><Code>NoSuchKey</Code></Error>`
 		case r.Method == http.MethodGet:
 			body = "Silo!"
 		case r.Method == http.MethodDelete:
+			delete(objects, key)
 			code = http.StatusNoContent
 		}
 		header := make(http.Header)
@@ -533,6 +553,312 @@ func TestTierEditPreservesOmittedCredentials(t *testing.T) {
 	mustIAM(t, mgr.Edit(t.Context(), "S3", madmin.TierCreds{AccessKey: "FIXTURE_UNPAIRED"}))
 	if !reflect.DeepEqual(mgr.Tiers, tierEditFixture()) {
 		t.Fatal("partial S3 edit changed stored credentials or unrelated fields")
+	}
+}
+
+func TestTierHandlerPublishAfterSave(t *testing.T) {
+	prevMgr, prevObj, prevKMS := globalTierConfigMgr, newObjectLayerFn(), GlobalKMS
+	t.Cleanup(func() {
+		globalTierConfigMgr, GlobalKMS = prevMgr, prevKMS
+		setObjectLayer(prevObj)
+	})
+	ctx, sys, obj := prepareIAMRevisionFixture(t)
+	GlobalKMS = nil
+	mockTierProbe(t, "")
+	writer := iamAdminUser(ctx, t, sys, "tier-writer", "infraAdmin")
+	const path = adminPathPrefix + adminAPIVersionPrefix + "/tier"
+	api := adminAPIHandlers{}
+	keys := madmin.TierCreds{AccessKey: "FIXTURE_NEW_ID", SecretKey: "FIXTURE_NEW_SECRET"}
+	added := tierEditFixture()["S3"]
+	added.Name, added.S3.Bucket = "NEW", "fixture-new"
+
+	for _, tc := range []struct {
+		name, method, target string
+		payload              any
+		handler              http.HandlerFunc
+	}{
+		{"edit", http.MethodPost, path + "/S3", keys, api.EditTierHandler},
+		{"add", http.MethodPut, path + "?force=true", added, api.AddTierHandler},
+		{"remove", http.MethodDelete, path + "/S3?force=true", nil, api.RemoveTierHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := NewTierConfigMgr()
+			globalTierConfigMgr = mgr
+			mgr.Tiers = tierEditFixture()
+			mustIAM(t, mgr.Save(ctx, obj))
+			old, err := mgr.getDriver(ctx, "S3")
+			mustIAM(t, err)
+			before := tierEditFixture()
+			refreshed := mgr.refreshedAt()
+			checkOld := func() {
+				t.Helper()
+				if !mgr.TryRLock() {
+					t.Fatal("saving the tier configuration blocked readers")
+				}
+				defer mgr.RUnlock()
+				if !reflect.DeepEqual(mgr.Tiers, before) || mgr.lastRefreshedAt != refreshed {
+					t.Error("uncommitted change reached the live configuration")
+				}
+				if len(mgr.drivercache) != 1 || mgr.drivercache["S3"] != old {
+					t.Error("uncommitted change replaced or evicted the cached driver")
+				}
+			}
+			checkRestart := func(want map[string]madmin.TierConfig) {
+				t.Helper()
+				restarted := NewTierConfigMgr()
+				mustIAM(t, restarted.Reload(ctx, obj))
+				if !reflect.DeepEqual(restarted.Tiers, want) {
+					t.Error("unexpected persisted tiers after restart")
+				}
+				for _, name := range []string{"S3", added.Name} {
+					tier, ok := want[name]
+					if !ok {
+						continue
+					}
+					for _, current := range []*TierConfigMgr{mgr, restarted} {
+						d, err := current.getDriver(ctx, name)
+						mustIAM(t, err)
+						creds, err := d.(*warmBackendS3).client.GetCreds()
+						mustIAM(t, err)
+						if creds.AccessKeyID != tier.S3.AccessKey || creds.SecretAccessKey != tier.S3.SecretKey {
+							t.Errorf("driver credentials for %s differ from the saved configuration", name)
+						}
+					}
+				}
+			}
+			var putErr error = errDiskFull
+			store := &tierConfigStore{ObjectLayer: obj, beforePut: func() error {
+				checkOld()
+				return putErr
+			}}
+			setObjectLayer(store)
+			call := func(status int) {
+				t.Helper()
+				rec := iamAdminCall(t, writer, tc.method, tc.target, tc.payload, map[string]string{"tier": "S3"}, tc.handler)
+				assertIAMAdminStatus(t, tc.name, rec, status)
+				if status == http.StatusInternalServerError {
+					var reply APIErrorResponse
+					mustIAM(t, json.Unmarshal(rec.Body.Bytes(), &reply))
+					if reply.Code != errorCodes.ToAPIErr(ErrInternalError).Code {
+						t.Errorf("unexpected save failure code %s", reply.Code)
+					}
+				}
+			}
+			call(http.StatusInternalServerError)
+			checkOld()
+			checkRestart(before)
+			if store.writes != 1 {
+				t.Fatalf("expected one failed save, got %d writes", store.writes)
+			}
+
+			putErr = nil
+			call(http.StatusNoContent)
+			want := tierEditFixture()
+			switch tc.method {
+			case http.MethodPost:
+				want["S3"].S3.AccessKey, want["S3"].S3.SecretKey = keys.AccessKey, keys.SecretKey
+				if d := mgr.drivercache["S3"]; d == nil || d == old {
+					t.Error("successful edit did not install the new driver")
+				}
+			case http.MethodPut:
+				want[added.Name] = added
+				if mgr.drivercache[added.Name] == nil {
+					t.Error("successful add did not install the new driver")
+				}
+			case http.MethodDelete:
+				delete(want, "S3")
+				if mgr.drivercache["S3"] != nil {
+					t.Error("successful removal retained the old driver")
+				}
+			}
+			if store.writes != 2 || !reflect.DeepEqual(mgr.Tiers, want) || mgr.refreshedAt() == refreshed {
+				t.Error("successful retry did not publish the saved configuration")
+			}
+			checkRestart(want)
+		})
+	}
+}
+
+// Pause the first probe or snapshot read and let a second edit finish before
+// resuming it. Retries use the new state and must not pause again.
+func pauseTierOperation(t *testing.T, run func(pause func()) error) func() error {
+	t.Helper()
+	ready, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	pause := sync.OnceFunc(func() { close(ready); <-release })
+	resume := sync.OnceFunc(func() { close(release); <-done })
+	t.Cleanup(resume)
+	var err error
+	go func() {
+		defer close(done)
+		err = run(pause)
+	}()
+	select {
+	case <-ready:
+	case <-done:
+		t.Fatalf("operation returned before reaching the barrier: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("operation did not reach the barrier")
+	}
+	return func() error {
+		resume()
+		return err
+	}
+}
+
+func TestTierConcurrentUpdates(t *testing.T) {
+	type pauseProbeKey struct{}
+	obj := configPools(t, 1)
+	first := madmin.TierCreds{AccessKey: "FIXTURE_FIRST_ID", SecretKey: "FIXTURE_FIRST_SECRET"}
+	second := madmin.TierCreds{AccessKey: "FIXTURE_SECOND_ID", SecretKey: "FIXTURE_SECOND_SECRET"}
+	for _, tc := range []struct {
+		name, target string
+		putErr       error
+	}{
+		{"failed-save", "S3", errDiskFull},
+		{"partial-edit", "S3", nil},
+		{"other-tier", "OTHER", nil},
+		{"stale-reload", "S3", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockTierProbe(t, "")
+			transport := globalRemoteTargetTransport
+			globalRemoteTargetTransport = batchLockTransport(func(r *http.Request) (*http.Response, error) {
+				// Pause A after its PUT. B must be able to PUT, GET and DELETE
+				// without removing the object that A is about to read.
+				if pause, ok := r.Context().Value(pauseProbeKey{}).(func()); ok && r.Method == http.MethodGet {
+					pause()
+				}
+				return transport.RoundTrip(r)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			mgr := NewTierConfigMgr()
+			mgr.Tiers = tierEditFixture()
+			mustIAM(t, mgr.Save(ctx, obj))
+			finish := pauseTierOperation(t, func(pause func()) error {
+				if tc.name == "stale-reload" {
+					store := batchDiscoveryLayer{read: func(ctx context.Context, path string) ([]byte, error) {
+						data, err := readConfig(ctx, obj, path)
+						pause()
+						return data, err
+					}}
+					return mgr.Reload(ctx, store)
+				}
+				creds := first
+				if tc.name == "partial-edit" {
+					creds.SecretKey = "" // Must retain the pair committed by the second edit.
+				}
+				store := &tierConfigStore{ObjectLayer: obj, beforePut: func() error { return tc.putErr }}
+				probeCtx := context.WithValue(ctx, pauseProbeKey{}, pause)
+				return mgr.update(probeCtx, store, "S3", func(next *TierConfigMgr) error {
+					return next.Edit(probeCtx, "S3", creds)
+				})
+			})
+			if !mgr.TryRLock() {
+				t.Fatal("pending probe or reload blocked live readers")
+			}
+			mgr.RUnlock()
+			mustIAM(t, mgr.update(ctx, obj, tc.target, func(next *TierConfigMgr) error {
+				return next.Edit(ctx, tc.target, second)
+			}))
+			driver := mgr.drivercache[tc.target]
+			if err := finish(); !errors.Is(err, tc.putErr) {
+				t.Fatalf("first operation returned %v, want %v", err, tc.putErr)
+			}
+			if tc.putErr != nil && (driver == nil || mgr.drivercache[tc.target] != driver) {
+				t.Error("a failed save displaced the concurrently committed driver")
+			}
+			want := tierEditFixture()
+			want[tc.target].S3.AccessKey, want[tc.target].S3.SecretKey = second.AccessKey, second.SecretKey
+			if tc.name == "other-tier" {
+				want["S3"].S3.AccessKey, want["S3"].S3.SecretKey = first.AccessKey, first.SecretKey
+			}
+			stored, err := loadTierConfig(ctx, obj)
+			mustIAM(t, err)
+			if !reflect.DeepEqual(mgr.Tiers, want) || !reflect.DeepEqual(stored.Tiers, want) {
+				t.Error("a concurrent update was lost in memory or on disk")
+			}
+		})
+	}
+}
+
+func TestTierUpdateAfterMissedNotification(t *testing.T) {
+	mockTierProbe(t, "")
+	ctx := t.Context()
+	obj := configPools(t, 1)
+	mgr, peer := NewTierConfigMgr(), NewTierConfigMgr()
+	mgr.Tiers = tierEditFixture()
+	mustIAM(t, mgr.Save(ctx, obj))
+	old, err := mgr.getDriver(ctx, "S3")
+	mustIAM(t, err)
+	other, err := mgr.getDriver(ctx, "OTHER")
+	mustIAM(t, err)
+
+	// The peer commits an addition without notifying this manager.
+	added := tierEditFixture()["S3"]
+	added.Name, added.S3.Bucket = "NEW", "fixture-new"
+	add := func(next *TierConfigMgr) error { return next.Add(ctx, added, true) }
+	mustIAM(t, peer.update(ctx, obj, added.Name, add))
+	if err := mgr.update(ctx, obj, added.Name, add); !errors.Is(err, errTierAlreadyExists) {
+		t.Fatalf("duplicate add returned %v", err)
+	}
+	if !reflect.DeepEqual(mgr.Tiers, peer.Tiers) || mgr.drivercache["S3"] != old || mgr.drivercache["OTHER"] != other {
+		t.Error("rejected add missed the committed tier or evicted unchanged drivers")
+	}
+
+	// A second missed notification changes only OTHER. A failed local save
+	// must retain that change without installing the candidate for S3.
+	mustIAM(t, peer.update(ctx, obj, "OTHER", func(next *TierConfigMgr) error {
+		return next.Edit(ctx, "OTHER", madmin.TierCreds{AccessKey: "FIXTURE_PEER_ID", SecretKey: "FIXTURE_PEER_SECRET"})
+	}))
+	store := &tierConfigStore{ObjectLayer: obj, beforePut: func() error { return errDiskFull }}
+	err = mgr.update(ctx, store, "S3", func(next *TierConfigMgr) error {
+		return next.Edit(ctx, "S3", madmin.TierCreds{AccessKey: "FIXTURE_LOCAL_ID", SecretKey: "FIXTURE_LOCAL_SECRET"})
+	})
+	if !errors.Is(err, errDiskFull) {
+		t.Fatalf("local save returned %v", err)
+	}
+	stored, err := loadTierConfig(ctx, obj)
+	mustIAM(t, err)
+	if !reflect.DeepEqual(mgr.Tiers, peer.Tiers) || !reflect.DeepEqual(stored.Tiers, peer.Tiers) ||
+		mgr.drivercache["S3"] != old || mgr.drivercache["OTHER"] == other {
+		t.Error("failed local edit diverged from the peer configuration or retained a stale driver")
+	}
+}
+
+func TestTierConcurrentInitialAdds(t *testing.T) {
+	mockTierProbe(t, "")
+	obj := configPools(t, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	fixture := tierEditFixture()
+	want := map[string]madmin.TierConfig{"S3": fixture["S3"], "OTHER": fixture["OTHER"], "MINIO": fixture["MINIO"]}
+	// Independent managers share a single config object. Start their commits
+	// together after all three have observed the missing object and probed.
+	var writers, staged sync.WaitGroup
+	staged.Add(len(want))
+	for name, tier := range want {
+		writers.Go(func() {
+			ready := sync.OnceFunc(staged.Done)
+			defer ready()
+			err := NewTierConfigMgr().update(ctx, obj, name, func(next *TierConfigMgr) error {
+				if err := next.Add(ctx, tier, true); err != nil {
+					return err
+				}
+				ready()
+				staged.Wait()
+				return nil
+			})
+			if err != nil {
+				t.Errorf("add %s: %v", name, err)
+			}
+		})
+	}
+	writers.Wait()
+	stored, err := loadTierConfig(ctx, obj)
+	mustIAM(t, err)
+	if !reflect.DeepEqual(stored.Tiers, want) {
+		t.Error("concurrent initial adds lost a tier")
 	}
 }
 

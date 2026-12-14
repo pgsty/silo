@@ -44,11 +44,12 @@ type WarmBackend interface {
 	InUse(ctx context.Context) (bool, error)
 }
 
-const probeObject = "probeobject"
-
 // checkWarmBackend checks if tier config credentials have sufficient privileges
 // to perform all operations defined in the WarmBackend interface.
 func checkWarmBackend(ctx context.Context, w WarmBackend) error {
+	// Concurrent checks can share an unversioned bucket and prefix. Each
+	// check must read and remove only its own object.
+	probeObject := "probeobject-" + mustGetUUID()
 	remoteVersionID, err := w.Put(ctx, probeObject, strings.NewReader("Silo!"), 5)
 	if err != nil {
 		if _, ok := err.(BackendDown); ok {
@@ -63,6 +64,8 @@ func checkWarmBackend(ctx context.Context, w WarmBackend) error {
 	r, err := w.Get(ctx, probeObject, "", WarmBackendGetOpts{})
 	xhttp.DrainBody(r)
 	if err != nil {
+		// Clean up the successful PUT without masking the read failure.
+		_ = w.Remove(ctx, probeObject, remoteVersionID)
 		if _, ok := err.(BackendDown); ok {
 			return err
 		}
