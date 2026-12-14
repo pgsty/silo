@@ -191,7 +191,7 @@ func hasSpaceBE(s string) bool {
 }
 
 func request2BucketObjectName(r *http.Request) (bucketName, objectName string) {
-	path, err := getResource(r.URL.Path, r.Host, globalDomainNames)
+	path, err := getResource(r.URL.Path, getHost(r), globalDomainNames)
 	if err != nil {
 		logger.CriticalIf(GlobalContext, err)
 	}

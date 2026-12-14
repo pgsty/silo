@@ -19,8 +19,8 @@ package cmd
 
 import (
 	"errors"
-	"net"
 	"net/http"
+	"strings"
 
 	consoleapi "github.com/minio/console/api"
 	xhttp "github.com/minio/minio/internal/http"
@@ -78,6 +78,17 @@ func getHost(r *http.Request) string {
 		return r.URL.Host
 	}
 	return r.Host
+}
+
+// virtualHostBucket follows mux's Host matcher for a domain without a port.
+// Keep the reserved service name on path-style routes in every deployment.
+func virtualHostBucket(host, domain string) (string, bool) {
+	host, _, _ = strings.Cut(host, ":")
+	bucket, ok := strings.CutSuffix(host, "."+domain)
+	if !ok || bucket == "" || bucket == minioReservedBucket {
+		return "", false
+	}
+	return bucket, true
 }
 
 func notImplementedHandler(w http.ResponseWriter, r *http.Request) {
@@ -259,28 +270,10 @@ func registerAPIRouter(router *mux.Router) {
 
 	var routers []*mux.Router
 	for _, domainName := range globalDomainNames {
-		if IsKubernetes() {
-			routers = append(routers, apiRouter.MatcherFunc(func(r *http.Request, match *mux.RouteMatch) bool {
-				host, _, err := net.SplitHostPort(getHost(r))
-				if err != nil {
-					host = r.Host
-				}
-				// Make sure to skip matching minio.<domain>` this is
-				// specifically meant for operator/k8s deployment
-				// The reason we need to skip this is for a special
-				// usecase where we need to make sure that
-				// minio.<namespace>.svc.<cluster_domain> is ignored
-				// by the bucketDNS style to ensure that path style
-				// is available and honored at this domain.
-				//
-				// All other `<bucket>.<namespace>.svc.<cluster_domain>`
-				// makes sure that buckets are routed through this matcher
-				// to match for `<bucket>`
-				return host != minioReservedBucket+"."+domainName
-			}).Host("{bucket:.+}."+domainName).Subrouter())
-		} else {
-			routers = append(routers, apiRouter.Host("{bucket:.+}."+domainName).Subrouter())
-		}
+		routers = append(routers, apiRouter.MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
+			_, ok := virtualHostBucket(getHost(r), domainName)
+			return ok
+		}).Host("{bucket:.+}."+domainName).Subrouter())
 	}
 	routers = append(routers, apiRouter.PathPrefix("/{bucket}").Subrouter())
 

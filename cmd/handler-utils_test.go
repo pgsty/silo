@@ -23,6 +23,7 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/minio/minio/internal/config"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/mux"
 )
 
 // Tests validate bucket LocationConstraint.
@@ -376,6 +378,8 @@ func TestGetResource(t *testing.T) {
 		expectedResource string
 	}{
 		{"/a/b/c", "test.mydomain.com", []string{"mydomain.com"}, "/test/a/b/c"},
+		{"/a/b/c", "test.mydomain.com:9000", []string{"mydomain.com"}, "/test/a/b/c"},
+		{"/a/b/c", "[test.mydomain.com]:9000", []string{"mydomain.com"}, "/a/b/c"},
 		{"/a/b/c", "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:17000", []string{"mydomain.com"}, "/a/b/c"},
 		{"/a/b/c", "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]", []string{"mydomain.com"}, "/a/b/c"},
 		{"/a/b/c", "192.168.1.1:9000", []string{"mydomain.com"}, "/a/b/c"},
@@ -389,6 +393,43 @@ func TestGetResource(t *testing.T) {
 		}
 		if gotResource != test.expectedResource {
 			t.Fatalf("test %d: expected %s got %s", i+1, test.expectedResource, gotResource)
+		}
+	}
+	if _, err := getResource("/", "test.mydomain.com:invalid", []string{"mydomain.com"}); err == nil {
+		t.Error("expected invalid port to be rejected")
+	}
+}
+
+func TestBucketHostRouting(t *testing.T) {
+	saved := globalDomainNames
+	globalDomainNames = []string{"s3.example.org", "storage.example.org"}
+	t.Cleanup(func() { globalDomainNames = saved })
+
+	router := mux.NewRouter().SkipClean(true).UseEncodedPath()
+	registerAPIRouter(router)
+	for _, tc := range []struct {
+		host, target   string
+		bucket, object string
+	}{
+		{"s3.example.org", "/photos/cover.jpg", "photos", "cover.jpg"},
+		{"photos.s3.example.org", "/cover.jpg", "photos", "cover.jpg"},
+		{"team.photos.storage.example.org:9000", "/cover.jpg", "team.photos", "cover.jpg"},
+		{minioReservedBucket + ".s3.example.org", "/photos/cover.jpg", "photos", "cover.jpg"},
+		{minioReservedBucket + ".storage.example.org:9000", "/photos/cover.jpg", "photos", "cover.jpg"},
+		{"gateway.example.org", "https://photos.s3.example.org/cover.jpg", "photos", "cover.jpg"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		r.Host = tc.host
+		var match mux.RouteMatch
+		if !router.Match(r, &match) {
+			t.Errorf("no route for %s %s", tc.host, tc.target)
+			continue
+		}
+		if match.Vars["bucket"] != tc.bucket || match.Vars["object"] != tc.object {
+			t.Errorf("route for %s %s: got %v, want %s/%s", tc.host, tc.target, match.Vars, tc.bucket, tc.object)
+		}
+		if bucket, object := request2BucketObjectName(r); bucket != tc.bucket || object != tc.object {
+			t.Errorf("resource for %s %s: got %s/%s, want %s/%s", tc.host, tc.target, bucket, object, tc.bucket, tc.object)
 		}
 	}
 }

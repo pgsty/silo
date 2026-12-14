@@ -184,7 +184,7 @@ var redirectPrefixes = map[string]struct{}{
 // serves only limited purpose on redirect-handler for
 // browser requests.
 func getRedirectLocation(r *http.Request) *xnet.URL {
-	resource, err := getResource(r.URL.Path, r.Host, globalDomainNames)
+	resource, err := getResource(r.URL.Path, getHost(r), globalDomainNames)
 	if err != nil {
 		return nil
 	}

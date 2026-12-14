@@ -172,7 +172,7 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		return ErrExpiredPresignRequest
 	}
 
-	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
+	encodedResource, err = getResource(encodedResource, getHost(r), globalDomainNames)
 	if err != nil {
 		return ErrInvalidRequest
 	}
@@ -268,7 +268,7 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 		return ErrInvalidQueryParams
 	}
 
-	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
+	encodedResource, err = getResource(encodedResource, getHost(r), globalDomainNames)
 	if err != nil {
 		return ErrInvalidRequest
 	}

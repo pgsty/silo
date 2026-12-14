@@ -369,7 +369,7 @@ func collectInternodeStats(f http.HandlerFunc) http.HandlerFunc {
 
 func collectAPIStats(api string, f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		resource, err := getResource(r.URL.Path, r.Host, globalDomainNames)
+		resource, err := getResource(r.URL.Path, getHost(r), globalDomainNames)
 		if err != nil {
 			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 
@@ -413,21 +413,15 @@ func getResource(path string, host string, domains []string) (string, error) {
 		return path, nil
 	}
 
-	// If virtual-host-style is enabled construct the "resource" properly.
-	xhost, err := xnet.ParseHost(host)
-	if err != nil {
+	// Validate the host, but match its original spelling just as the router does.
+	if _, err := xnet.ParseHost(host); err != nil {
 		return "", err
 	}
 
 	for _, domain := range domains {
-		if xhost.Name == minioReservedBucket+"."+domain {
-			continue
+		if bucket, ok := virtualHostBucket(host, domain); ok {
+			return SlashSeparator + pathJoin(bucket, path), nil
 		}
-		if !strings.HasSuffix(xhost.Name, "."+domain) {
-			continue
-		}
-		bucket := strings.TrimSuffix(xhost.Name, "."+domain)
-		return SlashSeparator + pathJoin(bucket, path), nil
 	}
 	return path, nil
 }
