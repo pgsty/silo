@@ -182,3 +182,33 @@ func TestCheckValidKeysDoesNotLeakValues(t *testing.T) {
 		assertRedacted(t, c.CheckValidKeys(subSys, nil))
 	})
 }
+
+func TestIsSensitiveEnv(t *testing.T) {
+	original := HelpSubSysMap
+	t.Cleanup(func() { HelpSubSysMap = original })
+	HelpSubSysMap = map[string]HelpKVS{
+		"test_service": {
+			{Key: "account", Sensitive: true},
+			{Key: "auth_data", Secret: true},
+			{Key: "accounts"},
+		},
+	}
+
+	for _, tt := range []struct {
+		param, target string
+		want          bool
+	}{
+		{"account", Default, true},
+		{"account", "west_1", true},
+		{"auth_data", Default, true},
+		{"auth_data", "west_1", true},
+		{"accounts", Default, false},
+		{"accounts", "west_1", false},
+		{"auth", Default, false},
+	} {
+		name := getEnvVarName("test_service", tt.target, tt.param)
+		if got := IsSensitiveEnv(name); got != tt.want {
+			t.Errorf("IsSensitiveEnv(%q) = %t, want %t", name, got, tt.want)
+		}
+	}
+}

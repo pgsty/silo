@@ -34,6 +34,9 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/config"
+	"github.com/minio/minio/internal/event/target"
+	"github.com/minio/minio/internal/kms"
 	"github.com/minio/mux"
 )
 
@@ -300,6 +303,40 @@ func TestAdminServerInfo(t *testing.T) {
 
 	if results.Region != globalMinioDefaultRegion {
 		t.Errorf("Expected %s, got %s", globalMinioDefaultRegion, results.Region)
+	}
+}
+
+func TestServerInfoEnvironment(t *testing.T) {
+	const redacted = "*** EXISTS, REDACTED ***"
+	tests := []struct {
+		name, value, want string
+	}{
+		{config.EnvRootUser, "operator", redacted},
+		{"_" + config.EnvRootUser, "operator", redacted},
+		{config.EnvRootPasswordFile, "root.txt", redacted},
+		{config.EnvSecretKeyFile, "key.txt", redacted},
+		{config.EnvCertPassword, "example", redacted},
+		{config.EnvMinIOPrometheusAuthToken, "example", redacted},
+		{kms.EnvKMSAPIKey, "example", redacted},
+		{target.EnvPostgresConnectionString, "dbname=events", redacted},
+		{target.EnvPostgresConnectionString + "_west", "dbname=archive", redacted},
+		{"_" + target.EnvNATSNKeySeed + "_west", "seed.txt", redacted},
+		{config.EnvMinIOPrometheusURL, " https://reader@example.org/metrics ", redacted},
+		{config.EnvSiteName, "env://reader:example@example.org/site", redacted},
+		{config.EnvBrowserRedirectURL, "https://example.org/ui?mode=a=b", "https://example.org/ui?mode=a=b"},
+		{target.EnvPostgresTable + "_west", "events", "events"},
+		{"_" + config.EnvSiteRegion, "us-west-1", "us-west-1"},
+		{config.EnvMinIOPrometheusJobID, "", ""},
+	}
+	for _, tt := range tests {
+		t.Setenv(tt.name, tt.value)
+	}
+
+	vars := getLocalServerProperty(nil, nil, false).MinioEnvVars
+	for _, tt := range tests {
+		if got, ok := vars[tt.name]; !ok || got != tt.want {
+			t.Errorf("%s: got %q (present=%t), want %q", tt.name, got, ok, tt.want)
+		}
 	}
 }
 

@@ -20,6 +20,7 @@ package cmd
 import (
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -32,6 +33,31 @@ import (
 	"github.com/minio/minio/internal/kms"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 )
+
+func isSensitiveServerEnv(key, value string) bool {
+	// The env:// cache adds one underscore to the original variable name.
+	name := strings.TrimPrefix(key, "_")
+	switch name {
+	case config.EnvAccessKey, config.EnvSecretKey, config.EnvRootUser, config.EnvRootPassword,
+		config.EnvMinIOSubnetAPIKey, kms.EnvKMSSecretKey:
+		return true
+	}
+
+	// Some settings are read directly without a config help entry.
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, "key") || strings.Contains(lower, "password") ||
+		strings.Contains(lower, "passwd") || strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "token") || config.IsSensitiveEnv(name) {
+		return true
+	}
+
+	// Even an otherwise public setting may be a URL with user information.
+	if !strings.Contains(value, "@") {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(value))
+	return err == nil && u.User != nil
+}
 
 // getLocalServerProperty - returns madmin.ServerProperties for only the
 // local endpoints from given list of endpoints
@@ -130,29 +156,13 @@ func getLocalServerProperty(endpointServerPools EndpointServerPools, r *http.Req
 		return math.MaxInt // this indicates that its unset.
 	}()
 
-	sensitive := map[string]struct{}{
-		config.EnvAccessKey:         {},
-		config.EnvSecretKey:         {},
-		config.EnvRootUser:          {},
-		config.EnvRootPassword:      {},
-		config.EnvMinIOSubnetAPIKey: {},
-		kms.EnvKMSSecretKey:         {},
-	}
 	for _, v := range os.Environ() {
 		if !strings.HasPrefix(v, "MINIO") && !strings.HasPrefix(v, "_MINIO") {
 			continue
 		}
-		split := strings.SplitN(v, "=", 2)
-		key := split[0]
-		value := ""
-		if len(split) > 1 {
-			value = split[1]
-		}
-
-		// Do not send sensitive creds.
-		if _, ok := sensitive[key]; ok || strings.Contains(strings.ToLower(key), "password") || strings.HasSuffix(strings.ToLower(key), "key") {
-			props.MinioEnvVars[key] = "*** EXISTS, REDACTED ***"
-			continue
+		key, value, _ := strings.Cut(v, "=")
+		if isSensitiveServerEnv(key, value) {
+			value = "*** EXISTS, REDACTED ***"
 		}
 		props.MinioEnvVars[key] = value
 	}

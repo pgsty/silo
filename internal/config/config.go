@@ -1176,6 +1176,30 @@ func getEnvVarName(subSys, target, param string) string {
 		Default, target)
 }
 
+// IsSensitiveEnv reports whether a default or named target's environment
+// variable corresponds to a parameter marked sensitive or secret in config help.
+func IsSensitiveEnv(name string) bool {
+	for subSys, params := range HelpSubSysMap {
+		if subSys == "" { // The top-level entries describe subsystems, not parameters.
+			continue
+		}
+		param, ok := strings.CutPrefix(name, EnvPrefix+strings.ToUpper(subSys)+Default)
+		if !ok {
+			continue
+		}
+		for _, kv := range params {
+			if !kv.Sensitive && !kv.Secret {
+				continue
+			}
+			key := strings.ToUpper(kv.Key)
+			if param == key || strings.HasPrefix(param, key+Default) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 var resolvableSubsystems = set.CreateStringSet(IdentityOpenIDSubSys, IdentityLDAPSubSys, PolicyPluginSubSys)
 
 // ValueSource represents the source of a config parameter value.
