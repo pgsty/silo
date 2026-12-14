@@ -415,6 +415,147 @@ func TestParseBucketPolicyStrictRejectsAmbiguousWildcardResources(t *testing.T) 
 	}
 }
 
+func TestGetConditionValuesBuiltinGroups(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	const statements = `{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::batch-authz/*"],
+		"Condition":{"ForAnyValue:StringEquals":{"aws:groups":"readers"}}},
+		{"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::batch-authz/*"],
+		"Condition":{"StringEquals":{"aws:groups":"on-leave"}}}`
+	user, sub := batchContextUser(t, f, "group-condition", statements)
+	req := batchContextRead(f)
+	r, err := http.NewRequest(http.MethodGet, "/"+req.bucket+"/"+req.object, nil)
+	mustIAM(t, err)
+
+	checkGroups := func(cred auth.Credentials, want ...string) {
+		t.Helper()
+		p := batchJobPrincipal{
+			accessKey: cred.AccessKey, parentUser: cred.ParentUser,
+			temp: cred.IsTemp(), service: cred.IsServiceAccount(),
+			claims: cred.Claims, groups: cred.Groups,
+		}
+		for source, values := range map[string]map[string][]string{
+			"request": getConditionValues(r, "", cred),
+			"batch":   p.conditionValues(req),
+		} {
+			if got, ok := values["groups"]; ok != (len(want) > 0) || !slices.Equal(got, want) {
+				t.Errorf("%s groups for %s = %v (present %v), want %v", source, cred.AccessKey, got, ok, want)
+			}
+		}
+	}
+	checkRead := func(want bool) {
+		t.Helper()
+		allowed := f.sys.isAllowedLocally(policy.Args{
+			AccountName: user.AccessKey, Action: req.action, BucketName: req.bucket, ObjectName: req.object,
+			ConditionValues: getConditionValues(r, "", user),
+		})
+		if allowed != want {
+			t.Errorf("request allowed = %v, want %v", allowed, want)
+		}
+		if err := sub.authorize(f.ctx, req); (want && err != nil) || (!want && !isBatchJobAuthzError(err)) {
+			t.Errorf("batch authorization returned %v, want allowed = %v", err, want)
+		}
+	}
+
+	members := []string{user.AccessKey}
+	checkGroups(user)
+	checkRead(false)
+	_, err = f.sys.AddUsersToGroup(f.ctx, "readers", members)
+	mustIAM(t, err)
+	checkRead(true)
+	_, err = f.sys.SetGroupStatus(f.ctx, "readers", false)
+	mustIAM(t, err)
+	checkGroups(user)
+	checkRead(false)
+	_, err = f.sys.SetGroupStatus(f.ctx, "readers", true)
+	mustIAM(t, err)
+	checkGroups(user, "readers")
+	checkRead(true)
+
+	_, err = f.sys.AddUsersToGroup(f.ctx, "on-leave", members)
+	mustIAM(t, err)
+	checkGroups(user, "on-leave", "readers")
+	checkRead(false)
+
+	service := auth.Credentials{
+		AccessKey: "service", ParentUser: user.AccessKey,
+		Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType},
+	}
+	temp := auth.Credentials{
+		AccessKey: "session", ParentUser: user.AccessKey,
+		SessionToken: "session", Expiration: UTCNow().Add(time.Hour),
+	}
+	checkGroups(service, "on-leave", "readers")
+	checkGroups(temp, "on-leave", "readers")
+
+	// The disabled group must not be the first value for policy variables.
+	// Policy mapping separately denies access while a group is disabled.
+	_, err = f.sys.SetGroupStatus(f.ctx, "on-leave", false)
+	mustIAM(t, err)
+	checkGroups(user, "readers")
+	checkGroups(service, "readers")
+	checkRead(false)
+	_, err = f.sys.SetGroupStatus(f.ctx, "on-leave", true)
+	mustIAM(t, err)
+	checkGroups(user, "on-leave", "readers")
+	checkRead(false)
+
+	temp.Groups = []string{"team-z", "team-a"}
+	checkGroups(temp, "team-z", "team-a")
+	temp.Claims = map[string]any{"groups": "single"}
+	checkGroups(temp, "single")
+	temp.Claims["groups"] = []any{"second", "first"}
+	checkGroups(temp, "second", "first")
+	temp.Claims = map[string]any{"ldapgroups": "directory"}
+	checkGroups(temp, "directory")
+
+	_, err = f.sys.RemoveUsersFromGroup(f.ctx, "on-leave", members)
+	mustIAM(t, err)
+	checkGroups(service, "readers")
+	checkRead(true)
+	_, err = f.sys.RemoveUsersFromGroup(f.ctx, "readers", members)
+	mustIAM(t, err)
+	checkGroups(user)
+	checkRead(false)
+}
+
+func TestPolicyConditionGroupsLocalUsers(t *testing.T) {
+	backend := newIAMObjectStore(nil, MinIOUsersSysType)
+	sys := &IAMSys{store: &IAMStoreSys{IAMStorageAPI: backend}}
+	// The membership index alone does not establish a local identity.
+	root := globalActiveCred.AccessKey
+	for _, cred := range []auth.Credentials{
+		{AccessKey: root, SecretKey: "root-secret"},
+		{AccessKey: "local", SecretKey: "local-secret"},
+		{AccessKey: "disabled", SecretKey: "disabled-secret", Status: auth.AccountOff},
+		{
+			AccessKey: "service", SecretKey: "service-secret", ParentUser: "local",
+			Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType},
+		},
+	} {
+		backend.iamUsersMap[cred.AccessKey] = newUserIdentity(cred)
+	}
+	backend.iamGroupsMap["staff"] = newGroupInfo([]string{root, "local", "disabled", "service", "virtual"})
+	backend.buildUserGroupMemberships()
+
+	if got := sys.policyConditionGroups("local"); !slices.Equal(got, []string{"staff"}) {
+		t.Fatalf("local groups = %v, want [staff]", got)
+	}
+	for _, name := range []string{"", root, "disabled", "service", "virtual"} {
+		if got := sys.policyConditionGroups(name); len(got) != 0 {
+			t.Errorf("unexpected local groups for %q: %v", name, got)
+		}
+	}
+	backend.usersSysType = LDAPUsersSysType
+	if got := sys.policyConditionGroups("local"); len(got) != 0 {
+		t.Errorf("unexpected local groups in LDAP mode: %v", got)
+	}
+	for _, unready := range []*IAMSys{nil, NewIAMSys()} {
+		if got := unready.policyConditionGroups("local"); len(got) != 0 {
+			t.Errorf("unexpected groups before initialization: %v", got)
+		}
+	}
+}
+
 func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 	nullVersionID, err := condition.NewNullFunc(condition.S3VersionID.ToKey(), true)
 	if err != nil {

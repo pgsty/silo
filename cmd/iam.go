@@ -2382,6 +2382,30 @@ func (sys *IAMSys) PolicyDBGet(name string, groups ...string) ([]string, error) 
 	return sys.store.PolicyDBGet(name, groups...)
 }
 
+// policyConditionGroups reads the effective memberships of a local user
+// or parent from the same cache as policyDBGet. Virtual parents have no
+// regular user record and get their groups from their credentials.
+func (sys *IAMSys) policyConditionGroups(name string) []string {
+	if name == "" || name == globalActiveCred.AccessKey || !sys.Initialized() || sys.store.getUsersSysType() == LDAPUsersSysType {
+		return nil
+	}
+
+	cache := sys.store.rlock()
+	defer sys.store.runlock()
+	user, ok := cache.cachedRegularUser(name)
+	if !ok || user.Credentials.ParentUser != "" || !user.Credentials.IsValid() {
+		return nil
+	}
+	groups := cache.effectiveUserGroups(name)
+	// Disabling a group keeps its membership records for later reactivation.
+	groups = slices.DeleteFunc(groups, func(group string) bool {
+		return cache.iamGroupsMap[group].Status == statusDisabled
+	})
+	// Policy variables use the first value, so keep the order stable.
+	slices.Sort(groups)
+	return groups
+}
+
 const sessionPolicyNameExtracted = policy.SessionPolicyName + "-extracted"
 
 // Ready reports whether IAM has completed its first cache load.

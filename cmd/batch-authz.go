@@ -428,22 +428,7 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 	for k, v := range req.values {
 		values[k] = v
 	}
-	if grpsVal, ok := p.claims["groups"]; ok {
-		if grpsIs, ok := grpsVal.([]any); ok {
-			var grps []string
-			for _, gI := range grpsIs {
-				if g, ok := gI.(string); ok {
-					grps = append(grps, g)
-				}
-			}
-			if len(grps) > 0 {
-				values["groups"] = grps
-			}
-		}
-	}
-	if _, ok := values["groups"]; !ok && len(p.groups) > 0 {
-		values["groups"] = p.groups
-	}
+	setGroupConditionValues(values, username, p.claims, p.groups)
 	return values
 }
 

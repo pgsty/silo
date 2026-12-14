@@ -255,11 +255,37 @@ func (c *requestConditions) forEvaluation(existingTags string) map[string][]stri
 	return c.values
 }
 
+// setGroupConditionValues gives claims precedence over credential groups.
+// String claims are already in values. Built-in users and their derived
+// credentials can instead have memberships recorded only in IAM.
+func setGroupConditionValues(values map[string][]string, username string, claims map[string]any, groups []string) {
+	if list, ok := claims["groups"].([]any); ok {
+		var claimed []string
+		for _, item := range list {
+			if group, ok := item.(string); ok {
+				claimed = append(claimed, group)
+			}
+		}
+		if len(claimed) > 0 {
+			values["groups"] = claimed
+			return
+		}
+	}
+	if _, ok := values["groups"]; ok {
+		return
+	}
+	if len(groups) == 0 {
+		groups = globalIAMSys.policyConditionGroups(username)
+	}
+	if len(groups) > 0 {
+		values["groups"] = groups
+	}
+}
+
 func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, requestTags *string, uploadFields http.Header) requestConditions {
 	var (
 		username = cred.AccessKey
 		claims   = cred.Claims
-		groups   = cred.Groups
 	)
 
 	if cred.IsTemp() || cred.IsServiceAccount() {
@@ -439,28 +465,7 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 		}
 	}
 
-	// Add groups claim which could be a list. This will ensure that the claim
-	// `jwt:groups` works.
-	if grpsVal, ok := claims["groups"]; ok {
-		if grpsIs, ok := grpsVal.([]any); ok {
-			grps := []string{}
-			for _, gI := range grpsIs {
-				if g, ok := gI.(string); ok {
-					grps = append(grps, g)
-				}
-			}
-			if len(grps) > 0 {
-				args["groups"] = grps
-			}
-		}
-	}
-
-	// if not claim groups are available use the one with auth.Credentials
-	if _, ok := args["groups"]; !ok {
-		if len(groups) > 0 {
-			args["groups"] = groups
-		}
-	}
+	setGroupConditionValues(args, username, claims, cred.Groups)
 
 	// SSE reads one value from the request headers, or from the signed form
 	// fields for POST uploads. Expose that same input, preserving presence
