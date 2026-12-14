@@ -2,6 +2,8 @@ package jstream
 
 import (
 	"bytes"
+	"encoding/json"
+	"math"
 	"testing"
 )
 
@@ -272,5 +274,49 @@ func TestDecoderMaxDepth(t *testing.T) {
 		if !test.mustFail && err != nil {
 			t.Fatalf("unexpected error: %q", err)
 		}
+	}
+}
+
+func TestKVSMarshalJSON(t *testing.T) {
+	kvs := KVS{
+		{Key: "z", Value: KVS{{Key: "a\"b\\c\n", Value: []any{true, 1.5, "<x>"}}}},
+		{Key: "a", Value: []any{nil, []any{KVS{{Key: "名字", Value: "雪"}}}, []any{}, []any(nil)}},
+		{Key: "z", Value: KVS(nil)},
+	}
+	const want = `{"z":{"a\"b\\c\n":[true,1.5,"\u003cx\u003e"]},"a":[null,[{"名字":"雪"}],[],null],"z":{}}`
+	got, err := json.Marshal(kvs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
+func TestKVSMarshalJSONError(t *testing.T) {
+	kvs := KVS{{Key: "readings", Value: []any{1, KVS{{Key: "value", Value: math.NaN()}}}}}
+	if got, err := kvs.MarshalJSON(); err == nil || got != nil {
+		t.Fatalf("expected an error and no partial JSON, got %s, %v", got, err)
+	}
+}
+
+func TestKVSMarshalJSONAllocations(t *testing.T) {
+	// Compare the same number of keys, allowing for buffer growth but
+	// not a fresh output buffer for each nested object.
+	const levels = 16
+	var flat, nested KVS
+	for range levels {
+		flat = append(flat, KV{Key: "item", Value: nil})
+		nested = KVS{{Key: "item", Value: []any{nested}}}
+	}
+	allocs := func(kvs KVS) float64 {
+		return testing.AllocsPerRun(50, func() {
+			if _, err := kvs.MarshalJSON(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if base, got := allocs(flat), allocs(nested); got > base+levels/2 {
+		t.Fatalf("nested object used %.0f allocations, flat object used %.0f", got, base)
 	}
 }

@@ -57,7 +57,44 @@ func (v Value) MarshalJSON() ([]byte, error) {
 	if b, ok := v.ToBytes(); ok {
 		return b, nil
 	}
+	if a, ok := v.ToArray(); ok {
+		return appendJSONArray(nil, a)
+	}
 	return json.Marshal(v.value)
+}
+
+// appendJSONArray shares the output slice across all array levels.
+func appendJSONArray(dst []byte, values []Value) ([]byte, error) {
+	if values == nil {
+		return append(dst, "null"...), nil
+	}
+	dst = append(dst, '[')
+	for i, elem := range values {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		if nested, ok := elem.ToArray(); ok {
+			var err error
+			dst, err = appendJSONArray(dst, nested)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		leaf := elem.value
+		if _, raw := elem.ToBytes(); raw {
+			// Keep the Value marshaler for raw JSON so encoding/json
+			// validates, compacts and escapes it instead of using base64.
+			leaf = elem
+		}
+		data, err := json.Marshal(leaf)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, data...)
+	}
+	return append(dst, ']'), nil
 }
 
 // GetTypeString returns a string representation for vType

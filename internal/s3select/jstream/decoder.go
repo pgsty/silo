@@ -42,24 +42,75 @@ type KV struct {
 // KVS - represents key values in an JSON object
 type KVS []KV
 
-// MarshalJSON - implements converting a KVS datastructure into a JSON
-// object with multiple keys and values.
+// MarshalJSON encodes an object in input order, including duplicate keys.
 func (kvs KVS) MarshalJSON() ([]byte, error) {
-	b := new(bytes.Buffer)
-	b.Write([]byte("{"))
+	var buf bytes.Buffer
+	if err := kvs.writeJSON(&buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// Write nested objects and arrays to the same buffer so encoding/json
+// doesn't have to copy and validate each enclosing object separately.
+func (kvs KVS) writeJSON(buf *bytes.Buffer) error {
+	buf.WriteByte('{')
 	for i, kv := range kvs {
-		b.Write([]byte("\"" + kv.Key + "\"" + ":"))
-		valBuf, err := json.Marshal(kv.Value)
-		if err != nil {
-			return nil, err
+		if i > 0 {
+			buf.WriteByte(',')
 		}
-		b.Write(valBuf)
-		if i < len(kvs)-1 {
-			b.Write([]byte(","))
+		key, err := json.Marshal(kv.Key)
+		if err != nil {
+			return err
+		}
+		buf.Write(key)
+		buf.WriteByte(':')
+		if err := writeJSONValue(buf, kv.Value); err != nil {
+			return err
 		}
 	}
-	b.Write([]byte("}"))
-	return b.Bytes(), nil
+	buf.WriteByte('}')
+	return nil
+}
+
+func writeJSONValue(buf *bytes.Buffer, value any) error {
+	switch v := value.(type) {
+	case KVS:
+		return v.writeJSON(buf)
+	case []any:
+		if !hasNestedValues(v) {
+			// Let encoding/json marshal a flat or nil slice in one call.
+			break
+		}
+		buf.WriteByte('[')
+		for i, elem := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONValue(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	}
+
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	buf.Write(data)
+	return nil
+}
+
+func hasNestedValues(values []any) bool {
+	for _, v := range values {
+		switch v.(type) {
+		case KVS, []any:
+			return true
+		}
+	}
+	return false
 }
 
 // Decoder wraps an io.Reader to provide incremental decoding of
