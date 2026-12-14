@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -42,15 +43,17 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/minio/internal/amztime"
+	sse "github.com/minio/minio/internal/bucket/encryption"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/config/batch"
 	"github.com/minio/minio/internal/crypto"
+	"github.com/minio/minio/internal/etag"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 	xioutil "github.com/minio/minio/internal/ioutil"
+	"github.com/minio/sio"
 	"github.com/pgsty/silo-pkg/v3/console"
 	"github.com/pgsty/silo-pkg/v3/env"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -228,14 +231,93 @@ func batchPullObjectLock(bucket string, meta map[string]string) (retention, lega
 	return retention, legalHold, nil
 }
 
+// prepareBatchPullEncryption applies the destination defaults for a PUT
+// without encryption headers. The remote GET returns plaintext, so discard
+// the source encryption metadata even when the destination has no default.
+func prepareBatchPullEncryption(ctx context.Context, bucket, object string, opts *ObjectOptions) (*crypto.ObjectKey, error) {
+	maps.DeleteFunc(opts.UserDefined, func(k, _ string) bool {
+		return stringsHasPrefixFold(k, xhttp.AmzServerSideEncryption)
+	})
+	crypto.RemoveInternalEntries(opts.UserDefined)
+
+	cfg, err := globalBucketSSEConfigSys.Get(bucket)
+	if err != nil && !errors.Is(err, BucketSSEConfigNotFound{Bucket: bucket}) {
+		return nil, err
+	}
+	h := make(http.Header)
+	cfg.Apply(h, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
+	kind, requested := crypto.IsRequested(h)
+	if !requested {
+		return nil, nil
+	}
+	var keyID string
+	if kind == crypto.S3KMS {
+		keyID, _, err = crypto.S3KMS.ParseHTTP(h)
+		if err != nil {
+			return nil, err
+		}
+	}
+	key, err := newEncryptMetadata(ctx, kind, keyID, nil, bucket, object, opts.UserDefined, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Use the ETag computed by the encrypted write, including at multipart
+	// completion. The source ETag still selects the version to read.
+	opts.PreserveETag = ""
+	delete(opts.UserDefined, "etag")
+	opts.EncryptFn = metadataEncrypter(key)
+	return &key, nil
+}
+
+// batchPullReader keeps the plaintext hash for the ETag while passing the
+// encrypted length and stream to the object layer. Part zero is a single PUT.
+func batchPullReader(ctx context.Context, body io.Reader, size int64, key *crypto.ObjectKey, uploadID string, partNumber int) (*PutObjReader, error) {
+	raw, err := hash.NewReader(ctx, body, size, "", "", size)
+	if err != nil {
+		return nil, err
+	}
+	reader := NewPutObjReader(raw)
+	if key == nil {
+		return reader, nil
+	}
+
+	// A remote length can be unknown or exceed the encryption format limit.
+	storedSize := int64(-1)
+	if size >= 0 {
+		n, err := sio.EncryptedSize(uint64(size))
+		if err != nil {
+			return nil, err
+		}
+		storedSize = int64(n)
+	}
+	cfg := sio.Config{Key: key[:], MinVersion: sio.Version20}
+	if partNumber != 0 {
+		// Match PutObjectPartHandler's per-part key and nonce.
+		partKey := key.DerivePartKey(uint32(partNumber))
+		sum := sha256.Sum256(fmt.Append(nil, uploadID, partNumber))
+		var nonce [12]byte
+		copy(nonce[:], sum[:])
+		cfg.Key, cfg.Nonce = partKey[:], &nonce
+	}
+	encrypted, err := sio.EncryptReader(raw, cfg)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := hash.NewReader(ctx, etag.Wrap(encrypted, raw), storedSize, "", "", size)
+	if err != nil {
+		return nil, err
+	}
+	return reader.WithEncryption(stored, key)
+}
+
 // pullAuthzRequests are the writes of one version that a pull makes to the
 // destination key: the version, with the tags, retention and legal hold it
 // copies, plus replication permission to preserve a source version ID
 // or a source modification time when required.
 //
-// The pull does not encrypt what it writes, so it supplies no encryption
-// values, whatever the source reports; and it does not read the destination
-// version it may replace, so the tags of that version are unknown.
+// A pull supplies no encryption headers. As for a PUT, bucket defaults
+// apply after authorization. The pull does not read the destination version
+// it may replace, so the tags of that version are unknown.
 func pullAuthzRequests(bucket, object, versionID string, checkReplication bool, opts ObjectOptions, retention, legalHold bool) []batchAuthzRequest {
 	values := map[string][]string{}
 	meta := caseInsensitiveMap(opts.UserDefined)
@@ -383,9 +465,6 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 		// Checked with the commit, under the destination's write lock.
 		RefuseLockedOverwrite: true,
 	}
-	if crypto.S3.IsEncrypted(srcObjInfo.UserDefined) {
-		opts.ServerSideEncryption = encrypt.NewSSE()
-	}
 	// The version the write replaces or creates: the source's version ID it
 	// keeps, or the null version of a destination that does not version
 	// the key. A versioned destination gives a write without an ID a new one.
@@ -407,13 +486,17 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 			return err
 		}
 	}
+	key, err := prepareBatchPullEncryption(ctx, tgtBucket, tgtObject, &opts)
+	if err != nil {
+		return err
+	}
 	slc := strings.Split(srcObjInfo.ETag, "-")
 	if len(slc) == 2 {
 		partsCount, err := strconv.Atoi(slc[1])
 		if err != nil {
 			return err
 		}
-		return r.copyWithMultipartfromSource(ctx, api, core, srcObjInfo, tgtObject, opts, partsCount)
+		return r.copyWithMultipartfromSource(ctx, api, core, srcObjInfo, tgtObject, opts, partsCount, key)
 	}
 	gopts := minio.GetObjectOptions{
 		VersionID: srcObjInfo.VersionID,
@@ -427,21 +510,23 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	}
 	defer rd.Close()
 
-	hr, err := hash.NewReader(ctx, rd, objInfo.Size, "", "", objInfo.Size)
+	pReader, err := batchPullReader(ctx, rd, objInfo.Size, key, "", 0)
 	if err != nil {
 		return err
 	}
-	pReader := NewPutObjReader(hr)
 	_, err = api.PutObject(ctx, tgtBucket, tgtObject, pReader, opts)
 	return err
 }
 
-func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, api ObjectLayer, c *minio.Core, srcObjInfo ObjectInfo, tgtObject string, opts ObjectOptions, partsCount int) (err error) {
+func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, api ObjectLayer, c *minio.Core, srcObjInfo ObjectInfo, tgtObject string, opts ObjectOptions, partsCount int, key *crypto.ObjectKey) (err error) {
 	srcBucket := r.Source.Bucket
 	tgtBucket := r.Target.Bucket
 	srcObject := srcObjInfo.Name
 	if r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3 {
 		opts.VersionID = ""
+	}
+	if key != nil {
+		opts.UserDefined = crypto.CreateMultipartMetadata(opts.UserDefined)
 	}
 	var uploadedParts []CompletePart
 	res, err := api.NewMultipartUpload(context.Background(), tgtBucket, tgtObject, opts)
@@ -467,11 +552,7 @@ func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, a
 		}
 	}()
 
-	var (
-		hr    *hash.Reader
-		pInfo PartInfo
-	)
-
+	opts.PreserveETag = ""
 	for i := range partsCount {
 		gopts := minio.GetObjectOptions{
 			VersionID:  srcObjInfo.VersionID,
@@ -486,18 +567,20 @@ func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, a
 		}
 		defer rd.Close()
 
-		hr, err = hash.NewReader(ctx, io.LimitReader(rd, objInfo.Size), objInfo.Size, "", "", objInfo.Size)
+		pReader, err := batchPullReader(ctx, io.LimitReader(rd, objInfo.Size), objInfo.Size, key, res.UploadID, i+1)
 		if err != nil {
 			return err
 		}
-		pReader := NewPutObjReader(hr)
-		opts.PreserveETag = ""
-		pInfo, err = api.PutObjectPart(ctx, tgtBucket, tgtObject, res.UploadID, i+1, pReader, opts)
+		pInfo, err := api.PutObjectPart(ctx, tgtBucket, tgtObject, res.UploadID, i+1, pReader, opts)
 		if err != nil {
 			return err
 		}
-		if pInfo.Size != objInfo.Size {
-			return fmt.Errorf("Part size mismatch: got %d, want %d", pInfo.Size, objInfo.Size)
+		if pInfo.Size != pReader.Size() {
+			return fmt.Errorf("Part size mismatch: got %d, want %d", pInfo.Size, pReader.Size())
+		}
+		if key != nil {
+			// Completion compares the client-visible ETag of each stored part.
+			pInfo.ETag = tryDecryptETag(key[:], pInfo.ETag, crypto.S3.IsEncrypted(opts.UserDefined))
 		}
 		uploadedParts = append(uploadedParts, CompletePart{
 			PartNumber: pInfo.PartNumber,

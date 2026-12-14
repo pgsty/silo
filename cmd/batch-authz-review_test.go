@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -17,7 +18,9 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	polplugin "github.com/minio/minio/internal/config/policy/plugin"
 	"github.com/minio/minio/internal/crypto"
+	"github.com/minio/minio/internal/etag"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/kms"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
@@ -139,10 +142,26 @@ func TestBatchPullDestinationConditions(t *testing.T) {
 	}
 }
 
-// A pull does not encrypt what it writes; encryption headers reported by the
-// source do not satisfy a destination policy that requires encryption.
+func setBatchPullEncryptionRule(t *testing.T, f *batchAuthzFixture, rule string) {
+	t.Helper()
+	config := []byte(`<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault>` +
+		rule + `</ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`)
+	_, err := globalBucketMetadataSys.Update(f.ctx, f.bucket, bucketSSEConfig, config)
+	mustIAM(t, err)
+	t.Cleanup(func() {
+		_, err := globalBucketMetadataSys.Delete(f.ctx, f.bucket, bucketSSEConfig)
+		mustIAM(t, err)
+	})
+}
+
+// A policy requiring explicit encryption headers cannot be satisfied by
+// the source's encryption metadata or the destination's defaults.
 func TestBatchPullEncryptionCondition(t *testing.T) {
 	f := newBatchAuthzFixture(t)
+	oldKMS := GlobalKMS
+	t.Cleanup(func() { GlobalKMS = oldKMS })
+	GlobalKMS = kms.NewStub("required-key")
+	setBatchPullEncryptionRule(t, f, `<SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>required-key</KMSMasterKeyID>`)
 	batchAuthzPolicy(f.ctx, t, f.sys, "pull-encryption", `
 {"Effect":"Allow","Action":["s3:ReplicateObject"],"Resource":["arn:aws:s3:::batch-authz/*"]},
 {"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::batch-authz/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms","s3:x-amz-server-side-encryption-aws-kms-key-id":"required-key"}}}`)
@@ -155,11 +174,145 @@ func TestBatchPullEncryptionCondition(t *testing.T) {
 		Name: "pull/encrypted", VersionID: version, ModTime: UTCNow(), ETag: "batchetag",
 		UserDefined: map[string]string{xhttp.AmzServerSideEncryption: "aws:kms", xhttp.AmzServerSideEncryptionKmsID: "required-key"},
 	}, false, sub)
-	if err == nil {
-		oi, gerr := f.obj.GetObjectInfo(f.ctx, f.bucket, "pull/encrypted", ObjectOptions{VersionID: version})
-		mustIAM(t, gerr)
-		if !crypto.S3KMS.IsEncrypted(oi.UserDefined) {
-			t.Fatal("a pull was allowed by an encryption condition it did not meet")
+	if !isBatchJobAuthzError(err) || f.versionExists(t, "pull/encrypted", version) {
+		t.Fatalf("expected authorization refusal and no stored version, got %v", err)
+	}
+}
+
+func TestBatchPullDestinationEncryption(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	job := batchPullJob(f.bucket)
+	job.Target.Prefix = "imports/"
+	sub := batchRootSubmitter(t)
+	oldKMS, oldAuto := GlobalKMS, globalAutoEncryption
+	t.Cleanup(func() { GlobalKMS, globalAutoEncryption = oldKMS, oldAuto })
+	GlobalKMS = kms.NewStub("server-key")
+	mustIAM(t, GlobalKMS.CreateKey(f.ctx, &kms.CreateKeyRequest{Name: "bucket-key"}))
+
+	const (
+		s3Rule  = `<SSEAlgorithm>AES256</SSEAlgorithm>`
+		kmsRule = `<SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>bucket-key</KMSMasterKeyID>`
+	)
+	for _, tc := range []struct {
+		name, rule, sourceSSE string
+		auto                  bool
+		want                  crypto.Type
+		wantKey               string
+	}{
+		{name: "plain", sourceSSE: xhttp.AmzEncryptionKMS},
+		{name: "auto", auto: true, want: crypto.S3KMS, wantKey: "server-key"},
+		{name: "bucket-s3", rule: s3Rule, want: crypto.S3},
+		{name: "bucket-over-auto", rule: s3Rule, auto: true, sourceSSE: xhttp.AmzEncryptionKMS, want: crypto.S3},
+		{name: "bucket-kms", rule: kmsRule, sourceSSE: xhttp.AmzEncryptionAES, want: crypto.S3KMS, wantKey: "bucket-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			globalAutoEncryption = tc.auto
+			if tc.rule != "" {
+				setBatchPullEncryptionRule(t, f, tc.rule)
+			}
+			meta := map[string]string{"X-Amz-Meta-Origin": "remote"}
+			if tc.sourceSSE != "" {
+				meta[xhttp.AmzServerSideEncryption] = tc.sourceSSE
+			}
+			if tc.sourceSSE == xhttp.AmzEncryptionKMS {
+				meta[strings.ToLower(xhttp.AmzServerSideEncryptionKmsID)] = "source-key"
+				meta[crypto.MetaContext] = "e30="
+			}
+			for _, sourceETag := range []string{"batchetag", "batchetag-1"} {
+				t.Run(sourceETag, func(t *testing.T) {
+					const payload = "remote content"
+					src := ObjectInfo{Name: tc.name + "/" + sourceETag, ETag: sourceETag, VersionID: mustGetUUID(), UserDefined: maps.Clone(meta)}
+					mustIAM(t, job.ReplicateFromSource(f.ctx, f.obj, batchLockRemote(t, payload), src, false, sub))
+					if !maps.Equal(meta, src.UserDefined) {
+						t.Fatal("pull modified source metadata")
+					}
+					name := job.Target.Prefix + src.Name
+					info, err := f.obj.GetObjectInfo(f.ctx, f.bucket, name, ObjectOptions{VersionID: src.VersionID})
+					mustIAM(t, err)
+					kind, encrypted := crypto.IsEncrypted(info.UserDefined)
+					if kind != tc.want || encrypted != (tc.want != nil) {
+						t.Fatalf("stored encryption = %v, %v, want %v", kind, encrypted, tc.want)
+					}
+					if tc.wantKey != "" && info.KMSKeyID() != crypto.ARNPrefix+tc.wantKey {
+						t.Errorf("KMS key = %q, want %q", info.KMSKeyID(), tc.wantKey)
+					}
+					if info.UserDefined["X-Amz-Meta-Origin"] != "remote" {
+						t.Error("missing user metadata")
+					}
+					for k := range info.UserDefined {
+						if stringsHasPrefixFold(k, xhttp.AmzServerSideEncryption) || k == crypto.MetaContext {
+							t.Errorf("unexpected source encryption field %s", k)
+						}
+					}
+					if got, _ := readVersionedObjectBytes(t, f.obj, f.bucket, name, src.VersionID); string(got) != payload {
+						t.Errorf("read back %q, want %q", got, payload)
+					}
+					if !encrypted {
+						if info.ETag != sourceETag || info.Size != int64(len(payload)) {
+							t.Errorf("plain ETag = %q, size = %d", info.ETag, info.Size)
+						}
+						return
+					}
+					multipart := sourceETag == "batchetag-1"
+					if crypto.IsMultiPart(info.UserDefined) != multipart || info.Size <= int64(len(payload)) {
+						t.Errorf("unexpected stored multipart marker or size %d", info.Size)
+					}
+					listing := []ObjectInfo{info}
+					mustIAM(t, DecryptETags(f.ctx, GlobalKMS, listing))
+					tag, err := etag.Parse(listing[0].ETag)
+					mustIAM(t, err)
+					if !multipart && kind == crypto.S3 && listing[0].ETag != getMD5Hash([]byte(payload)) {
+						t.Errorf("unexpected SSE-S3 ETag %q", listing[0].ETag)
+					}
+					if tag.IsEncrypted() || tag.IsMultipart() != multipart || listing[0].Size != int64(len(payload)) {
+						t.Errorf("listed ETag = %q, size = %d", listing[0].ETag, listing[0].Size)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestBatchPullEncryptedParts(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	oldKMS, oldAuto := GlobalKMS, globalAutoEncryption
+	t.Cleanup(func() { GlobalKMS, globalAutoEncryption = oldKMS, oldAuto })
+	GlobalKMS, globalAutoEncryption = kms.NewStub("server-key"), true
+
+	job := batchPullJob(f.bucket)
+	part := strings.Repeat("p", globalMinPartSize)
+	src := ObjectInfo{Name: "two-parts", ETag: "batchetag-2", VersionID: mustGetUUID()}
+	mustIAM(t, job.ReplicateFromSource(f.ctx, f.obj, batchLockRemote(t, part), src, false, batchRootSubmitter(t)))
+	got, info := readVersionedObjectBytes(t, f.obj, f.bucket, src.Name, src.VersionID)
+	if !crypto.S3KMS.IsEncrypted(info.UserDefined) || len(info.Parts) != 2 ||
+		len(got) != 2*len(part) || string(got[:len(part)]) != part || string(got[len(part):]) != part {
+		t.Fatalf("expected two readable encrypted parts, got %d parts and %d bytes", len(info.Parts), len(got))
+	}
+}
+
+func TestBatchPullReaderSize(t *testing.T) {
+	var key crypto.ObjectKey
+	reader, err := batchPullReader(t.Context(), strings.NewReader("content"), -1, &key, "", 0)
+	mustIAM(t, err)
+	if reader.Size() != -1 {
+		t.Errorf("unknown length became %d", reader.Size())
+	}
+	if _, err := batchPullReader(t.Context(), strings.NewReader(""), 1<<50, &key, "", 0); err == nil {
+		t.Error("expected an error for a length outside the encryption format")
+	}
+}
+
+func TestBatchPullEncryptionUnavailable(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	oldKMS, oldAuto := GlobalKMS, globalAutoEncryption
+	t.Cleanup(func() { GlobalKMS, globalAutoEncryption = oldKMS, oldAuto })
+	GlobalKMS, globalAutoEncryption = nil, true
+	job := batchPullJob(f.bucket)
+	for _, tag := range []string{"batchetag", "batchetag-1"} {
+		src := ObjectInfo{Name: tag, ETag: tag, VersionID: mustGetUUID()}
+		err := job.ReplicateFromSource(f.ctx, f.obj, batchLockRemote(t, "content"), src, false, batchRootSubmitter(t))
+		if !errors.Is(err, errKMSNotConfigured) || f.versionExists(t, src.Name, src.VersionID) {
+			t.Errorf("%s: expected a KMS error and no stored version, got %v", tag, err)
 		}
 	}
 }
