@@ -586,6 +586,59 @@ func TestIAMCachedMappingHonorsCommittedRevision(t *testing.T) {
 	}
 }
 
+func TestIAMPolicyChangesHonorCommittedRevision(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	store := sys.store
+	const user, group = "mapping-user", "mapping-group"
+	boundary := UTCNow().Add(-time.Hour)
+	u := newUserIdentity(auth.Credentials{AccessKey: user, Status: auth.AccountOn})
+	g := newGroupInfo(nil)
+	u.RevokedBefore, g.RevokedBefore = boundary, boundary
+	mustIAM(t, store.saveIAMConfig(ctx, &u, getUserIdentityPath(user, regUser)))
+	mustIAM(t, store.saveIAMConfig(ctx, &g, getGroupInfoPath(group)))
+
+	// Parent revisions are committed, but dependent cache cleanup is pending.
+	old := MappedPolicy{Version: 1, Policies: "readonly,retired", UpdatedAt: boundary}
+	cache := store.lock()
+	cache.iamUsersMap[user] = u
+	cache.iamGroupsMap[group] = g
+	cache.iamUserPolicyMap.Store(user, old)
+	cache.iamGroupPolicyMap.Store(group, old)
+	store.unlock()
+
+	mustIAM(t, store.PolicyNotificationHandler(ctx, "retired"))
+	for _, tc := range []struct {
+		name    string
+		isGroup bool
+	}{{user, false}, {group, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if mp, ok := store.GetMappedPolicy(tc.name, tc.isGroup); ok {
+				t.Fatalf("notification made revoked policies effective: %q", mp.Policies)
+			}
+			_, _, _, err := store.PolicyDBUpdate(ctx, tc.name, tc.isGroup, regUser, []string{"readonly"}, false)
+			if !errors.Is(err, errNoPolicyToAttachOrDetach) {
+				t.Fatalf("detach of a revoked policy should have no effect, got %v", err)
+			}
+
+			_, _, effective, err := store.PolicyDBUpdate(ctx, tc.name, tc.isGroup, regUser, []string{"writeonly"}, true)
+			mustIAM(t, err)
+			var saved MappedPolicy
+			mustIAM(t, store.loadIAMConfig(ctx, &saved, getMappedPolicyPath(tc.name, regUser, tc.isGroup)))
+			if !slices.Equal(effective, []string{"writeonly"}) || saved.Policies != "writeonly" {
+				t.Fatalf("expected only the new policy, got effective %v, stored %q", effective, saved.Policies)
+			}
+
+			// A later explicit grant must retain the current mapping.
+			_, _, effective, err = store.PolicyDBUpdate(ctx, tc.name, tc.isGroup, regUser, []string{"readonly"}, true)
+			mustIAM(t, err)
+			slices.Sort(effective)
+			if !slices.Equal(effective, []string{"readonly", "writeonly"}) {
+				t.Fatalf("unexpected policies after regrant: %v", effective)
+			}
+		})
+	}
+}
+
 type (
 	iamExpiryLockFailure struct {
 		ObjectLayer

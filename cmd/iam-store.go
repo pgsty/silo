@@ -1332,7 +1332,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 	cache := store.lock()
 	defer store.unlock()
 
-	// Load existing policy mapping
+	// Only effective mappings can contribute to the updated policy set.
 	var mp MappedPolicy
 	if !isGroup {
 		if userType == stsUser {
@@ -1343,7 +1343,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 
 			mp, _ = stsMap.Load(name)
 		} else {
-			mp, _ = cache.iamUserPolicyMap.Load(name)
+			mp, _ = cache.cachedMappedPolicy(name, userType, false)
 		}
 	} else {
 		if store.getUsersSysType() == MinIOUsersSysType {
@@ -1358,7 +1358,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 				return updatedAt, addedOrRemoved, effectivePolicies, err
 			}
 		}
-		mp, _ = cache.iamGroupPolicyMap.Load(name)
+		mp, _ = cache.cachedMappedPolicy(name, userType, true)
 	}
 
 	// Compute net policy change effect and updated policy mapping
@@ -1514,7 +1514,8 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 			return nil
 		}
 
-		// update user policy map
+		// Cleanup gives the remaining policies a fresh timestamp. Skip mappings
+		// that are already outside the committed revision boundary.
 		cache.iamUserPolicyMap.Range(func(u string, mp MappedPolicy) bool {
 			pset := mp.policySet()
 			if !pset.Contains(policy) {
@@ -1529,6 +1530,9 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 					return true
 				}
 			}
+			if !cache.revisions.mappingAllowed(getMappedPolicyPath(u, regUser, false), mp) {
+				return true
+			}
 			pset.Remove(policy)
 			cache.iamUserPolicyMap.Store(u, newMappedPolicy(strings.Join(pset.ToSlice(), ",")))
 			return true
@@ -1538,6 +1542,9 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 		cache.iamGroupPolicyMap.Range(func(g string, mp MappedPolicy) bool {
 			pset := mp.policySet()
 			if !pset.Contains(policy) {
+				return true
+			}
+			if !cache.revisions.mappingAllowed(getMappedPolicyPath(g, regUser, true), mp) {
 				return true
 			}
 			pset.Remove(policy)
