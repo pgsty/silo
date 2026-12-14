@@ -18,6 +18,7 @@ import (
 
 	"github.com/minio/minio/internal/auth"
 	objectreplication "github.com/minio/minio/internal/bucket/replication"
+	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -389,17 +390,6 @@ var replicationToInternalHeaders = func() map[string]string {
 	return m
 }()
 
-// ssecReplicaSealHeaders identify a raw SSE-C ciphertext replica write.
-var ssecReplicaSealHeaders = func() []string {
-	var out []string
-	for _, s := range ssecReplicationHeaderSpecs {
-		if s.isSeal {
-			out = append(out, s.wire)
-		}
-	}
-	return out
-}()
-
 // replicationRequestHeaders are internal request controls removed after
 // signature verification when a request has not earned replication trust.
 var replicationRequestHeaders = func() []string {
@@ -420,18 +410,37 @@ var replicationRequestHeaders = func() []string {
 	return headers
 }()
 
-// isRawSSECReplica reports whether a request is a trusted replica write
-// carrying a source SSE-C seal.
-func isRawSSECReplica(h http.Header, replicaTrusted bool) bool {
+// isRawSSECReplica recognizes trusted ciphertext writes before bucket defaults
+// are applied. A source seal must be complete and unambiguous. Storing the
+// ciphertext verbatim cannot also honor a request for destination encryption.
+func isRawSSECReplica(h http.Header, replicaTrusted bool) (bool, error) {
 	if !replicaTrusted {
-		return false
+		return false, nil
 	}
-	for _, name := range ssecReplicaSealHeaders {
-		if h.Get(name) != "" {
-			return true
+	seal := make(map[string]string)
+	for _, spec := range ssecReplicationHeaderSpecs {
+		if !spec.isSeal {
+			continue
 		}
+		values, ok := h[http.CanonicalHeaderKey(spec.wire)]
+		if !ok {
+			continue
+		}
+		if len(values) != 1 {
+			return false, errInvalidEncryptionParameters
+		}
+		seal[spec.internal] = values[0]
 	}
-	return false
+	if len(seal) == 0 {
+		return false, nil
+	}
+	if _, err := crypto.SSEC.ParseMetadata(seal); err != nil {
+		return false, errInvalidEncryptionParameters
+	}
+	if crypto.Requested(h) {
+		return false, crypto.ErrIncompatibleEncryptionMethod
+	}
+	return true, nil
 }
 
 func stripReplicationRequestHeaders(h http.Header) {

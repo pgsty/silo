@@ -2682,6 +2682,15 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
+	if crypto.SSECopy.IsRequested(r.Header) {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
+		return
+	}
+	rawSSECReplica, err := isRawSSECReplica(r.Header, replicaTrusted)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
 	if replicaTrusted {
 		if err = extractReplicationMetadataFromMime(ctx, textproto.MIMEHeader(r.Header), metadata); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -2695,15 +2704,8 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		delete(metadata, xhttp.AmzBucketReplicationStatus)
 	}
 
-	// A validated raw SSE-C replica carries the source ciphertext and the
-	// source seal. Its bytes must be stored verbatim: default encryption would
-	// overwrite the SSE-C IV and compression would invalidate the ciphertext.
-	rawSSECReplica := isRawSSECReplica(r.Header, replicaTrusted)
-	if crypto.SSECopy.IsRequested(r.Header) {
-		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
-		return
-	}
-
+	// Default encryption would overwrite the source IV and compression
+	// would invalidate the ciphertext of a raw SSE-C replica.
 	if !rawSSECReplica {
 		// Check if bucket encryption is enabled
 		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
@@ -2853,9 +2855,6 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		metadata[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 	}
 	var objectEncryptionKey crypto.ObjectKey
-	// rawSSECReplica also gates the branch itself, not just the default-SSE
-	// header that would normally reach it: a trusted peer that sends an
-	// explicit public SSE header alongside a source seal must not re-encrypt.
 	if !rawSSECReplica && crypto.Requested(r.Header) {
 		if crypto.SSEC.IsRequested(r.Header) && crypto.S3.IsRequested(r.Header) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)

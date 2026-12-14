@@ -28,6 +28,56 @@ import (
 	"github.com/minio/minio/internal/kms"
 )
 
+func TestRawSSECReplicaSeal(t *testing.T) {
+	check := func(name string, h http.Header, trusted, wantRaw bool, wantErr error) {
+		t.Helper()
+		if raw, err := isRawSSECReplica(h, trusted); raw != wantRaw || err != wantErr {
+			t.Errorf("%s: got (%t, %v), want (%t, %v)", name, raw, err, wantRaw, wantErr)
+		}
+	}
+
+	check("plain replica", nil, true, false, nil)
+	ordinary := make(http.Header)
+	ordinary.Set(validSSEReplicationHeaders[crypto.MetaMultipart], "")
+	ordinary.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+	check("multipart with destination encryption", ordinary, true, false, nil)
+
+	seal := make(http.Header)
+	for k, v := range crypto.SSEC.CreateMetadata(nil, crypto.SealedKey{Algorithm: crypto.SealAlgorithm}) {
+		seal.Set(validSSEReplicationHeaders[k], v)
+	}
+	check("current seal", seal, true, true, nil)
+	check("untrusted", seal, false, false, nil)
+	legacy := seal.Clone()
+	legacy.Set(validSSEReplicationHeaders[crypto.MetaAlgorithm], crypto.InsecureSealAlgorithm)
+	check("legacy seal", legacy, true, true, nil)
+
+	for _, key := range []string{crypto.MetaAlgorithm, crypto.MetaIV, crypto.MetaSealedKeySSEC} {
+		name := validSSEReplicationHeaders[key]
+		h := seal.Clone()
+		h.Add(name, h.Get(name))
+		check("duplicate "+key, h, true, false, errInvalidEncryptionParameters)
+		h.Del(name)
+		check("missing "+key, h, true, false, errInvalidEncryptionParameters)
+		h.Set(name, "invalid")
+		check("malformed "+key, h, true, false, errInvalidEncryptionParameters)
+	}
+	empty := make(http.Header)
+	empty.Set(validSSEReplicationHeaders[crypto.MetaIV], "")
+	check("empty field", empty, true, false, errInvalidEncryptionParameters)
+	check("untrusted empty field", empty, false, false, nil)
+
+	for _, tc := range []struct{ name, value string }{
+		{xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES},
+		{xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS},
+		{xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES},
+	} {
+		h := seal.Clone()
+		h.Set(tc.name, tc.value)
+		check(tc.name+" "+tc.value, h, true, false, crypto.ErrIncompatibleEncryptionMethod)
+	}
+}
+
 // TestAPISSECReplicaSkipsDestinationTransforms asserts that a validated raw
 // SSE-C replica write is stored byte for byte, whatever default encryption or
 // compression the destination bucket has configured, and that the exemption is
@@ -157,27 +207,18 @@ func testAPISSECReplicaSkipsDestinationTransforms(obj ObjectLayer, instanceType,
 	}
 
 	for _, tc := range []struct {
-		name         string
-		setup        func(*testing.T) func()
-		extraHeaders map[string]string
+		name  string
+		setup func(*testing.T) func()
 	}{
 		{name: "default-sse-s3", setup: withDefaultSSE},
 		{name: "compression", setup: withCompression},
-		// A trusted peer that also sends an explicit public SSE header must
-		// not re-encrypt: skipping the bucket default alone would not stop it.
-		{name: "explicit-sse-header", extraHeaders: map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionAES}},
 	} {
 		t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
 			object := "replication/ssec-" + tc.name + ".txt"
 			raw, replicationHeaders, sourceInfo := makeSource(t, object)
 
-			if tc.setup != nil {
-				cleanup := tc.setup(t)
-				defer cleanup()
-			}
-			for k, v := range tc.extraHeaders {
-				replicationHeaders[k] = v
-			}
+			cleanup := tc.setup(t)
+			defer cleanup()
 
 			rec := putReplica(t, object, raw, replicator, replicationHeaders)
 			if rec.Code != http.StatusOK {
@@ -219,6 +260,18 @@ func testAPISSECReplicaSkipsDestinationTransforms(obj ObjectLayer, instanceType,
 		})
 	}
 
+	startReplicaUpload := func(t *testing.T, object string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req, err := newTestSignedRequestV4(http.MethodPost, getNewMultipartURL("", bucketName, object),
+			0, nil, replicator.AccessKey, replicator.SecretKey, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		apiRouter.ServeHTTP(rec, req)
+		return rec
+	}
+
 	// The multipart replica path shares the same two decisions at
 	// NewMultipartUpload. Every later part follows the upload's stored
 	// metadata, so asserting on the init is enough.
@@ -236,18 +289,12 @@ func testAPISSECReplicaSkipsDestinationTransforms(obj ObjectLayer, instanceType,
 			cleanup := tc.setup(t)
 			defer cleanup()
 
-			req, err := newTestSignedRequestV4(http.MethodPost, getNewMultipartURL("", bucketName, object),
-				0, nil, replicator.AccessKey, replicator.SecretKey, replicationHeaders)
-			if err != nil {
-				t.Fatal(err)
-			}
-			rec := httptest.NewRecorder()
-			apiRouter.ServeHTTP(rec, req)
+			rec := startReplicaUpload(t, object, replicationHeaders)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("replica NewMultipart status %d: %s", rec.Code, rec.Body.String())
 			}
 			var init InitiateMultipartUploadResponse
-			if err = xmlDecoder(rec.Body, &init, int64(rec.Body.Len())); err != nil {
+			if err := xmlDecoder(rec.Body, &init, int64(rec.Body.Len())); err != nil {
 				t.Fatal(err)
 			}
 			mi, err := obj.GetMultipartInfo(t.Context(), bucketName, object, init.UploadID, ObjectOptions{})
@@ -263,6 +310,59 @@ func testAPISSECReplicaSkipsDestinationTransforms(obj ObjectLayer, instanceType,
 				if v, ok := mi.UserDefined[name]; ok {
 					t.Errorf("replica upload gained destination metadata %s=%q", name, v)
 				}
+			}
+		})
+	}
+
+	// Both handlers must reject invalid replica metadata before changing the
+	// existing object or opening a multipart upload.
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]string)
+		want APIErrorCode
+	}{
+		{
+			name: "incomplete-seal",
+			edit: func(h map[string]string) { delete(h, validSSEReplicationHeaders[crypto.MetaIV]) },
+			want: ErrInvalidEncryptionParameters,
+		},
+		{
+			name: "explicit-sse-header",
+			edit: func(h map[string]string) { h[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionAES },
+			want: ErrIncompatibleEncryptionMethod,
+		},
+	} {
+		t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
+			object := "replication/ssec-" + tc.name + ".txt"
+			raw, headers, source := makeSource(t, object)
+			tc.edit(headers)
+			cleanup := withDefaultSSE(t)
+			defer cleanup()
+
+			want := errorCodes.ToAPIErr(tc.want)
+			check := func(op string, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				var resp APIErrorResponse
+				if err := xml.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != want.HTTPStatusCode || resp.Code != want.Code {
+					t.Errorf("%s: got %d %s, want %d %s", op, rec.Code, rec.Body.String(), want.HTTPStatusCode, want.Code)
+				}
+			}
+			check("PUT", putReplica(t, object, raw, replicator, headers))
+			check("NewMultipartUpload", startReplicaUpload(t, object, headers))
+
+			info, err := obj.GetObjectInfo(t.Context(), bucketName, object, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.ReplicationStatus != source.ReplicationStatus || info.ETag != source.ETag {
+				t.Error("rejected replica changed the source object")
+			}
+			uploads, err := obj.ListMultipartUploads(t.Context(), bucketName, object, "", "", "", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(uploads.Uploads) != 0 {
+				t.Error("rejected replica created a multipart upload")
 			}
 		})
 	}

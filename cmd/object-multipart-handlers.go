@@ -180,11 +180,15 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		return
 	}
 
-	// A validated raw SSE-C replica upload carries source ciphertext in every
-	// part; the destination must not add its own encryption or compression.
-	rawSSECReplica := isRawSSECReplica(r.Header, replicaTrusted)
 	if crypto.SSECopy.IsRequested(r.Header) {
 		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
+		return
+	}
+
+	// A raw SSE-C replica carries source ciphertext in every part.
+	rawSSECReplica, err := isRawSSECReplica(r.Header, replicaTrusted)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
 
