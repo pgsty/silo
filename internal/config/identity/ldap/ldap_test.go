@@ -3,6 +3,7 @@ package ldap
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	xldap "github.com/pgsty/silo-pkg/v3/ldap"
@@ -44,6 +45,52 @@ func TestIsUserDNNotFoundError(t *testing.T) {
 	}
 	if isUserDNNotFoundError(errors.New("base DN (dc=min,dc=io) for user DN search does not exist")) {
 		t.Fatal("expected infrastructure lookup error to not be detected as user-not-found")
+	}
+}
+
+func TestDNLengthLimit(t *testing.T) {
+	cfg := Config{LDAP: xldap.Config{
+		Enabled:                  true,
+		ServerAddr:               "ldap.example.org",
+		LookupBindDN:             "cn=reader,dc=example",
+		UserDNSearchBaseDistName: "ou=people,dc=example",
+		UserDNSearchFilter:       "(uid=%s)",
+		GroupSearchBaseDistName:  "ou=groups,dc=example",
+		GroupSearchFilter:        "(member=%d)",
+	}}
+	if v := cfg.LDAP.ValidateOffline(); v.Result != xldap.ConfigOk {
+		t.Fatal(v.Detail)
+	}
+
+	for _, tc := range []struct {
+		name, base string
+		matches    func(string) bool
+	}{
+		{"user", cfg.LDAP.UserDNSearchBaseDistName, cfg.IsLDAPUserDN},
+		{"group", cfg.LDAP.GroupSearchBaseDistName, cfg.IsLDAPGroupDN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix := "," + tc.base
+			value := strings.Repeat("a", maxDNLength-len("CN=")-len(suffix))
+			for _, name := range []string{"Alice", value} {
+				dn := "CN=" + name + suffix
+				if !cfg.ParsesAsDN(dn) || !tc.matches(dn) {
+					t.Fatalf("expected a matching DN of %d bytes", len(dn))
+				}
+				if cfg.QuickNormalizeDN(dn) != "cn="+name+suffix {
+					t.Fatalf("expected normalization for a DN of %d bytes", len(dn))
+				}
+			}
+
+			// One extra byte, with the same number of characters.
+			longDN := "CN=é" + value[1:] + suffix
+			if cfg.ParsesAsDN(longDN) || tc.matches(longDN) {
+				t.Error("accepted a DN over the byte limit")
+			}
+			if cfg.QuickNormalizeDN(longDN) != longDN {
+				t.Error("normalized a DN over the byte limit")
+			}
+		})
 	}
 }
 

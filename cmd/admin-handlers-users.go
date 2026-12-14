@@ -2976,6 +2976,11 @@ func commonAddServiceAccount(r *http.Request, ldap bool) (context.Context, auth.
 		return ctx, auth.Credentials{}, newServiceAccountOpts{}, madmin.AddServiceAccountReq{}, "", errorCodes.ToAPIErr(s3Err)
 	}
 
+	if r.ContentLength < 0 || r.ContentLength > maxEConfigJSONSize {
+		return ctx, auth.Credentials{}, newServiceAccountOpts{}, madmin.AddServiceAccountReq{}, "", errorCodes.ToAPIErr(ErrAdminConfigTooLarge)
+	}
+	setVerifiedBodyLimit(r, maxEConfigJSONSize)
+
 	password := cred.SecretKey
 	reqBytes, err := madmin.DecryptData(password, io.LimitReader(r.Body, r.ContentLength))
 	if err != nil {

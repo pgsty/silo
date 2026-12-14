@@ -143,6 +143,48 @@ func TestIAMAdminUserCredentialRotation(t *testing.T) {
 	}
 }
 
+func TestIAMAdminServiceAccountBodyLimit(t *testing.T) {
+	iamAdminFixture(t)
+	api := adminAPIHandlers{}
+	for _, route := range []struct {
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"/add-service-account", api.AddServiceAccount},
+		{"/idp/ldap/add-service-account", api.AddServiceAccountLDAP},
+	} {
+		for _, tc := range []struct {
+			name   string
+			length int64
+			want   APIErrorCode
+		}{
+			{"unknown", -1, ErrAdminConfigTooLarge},
+			{"over", maxEConfigJSONSize + 1, ErrAdminConfigTooLarge},
+			// At the limit the unencrypted body reaches the normal decoder.
+			{"exact", maxEConfigJSONSize, ErrAdminConfigBadJSON},
+		} {
+			t.Run(route.path+"/"+tc.name, func(t *testing.T) {
+				body := make([]byte, max(1, tc.length))
+				src := bytes.NewReader(body)
+				req, err := buildAdminRequest(nil, http.MethodPut, route.path, tc.length, src)
+				mustIAM(t, err)
+				rec := httptest.NewRecorder()
+				route.handler(rec, req.WithContext(newContext(req, rec, "AddServiceAccount")))
+
+				var response APIErrorResponse
+				mustIAM(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				want := errorCodes.ToAPIErr(tc.want)
+				if rec.Code != want.HTTPStatusCode || response.Code != want.Code {
+					t.Fatalf("got %d %s, want %d %s", rec.Code, response.Code, want.HTTPStatusCode, want.Code)
+				}
+				if tc.want == ErrAdminConfigTooLarge && src.Len() != len(body) {
+					t.Error("read request body with rejected length")
+				}
+			})
+		}
+	}
+}
+
 func TestIAMAdminServiceAccountIssuer(t *testing.T) {
 	ctx, sys := iamAdminFixture(t)
 	issuer := iamAdminUser(ctx, t, sys, "issuing-admin", "consoleAdmin")

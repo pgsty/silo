@@ -497,17 +497,30 @@ func (l Config) GetExpiryDuration(dsecs string) (time.Duration, error) {
 	return dur, nil
 }
 
-// ParsesAsDN determines if the given string could be a valid DN based on
-// parsing alone.
+// Limit the bytes parsed when deciding whether a supplied name is a DN.
+const maxDNLength = 4096
+
+// parseCandidateDN returns nil for names outside the limit or invalid DNs.
+func parseCandidateDN(name string) *ldap.DN {
+	if len(name) > maxDNLength {
+		return nil
+	}
+	dn, err := ldap.ParseDN(name)
+	if err != nil {
+		return nil
+	}
+	return dn
+}
+
+// ParsesAsDN reports whether the name parses as a DN within the size limit.
 func (l Config) ParsesAsDN(dn string) bool {
-	_, err := ldap.ParseDN(dn)
-	return err == nil
+	return parseCandidateDN(dn) != nil
 }
 
 // IsLDAPUserDN determines if the given string could be a user DN from LDAP.
 func (l Config) IsLDAPUserDN(user string) bool {
-	udn, err := ldap.ParseDN(user)
-	if err != nil {
+	udn := parseCandidateDN(user)
+	if udn == nil {
 		return false
 	}
 	for _, baseDN := range l.LDAP.GetUserDNSearchBaseDistNames() {
@@ -520,8 +533,8 @@ func (l Config) IsLDAPUserDN(user string) bool {
 
 // IsLDAPGroupDN determines if the given string could be a group DN from LDAP.
 func (l Config) IsLDAPGroupDN(group string) bool {
-	gdn, err := ldap.ParseDN(group)
-	if err != nil {
+	gdn := parseCandidateDN(group)
+	if gdn == nil {
 		return false
 	}
 	for _, baseDN := range l.LDAP.GetGroupSearchBaseDistNames() {
@@ -612,9 +625,12 @@ func (l *Config) LookupGroupMemberships(userDistNames []string, userDNToUsername
 	return res, nil
 }
 
-// QuickNormalizeDN - normalizes the given DN without checking if it is valid or
-// exists in the LDAP directory. Returns input if error
+// QuickNormalizeDN normalizes a DN without a directory lookup. It returns
+// the input unchanged if it is too long or cannot be parsed.
 func (l Config) QuickNormalizeDN(dn string) string {
+	if len(dn) > maxDNLength {
+		return dn
+	}
 	if normDN, err := xldap.NormalizeDN(dn); err == nil {
 		return normDN
 	}
