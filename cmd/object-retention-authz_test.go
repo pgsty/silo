@@ -625,6 +625,141 @@ func testAPIVersionAddressedWriteRequiresReplicationTrust(obj ObjectLayer, insta
 	})
 }
 
+func TestRemainingRetentionDays(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 12, 0, 0, 500_000_000, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		until time.Time
+		want  int
+	}{
+		{"removed", time.Time{}, 0},
+		{"expired", now.Add(-time.Hour), 0},
+		{"now", now, 0},
+		{"fraction", now.Add(time.Nanosecond), 1},
+		{"whole day", now.Add(24 * time.Hour), 1},
+		{"partial second day", now.Add(24*time.Hour + time.Nanosecond), 2},
+		{"Gregorian cycle", now.AddDate(400, 0, 0), 146097},
+	} {
+		if got := remainingRetentionDays(tc.until, now); got != tc.want {
+			t.Errorf("%s: got %d days, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRetentionHeaderPolicy(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:                 t,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true, LockEnabled: true},
+		wrapDisk:          func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest:        testRetentionHeaderPolicy,
+	})
+}
+
+func testRetentionHeaderPolicy(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+	writer := newRetentionPolicyUser(t, instance, fmt.Sprintf(`{
+		"Version":"2012-10-17",
+		"Statement":[
+			{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::%[1]s/*"},
+			{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*",
+			 "Condition":{"NumericLessThanEquals":{"s3:object-lock-remaining-retention-days":"7"}}},
+			{"Effect":"Deny","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*",
+			 "Condition":{"NumericLessThan":{"s3:object-lock-remaining-retention-days":"3"}}}
+		]
+	}`, bucket))
+	data := []byte("retention")
+	putCopyChecksumSource(t, router, root, bucket, "source", data, nil)
+	for _, tc := range []struct {
+		name   string
+		period time.Duration
+		status int
+	}{
+		{"short", 36 * time.Hour, http.StatusForbidden},
+		{"minimum", 60 * time.Hour, http.StatusOK},
+		{"maximum", 156 * time.Hour, http.StatusOK},
+		{"long", 180 * time.Hour, http.StatusForbidden},
+	} {
+		for _, op := range []string{"put", "copy", "multipart", "snowball"} {
+			t.Run(instance+"/"+op+"/"+tc.name, func(t *testing.T) {
+				key := op + "-" + tc.name
+				until := UTCNow().Add(tc.period).Truncate(time.Second)
+				headers := map[string]string{
+					xhttp.AmzObjectLockMode:            "GOVERNANCE",
+					xhttp.AmzObjectLockRetainUntilDate: until.Format(time.RFC3339),
+				}
+				method, target, body := http.MethodPut, getPutObjectURL("", bucket, key), data
+				switch op {
+				case "copy":
+					headers[xhttp.AmzCopySource] = "/" + bucket + "/source"
+					body = nil
+				case "multipart":
+					method, target, body = http.MethodPost, getNewMultipartURL("", bucket, key), nil
+				case "snowball":
+					headers[xhttp.AmzSnowballExtract] = "true"
+					target = getPutObjectURL("", bucket, "archive.tar")
+					var err error
+					body, err = newTestTarArchive(key, data)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				rec := retentionAuthzRequest(t, router, writer, method, target, body, headers)
+				if rec.Code != tc.status {
+					t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body)
+				}
+				if op == "multipart" {
+					return // Initiation does not create an object.
+				}
+				info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+				if tc.status == http.StatusForbidden {
+					if !isErrObjectNotFound(err) {
+						t.Fatalf("expected no object, got %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				ret := objectlock.GetObjectRetentionMeta(info.UserDefined)
+				if ret.Mode != objectlock.RetGovernance || !ret.RetainUntilDate.Equal(until) {
+					t.Errorf("stored %v, want GOVERNANCE until %v", ret, until)
+				}
+			})
+		}
+	}
+
+	bucketPolicy := []byte(`{"Version":"2012-10-17","Statement":[{
+		"Effect":"Allow","Principal":"*","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::` + bucket + `/*",
+		"Condition":{"NumericEquals":{"s3:object-lock-remaining-retention-days":"3"}}
+	}]}`)
+	if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketPolicyConfig, bucketPolicy); err != nil {
+		t.Fatal(err)
+	}
+	now := UTCNow()
+	threeDays := now.Add(60 * time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		want    APIErrorCode
+	}{
+		{"bucket default", nil, ErrNone},
+		{"matching", http.Header{xhttp.AmzObjectLockMode: {"COMPLIANCE"}, xhttp.AmzObjectLockRetainUntilDate: {threeDays}}, ErrNone},
+		{"longer", http.Header{xhttp.AmzObjectLockMode: {"COMPLIANCE"}, xhttp.AmzObjectLockRetainUntilDate: {now.Add(84 * time.Hour).Format(time.RFC3339)}}, ErrAccessDenied},
+		{"missing mode", http.Header{xhttp.AmzObjectLockRetainUntilDate: {threeDays}}, ErrAccessDenied},
+		{"invalid mode", http.Header{xhttp.AmzObjectLockMode: {"unknown"}, xhttp.AmzObjectLockRetainUntilDate: {threeDays}}, ErrAccessDenied},
+		{"removal", http.Header{xhttp.MinIOSourceObjectRetentionTimestamp: {now.Format(time.RFC3339)}}, ErrAccessDenied},
+	} {
+		t.Run(instance+"/anonymous/"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/", nil)
+			req.Header = tc.headers
+			got := isPutActionAllowedWithCred(bucket, "object", req, policy.PutObjectRetentionAction, nil, auth.AnonymousCredentials, false)
+			if got != tc.want {
+				t.Errorf("retention permission = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPutObjectRetentionClearMinimumDaysPolicy(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t:                 t,

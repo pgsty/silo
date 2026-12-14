@@ -443,8 +443,9 @@ func IsObjectLockRequested(h http.Header) bool {
 	return IsObjectLockLegalHoldRequested(h) || IsObjectLockRetentionRequested(h)
 }
 
-// ParseObjectLockRetentionHeaders parses http headers to extract retention mode and retention date
-func ParseObjectLockRetentionHeaders(h http.Header, allowPastRetainDate bool) (rmode RetMode, r RetentionDate, err error) {
+// ParseObjectLockRetentionFields reads the mode and date without consulting the
+// clock. A missing or invalid pair always returns a zero date and an error.
+func ParseObjectLockRetentionFields(h http.Header) (rmode RetMode, r RetentionDate, err error) {
 	retMode := h.Get(AmzObjectLockMode)
 	dateStr := h.Get(AmzObjectLockRetainUntilDate)
 	if len(retMode) == 0 || len(dateStr) == 0 {
@@ -456,7 +457,13 @@ func ParseObjectLockRetentionHeaders(h http.Header, allowPastRetainDate bool) (r
 		return rmode, r, ErrUnknownWORMModeDirective
 	}
 
-	retDate, err := parseRetentionDate(dateStr)
+	r, err = parseRetentionDate(dateStr)
+	return rmode, r, err
+}
+
+// ParseObjectLockRetentionHeaders parses http headers to extract retention mode and retention date
+func ParseObjectLockRetentionHeaders(h http.Header, allowPastRetainDate bool) (rmode RetMode, r RetentionDate, err error) {
+	rmode, retDate, err := ParseObjectLockRetentionFields(h)
 	if err != nil {
 		return rmode, r, err
 	}

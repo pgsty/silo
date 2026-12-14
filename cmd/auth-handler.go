@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	"github.com/minio/minio/internal/auth"
+	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/etag"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
@@ -951,6 +952,14 @@ func isPutActionAllowedWithCred(bucketName, objectName string, r *http.Request, 
 		conditionCred = auth.AnonymousCredentials
 	}
 	conditions := getConditionValuesWithTags(r, "", conditionCred, "", requestTags)
+	if action == policy.PutObjectRetentionAction {
+		// An invalid or missing pair yields a zero date. checkPutObjectLockAllowed
+		// rejects invalid headers or treats an empty replica update as a removal.
+		_, until, _ := objectlock.ParseObjectLockRetentionFields(r.Header)
+		if err := setRemainingRetentionDays(conditions, until.Time); err != nil {
+			return ErrAccessDenied
+		}
+	}
 	return isPutActionAllowedWithConditions(bucketName, objectName, action, conditions, cred, owner)
 }
 

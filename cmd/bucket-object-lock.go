@@ -181,6 +181,33 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 	return nil
 }
 
+// remainingRetentionDays rounds a partial day up. Removals and expired
+// retention have no remaining days.
+func remainingRetentionDays(retainUntil, now time.Time) int {
+	if retainUntil.IsZero() || !retainUntil.After(now) {
+		return 0
+	}
+	// Time.Sub saturates after about 292 years. Count seconds instead so
+	// maximum-retention policies also apply to distant RFC3339 dates.
+	seconds := retainUntil.Unix() - now.Unix()
+	days := int(seconds / 86400)
+	if seconds%86400 != 0 || retainUntil.Nanosecond() > now.Nanosecond() {
+		days++
+	}
+	return days
+}
+
+// Use the Object Lock clock for both header and XML retention requests.
+func setRemainingRetentionDays(conditions map[string][]string, retainUntil time.Time) error {
+	now, err := objectlock.UTCNowNTP()
+	if err != nil {
+		return err
+	}
+	days := remainingRetentionDays(retainUntil, now)
+	conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(days)}
+	return nil
+}
+
 // isRetentionActionAllowed evaluates action for a PutObjectRetention request
 // with the object-lock condition keys derived from the requested retention.
 // The keys come from the request, not from the stored version, so the
@@ -189,28 +216,12 @@ func isRetentionActionAllowed(action policy.Action, bucket, object string, objRe
 	if cred.AccessKey == "" {
 		return false
 	}
-	t, err := objectlock.UTCNowNTP()
-	if err != nil {
-		return false
-	}
 	conditions := getConditionValues(r, "", cred)
 	conditions["object-lock-mode"] = []string{string(objRetention.Mode)}
 	conditions["object-lock-retain-until-date"] = []string{objRetention.RetainUntilDate.UTC().Format(time.RFC3339)}
-	// Relative days from now, for "object-lock-remaining-retention-days".
-	// Clearing retention (<Retention/>) has a zero RetainUntilDate, which must
-	// evaluate as 0 remaining days rather than a large positive math.Abs delta
-	// from year 0001.
-	days := 0
-	if !objRetention.RetainUntilDate.IsZero() && objRetention.RetainUntilDate.After(t) {
-		// Time.Sub saturates after about 292 years. Count seconds instead so
-		// maximum-retention policies also apply to distant RFC3339 dates.
-		seconds := objRetention.RetainUntilDate.Unix() - t.Unix()
-		days = int(seconds / 86400)
-		if seconds%86400 != 0 || objRetention.RetainUntilDate.Nanosecond() > t.Nanosecond() {
-			days++
-		}
+	if err := setRemainingRetentionDays(conditions, objRetention.RetainUntilDate.Time); err != nil {
+		return false
 	}
-	conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(days)}
 	return globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
