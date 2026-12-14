@@ -449,10 +449,13 @@ func testIAMSTSParentNameReservation(t *testing.T, backend string) {
 	_, err := sys.PolicyDBSet(ctx, name, "readwrite", stsUser, false)
 	mustIAM(t, err)
 
-	cold := &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, MinIOUsersSysType)}
-	if es, ok := sys.store.IAMStorageAPI.(*IAMEtcdStore); ok {
-		cold.IAMStorageAPI = newIAMEtcdStore(es.client, MinIOUsersSysType)
+	newStore := func() *IAMStoreSys {
+		if es, ok := sys.store.IAMStorageAPI.(*IAMEtcdStore); ok {
+			return &IAMStoreSys{IAMStorageAPI: newIAMEtcdStore(es.client, MinIOUsersSysType)}
+		}
+		return &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, MinIOUsersSysType)}
 	}
+	cold := newStore()
 	for _, store := range []*IAMStoreSys{sys.store, cold} {
 		if _, err := store.AddUser(ctx, name, req); !errors.Is(err, errIAMActionNotAllowed) {
 			t.Fatalf("creating a regular user with a reserved name returned %v", err)
@@ -514,6 +517,27 @@ func testIAMSTSParentNameReservation(t *testing.T, backend string) {
 	mustIAM(t, err)
 	_, err = sys.CreateUser(ctx, released, req)
 	mustIAM(t, err)
+
+	t.Run("legacy user without revision or embedded key", func(t *testing.T) {
+		const legacy = "legacy-member"
+		path := getUserIdentityPath(legacy, regUser)
+		record := map[string]any{
+			"version":     1,
+			"credentials": auth.Credentials{SecretKey: "legacy-user-password", Status: auth.AccountOn},
+		}
+		mustIAM(t, sys.store.saveIAMConfig(ctx, record, path))
+		_, err := sys.PolicyDBSet(ctx, legacy, "readwrite", stsUser, false)
+		mustIAM(t, err)
+
+		node := newStore()
+		_, err = node.AddUser(ctx, legacy, madmin.AddOrUpdateUserReq{SecretKey: "legacy-user-password", Status: madmin.AccountDisabled})
+		mustIAM(t, err)
+		var updated UserIdentity
+		mustIAM(t, sys.store.loadIAMConfig(ctx, &updated, path))
+		if updated.Credentials.Status != auth.AccountOff || updated.Credentials.AccessKey != legacy {
+			t.Fatal("cold update did not persist the disabled legacy user under its original name")
+		}
+	})
 }
 
 // A committed revision is observable before all cached dependents have been
