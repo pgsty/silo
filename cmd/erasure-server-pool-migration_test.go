@@ -226,6 +226,9 @@ func migrationTestStored(t *testing.T, z *erasureServerPools, pool int, original
 		if errs[disk] != nil {
 			t.Fatalf("pool %d disk %d: %v", pool, disk, errs[disk])
 		}
+		if _, exists := fi.Metadata[multipartMetaDataMovement]; exists {
+			t.Errorf("pool %d disk %d retained multipart staging metadata", pool, disk)
+		}
 		stamp, exists := fi.Metadata[migrationTagRevision]
 		if fi.Metadata[xhttp.AmzObjectTagging] != tags || stamp != revision || exists != hasRevision {
 			t.Errorf("pool %d disk %d: tags=%q revision=(%q,%t), want %q (%q,%t)", pool, disk, fi.Metadata[xhttp.AmzObjectTagging], stamp, exists, tags, revision, hasRevision)
@@ -346,7 +349,7 @@ func TestPoolsMigrationRechecksTags(t *testing.T) {
 							if err != nil || len(uploads.Uploads) != 1 {
 								t.Fatalf("upload not persisted at barrier: %+v, %v", uploads, err)
 							}
-							info, err := z.serverPools[1-source].GetMultipartInfo(ctx, bucket, oi.Name, uploads.Uploads[0].UploadID, ObjectOptions{})
+							info, err := z.serverPools[1-source].GetMultipartInfo(ctx, bucket, oi.Name, uploads.Uploads[0].UploadID, ObjectOptions{DataMovement: true})
 							if err != nil || info.UserDefined[xhttp.AmzObjectTagging] != "state=before" {
 								t.Fatalf("upload lost snapshot tags: %v, %v", info.UserDefined, err)
 							}

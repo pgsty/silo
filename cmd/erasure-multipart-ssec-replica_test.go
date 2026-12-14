@@ -512,6 +512,7 @@ func testSSECReplicaPartActualSizeDataMovement(obj ObjectLayer, instanceType, bu
 		}
 		pi, perr := obj.PutObjectPart(t.Context(), bucketName, object, res.UploadID, part.Number,
 			NewPutObjReader(hr), ObjectOptions{
+				DataMovement: true,
 				PreserveETag: part.ETag,
 				IndexCB:      func() []byte { return part.Index },
 				NoAuditLog:   true,

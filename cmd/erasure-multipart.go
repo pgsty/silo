@@ -48,6 +48,8 @@ import (
 const (
 	multipartMetaBucket = ReservedMetadataPrefixLower + "multipart-v1-bucket"
 	multipartMetaObject = ReservedMetadataPrefixLower + "multipart-v1-object"
+	// Only decommission and rebalance may modify their staged copies.
+	multipartMetaDataMovement = ReservedMetadataPrefixLower + "multipart-v1-data-movement"
 
 	// ponytail: keep scan concurrency fixed until the multipart-list benchmark
 	// establishes a better adaptive limit.
@@ -151,6 +153,27 @@ func (er erasureObjects) checkUploadIDExists(ctx context.Context, bucket, object
 	// Pick one from the first valid metadata.
 	fi, err = pickValidFileInfo(ctx, partsMetadata, modTime, etag, quorum)
 	return fi, partsMetadata, err
+}
+
+func (opts ObjectOptions) canModifyMultipartUpload(metadata map[string]string) bool {
+	_, moving := metadata[multipartMetaDataMovement]
+	return !moving || opts.DataMovement
+}
+
+// getUploadForWrite also covers the metadata lookup that precedes a part write.
+// Read-only listings continue to use the original upload metadata.
+func (er erasureObjects) getUploadForWrite(ctx context.Context, bucket, object, uploadID string, writeQuorum bool, opts ObjectOptions) (FileInfo, []FileInfo, error) {
+	fi, meta, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, writeQuorum)
+	if err == nil && !opts.canModifyMultipartUpload(fi.Metadata) {
+		err = errUploadIDNotFound
+	}
+	if err != nil {
+		if errors.Is(err, errVolumeNotFound) {
+			return FileInfo{}, nil, toObjectErr(err, bucket)
+		}
+		return FileInfo{}, nil, toObjectErr(err, bucket, object, uploadID)
+	}
+	return fi, meta, nil
 }
 
 // cleanupMultipartPath removes staging files when replacing a part or completing an upload.
@@ -539,6 +562,11 @@ func (er erasureObjects) newMultipartUpload(ctx context.Context, bucket string, 
 	userDefined := cloneMSS(opts.UserDefined)
 	userDefined[multipartMetaBucket] = bucket
 	userDefined[multipartMetaObject] = object
+	if opts.DataMovement {
+		userDefined[multipartMetaDataMovement] = "true"
+	} else {
+		delete(userDefined, multipartMetaDataMovement)
+	}
 	if opts.PreserveETag != "" {
 		userDefined["etag"] = opts.PreserveETag
 	}
@@ -721,12 +749,9 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 		return pi, toObjectErr(errInvalidArgument)
 	}
 
-	fi, _, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, true)
+	fi, _, err := er.getUploadForWrite(ctx, bucket, object, uploadID, true, opts)
 	if err != nil {
-		if errors.Is(err, errVolumeNotFound) {
-			return pi, toObjectErr(err, bucket)
-		}
-		return pi, toObjectErr(err, bucket, object, uploadID)
+		return pi, err
 	}
 
 	uploadIDPath := er.getUploadIDDir(bucket, object, uploadID)
@@ -965,12 +990,9 @@ func (er erasureObjects) GetMultipartInfo(ctx context.Context, bucket, object, u
 		UploadID: uploadID,
 	}
 
-	fi, _, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, false)
+	fi, _, err := er.getUploadForWrite(ctx, bucket, object, uploadID, false, opts)
 	if err != nil {
-		if errors.Is(err, errVolumeNotFound) {
-			return result, toObjectErr(err, bucket)
-		}
-		return result, toObjectErr(err, bucket, object, uploadID)
+		return result, err
 	}
 
 	result.UserDefined = cloneMSS(fi.Metadata)
@@ -1288,12 +1310,9 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 	}
 
-	fi, partsMetadata, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, true)
+	fi, partsMetadata, err := er.getUploadForWrite(ctx, bucket, object, uploadID, true, opts)
 	if err != nil {
-		if errors.Is(err, errVolumeNotFound) {
-			return oi, toObjectErr(err, bucket)
-		}
-		return oi, toObjectErr(err, bucket, object, uploadID)
+		return oi, err
 	}
 
 	// Reconcile against the upload's persisted version, under the object lock.
@@ -1610,6 +1629,7 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	delete(fi.Metadata, hash.MinIOMultipartChecksumType)
 	delete(fi.Metadata, multipartMetaBucket)
 	delete(fi.Metadata, multipartMetaObject)
+	delete(fi.Metadata, multipartMetaDataMovement)
 
 	// Save the final object size and modtime.
 	fi.Size = objectSize
@@ -1750,8 +1770,15 @@ func (er erasureObjects) abortMultipartUpload(ctx context.Context, bucket, objec
 		}
 		return false, InvalidUploadID{Bucket: bucket, Object: object, UploadID: uploadID}
 	}
-	defer er.deleteAll(ctx, minioMetaMultipartBucket, uploadIDPath)
-	_, _, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, false)
+	fi, _, err := er.checkUploadIDExists(ctx, bucket, object, uploadID, false)
+	if err == nil && !opts.canModifyMultipartUpload(fi.Metadata) {
+		return false, nil
+	}
+	// Keep retry cleanup for absent uploads. On an inconclusive read only
+	// the mover can safely clean up its own staging directory.
+	if err == nil || errors.Is(err, errUploadIDNotFound) || opts.DataMovement {
+		er.deleteAll(ctx, minioMetaMultipartBucket, uploadIDPath)
+	}
 	err = toObjectErr(err, bucket, object, uploadID)
 	if _, absent := err.(InvalidUploadID); absent {
 		return false, nil

@@ -198,7 +198,7 @@ func (z *erasureServerPools) moveObjectData(ctx context.Context, poolIdx int, bu
 		if err != nil {
 			return fmt.Errorf("%s: NewMultipartUpload() %w", opName, err)
 		}
-		defer z.AbortMultipartUpload(ctx, bucket, oi.Name, res.UploadID, ObjectOptions{NoAuditLog: true})
+		defer z.AbortMultipartUpload(ctx, bucket, oi.Name, res.UploadID, ObjectOptions{NoAuditLog: true, DataMovement: true})
 
 		parts := make([]CompletePart, len(oi.Parts))
 		for i, part := range oi.Parts {
@@ -210,6 +210,7 @@ func (z *erasureServerPools) moveObjectData(ctx context.Context, poolIdx int, bu
 				part.Number,
 				NewPutObjReader(hr),
 				ObjectOptions{
+					DataMovement: true,
 					PreserveETag: part.ETag,
 					IndexCB:      func() []byte { return part.Index },
 					NoAuditLog:   true,

@@ -349,3 +349,109 @@ func TestMultipartAbortBestEffortCleanup(t *testing.T) {
 		t.Fatalf("best-effort retry did not clean remnant: %v", err)
 	}
 }
+
+func TestMultipartDataMovement(t *testing.T) {
+	ctx := t.Context()
+	z, _, bucket := multipartListingFixture(t)
+	const key, body = "moving", "part data"
+	mover := ObjectOptions{DataMovement: true}
+	mp, err := z.NewMultipartUpload(ctx, bucket, key, mover)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAbsent := func(op string, err error) {
+		t.Helper()
+		var invalid InvalidUploadID
+		if !errors.As(err, &invalid) || invalid.UploadID != mp.UploadID {
+			t.Fatalf("%s: want InvalidUploadID for the staging upload, got %v", op, err)
+		}
+	}
+	_, err = z.GetMultipartInfo(ctx, bucket, key, mp.UploadID, ObjectOptions{})
+	checkAbsent("lookup", err)
+	put := func(opts ObjectOptions) (PartInfo, error) {
+		data := strings.NewReader(body)
+		r := mustGetPutObjReader(t, data, data.Size(), "", "")
+		return z.PutObjectPart(ctx, bucket, key, mp.UploadID, 1, r, opts)
+	}
+	_, err = put(ObjectOptions{})
+	checkAbsent("write part", err)
+	part, err := put(mover)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := z.ListObjectParts(ctx, bucket, key, mp.UploadID, 0, 1, ObjectOptions{})
+	if err != nil || len(list.Parts) != 1 || list.Parts[0].ETag != part.ETag {
+		t.Fatalf("read-only part listing: %v, %v", list.Parts, err)
+	}
+	parts := []CompletePart{{PartNumber: 1, ETag: part.ETag}}
+	_, err = z.CompleteMultipartUpload(ctx, bucket, key, mp.UploadID, parts, ObjectOptions{})
+	checkAbsent("complete", err)
+	checkAbsent("abort", z.AbortMultipartUpload(ctx, bucket, key, mp.UploadID, ObjectOptions{}))
+
+	// Reusing metadata for an ordinary upload must not transfer ownership.
+	ordinary, err := z.NewMultipartUpload(ctx, bucket, key, ObjectOptions{UserDefined: list.UserDefined})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := list.UserDefined[multipartMetaDataMovement]; !ok {
+		t.Fatal("expected the original staging marker in the caller's metadata")
+	}
+	if err := z.AbortMultipartUpload(ctx, bucket, key, ordinary.UploadID, ObjectOptions{}); err != nil {
+		t.Fatalf("ordinary upload on the same key: %v", err)
+	}
+	if _, err := z.CompleteMultipartUpload(ctx, bucket, key, mp.UploadID, parts, mover); err != nil {
+		t.Fatalf("mover could not finish its upload: %v", err)
+	}
+}
+
+func TestMultipartDataMovementAbort(t *testing.T) {
+	for _, faultOnCleanup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("faultOnCleanup=%t", faultOnCleanup), func(t *testing.T) {
+			ctx := t.Context()
+			z, set, bucket := multipartListingFixture(t)
+			const key = "moving"
+			mover := ObjectOptions{DataMovement: true}
+			mp, err := z.NewMultipartUpload(ctx, bucket, key, mover)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// A metadata read failure must leave staging intact for the mover.
+			original := set.getDisks
+			t.Cleanup(func() { set.getDisks = original })
+			dir := set.getUploadIDDir(bucket, key, mp.UploadID)
+			disks := append([]StorageAPI(nil), original()...)
+			for i, d := range disks {
+				disks[i] = consistencyReadFaultDisk{StorageAPI: d, bucket: minioMetaMultipartBucket, object: dir}
+			}
+			set.getDisks = func() []StorageAPI { return disks }
+			err = z.AbortMultipartUpload(ctx, bucket, key, mp.UploadID, ObjectOptions{})
+			var quorum InsufficientReadQuorum
+			if !errors.As(err, &quorum) {
+				t.Fatalf("abort without metadata: %v", err)
+			}
+			set.getDisks = original
+			if _, err := z.GetMultipartInfo(ctx, bucket, key, mp.UploadID, mover); err != nil {
+				t.Fatalf("staging lost after metadata read failure: %v", err)
+			}
+
+			// The mover still cleans up its own upload if metadata remains unreadable.
+			if faultOnCleanup {
+				set.getDisks = func() []StorageAPI { return disks }
+			}
+			err = z.AbortMultipartUpload(ctx, bucket, key, mp.UploadID, mover)
+			set.getDisks = original
+			if faultOnCleanup {
+				if !errors.As(err, &quorum) {
+					t.Fatalf("mover cleanup without metadata: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("mover cleanup: %v", err)
+			}
+			var invalid InvalidUploadID
+			if _, err := z.GetMultipartInfo(ctx, bucket, key, mp.UploadID, mover); !errors.As(err, &invalid) {
+				t.Fatalf("lookup after mover cleanup: %v", err)
+			}
+		})
+	}
+}
