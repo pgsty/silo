@@ -19,7 +19,6 @@ import (
 	"github.com/minio/minio/internal/grid"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
-	"github.com/puzpuzpuz/xsync/v3"
 	etcd "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/namespace"
 )
@@ -424,16 +423,25 @@ func TestIAMParentPolicySources(t *testing.T) {
 
 type iamUnavailableMappingStore struct{ IAMStorageAPI }
 
-func (iamUnavailableMappingStore) loadMappedPolicy(context.Context, string, IAMUserType, bool, *xsync.MapOf[string, MappedPolicy]) error {
-	return errErasureReadQuorum
+func (s iamUnavailableMappingStore) loadIAMConfig(ctx context.Context, item any, path string) error {
+	if strings.HasPrefix(path, iamConfigPolicyDBSTSUsersPrefix) {
+		return errErasureReadQuorum
+	}
+	return s.IAMStorageAPI.loadIAMConfig(ctx, item, path)
 }
 
 func TestIAMSTSParentNameReservation(t *testing.T) {
-	ctx, sys, obj := prepareIAMRevisionFixture(t)
+	for _, backend := range []string{"object", "etcd"} {
+		t.Run(backend, func(t *testing.T) { testIAMSTSParentNameReservation(t, backend) })
+	}
+}
+
+func testIAMSTSParentNameReservation(t *testing.T, backend string) {
+	ctx, sys, obj := prepareIAMRevisionFixture(t, backend)
 	const name = "mapped-parent"
 	req := madmin.AddOrUpdateUserReq{SecretKey: "regular-user-password", Status: madmin.AccountEnabled}
 
-	unavailable := &IAMStoreSys{IAMStorageAPI: iamUnavailableMappingStore{newIAMObjectStore(obj, MinIOUsersSysType)}}
+	unavailable := &IAMStoreSys{IAMStorageAPI: iamUnavailableMappingStore{sys.store.IAMStorageAPI}}
 	if _, err := unavailable.AddUser(ctx, name, req); !errors.Is(err, errErasureReadQuorum) {
 		t.Fatalf("creating a user with unavailable mappings returned %v", err)
 	}
@@ -442,6 +450,9 @@ func TestIAMSTSParentNameReservation(t *testing.T) {
 	mustIAM(t, err)
 
 	cold := &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, MinIOUsersSysType)}
+	if es, ok := sys.store.IAMStorageAPI.(*IAMEtcdStore); ok {
+		cold.IAMStorageAPI = newIAMEtcdStore(es.client, MinIOUsersSysType)
+	}
 	for _, store := range []*IAMStoreSys{sys.store, cold} {
 		if _, err := store.AddUser(ctx, name, req); !errors.Is(err, errIAMActionNotAllowed) {
 			t.Fatalf("creating a regular user with a reserved name returned %v", err)
@@ -460,16 +471,25 @@ func TestIAMSTSParentNameReservation(t *testing.T) {
 		t.Fatalf("expected no stored user after refused creation, got %v", err)
 	}
 
-	// Removing the mapping frees the name for a new regular user.
-	_, err = sys.PolicyDBSet(ctx, name, "", stsUser, false)
+	// A peer snapshot may arrive before the mapping removal. Keep its
+	// revision and apply only regular user policies on this site.
+	at := UTCNow()
+	if _, err := sys.store.AddUser(withIAMReplicationTime(ctx, at), name, req); !errors.Is(err, errIAMActionNotAllowed) {
+		t.Fatalf("a local timestamp alone must not mark a peer write, got %v", err)
+	}
+	written, err := sys.store.AddUser(withPeerIAMCredential(ctx, at), name, req)
 	mustIAM(t, err)
-	_, err = sys.CreateUser(ctx, name, req)
+	if !written.Equal(at) {
+		t.Fatalf("replicated revision = %v, want %v", written, at)
+	}
+	got, err := sys.PolicyDBGet(name)
 	mustIAM(t, err)
+	if len(got) != 0 {
+		t.Fatalf("replicated regular user policies = %v, want none", got)
+	}
 
-	// Older stores can have both records. Updates must work on either
-	// node, and the regular user still has no direct or group policy.
-	_, err = sys.PolicyDBSet(ctx, name, "readwrite", stsUser, false)
-	mustIAM(t, err)
+	// Both records can coexist in older stores. An update must still work
+	// on a node which has yet to cache the regular user.
 	req.Status = madmin.AccountDisabled
 	_, err = cold.AddUser(ctx, name, req)
 	mustIAM(t, err)
@@ -477,15 +497,23 @@ func TestIAMSTSParentNameReservation(t *testing.T) {
 		t.Fatal("cold update did not disable the existing user")
 	}
 	req.Status = madmin.AccountEnabled
-	for _, store := range []*IAMStoreSys{sys.store, cold} {
-		_, err = store.AddUser(ctx, name, req)
-		mustIAM(t, err)
-		got, err := store.PolicyDBGet(name)
-		mustIAM(t, err)
-		if len(got) != 0 {
-			t.Fatalf("unmapped regular user policies = %v, want none", got)
-		}
-	}
+	_, err = sys.CreateUser(ctx, name, req)
+	mustIAM(t, err)
+
+	// The retained mapping predates the user tombstone and no longer
+	// reserves this name when the regular user is recreated.
+	mustIAM(t, sys.DeleteUser(ctx, name, false))
+	_, err = sys.CreateUser(ctx, name, req)
+	mustIAM(t, err)
+
+	// Observe a removal on another node before cache refresh.
+	const released = "released-parent"
+	_, err = sys.PolicyDBSet(ctx, released, "readwrite", stsUser, false)
+	mustIAM(t, err)
+	_, err = cold.PolicyDBSet(ctx, released, "", stsUser, false)
+	mustIAM(t, err)
+	_, err = sys.CreateUser(ctx, released, req)
+	mustIAM(t, err)
 }
 
 // A committed revision is observable before all cached dependents have been

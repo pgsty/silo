@@ -53,11 +53,6 @@ type iamIdentityEdit struct {
 	unchanged bool
 }
 
-type iamRegularUserUpsert struct {
-	user  *UserIdentity
-	cache *iamCache
-}
-
 type iamIdentityCreate struct {
 	UserIdentity
 }
@@ -167,12 +162,19 @@ func (r iamRevision) rejects(origin time.Time, deleting bool) bool {
 }
 
 func loadIAMRevision(ctx context.Context, store IAMStorageAPI, path string) (iamRevision, error) {
+	r, _, err := loadIAMRevisionWithPresence(ctx, store, path)
+	return r, err
+}
+
+// Older records can lack a timestamp or an embedded access key. Preserve
+// the result of the storage lookup when distinguishing a create from an edit.
+func loadIAMRevisionWithPresence(ctx context.Context, store IAMStorageAPI, path string) (iamRevision, bool, error) {
 	var r iamRevision
 	err := store.loadIAMConfig(ctx, &r, path)
 	if errors.Is(err, errConfigNotFound) {
-		err = nil
+		return r, false, nil
 	}
-	return r, err
+	return r, err == nil, err
 }
 
 // The three identity kinds share access keys in the IAM cache but have
@@ -485,14 +487,29 @@ func prepareIAMGroupRevocation(ctx context.Context, store IAMStorageAPI, path st
 	return ctx, &op.GroupInfo, nil
 }
 
+// A live STS parent mapping reserves the name for an external identity.
+// Read storage because a peer may have added or removed the mapping.
+func checkRegularUserName(ctx context.Context, store IAMStorageAPI, name string) error {
+	path := getMappedPolicyPath(name, stsUser, false)
+	var mp MappedPolicy
+	if err := store.loadIAMConfig(ctx, &mp, path); err != nil {
+		if errors.Is(err, errConfigNotFound) {
+			return nil
+		}
+		return err
+	}
+	if store.revisionIndex().mappingAllowed(path, mp) {
+		return errIAMActionNotAllowed
+	}
+	return nil
+}
+
 // saveIAMRevision updates the caller's record with the persisted revision
 // under a cross-node revision lock before it is cached.
 func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item any, opts ...options) error {
 	return withIAMRevisionLock(ctx, store, path, func(ctx context.Context) error {
-		var previous iamRevision
-		err := store.loadIAMConfig(ctx, &previous, path)
-		missing := errors.Is(err, errConfigNotFound)
-		if err != nil && !missing {
+		previous, exists, err := loadIAMRevisionWithPresence(ctx, store, path)
+		if err != nil {
 			return err
 		}
 		// Check the live owner under the same lock as the snapshot, edit
@@ -503,19 +520,15 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		}
 		retained := false
 		switch op := item.(type) {
-		case *iamRegularUserUpsert:
-			// Only a new user needs a free name. Decide from the stored
-			// record under the user lock, even if this node's cache is cold.
-			if missing || previous.Deleted {
-				_, mapped, err := op.cache.stsParentPolicy(ctx, store, op.user.Credentials.AccessKey)
-				if err != nil {
+		case *UserIdentity:
+			// The originating site decides whether the name is available.
+			// Peers may receive the user and mapping revisions out of order.
+			create := !op.Deleted && (!exists || previous.Deleted)
+			if create && strings.HasPrefix(path, iamConfigUsersPrefix) && !iamReplicationMetaOf(ctx).peerCredential {
+				if err := checkRegularUserName(ctx, store, op.Credentials.AccessKey); err != nil {
 					return err
 				}
-				if mapped {
-					return errIAMActionNotAllowed
-				}
 			}
-			item = op.user
 		case *iamIdentityCreate:
 			if item, err = prepareIAMIdentityCreate(ctx, store, path, op); err != nil {
 				return err

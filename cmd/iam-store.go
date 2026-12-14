@@ -499,19 +499,6 @@ func (c *iamCache) lookupGroup(store iamMappingLoader, name string) (GroupInfo, 
 	return readGroupInfo(context.Background(), store, name)
 }
 
-// STS parent mappings may be loaded on demand. Check the current revision
-// both for cached entries and after a storage read.
-func (c *iamCache) stsParentPolicy(ctx context.Context, store iamMappingLoader, name string) (MappedPolicy, bool, error) {
-	if mp, ok := c.cachedMappedPolicy(name, stsUser, false); ok {
-		return mp, true, nil
-	}
-	if err := store.loadMappedPolicy(ctx, name, stsUser, false, c.iamSTSPolicyMap); err != nil && !errors.Is(err, errNoSuchPolicy) {
-		return MappedPolicy{}, false, err
-	}
-	mp, ok := c.cachedMappedPolicy(name, stsUser, false)
-	return mp, ok, nil
-}
-
 // policyDBGet - lower-level helper; does not take locks.
 //
 // If a group is passed, it returns policies associated with the group.
@@ -584,14 +571,17 @@ func (c *iamCache) policyDBGet(store iamMappingLoader, name string, isGroup bool
 				return nil, time.Time{}, err
 			}
 			mp, ok = c.cachedMappedPolicy(name, regUser, false)
-		}
-		// Only a virtual parent can inherit an STS mapping. A regular
-		// user without a direct mapping may still have group policies.
-		if !ok && !regular {
-			var err error
-			mp, _, err = c.stsParentPolicy(context.TODO(), store, name)
-			if err != nil {
-				return nil, time.Time{}, err
+			// Only virtual parents use STS mappings. A regular user
+			// without a direct mapping can still have group policies.
+			if !ok && !regular {
+				mp, ok = c.cachedMappedPolicy(name, stsUser, false)
+				if !ok {
+					// Attempt to load parent user mapping for STS accounts
+					if err := store.loadMappedPolicy(context.TODO(), name, stsUser, false, c.iamSTSPolicyMap); err != nil && !errors.Is(err, errNoSuchPolicy) {
+						return nil, time.Time{}, err
+					}
+					mp, _ = c.cachedMappedPolicy(name, stsUser, false)
+				}
 			}
 		}
 		policies = set.CreateStringSet(mp.toSlice()...)
@@ -3151,8 +3141,7 @@ func (store *IAMStoreSys) AddUser(ctx context.Context, accessKey string, ureq ma
 		}(),
 	})
 
-	op := &iamRegularUserUpsert{user: &u, cache: cache}
-	if err := store.saveIAMRevision(ctx, getUserIdentityPath(accessKey, regUser), op); err != nil {
+	if err := store.saveUserIdentity(ctx, accessKey, regUser, &u); err != nil {
 		return updatedAt, err
 	}
 	if err := cache.updateUserWithClaims(accessKey, u); err != nil {
