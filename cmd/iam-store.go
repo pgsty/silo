@@ -137,6 +137,11 @@ func getGroupInfoPath(group string) string {
 	return pathJoin(iamConfigGroupsPrefix, group, iamGroupMembersFile)
 }
 
+// Only the name preserved by storage can become a group cache key.
+func isStoredGroupName(group string) bool {
+	return getGroupInfoPath(group) == iamConfigGroupsPrefix+group+SlashSeparator+iamGroupMembersFile
+}
+
 func getPolicyDocPath(name string) string {
 	return pathJoin(iamConfigPoliciesPrefix, name, iamPolicyFile)
 }
@@ -473,6 +478,27 @@ func (c *iamCache) policyDBGetGroups(store iamMappingLoader, userPolicyPresent b
 	return policies, err
 }
 
+// readGroupInfo gives the storage loader a private destination. A policy
+// lookup may hold only the read lock on the shared group map.
+func readGroupInfo(ctx context.Context, store iamMappingLoader, name string) (GroupInfo, error) {
+	groups := make(map[string]GroupInfo, 1)
+	if err := store.loadGroup(ctx, name, groups); err != nil {
+		return GroupInfo{}, err
+	}
+	gi, ok := groups[name]
+	if !ok {
+		return GroupInfo{}, errNoSuchGroup
+	}
+	return gi, nil
+}
+
+func (c *iamCache) lookupGroup(store iamMappingLoader, name string) (GroupInfo, error) {
+	if gi, ok := c.iamGroupsMap[name]; ok {
+		return gi, nil
+	}
+	return readGroupInfo(context.Background(), store, name)
+}
+
 // policyDBGet - lower-level helper; does not take locks.
 //
 // If a group is passed, it returns policies associated with the group.
@@ -487,15 +513,9 @@ func (c *iamCache) policyDBGetGroups(store iamMappingLoader, userPolicyPresent b
 func (c *iamCache) policyDBGet(store iamMappingLoader, name string, isGroup bool, policyPresent bool) ([]string, time.Time, error) {
 	if isGroup {
 		if store.getUsersSysType() == MinIOUsersSysType {
-			g, ok := c.iamGroupsMap[name]
-			if !ok {
-				if err := store.loadGroup(context.Background(), name, c.iamGroupsMap); err != nil {
-					return nil, time.Time{}, err
-				}
-				g, ok = c.iamGroupsMap[name]
-				if !ok {
-					return nil, time.Time{}, errNoSuchGroup
-				}
+			g, err := c.lookupGroup(store, name)
+			if err != nil {
+				return nil, time.Time{}, err
 			}
 
 			// Group is disabled, so we return no policy - this
@@ -1146,9 +1166,49 @@ func (store *IAMStoreSys) SetGroupStatus(ctx context.Context, group string, enab
 	return gi.UpdatedAt, nil
 }
 
+// cacheGroupOnMiss keeps a stored group available for subsequent updates
+// when a notification was missed. A failed read never takes the writer lock.
+func (store *IAMStoreSys) cacheGroupOnMiss(group string, observed time.Time) error {
+	ctx := context.Background()
+	gi, err := readGroupInfo(ctx, store, group)
+	if err != nil {
+		return err
+	}
+
+	cache := store.lock()
+	defer store.unlock()
+	if _, ok := cache.iamGroupsMap[group]; ok {
+		return nil
+	}
+	if !cache.updatedAt.Equal(observed) {
+		// A cache update could have removed the group during the read.
+		// Serialize the retry with writers while allowing cached reads.
+		err = store.withIAMStorage(ctx, func(ctx context.Context) error {
+			gi, err = readGroupInfo(ctx, store, group)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	cache.iamGroupsMap[group] = gi
+	cache.updatedAt = time.Now()
+	return nil
+}
+
 // GetGroupDescription - builds up group description
 func (store *IAMStoreSys) GetGroupDescription(group string) (gd madmin.GroupDesc, err error) {
 	cache := store.rlock()
+	if store.getUsersSysType() == MinIOUsersSysType {
+		if _, ok := cache.iamGroupsMap[group]; !ok && isStoredGroupName(group) {
+			observed := cache.updatedAt
+			store.runlock()
+			if err := store.cacheGroupOnMiss(group, observed); err != nil {
+				return gd, err
+			}
+			cache = store.rlock()
+		}
+	}
 	defer store.runlock()
 
 	ps, updatedAt, err := cache.policyDBGet(store, group, true, false)
@@ -1166,9 +1226,9 @@ func (store *IAMStoreSys) GetGroupDescription(group string) (gd madmin.GroupDesc
 		}, nil
 	}
 
-	gi, ok := cache.iamGroupsMap[group]
-	if !ok {
-		return gd, errNoSuchGroup
+	gi, err := cache.lookupGroup(store, group)
+	if err != nil {
+		return gd, err
 	}
 
 	return madmin.GroupDesc{
