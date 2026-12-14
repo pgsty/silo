@@ -902,8 +902,14 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 	ctx = plkctx.Context()
 	defer partIDLock.Unlock(plkctx)
 
-	// Read lock for upload id, only held while reading the upload metadata.
-	uploadIDRLock := er.NewNSLock(bucket, pathJoin(object, uploadID))
+	// Hold the upload read lock across the rename so completion and abort
+	// wait for this part without blocking other parts of the same upload.
+	var uploadIDRLock RWLocker
+	if opts.newUploadIDLock != nil {
+		uploadIDRLock = opts.newUploadIDLock(bucket, object, uploadID)
+	} else {
+		uploadIDRLock = er.NewNSLock(bucket, pathJoin(object, uploadID))
+	}
 	rlkctx, err := uploadIDRLock.GetRLock(ctx, globalOperationTimeout)
 	if err != nil {
 		return PartInfo{}, err

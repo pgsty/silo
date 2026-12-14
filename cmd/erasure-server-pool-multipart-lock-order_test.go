@@ -203,3 +203,55 @@ func TestUploadPartCopyConcurrentComplete(t *testing.T) {
 		}
 	}
 }
+
+// The upload lives in the second pool. At RenamePart the shared guard must
+// be visible to the same readers and writers that operate on the upload.
+func TestPutObjectPartMultiPoolUploadLock(t *testing.T) {
+	z, bucket := bulkDeletePools(t, 2)
+	const key = "pooled-part"
+	upload, err := z.serverPools[1].NewMultipartUpload(t.Context(), bucket, key, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := z.uploadIDNSLock(bucket, key, upload.UploadID).(*localLockInstance)
+	wrapTestDisks(z, func(d StorageAPI) StorageAPI { return ldGateDisk{d} })
+	gate := newLDGate()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	var workers sync.WaitGroup
+	defer func() { gate.let(); cancel(); workers.Wait() }()
+
+	data := []byte("one part")
+	reader := ldReader(bytes.NewReader(data), int64(len(data)))
+	done := make(chan error, 1)
+	workers.Go(func() {
+		_, err := z.PutObjectPart(context.WithValue(ctx, ldGateKey{}, gate), bucket, key, upload.UploadID, 1, reader, ObjectOptions{})
+		done <- err
+	})
+	select {
+	case <-gate.entered:
+	case err := <-done:
+		t.Fatalf("part finished before rename: %v", err)
+	case <-ctx.Done():
+		t.Fatal("part did not reach rename")
+	}
+	if refs := copyPartLockRefs(guard); refs != 1 {
+		t.Fatalf("upload lock references during rename = %d, want 1", refs)
+	}
+	if !ldTry(t, z.uploadIDNSLock(bucket, key, upload.UploadID), false) {
+		t.Fatal("part rename blocked another upload reader")
+	}
+	gate.let()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if refs := copyPartLockRefs(guard); refs != 0 {
+		t.Fatalf("upload lock references after rename = %d, want 0", refs)
+	}
+	parts := []CompletePart{{PartNumber: 1, ETag: getMD5Hash(data)}}
+	if _, err := z.CompleteMultipartUpload(ctx, bucket, key, upload.UploadID, parts, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if body := bulkDeleteBody(t, z, bucket, key, ""); body != string(data) {
+		t.Fatalf("completed object = %q, want %q", body, data)
+	}
+}

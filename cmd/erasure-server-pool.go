@@ -2520,6 +2520,8 @@ func (z *erasureServerPools) PutObjectPart(ctx context.Context, bucket, object, 
 		return PartInfo{}, err
 	}
 
+	// Create a fresh lock only when a pool is ready to commit the part.
+	opts.newUploadIDLock = z.uploadIDNSLock
 	if z.SinglePool() {
 		_, err := z.getWritePoolIdx(ctx, bucket, object, data.Size(), false)
 		if err != nil {

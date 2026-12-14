@@ -51,9 +51,9 @@ func (z *erasureServerPools) NewObjectNSLock(bucket, object string) RWLocker {
 	return z.objectNSLock(bucket, object, object)
 }
 
-// uploadIDNSLock returns the guard of one upload ID. It is chosen by the
-// upload's object, as PutObjectPart locks it in that object's set; the name
-// locked stays object/uploadID.
+// uploadIDNSLock guards object/uploadID in the object's lock domain.
+// Part commits, completion and abort share this domain even when another
+// pool stores the upload.
 func (z *erasureServerPools) uploadIDNSLock(bucket, object, uploadID string) RWLocker {
 	return z.objectNSLock(bucket, object, pathJoin(object, uploadID))
 }
