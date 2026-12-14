@@ -467,13 +467,13 @@ func (client *peerRESTClient) ReloadPoolMeta(ctx context.Context) error {
 	return err
 }
 
-func (client *peerRESTClient) DeleteUploadID(ctx context.Context, uploadID string) error {
+func (client *peerRESTClient) clearUploadIDs(ctx context.Context, key, value string) error {
 	conn := client.gridConn()
 	if conn == nil {
 		return nil
 	}
 	_, err := cleanupUploadIDCacheMetaRPC.Call(ctx, conn, grid.NewMSSWith(map[string]string{
-		peerRESTUploadID: uploadID,
+		key: value,
 	}))
 	return err
 }

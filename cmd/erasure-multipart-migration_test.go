@@ -264,18 +264,14 @@ func TestMultipartAbortRejectsUnsafeID(t *testing.T) {
 	}
 }
 
-func TestMultipartAbortPeerNotification(t *testing.T) {
-	z, set, bucket := multipartListingFixture(t)
+func setupMultipartCachePeer(t *testing.T, handler func(*grid.MSS) (grid.NoPayload, *grid.RemoteErr)) {
+	t.Helper()
 	tg, err := grid.SetupTestGrid(2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(tg.Cleanup)
-	var notifications atomic.Int32
-	if err := cleanupUploadIDCacheMetaRPC.Register(tg.Managers[1], func(*grid.MSS) (grid.NoPayload, *grid.RemoteErr) {
-		notifications.Add(1)
-		return grid.NoPayload{}, nil
-	}); err != nil {
+	if err := cleanupUploadIDCacheMetaRPC.Register(tg.Managers[1], handler); err != nil {
 		t.Fatal(err)
 	}
 	host, err := xnet.ParseHost(strings.TrimPrefix(tg.Hosts[1], "http://"))
@@ -288,6 +284,15 @@ func TestMultipartAbortPeerNotification(t *testing.T) {
 		gridConn: func() *grid.Connection { return tg.Managers[0].Connection(tg.Hosts[1]) },
 	}}}
 	t.Cleanup(func() { globalNotificationSys = previous })
+}
+
+func TestMultipartAbortPeerNotification(t *testing.T) {
+	z, set, bucket := multipartListingFixture(t)
+	var notifications atomic.Int32
+	setupMultipartCachePeer(t, func(*grid.MSS) (grid.NoPayload, *grid.RemoteErr) {
+		notifications.Add(1)
+		return grid.NoPayload{}, nil
+	})
 	// Use the real distributed lock implementation: Unlock cancels its derived
 	// context. Local locks do not, and would hide a broken notification context.
 	oldMutex, oldLockers := set.nsMutex, set.getLockers
@@ -453,5 +458,151 @@ func TestMultipartDataMovementAbort(t *testing.T) {
 				t.Fatalf("lookup after mover cleanup: %v", err)
 			}
 		})
+	}
+}
+
+func TestDeleteBucketMultipartUploads(t *testing.T) {
+	ctx := t.Context()
+	z, bucket := bulkDeletePools(t, 2)
+	other := bucket + "-archive"
+	if err := z.MakeBucket(ctx, other, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	const key = "photos/today"
+	keep, err := z.NewMultipartUpload(ctx, other, key, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Populate each pool directly, independently of the coordinator's cache.
+	for _, pool := range z.serverPools {
+		for range 2 {
+			if _, err := pool.NewMultipartUpload(ctx, bucket, key, ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mp, err := z.NewMultipartUpload(ctx, bucket, "photos/new", ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := z.DeleteBucket(ctx, bucket, DeleteBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := z.mpCache.Load(mp.UploadID); ok {
+		t.Fatal("deleted bucket still has a cached upload")
+	}
+	for i, pool := range z.serverPools {
+		set := pool.getHashedSet(key)
+		for j, disk := range set.getDisks() {
+			_, err := disk.ListDir(ctx, "", minioMetaMultipartBucket, set.getMultipartSHADir(bucket, key), -1)
+			if !errors.Is(err, errFileNotFound) {
+				t.Errorf("pool %d drive %d: expected upload directory to be gone, got %v", i, j, err)
+			}
+		}
+	}
+	if _, ok := z.mpCache.Load(keep.UploadID); !ok {
+		t.Fatal("other bucket lost its cached upload")
+	}
+	if _, err := z.GetMultipartInfo(ctx, other, key, keep.UploadID, ObjectOptions{}); err != nil {
+		t.Fatalf("other bucket lost its pending upload: %v", err)
+	}
+}
+
+func TestDeleteBucketMultipartCommit(t *testing.T) {
+	ctx := t.Context()
+	z, bucket := bulkDeletePools(t, 1)
+	const key = "current"
+	putConsistencyObject(t, z, bucket, key, 0, "keep", ObjectOptions{})
+	checked := false
+	mp, err := z.NewMultipartUpload(ctx, bucket, key, ObjectOptions{
+		CheckPrecondFn: func(ObjectInfo) bool {
+			checked = true
+			name := bucket + ".lck"
+			if !ldTry(t, z.NewNSLock(minioMetaTmpBucket, name), false) || ldTry(t, z.NewNSLock(minioMetaTmpBucket, name), true) {
+				t.Error("initiation should share the name lock with other initiations and exclude deletion")
+			}
+			return false
+		},
+	})
+	if err != nil || !checked {
+		t.Fatalf("conditional initiation: checked=%v, err=%v", checked, err)
+	}
+	var notEmpty BucketNotEmpty
+	if err := z.DeleteBucket(ctx, bucket, DeleteBucketOptions{}); !errors.As(err, &notEmpty) {
+		t.Fatalf("expected nonempty bucket, got %v", err)
+	}
+	if _, ok := z.mpCache.Load(mp.UploadID); !ok {
+		t.Fatal("failed deletion evicted the upload")
+	}
+	if _, err := z.GetMultipartInfo(ctx, bucket, key, mp.UploadID, ObjectOptions{}); err != nil {
+		t.Fatalf("failed deletion changed the upload: %v", err)
+	}
+	if err := z.DeleteBucket(ctx, bucket, DeleteBucketOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"", key} {
+		got, err := z.ListMultipartUploads(ctx, bucket, prefix, "", "", "", 10)
+		if err != nil || len(got.Uploads) != 0 {
+			t.Fatalf("new bucket with prefix %q: uploads=%v, err=%v", prefix, got.Uploads, err)
+		}
+	}
+}
+
+func TestDeleteBucketMultipartIdentity(t *testing.T) {
+	ctx := t.Context()
+	z, set, bucket := multipartListingFixture(t)
+	other := bucket + "-archive"
+	if err := z.MakeBucket(ctx, other, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"legacy", "mismatch"} {
+		mp, err := z.NewMultipartUpload(ctx, other, key, ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rewriteMultipartIdentity(t, set, other, key, mp.UploadID, func(m map[string]string) {
+			if key == "legacy" {
+				removeMultipartIdentity(m)
+			} else {
+				m[multipartMetaBucket] = bucket
+			}
+		})
+	}
+	if err := z.DeleteBucket(ctx, bucket, DeleteBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"legacy", "mismatch"} {
+		got, err := z.ListMultipartUploads(ctx, other, key, "", "", "", 10)
+		if err != nil || len(got.Uploads) != 1 {
+			t.Errorf("unverified directory %q: uploads=%v, err=%v", key, got.Uploads, err)
+		}
+	}
+}
+
+func TestDeleteBucketMultipartPeerCache(t *testing.T) {
+	z, bucket := bulkDeletePools(t, 1)
+	z.mpCache.Store("keep", MultipartInfo{Bucket: bucket + "-archive"})
+	var notified atomic.Bool
+	setupMultipartCachePeer(t, func(mss *grid.MSS) (grid.NoPayload, *grid.RemoteErr) {
+		// Give the receiving handler an entry absent on the coordinator.
+		z.mpCache.Store("old", MultipartInfo{Bucket: bucket})
+		notified.Store(true)
+		var peer peerRESTServer
+		return peer.HandlerClearUploadID(mss)
+	})
+	if err := z.DeleteBucket(t.Context(), bucket, DeleteBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !notified.Load() {
+		t.Fatal("peer did not receive cache invalidation")
+	}
+	if _, ok := z.mpCache.Load("old"); ok {
+		t.Error("peer retained the deleted bucket's upload")
+	}
+	if _, ok := z.mpCache.Load("keep"); !ok {
+		t.Error("peer removed another bucket's upload")
 	}
 }

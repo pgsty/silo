@@ -2511,6 +2511,16 @@ func (z *erasureServerPools) NewMultipartUpload(ctx context.Context, bucket, obj
 		return nil, err
 	}
 
+	// Publish both the upload and its cache entry before DeleteBucket can
+	// start cleanup. Concurrent initiations share the bucket name lock.
+	nameLock := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
+	nameCtx, err := nameLock.GetRLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer nameLock.RUnlock(nameCtx)
+	ctx = nameCtx.Context()
+
 	defer func() {
 		if err == nil && mp != nil {
 			z.mpCache.Store(mp.UploadID, MultipartInfo{
@@ -2897,6 +2907,38 @@ func (z *erasureServerPools) ClearUploadID(uploadID string) error {
 	return nil
 }
 
+func (z *erasureServerPools) clearBucketUploadIDs(bucket string) {
+	z.mpCache.Range(func(id string, mp MultipartInfo) bool {
+		if mp.Bucket == bucket {
+			z.mpCache.Delete(id)
+		}
+		return true
+	})
+}
+
+// Use the name lock's lease to finish after a disconnect, but stop on
+// lock loss. The nested metadata lock has its own lease.
+func (z *erasureServerPools) deleteBucketUploads(ctx context.Context, bucket string) {
+	if lease, ok := ctx.Value(writeLockLeaseKey{}).(context.Context); ok {
+		ctx = lease
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	z.clearBucketUploadIDs(bucket)
+	globalNotificationSys.DeleteBucketUploadIDs(ctx, bucket)
+	for _, pool := range z.serverPools {
+		for _, set := range pool.sets {
+			if ctx.Err() != nil {
+				return
+			}
+			set.deleteBucketUploads(ctx, bucket)
+		}
+	}
+}
+
 // DeleteBucket - deletes a bucket on all serverPools simultaneously,
 // even if one of the serverPools fail to delete buckets, we proceed to
 // undo a successful operation.
@@ -2911,7 +2953,7 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 	}
 
 	if !opts.NoLock {
-		// Lock the bucket name before creating.
+		// Exclude bucket creation and upload initiation through cleanup.
 		lk := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
@@ -2950,6 +2992,8 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 		opts.Force = opts.srDelete == nil
 	}
 
+	nameCtx := ctx
+
 	// Take the metadata writer lock before deleting anything. Failure or
 	// cancellation must leave both the bucket and its metadata intact.
 	ctx, unlock, err := lockBucketMetadata(ctx, z, bucket)
@@ -2987,6 +3031,7 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 		// Finish cleanup after a committed delete even if the client disconnects.
 		// Both the bucket-name and metadata locks remain held until return.
 		z.deleteAll(context.WithoutCancel(ctx), minioMetaBucket, pathJoin(bucketMetaPrefix, bucket))
+		z.deleteBucketUploads(nameCtx, bucket)
 	}
 
 	return toObjectErr(err, bucket)

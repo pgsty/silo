@@ -281,6 +281,65 @@ func (er erasureObjects) deleteAll(ctx context.Context, bucket, prefix string) {
 	wg.Wait()
 }
 
+// One hash represents one key, so a verified foreign identity excludes
+// the entire directory. Only delete individual verified upload IDs. A slow
+// drive finishing a delete later must leave any newer uploads in place.
+func (er erasureObjects) deleteBucketUploadsForKey(ctx context.Context, disk StorageAPI, bucket, hashDir string) {
+	entries, err := disk.ListDir(ctx, "", minioMetaMultipartBucket, hashDir, -1)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		id, ok := strings.CutSuffix(entry, SlashSeparator)
+		if !ok || !validMultipartUploadName(id) {
+			continue
+		}
+		dir := pathJoin(hashDir, id)
+		fi, err := disk.ReadVersion(ctx, "", minioMetaMultipartBucket, dir, "", ReadOptions{})
+		if err != nil {
+			continue
+		}
+		owner, _, valid := er.multipartIdentity(fi, hashDir)
+		if !valid {
+			// Leave unidentified historical uploads to stale upload cleanup.
+			continue
+		}
+		if owner != bucket || ctx.Err() != nil {
+			return
+		}
+		storageLogIf(ctx, disk.Delete(ctx, minioMetaMultipartBucket, dir, DeleteOptions{Recursive: true}))
+	}
+}
+
+// The original volume is already gone. Scan each drive independently so
+// cleanup also covers uploads missing from the cache or other drives.
+func (er erasureObjects) deleteBucketUploads(ctx context.Context, bucket string) {
+	var wg sync.WaitGroup
+	for _, disk := range er.getDisks() {
+		if disk == nil {
+			continue
+		}
+		wg.Go(func() {
+			entries, err := disk.ListDir(ctx, "", minioMetaMultipartBucket, "", -1)
+			if err != nil {
+				return
+			}
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return
+				}
+				if hashDir, ok := strings.CutSuffix(entry, SlashSeparator); ok {
+					er.deleteBucketUploadsForKey(ctx, disk, bucket, hashDir)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
 // extractModTimeFromUploadIDDir extracts creation time from the upload ID directory on disk.
 // On-disk directory names are of the form <UUID>x<UnixNano>.
 // Parse the native format first: plaintext UUIDs can also be valid Base64.

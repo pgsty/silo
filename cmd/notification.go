@@ -681,6 +681,18 @@ func (sys *NotificationSys) ReloadPoolMeta(ctx context.Context) {
 // DeleteUploadID notifies all the MinIO nodes to remove the
 // given uploadID from cache
 func (sys *NotificationSys) DeleteUploadID(ctx context.Context, uploadID string) {
+	sys.clearUploadIDs(ctx, peerRESTUploadID, uploadID)
+}
+
+// DeleteBucketUploadIDs invalidates peer caches before the bucket name is
+// released. The later bucket metadata notification may follow a new create.
+func (sys *NotificationSys) DeleteBucketUploadIDs(ctx context.Context, bucket string) {
+	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	defer cancel()
+	sys.clearUploadIDs(ctx, peerRESTBucket, bucket)
+}
+
+func (sys *NotificationSys) clearUploadIDs(ctx context.Context, key, value string) {
 	ng := WithNPeers(len(sys.peerClients))
 	for idx, client := range sys.peerClients {
 		if client == nil {
@@ -688,7 +700,7 @@ func (sys *NotificationSys) DeleteUploadID(ctx context.Context, uploadID string)
 		}
 		client := client
 		ng.Go(ctx, func() error {
-			return client.DeleteUploadID(ctx, uploadID)
+			return client.clearUploadIDs(ctx, key, value)
 		}, idx, *client.host)
 	}
 	for _, nErr := range ng.Wait() {

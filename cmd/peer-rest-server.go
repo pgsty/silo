@@ -958,9 +958,10 @@ func (s *peerRESTServer) HandlerClearUploadID(mss *grid.MSS) (np grid.NoPayload,
 	}
 
 	// No need to return errors, this is not a highly strict operation.
-	uploadID := mss.Get(peerRESTUploadID)
-	if uploadID != "" {
+	if uploadID := mss.Get(peerRESTUploadID); uploadID != "" {
 		pools.ClearUploadID(uploadID)
+	} else if bucket := mss.Get(peerRESTBucket); bucket != "" {
+		pools.clearBucketUploadIDs(bucket)
 	}
 
 	return np, nerr
