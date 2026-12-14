@@ -77,6 +77,37 @@ func TestParsePostPolicyForm(t *testing.T) {
 	}
 }
 
+func TestParsePostPolicyFormMixedCaseFields(t *testing.T) {
+	const doc = `{"Expiration":"2030-01-01T00:00:00Z","CONDITIONS":[{"key":"Report.txt"}]}`
+	policy, err := parsePostPolicyForm(strings.NewReader(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conds := policy.Conditions.Policies
+	if policy.Expiration.Year() != 2030 || len(conds) != 1 || conds[0].Key != "$key" || conds[0].Value != "Report.txt" {
+		t.Fatalf("unexpected policy: %+v", policy)
+	}
+}
+
+func TestSanitizePolicyFieldNames(t *testing.T) {
+	const expiry = `"expiration":"2030-01-01T00:00:00Z"`
+	for _, tc := range []struct {
+		name, doc, wantErr string
+	}{
+		{"conditions", `{` + expiry + `,"Conditions":[],"conditions":[]}`, "multiple conditions"},
+		{"unicode fold", `{` + expiry + `,"conditions":[],"condition\u017f":[]}`, "multiple conditions"},
+		{"expiration", `{` + expiry + `,"EXPIRATION":"2030-01-01T00:00:00Z","conditions":[]}`, "multiple expiration"},
+		{"unknown field", `{` + expiry + `,"conditions":[],"label":"daily"}`, `unknown field "label"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := sanitizePolicy(strings.NewReader(tc.doc))
+			if r != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected no reader and error containing %q, got %v, %v", tc.wantErr, r, err)
+			}
+		})
+	}
+}
+
 func TestParsePostPolicyFormEscapedConditionName(t *testing.T) {
 	const doc = `{"expiration":"2030-01-01T00:00:00Z","conditions":[{"Label\"A\\B":"Report"}]}`
 	policy, err := parsePostPolicyForm(strings.NewReader(doc))

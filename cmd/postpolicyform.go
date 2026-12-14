@@ -120,8 +120,19 @@ type PostPolicyForm struct {
 	}
 }
 
-// sanitizePolicy rejects duplicate top-level keys and re-encodes policy
-// objects for strict decoding.
+// postPolicyFieldName matches the JSON tags in parsePostPolicyForm using
+// the same Unicode case folding as encoding/json.
+func postPolicyFieldName(key string) (string, error) {
+	for _, name := range []string{"expiration", "conditions"} {
+		if strings.EqualFold(key, name) {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("json: unknown field %q", key)
+}
+
+// sanitizePolicy rejects unknown or repeated top-level fields and re-encodes
+// policy objects for strict decoding.
 func sanitizePolicy(r io.Reader) (io.Reader, error) {
 	var buf bytes.Buffer
 	e := json.NewEncoder(&buf)
@@ -139,11 +150,14 @@ func sanitizePolicy(r io.Reader) (io.Reader, error) {
 			kvs, ok := mv.Value.(jstream.KVS)
 			if ok {
 				for _, kv := range kvs {
-					if sset.Contains(kv.Key) {
-						// Reject duplicate conditions or expiration.
-						return nil, fmt.Errorf("input policy has multiple %s, please fix your client code", kv.Key)
+					name, err := postPolicyFieldName(kv.Key)
+					if err != nil {
+						return nil, err
 					}
-					sset.Add(kv.Key)
+					if sset.Contains(name) {
+						return nil, fmt.Errorf("input policy has multiple %s, please fix your client code", name)
+					}
+					sset.Add(name)
 				}
 			}
 			if err := e.Encode(kvs); err != nil {
