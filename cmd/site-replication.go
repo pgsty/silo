@@ -625,6 +625,9 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 	if !extending && arg.SvcAcctParent != caller.AccessKey {
 		return errSRJoinOwner
 	}
+	if !isCanonicalIAMAccessKey(arg.SvcAcctAccessKey) {
+		return errSRInvalidRequest(errInvalidArgument)
+	}
 	if arg.SvcAcctAccessKey == globalActiveCred.AccessKey {
 		return errSRInvalidRequest(errIAMLocalCredential)
 	}
@@ -665,7 +668,12 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 			// Incomplete cleanup may also have left targets for these peers.
 			err = updateReplicatorTargets(ctx, newObjectLayerFn(), arg.Peers, arg.SvcAcctSecretKey)
 		}
-	case err == nil && !extending && account.Credentials.ParentUser != caller.AccessKey:
+	case err == nil && extending:
+		// An extension reuses the current account. Rotation is separate.
+		if account.Credentials.SecretKey != caller.SecretKey || account.Credentials.SecretKey != arg.SvcAcctSecretKey {
+			return errSRJoinOwner
+		}
+	case err == nil && account.Credentials.ParentUser != caller.AccessKey:
 		return errSRJoinOwner
 	case err == nil && reserved && account.Credentials.SecretKey != arg.SvcAcctSecretKey:
 		// A retry after a partial join may supply a new key.
@@ -1386,13 +1394,16 @@ func (c *SiteReplicationSys) PeerAddPolicyHandler(ctx context.Context, policyNam
 	return nil
 }
 
-// Root and the separately provisioned site replicator are never IAM
-// replication targets. Compare the same key that storage will use.
+// Root and the separately provisioned site replicator stay local.
+func isSiteLocalIAMKey(key string) bool {
+	return key != "" && (key == globalActiveCred.AccessKey || key == siteReplicatorSvcAcc)
+}
+
 func checkPeerIAMKey(key string) error {
 	if !isCanonicalIAMAccessKey(key) {
 		return errSRInvalidRequest(errInvalidArgument)
 	}
-	if key == globalActiveCred.AccessKey || key == siteReplicatorSvcAcc {
+	if isSiteLocalIAMKey(key) {
 		return errSRInvalidRequest(errIAMLocalCredential)
 	}
 	return nil
@@ -1488,16 +1499,13 @@ func (c *SiteReplicationSys) PeerSvcAccChangeHandler(ctx context.Context, change
 	if change == nil {
 		return errSRInvalidRequest(errInvalidArgument)
 	}
-	ctx = withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
-		m.at, m.hasTime = updatedAt, true
-		m.peerServiceAccount = true
-	})
+	ctx = withPeerIAMCredential(ctx, updatedAt)
 	switch {
 	case change.Create != nil:
 		if err := checkPeerIAMKey(change.Create.AccessKey); err != nil {
 			return err
 		}
-		if change.Create.Parent == globalActiveCred.AccessKey {
+		if isSiteLocalIAMKey(change.Create.Parent) {
 			return errSRInvalidRequest(errIAMLocalCredential)
 		}
 		var sp *policy.Policy
@@ -1634,14 +1642,14 @@ func (c *SiteReplicationSys) PeerPolicyMappingHandler(ctx context.Context, mappi
 
 // PeerSTSAccHandler - replicates STS credential locally.
 func (c *SiteReplicationSys) PeerSTSAccHandler(ctx context.Context, stsCred *madmin.SRSTSCredential, updatedAt time.Time) error {
-	ctx = withIAMReplicationTime(ctx, updatedAt)
+	ctx = withPeerIAMCredential(ctx, updatedAt)
 	if stsCred == nil {
 		return errSRInvalidRequest(errInvalidArgument)
 	}
 	if err := checkPeerIAMKey(stsCred.AccessKey); err != nil {
 		return err
 	}
-	if stsCred.ParentUser == globalActiveCred.AccessKey {
+	if isSiteLocalIAMKey(stsCred.ParentUser) {
 		return errSRInvalidRequest(errIAMLocalCredential)
 	}
 	// skip overwrite of local update if peer sent stale info

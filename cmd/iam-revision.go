@@ -66,13 +66,13 @@ func (e *iamCommittedCleanupError) Unwrap() error { return e.err }
 // iamReplicationMeta consolidates the per-request IAM replication metadata
 // carried in context across site-replication handlers and revision storage.
 type iamReplicationMeta struct {
-	at                 time.Time
-	hasTime            bool
-	boundary           time.Time
-	groupGrants        map[string]time.Time
-	hasGrants          bool
-	groupSnapshot      bool
-	peerServiceAccount bool
+	at             time.Time
+	hasTime        bool
+	boundary       time.Time
+	groupGrants    map[string]time.Time
+	hasGrants      bool
+	groupSnapshot  bool
+	peerCredential bool
 }
 
 type iamReplicationMetaKey struct{}
@@ -91,6 +91,14 @@ func withIAMReplicationMeta(ctx context.Context, fn func(*iamReplicationMeta)) c
 func withIAMReplicationTime(ctx context.Context, at time.Time) context.Context {
 	return withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
 		m.at, m.hasTime = at, true
+	})
+}
+
+// Local cleanup also uses replication timestamps. Only mark credential
+// mutations received from a peer for the stored owner check.
+func withPeerIAMCredential(ctx context.Context, at time.Time) context.Context {
+	return withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
+		m.at, m.hasTime, m.peerCredential = at, true, true
 	})
 }
 
@@ -158,6 +166,10 @@ func loadIAMRevision(ctx context.Context, store IAMStorageAPI, path string) (iam
 	return r, err
 }
 
+func (r iamRevision) localCredentialConflict(ctx context.Context) bool {
+	return !r.Deleted && isSiteLocalIAMKey(r.Credentials.ParentUser) && iamReplicationMetaOf(ctx).peerCredential
+}
+
 func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, deleting bool) error {
 	at, replicated := iamReplicationTime(ctx)
 	if !replicated {
@@ -167,6 +179,10 @@ func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, del
 		r, err := loadIAMRevision(ctx, store.IAMStorageAPI, path)
 		if err != nil {
 			return err
+		}
+		// SetTempUser checks the token before saving its parent mapping.
+		if r.localCredentialConflict(ctx) {
+			return errIAMLocalCredential
 		}
 		if r.rejects(at, deleting) {
 			return errIAMStaleUpdate
@@ -437,9 +453,8 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		}
 		// Check the live owner under the same lock as the snapshot, edit
 		// or deletion. A sibling may have recreated the key for root since
-		// this node last refreshed its cache. Local cleanup also uses
-		// replication timestamps, so restrict this check to peer changes.
-		if iamReplicationMetaOf(ctx).peerServiceAccount && !previous.Deleted && previous.Credentials.ParentUser == globalActiveCred.AccessKey {
+		// this node last refreshed its cache.
+		if previous.localCredentialConflict(ctx) {
 			return errIAMLocalCredential
 		}
 		retained := false

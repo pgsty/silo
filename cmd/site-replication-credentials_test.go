@@ -404,9 +404,35 @@ func TestSiteReplicationJoinOwner(t *testing.T) {
 	if !ok || account.Credentials.ParentUser != owner.AccessKey {
 		t.Fatal("new account must belong to the joining user")
 	}
-	// AddPeerClusters uses this account when extending an existing group.
+	// Extending a group reuses the stored account, even when the site
+	// configuration now names a different administrator.
+	req.SvcAcctParent = globalActiveCred.AccessKey
 	mustIAM(t, c.PeerJoinReq(f.ctx, req, account.Credentials))
+	stored, err := loadIAMRevision(f.ctx, globalIAMSys.store, getUserIdentityPath(siteReplicatorSvcAcc, svcUser))
+	mustIAM(t, err)
+	if stored.Credentials.ParentUser != owner.AccessKey {
+		t.Fatal("extension changed the account owner")
+	}
+
+	changed := req
+	changed.SvcAcctSecretKey = "different-join-test-key"
+	if err := c.PeerJoinReq(f.ctx, changed, account.Credentials); !errors.Is(err, errSRJoinOwner) {
+		t.Fatalf("extension must not rotate the account: %v", err)
+	}
+	stale := account.Credentials
+	stale.SecretKey = f.key
+	if err := c.PeerJoinReq(f.ctx, req, stale); !errors.Is(err, errSRJoinOwner) {
+		t.Fatalf("expected a current signing credential: %v", err)
+	}
 	f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
+
+	mustIAM(t, globalIAMSys.DeleteServiceAccount(f.ctx, siteReplicatorSvcAcc, false))
+	if err := c.PeerJoinReq(f.ctx, req, account.Credentials); !errors.Is(err, errSRJoinOwner) {
+		t.Fatalf("extension must not create an account: %v", err)
+	}
+	if _, err := globalIAMSys.store.loadSecretKey(f.ctx, siteReplicatorSvcAcc, svcUser); !errors.Is(err, errNoSuchUser) {
+		t.Fatalf("expected the account to remain absent, got %v", err)
+	}
 }
 
 func TestSiteReplicationRotateStorageFailure(t *testing.T) {

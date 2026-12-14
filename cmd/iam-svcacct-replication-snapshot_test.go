@@ -345,12 +345,16 @@ func TestSiteReplicationPeerCredentialScope(t *testing.T) {
 		UserRevocation: &iamUserBoundary{User: root, Before: at},
 	}
 	wantLocal(applyIAMReplicationItem(f.ctx, boundary))
-	wantLocal(peer.PeerSTSAccHandler(f.ctx, &madmin.SRSTSCredential{AccessKey: "local-temp", ParentUser: root}, at))
-	wantLocal(peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{
-		Create: &madmin.SRSvcAccCreate{AccessKey: "local-service", Parent: root},
-	}, at))
 	for _, key := range []string{root, siteReplicatorSvcAcc} {
+		wantLocal(peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{
+			Create: &madmin.SRSvcAccCreate{AccessKey: "local-service", Parent: key},
+		}, at))
 		wantLocal(peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{Delete: &madmin.SRSvcAccDelete{AccessKey: key}}, at))
+		wantLocal(peer.PeerSTSAccHandler(f.ctx, &madmin.SRSTSCredential{AccessKey: "local-temp", ParentUser: key}, at))
+		wantLocal(peer.PeerSTSAccHandler(f.ctx, &madmin.SRSTSCredential{AccessKey: key, ParentUser: f.parent.AccessKey}, at))
+		wantLocal(applyIAMReplicationItem(f.ctx, iamReplicationItem{
+			SRIAMItem: madmin.SRIAMItem{Type: iamSTSDeleteType, Name: key, UpdatedAt: at},
+		}))
 	}
 
 	// A regular user's boundary still applies at its original time.
@@ -361,6 +365,49 @@ func TestSiteReplicationPeerCredentialScope(t *testing.T) {
 	mustIAM(t, err)
 	if !r.Deleted || !r.RevokedBefore.Equal(at) {
 		t.Fatal("regular user's revocation lost its original time")
+	}
+}
+
+func TestSiteReplicationPeerSTSOwner(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	secret, err := getTokenSigningKey()
+	mustIAM(t, err)
+	local, err := auth.GetNewCredentialsWithMetadata(map[string]any{
+		"exp": UTCNow().Add(time.Hour).Unix(), parentClaim: globalActiveCred.AccessKey,
+	}, secret)
+	mustIAM(t, err)
+	local.ParentUser = globalActiveCred.AccessKey
+	// Another server issued the token, so only storage knows the owner.
+	created, err := f.sibling(t).SetTempUser(f.ctx, local.AccessKey, local, "")
+	mustIAM(t, err)
+	at := created.Add(time.Minute)
+	peer := &madmin.SRSTSCredential{
+		AccessKey: local.AccessKey, SecretKey: local.SecretKey, SessionToken: local.SessionToken,
+		ParentUser: f.parent.AccessKey, ParentPolicyMapping: "readwrite",
+	}
+	if err := globalSiteReplicationSys.PeerSTSAccHandler(f.ctx, peer, at); !errors.Is(err, errIAMLocalCredential) {
+		t.Fatalf("expected the stored token owner to be respected, got %v", err)
+	}
+	var mp MappedPolicy
+	if err := f.sys.store.loadIAMConfig(f.ctx, &mp, getMappedPolicyPath(f.parent.AccessKey, stsUser, false)); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("expected no new STS policy mapping, got %v", err)
+	}
+	item := iamReplicationItem{
+		SRIAMItem:    madmin.SRIAMItem{Type: iamSTSDeleteType, Name: local.AccessKey, UpdatedAt: at},
+		STSExpiresAt: local.Expiration.Add(globalMaxSkewTime),
+	}
+	if err := applyIAMReplicationItem(f.ctx, item); !errors.Is(err, errIAMLocalCredential) {
+		t.Fatalf("expected a local token to stay local, got %v", err)
+	}
+	r, err := loadIAMRevision(f.ctx, f.sys.store, getUserIdentityPath(local.AccessKey, stsUser))
+	mustIAM(t, err)
+	if r.Deleted || !r.UpdatedAt.Equal(created) || r.Credentials.ParentUser != local.ParentUser {
+		t.Fatal("local token changed")
+	}
+	revoked, err := f.sys.store.RevokeTokens(f.ctx, local.ParentUser, "")
+	mustIAM(t, err)
+	if len(revoked) != 1 || revoked[0] != local.AccessKey {
+		t.Fatal("local revocation must still remove the token")
 	}
 }
 
