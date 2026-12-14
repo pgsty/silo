@@ -71,7 +71,7 @@ const (
 )
 
 const (
-	maxRecordSize = 1 << 20 // 1 MiB
+	maxRecordSize = sql.MaxRecordSize
 )
 
 var parquetSupport bool
@@ -544,7 +544,8 @@ func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
 				return false
 			}
 			if buf.Len()-before > maxRecordSize {
-				writer.FinishWithError("OverMaxRecordSize", "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB.")
+				sizeErr := sql.ErrOverMaxRecordSize
+				writer.FinishWithError(sizeErr.ErrorCode(), sizeErr.ErrorMessage())
 				bufPool.Put(buf)
 				return false
 			}

@@ -364,6 +364,27 @@ func (v Value) CSVString() string {
 	}
 }
 
+// consumeRecordBytes deducts variable-length data and one byte per array
+// element. A negative result means the value no longer fits. Fixed-size
+// scalars and encoding overhead are covered by the final wire size check.
+func (v Value) consumeRecordBytes(remaining int) int {
+	switch x := v.value.(type) {
+	case string:
+		return remaining - len(x)
+	case []byte:
+		return remaining - len(x)
+	case []Value:
+		remaining -= len(x)
+		for _, elem := range x {
+			if remaining < 0 {
+				break
+			}
+			remaining = elem.consumeRecordBytes(remaining)
+		}
+	}
+	return remaining
+}
+
 // negate negates a numeric value
 func (v *Value) negate() {
 	switch x := v.value.(type) {

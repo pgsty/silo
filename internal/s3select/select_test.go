@@ -20,6 +20,7 @@ package s3select
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -149,6 +150,89 @@ func TestJSONLinesRejectsOversizedRecord(t *testing.T) {
 	}
 	if gotS := strings.TrimSpace(string(got)); gotS != `{"id":1}` {
 		t.Fatalf("expected records before oversized record to be returned, got %q", gotS)
+	}
+}
+
+type projectionRecorder struct {
+	sql.Record
+	columns int
+}
+
+func (r *projectionRecorder) Set(string, *sql.Value) (sql.Record, error) {
+	r.columns++
+	return r, nil
+}
+
+func TestSelectResultSize(t *testing.T) {
+	s := S3Select{Output: OutputSerialization{format: jsonFormat}}
+	input, err := s.outputRecord().Set("part", sql.FromString(strings.Repeat("a", maxRecordSize/2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Test the evaluation boundary separately from the encoded size limit.
+	for _, tc := range []struct {
+		name     string
+		query    string
+		columns  int
+		tooLarge bool
+	}{
+		{"exact payload limit", "SELECT s.part, s.part FROM S3Object s", 2, false},
+		{"one byte over", "SELECT s.part, s.part, 'x' FROM S3Object s", 2, true},
+		{"nested values", "SELECT (s.part, 1), (s.part, 2) FROM S3Object s", 1, true},
+		{"list in predicate", "SELECT 1 FROM S3Object s WHERE (s.part, s.part, 'x') IS NOT NULL", 0, true},
+		{"membership candidates", "SELECT 1 FROM S3Object s WHERE 'ok' IN (s.part, s.part, 'ok')", 1, false},
+		{"single array candidate", "SELECT 1 FROM S3Object s WHERE 2 IN ((1, 2))", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := sql.ParseSelectStatement(tc.query + " LIMIT 1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := &projectionRecorder{}
+			row, err := stmt.Eval(input, out)
+			if tc.tooLarge {
+				var selErr SelectError
+				if !errors.As(err, &selErr) || selErr.ErrorCode() != "OverMaxRecordSize" || selErr.HTTPStatusCode() != http.StatusBadRequest {
+					t.Fatalf("expected OverMaxRecordSize, got %v", err)
+				}
+				if row != nil || stmt.LimitReached() {
+					t.Fatal("incomplete row was returned or counted")
+				}
+			} else if err != nil || row != out || !stmt.LimitReached() {
+				t.Fatalf("expected one result row, got %v", err)
+			}
+			if out.columns != tc.columns {
+				t.Fatalf("Set called %d times, want %d", out.columns, tc.columns)
+			}
+		})
+	}
+}
+
+func TestSelectResultSizeEvent(t *testing.T) {
+	request := []byte(`<SelectObjectContentRequest>
+	<Expression>SELECT s._1, s._1 FROM S3Object s</Expression>
+	<ExpressionType>SQL</ExpressionType>
+	<InputSerialization><CSV/></InputSerialization>
+	<OutputSerialization><CSV/></OutputSerialization>
+</SelectObjectContentRequest>`)
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"payload too large", "ok\n" + strings.Repeat("a", maxRecordSize/2+1), "ok,ok\n"},
+		{"delimiters exceed limit", strings.Repeat("a", maxRecordSize/2), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := evaluateSelectForTest(t, request, []byte(tc.input+"\n"))
+			if err == nil || !strings.Contains(err.Error(), "OverMaxRecordSize") {
+				t.Fatalf("expected OverMaxRecordSize, got %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("expected %q before size error, got %d bytes", tc.want, len(got))
+			}
+		})
 	}
 }
 

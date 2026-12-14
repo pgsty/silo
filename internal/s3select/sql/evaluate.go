@@ -238,15 +238,24 @@ func (e *Like) evalLikeNode(r Record, arg *Value, tableAlias string) (*Value, er
 }
 
 func (e *ListExpr) evalNode(r Record, tableAlias string) (*Value, error) {
-	res := make([]Value, len(e.Elements))
 	if len(e.Elements) == 1 {
 		// If length 1, treat as single value.
 		return e.Elements[0].evalNode(r, tableAlias)
 	}
+	// Account for the array elements before allocating the result.
+	remaining := MaxRecordSize - len(e.Elements)
+	if remaining < 0 {
+		return nil, ErrOverMaxRecordSize
+	}
+	res := make([]Value, len(e.Elements))
 	for i, elt := range e.Elements {
 		v, err := elt.evalNode(r, tableAlias)
 		if err != nil {
 			return nil, err
+		}
+		remaining = v.consumeRecordBytes(remaining)
+		if remaining < 0 {
+			return nil, ErrOverMaxRecordSize
 		}
 		res[i] = *v
 	}
@@ -297,6 +306,18 @@ func (e *In) evalInNode(r Record, lhs *Value, tableAlias string) (*Value, error)
 		if err != nil {
 			return nil, err
 		}
+	case e.ListExpr != nil && len(e.ListExpr.Elements) > 1:
+		// IN only needs one candidate at a time. Still evaluate later
+		// expressions after a match so their errors are preserved.
+		found := false
+		for _, expr := range e.ListExpr.Elements {
+			candidate, err := expr.evalNode(r, tableAlias)
+			if err != nil {
+				return nil, err
+			}
+			found = found || cmp(*candidate, *lhs)
+		}
+		return FromBool(found), nil
 	case e.ListExpr != nil:
 		eltVal, err = e.ListExpr.evalNode(r, tableAlias)
 		if err != nil {

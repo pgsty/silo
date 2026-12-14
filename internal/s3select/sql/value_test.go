@@ -77,6 +77,30 @@ var altValueBuilders = []func() *Value{
 	},
 }
 
+func TestValueConsumeRecordBytes(t *testing.T) {
+	v := FromArray([]Value{
+		*FromString("é"),
+		*FromArray([]Value{*FromBytes([]byte("abc")), *FromInt(1)}),
+	})
+	// Four array slots and five bytes of variable-length data.
+	if got := v.consumeRecordBytes(9); got != 0 {
+		t.Fatalf("remaining bytes = %d, want 0", got)
+	}
+	if got := v.consumeRecordBytes(8); got >= 0 {
+		t.Fatalf("expected insufficient space, got %d bytes left", got)
+	}
+}
+
+func TestInEvaluatesAfterMatch(t *testing.T) {
+	stmt, err := ParseSelectStatement("SELECT 1 FROM S3Object WHERE 1 IN (1, 1 / 0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.isPassingWhereClause(nil); err != errArithDivideByZero {
+		t.Fatalf("expected division error after match, got %v", err)
+	}
+}
+
 func TestValue_SameTypeAs(t *testing.T) {
 	type fields struct {
 		a, b Value

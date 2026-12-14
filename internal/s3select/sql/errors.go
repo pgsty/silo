@@ -17,7 +17,18 @@
 
 package sql
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrOverMaxRecordSize is returned when a result record or list exceeds the size limit.
+var ErrOverMaxRecordSize = &s3Error{
+	code:       "OverMaxRecordSize",
+	message:    "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB.",
+	statusCode: 400,
+	cause:      errors.New("result exceeds the record size limit"),
+}
 
 type s3Error struct {
 	code       string

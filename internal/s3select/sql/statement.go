@@ -30,6 +30,10 @@ var errBadLimitSpecified = errors.New("Limit value must be a positive integer")
 
 const (
 	baseTableName = "s3object"
+
+	// MaxRecordSize is the byte limit for a result record, also checked
+	// after serialization to account for quoting and delimiters.
+	MaxRecordSize = 1 << 20
 )
 
 // SelectStatement is the top level parsed and analyzed structure
@@ -313,10 +317,17 @@ func (e *SelectStatement) Eval(input, output Record) (Record, error) {
 		return input.Clone(output), nil
 	}
 
+	remaining := MaxRecordSize
 	for i, expr := range e.selectAST.Expression.Expressions {
 		v, err := expr.evalNode(input, e.tableAlias)
 		if err != nil {
 			return nil, err
+		}
+
+		// Set may copy or encode the value, so check it first.
+		remaining = v.consumeRecordBytes(remaining)
+		if remaining < 0 {
+			return nil, ErrOverMaxRecordSize
 		}
 
 		// Pick output column names
