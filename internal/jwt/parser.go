@@ -27,6 +27,7 @@ import (
 	"crypto"
 	"crypto/hmac"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -55,6 +56,9 @@ var (
 )
 
 const base64BufferSize = 64 * humanize.KiByte
+
+// maxClaimsDepth counts nested JSON objects and arrays, including the claims object.
+const maxClaimsDepth = 128
 
 var (
 	base64BufPool bpool.Pool[*[]byte]
@@ -311,8 +315,7 @@ func (c *MapClaims) Map() map[string]any {
 
 // MarshalJSON marshals the MapClaims struct
 func (c *MapClaims) MarshalJSON() ([]byte, error) {
-	json := jsoniter.ConfigCompatibleWithStandardLibrary
-	return json.Marshal(c.MapClaims)
+	return jsoniter.ConfigCompatibleWithStandardLibrary.Marshal(c.MapClaims)
 }
 
 // ParseWithStandardClaims - parse the token string, valid methods.
@@ -510,7 +513,11 @@ func ParseUnverifiedMapClaims(token []byte, claims *MapClaims, buf []byte) (*Sig
 		return nil, &jwtgo.ValidationError{Inner: err, Errors: jwtgo.ValidationErrorMalformed}
 	}
 
-	json := jsoniter.ConfigCompatibleWithStandardLibrary
+	// Bound recursion before decoding claims for key lookup. encoding/json
+	// checks the entire input for syntax errors before decoding recursively.
+	if claimsTooDeep(buf[:n]) {
+		return nil, jwtgo.NewValidationError("claims exceed maximum nesting depth", jwtgo.ValidationErrorMalformed)
+	}
 	if err = json.Unmarshal(buf[:n], &claims.MapClaims); err != nil {
 		return nil, &jwtgo.ValidationError{Inner: err, Errors: jwtgo.ValidationErrorMalformed}
 	}
@@ -523,4 +530,29 @@ func ParseUnverifiedMapClaims(token []byte, claims *MapClaims, buf []byte) (*Sig
 
 	return nil, jwtgo.NewValidationError(fmt.Sprintf("signing method (%s) is unavailable.", string(alg)),
 		jwtgo.ValidationErrorUnverifiable)
+}
+
+// claimsTooDeep checks nesting without decoding values. Leave syntax validation
+// to json.Unmarshal.
+func claimsTooDeep(data []byte) bool {
+	depth := 0
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			// Skip the string, including escaped quotes and backslashes.
+			for i++; i < len(data) && data[i] != '"'; i++ {
+				if data[i] == '\\' {
+					i++
+				}
+			}
+		case '{', '[':
+			depth++
+			if depth > maxClaimsDepth {
+				return true
+			}
+		case '}', ']':
+			depth--
+		}
+	}
+	return false
 }

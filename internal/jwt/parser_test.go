@@ -23,7 +23,10 @@ package jwt
 // borrowed under MIT License https://github.com/golang-jwt/jwt/blob/main/LICENSE
 
 import (
+	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,5 +212,52 @@ func TestParserParse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMapClaimsRoundTrip(t *testing.T) {
+	claims := NewMapClaims()
+	claims.Set("groups", []any{"reader", "writer"})
+	claims.Set("profile", map[string]any{"active": true, "quota": 1.5, "alias": nil})
+	claims.Set("policy", strings.Repeat("{[", 4096))
+
+	got := NewMapClaims()
+	got.Set("local", "retained")
+	if err := ParseWithClaims(mapClaimsToken(claims), got, defaultKeyFunc); err != nil {
+		t.Fatal(err)
+	}
+	claims.Set("local", "retained")
+	if got.GetAccessKey() != "test" || !reflect.DeepEqual(got.Map(), claims.Map()) {
+		t.Fatal("map claims did not round-trip into the existing map")
+	}
+}
+
+func TestMapClaimsDepth(t *testing.T) {
+	// The outer claims object contributes one level.
+	var value any = "quoted \"[\" and \\{"
+	for i := 1; i < maxClaimsDepth; i++ {
+		if i%2 == 0 {
+			value = map[string]any{"item": value}
+		} else {
+			value = []any{value}
+		}
+	}
+	claims := NewMapClaims()
+	claims.Set("data", value)
+	got := NewMapClaims()
+	if err := ParseWithClaims(mapClaimsToken(claims), got, defaultKeyFunc); err != nil {
+		t.Fatalf("at depth limit: %v", err)
+	}
+	if !reflect.DeepEqual(got.Map(), claims.Map()) {
+		t.Fatal("nested claims changed during decoding")
+	}
+
+	claims.Set("data", []any{value})
+	err := ParseWithClaims(mapClaimsToken(claims), NewMapClaims(), func(*MapClaims) ([]byte, error) {
+		t.Fatal("unexpected key lookup above depth limit")
+		return nil, nil
+	})
+	if !errors.Is(err, jwt.ErrTokenMalformed) {
+		t.Fatalf("above depth limit: got %v, want malformed token", err)
 	}
 }
