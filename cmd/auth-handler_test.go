@@ -22,12 +22,15 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/minio/minio/internal/auth"
+	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -409,6 +412,194 @@ func TestIsReqAuthenticated(t *testing.T) {
 				t.Fatalf("Test %d: Unexpected S3 error: want %d - got %d (got after reading request %s)", i, testCase.s3Error, s3Error, toAPIError(ctx, err).Code)
 			}
 		}
+	}
+}
+
+func TestAuthenticatedRequestBody(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	data := []byte("document")
+	for _, tc := range []struct {
+		name   string
+		signer signerType
+	}{
+		{"V2", signerV2},
+		{"V4", signerV4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := bytes.NewReader(data)
+			r, err := newTestSignedRequest(http.MethodPut, getPutPolicyURL("", "bucket"), src.Size(), src,
+				globalActiveCred.AccessKey, globalActiveCred.SecretKey, tc.signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.RequestURI = r.URL.RequestURI()
+			ctx := newContext(r, httptest.NewRecorder(), "PutBucketPolicy")
+			if code := authenticateRequest(ctx, r, policy.PutBucketPolicyAction); code != ErrNone {
+				t.Fatal(niceError(code))
+			}
+			if n, err := r.Body.Read(nil); n != 0 || err != nil {
+				t.Fatalf("empty read = %d, %v", n, err)
+			}
+			if src.Len() != len(data) {
+				t.Fatal("authentication or a zero-length read consumed the request body")
+			}
+
+			var first [1]byte
+			if n, err := r.Body.Read(first[:]); err != nil || n != 1 || first[0] != data[0] {
+				t.Fatalf("first read = %d, %q, %v", n, first, err)
+			}
+			if src.Len() != 0 {
+				t.Fatal("the first byte was returned before reading the full document")
+			}
+			// A second action check must preserve the current read position.
+			if code := authenticateRequest(ctx, r, policy.PutBucketPolicyAction); code != ErrNone {
+				t.Fatal(niceError(code))
+			}
+			rest, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Equal(rest, data[1:]) {
+				t.Fatalf("remaining body = %q, %v", rest, err)
+			}
+		})
+	}
+}
+
+func TestCreateBucketVerifiedBodyLimit(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	document := []byte("<CreateBucketConfiguration><LocationConstraint>" + globalMinioDefaultRegion +
+		"</LocationConstraint></CreateBucketConfiguration>")
+	for _, tc := range []struct {
+		name   string
+		signer signerType
+		length int64
+		want   APIErrorCode
+	}{
+		{"V2", signerV2, int64(len(document)), ErrNone},
+		{"V4", signerV4, int64(len(document)), ErrNone},
+		{"V2 over limit", signerV2, maxLocationConstraintSize + 1, ErrEntityTooLarge},
+		{"V4 over limit", signerV4, maxLocationConstraintSize + 1, ErrEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := bytes.NewReader(document)
+			r, err := newTestSignedRequest(http.MethodPut, "/bucket", tc.length, src,
+				globalActiveCred.AccessKey, globalActiveCred.SecretKey, tc.signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.RequestURI = r.URL.RequestURI()
+			ctx := newContext(r, httptest.NewRecorder(), "PutBucket")
+			if code := authenticateRequest(ctx, r, policy.CreateBucketAction); code != tc.want {
+				t.Fatalf("got %v, want %v", niceError(code), niceError(tc.want))
+			}
+			if tc.want != ErrNone {
+				if src.Len() != len(document) {
+					t.Fatal("read a location constraint with an oversized declared length")
+				}
+				return
+			}
+			// The handler parses the same verified document again after authorization.
+			if region, code := parseLocationConstraint(r); code != ErrNone || region != globalMinioDefaultRegion {
+				t.Fatalf("location constraint = %q, %v", region, niceError(code))
+			}
+		})
+	}
+}
+
+func TestRequestBodyDigests(t *testing.T) {
+	data := []byte("document")
+	other := []byte("other")
+	for _, tc := range []struct {
+		name string
+		md5  string
+		sha  string
+		want APIErrorCode
+	}{
+		{"both", getMD5HashBase64(data), getSHA256Hash(data), ErrNone},
+		{"MD5", getMD5HashBase64(other), "", ErrBadDigest},
+		{"SHA256", getMD5HashBase64(data), getSHA256Hash(other), ErrContentSHA256Mismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newRequest := func() *http.Request {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(data))
+				r.Header.Set(xhttp.ContentMD5, tc.md5)
+				if tc.sha != "" {
+					r.Header.Set(xhttp.AmzContentSha256, tc.sha)
+				}
+				if code := prepareRequestBody(t.Context(), r, tc.sha != ""); code != ErrNone {
+					t.Fatal(niceError(code))
+				}
+				return r
+			}
+
+			r := newRequest()
+			if tc.want == ErrNone {
+				got, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("document = %q, %v", got, err)
+				}
+			} else {
+				var buf [1]byte
+				for range 2 {
+					n, err := r.Body.Read(buf[:])
+					if n != 0 || toAPIErrorCode(t.Context(), err) != tc.want {
+						t.Fatalf("read = %d, %v, want 0, %v", n, err, tc.want)
+					}
+				}
+			}
+
+			// Archive readers consume the whole body, independent of the document limit.
+			r = newRequest()
+			setVerifiedBodyLimit(r, 1)
+			got, err := io.ReadAll(requestBodyStream(r))
+			if toAPIErrorCode(t.Context(), err) != tc.want || (err == nil && !bytes.Equal(got, data)) {
+				t.Fatalf("full stream = %q, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+
+	r := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(data))
+	original := r.Body
+	if code := prepareRequestBody(t.Context(), r, false); code != ErrNone || r.Body != original {
+		t.Fatalf("expected an unbuffered body without digests, got %T, %v", r.Body, code)
+	}
+
+	r.Header.Set(xhttp.AmzContentSha256, "invalid-hex")
+	if code := prepareRequestBody(t.Context(), r, true); code != ErrContentSHA256Mismatch {
+		t.Fatalf("invalid SHA-256 encoding returned %v", niceError(code))
+	}
+}
+
+func TestVerifiedRequestBodyLimits(t *testing.T) {
+	data := []byte("1234")
+	for _, tc := range []struct {
+		name  string
+		size  int64
+		limit int64
+		want  APIErrorCode
+		body  string
+	}{
+		{"exact", 4, 4, ErrNone, "1234"},
+		{"unknown exact", -1, 4, ErrNone, "1234"},
+		{"declared over limit", 4, 3, ErrEntityTooLarge, ""},
+		{"unknown over limit", -1, 3, ErrEntityTooLarge, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := bytes.NewReader(data)
+			body := &verifiedRequestBody{src: src, size: tc.size, limit: tc.limit}
+			got, err := io.ReadAll(body)
+			if toAPIErrorCode(t.Context(), err) != tc.want || string(got) != tc.body {
+				t.Fatalf("read = %q, %v, want %q, %v", got, err, tc.body, tc.want)
+			}
+			if tc.size > tc.limit && src.Len() != len(data) {
+				t.Fatal("read a body already known to exceed the limit")
+			}
+		})
+	}
+
+	src := io.MultiReader(bytes.NewReader(data), iotest.ErrReader(io.ErrUnexpectedEOF))
+	body := &verifiedRequestBody{src: src, size: -1, limit: 4}
+	if got, err := io.ReadAll(body); len(got) != 0 || err != io.ErrUnexpectedEOF {
+		t.Fatalf("incomplete read = %q, %v", got, err)
 	}
 }
 

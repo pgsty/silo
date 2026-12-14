@@ -22,7 +22,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"io"
 	"mime"
@@ -364,6 +363,10 @@ func authenticateRequest(ctx context.Context, r *http.Request, action policy.Act
 		if s3Err = isReqAuthenticatedV2(r); s3Err != ErrNone {
 			return s3Err
 		}
+		// Signature V2 covers Content-MD5 only.
+		if s3Err = prepareRequestBody(ctx, r, false); s3Err != ErrNone {
+			return s3Err
+		}
 		cred, owner, s3Err = getReqAccessKeyV2(r)
 	case authTypeSigned, authTypePresigned:
 		region := globalSite.Region()
@@ -387,9 +390,13 @@ func authenticateRequest(ctx context.Context, r *http.Request, action policy.Act
 	// region is valid only for CreateBucketAction.
 	var region string
 	if action == policy.CreateBucketAction {
-		// To extract region from XML in request body, get copy of request body.
+		// Bound verification as well as parsing before bucket authorization.
+		setVerifiedBodyLimit(r, maxLocationConstraintSize)
 		payload, err := io.ReadAll(io.LimitReader(r.Body, maxLocationConstraintSize))
 		if err != nil {
+			if _, ok := err.(hash.SizeTooLarge); ok {
+				return ErrEntityTooLarge
+			}
 			authZLogIf(ctx, err, logger.ErrorKind)
 			return ErrMalformedXML
 		}
@@ -635,29 +642,103 @@ func isReqAuthenticated(ctx context.Context, r *http.Request, region string, sty
 		return errCode
 	}
 
+	return prepareRequestBody(ctx, r, !skipContentSha256Cksum(r))
+}
+
+// prepareRequestBody defers reading until the handler needs the body. Requests
+// checked for several actions share one verifier and one read position.
+func prepareRequestBody(ctx context.Context, r *http.Request, checkSHA256 bool) APIErrorCode {
+	if _, ok := r.Body.(*verifiedRequestBody); ok {
+		return ErrNone
+	}
+
 	clientETag, err := etag.FromContentMD5(r.Header)
 	if err != nil {
 		return ErrInvalidDigest
 	}
 
-	// Honor the selected header/query checksum, including the header fallback
-	// for a presigned request. STS separately hashes its body for its signature.
-	var contentSHA256 []byte
-	if !skipContentSha256Cksum(r) {
-		contentSHA256, err = hex.DecodeString(getContentSha256Cksum(r, serviceS3))
-		if err != nil || len(contentSHA256) == 0 {
+	// Use the same header/query selection as signature verification.
+	// STS separately hashes its body for its signature.
+	var contentSHA256 string
+	if checkSHA256 {
+		contentSHA256 = getContentSha256Cksum(r, serviceS3)
+		if contentSHA256 == "" {
 			return ErrContentSHA256Mismatch
 		}
 	}
+	if len(clientETag) == 0 && contentSHA256 == "" {
+		return ErrNone
+	}
 
-	// Verify 'Content-Md5' and/or 'X-Amz-Content-Sha256' if present.
-	// The verification happens implicit during reading.
-	reader, err := hash.NewReader(ctx, r.Body, -1, clientETag.String(), hex.EncodeToString(contentSHA256), -1)
+	reader, err := hash.NewReader(ctx, r.Body, -1, clientETag.String(), contentSHA256, -1)
 	if err != nil {
 		return toAPIErrorCode(ctx, err)
 	}
-	r.Body = reader
+	r.Body = &verifiedRequestBody{Closer: r.Body, src: reader, size: r.ContentLength, limit: maxVerifiedBodySize}
 	return ErrNone
+}
+
+// Document decoders can stop after one value or at a byte limit. Read the
+// hashing stream through EOF before returning any bytes to such callers.
+type verifiedRequestBody struct {
+	io.Closer
+	src   io.Reader
+	size  int64
+	limit int64
+	data  bytes.Reader
+	err   error
+}
+
+// setVerifiedBodyLimit applies an operation's own document limit before
+// the first read. A limit on the decoder alone cannot bound verification.
+func setVerifiedBodyLimit(r *http.Request, limit int64) {
+	if body, ok := r.Body.(*verifiedRequestBody); ok && body.src != nil {
+		body.limit = min(body.limit, limit)
+	}
+}
+
+func (b *verifiedRequestBody) readAll() ([]byte, error) {
+	if b.size > b.limit {
+		return nil, hash.SizeTooLarge{Want: b.limit, Got: b.size}
+	}
+	data, err := io.ReadAll(io.LimitReader(b.src, b.limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > b.limit {
+		return nil, hash.SizeTooLarge{Want: b.limit, Got: int64(len(data))}
+	}
+	return data, nil
+}
+
+func (b *verifiedRequestBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, b.err
+	}
+	if b.src != nil {
+		data, err := b.readAll()
+		b.src = nil
+		b.err = err
+		b.data.Reset(data)
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	n, err := b.data.Read(p)
+	if b.data.Len() == 0 {
+		b.data.Reset(nil)
+	}
+	return n, err
+}
+
+// requestBodyStream is only for callers that discard the stream or read it
+// through EOF and check the error before using any data. Keep the hash reader
+// in the stream without buffering large archives a second time.
+func requestBodyStream(r *http.Request) io.Reader {
+	if body, ok := r.Body.(*verifiedRequestBody); ok && body.src != nil {
+		return body.src
+	}
+	return r.Body
 }
 
 // List of all support S3 auth types.

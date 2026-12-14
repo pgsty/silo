@@ -1124,13 +1124,14 @@ func testAPIDeleteMultipleObjectsHandler(obj ObjectLayer, instanceType, bucketNa
 		var req *http.Request
 		var actualContent []byte
 
+		body := bytes.NewReader(testCase.objects)
 		// Generate a signed or anonymous request based on the testCase
 		if testCase.accessKey != "" {
 			req, err = newTestSignedRequestV4(http.MethodPost, getDeleteMultipleObjectsURL("", testCase.bucket),
-				int64(len(testCase.objects)), bytes.NewReader(testCase.objects), testCase.accessKey, testCase.secretKey, nil)
+				int64(len(testCase.objects)), body, testCase.accessKey, testCase.secretKey, nil)
 		} else {
 			req, err = newTestRequest(http.MethodPost, getDeleteMultipleObjectsURL("", testCase.bucket),
-				int64(len(testCase.objects)), bytes.NewReader(testCase.objects))
+				int64(len(testCase.objects)), body)
 		}
 		if err != nil {
 			t.Fatalf("Failed to create HTTP request for DeleteMultipleObjects: <ERROR> %v", err)
@@ -1144,6 +1145,10 @@ func testAPIDeleteMultipleObjectsHandler(obj ObjectLayer, instanceType, bucketNa
 		// Assert the response code with the expected status.
 		if rec.Code != testCase.expectedRespStatus {
 			t.Errorf("Test %d: MinIO %s: Expected the response status to be `%d`, but instead found `%d`", i, instanceType, testCase.expectedRespStatus, rec.Code)
+		}
+
+		if testCase.expectedRespStatus == http.StatusForbidden && body.Len() != len(testCase.objects) {
+			t.Errorf("Test %d: read the object list before authenticating the request", i)
 		}
 
 		// read the response body.

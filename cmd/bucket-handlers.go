@@ -442,6 +442,21 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		return
 	}
 
+	// Authenticate the document before decoding it. Authorization still runs
+	// separately for each object and version below.
+	reqInfo := logger.GetReqInfo(ctx)
+	if reqInfo == nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+	reqInfo.BucketName = bucket
+	reqInfo.ObjectName = ""
+	if s3Err := authenticateRequest(ctx, r, policy.DeleteObjectAction); s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
+	}
+	setVerifiedBodyLimit(r, maxDeleteRequestSize)
+
 	// Unmarshal list of keys to be deleted.
 	deleteObjectsReq := &DeleteObjectsRequest{}
 	err := xmlDecoder(r.Body, deleteObjectsReq, maxDeleteRequestSize)
@@ -463,18 +478,6 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 
 	deleteObjectsFn := objectAPI.DeleteObjects
 
-	reqInfo := logger.GetReqInfo(ctx)
-	if reqInfo == nil {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-		return
-	}
-	reqInfo.BucketName = bucket
-	reqInfo.ObjectName = ""
-	if s3Err := authenticateRequest(ctx, r, policy.DeleteObjectAction); s3Err != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
-	}
-	// Keep authentication errors ahead of object count errors.
 	if len(deleteObjectsReq.Objects) == 0 || tooManyObjects {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedXML), r.URL)
 		return

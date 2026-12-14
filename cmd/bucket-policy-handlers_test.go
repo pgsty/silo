@@ -323,6 +323,12 @@ func testPutBucketPolicyHandler(obj ObjectLayer, instanceType, bucketName string
 		if recV4.Code != testCase.expectedRespStatus {
 			t.Errorf("Test %d: %s: Expected the response status to be `%d`, but instead found `%d`", i+1, instanceType, testCase.expectedRespStatus, recV4.Code)
 		}
+		// Sign the same policy from the start for both signature versions.
+		if testCase.bucketPolicyReader != nil {
+			if _, err := testCase.bucketPolicyReader.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+		}
 		// initialize HTTP NewRecorder, this records any mutations to response writer inside the handler.
 		recV2 := httptest.NewRecorder()
 		// construct HTTP request for PUT bucket policy endpoint.

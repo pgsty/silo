@@ -110,6 +110,9 @@ const (
 	// Limit of location constraint XML for unauthenticated PUT bucket operations.
 	maxLocationConstraintSize = 3 * humanize.MiByte
 
+	// Default buffer limit for API documents with a signed payload digest.
+	maxVerifiedBodySize = 64 * humanize.MiByte
+
 	// Maximum size of default bucket encryption configuration allowed
 	maxBucketSSEConfigSize = 1 * humanize.MiByte
 
