@@ -6,14 +6,18 @@ package cmd
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/textproto"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/minio/minio/internal/auth"
+	objectlock "github.com/minio/minio/internal/bucket/object/lock"
+	"github.com/minio/minio/internal/config/storageclass"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -113,11 +117,18 @@ func TestExtractReplicationMetadataPreservesNormalizedMetadata(t *testing.T) {
 
 func TestExtractSnowballMetadataTags(t *testing.T) {
 	for _, trusted := range []bool{false, true} {
-		header := textproto.MIMEHeader{}
+		header := http.Header{}
 		header.Set(ReplicationSsecChecksumHeader, "checksum")
 		for _, raw := range []string{"", "stage=in%20review", "stage=" + strings.Repeat("a", 256)} {
 			header.Set(xhttp.AmzObjectTagging, raw)
-			meta, err := extractSnowballMetadata(t.Context(), header, trusted)
+			authHeader := http.Header{xhttp.AmzObjectTagging: {"stage=archive"}}
+			if err := setSnowballEntryConditions(authHeader, header); err != nil {
+				t.Fatal(err)
+			}
+			if got := authHeader.Get(xhttp.AmzObjectTagging); got != raw {
+				t.Errorf("policy tags = %q, want %q", got, raw)
+			}
+			meta, err := extractSnowballMetadata(t.Context(), textproto.MIMEHeader(header), trusted)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -128,13 +139,35 @@ func TestExtractSnowballMetadataTags(t *testing.T) {
 				t.Errorf("trusted=%t: got replica checksum %q, present=%t", trusted, got, ok)
 			}
 		}
-		for _, raw := range []string{"stage=" + strings.Repeat("a", 257), "stage=%"} {
-			header.Set(xhttp.AmzObjectTagging, raw)
-			_, err := extractSnowballMetadata(t.Context(), header, trusted)
-			if got := toAPIError(t.Context(), err); got.Code != "InvalidTag" || got.HTTPStatusCode != http.StatusBadRequest {
-				t.Errorf("trusted=%t: tag error = %+v, want InvalidTag (400)", trusted, got)
-			}
+	}
+	for _, raw := range []string{"stage=" + strings.Repeat("a", 257), "stage=%"} {
+		err := setSnowballEntryConditions(http.Header{}, http.Header{xhttp.AmzObjectTagging: {raw}})
+		if got := toAPIError(t.Context(), err); got.Code != "InvalidTag" || got.HTTPStatusCode != http.StatusBadRequest {
+			t.Errorf("tag error = %+v, want InvalidTag (400)", got)
 		}
+	}
+}
+
+func TestSnowballEntryStorageClass(t *testing.T) {
+	key := http.CanonicalHeaderKey(xhttp.AmzStorageClass)
+	for _, tc := range []struct {
+		name string
+		hdrs http.Header
+		want string
+	}{
+		{"inherit", nil, storageclass.RRS},
+		{"override", http.Header{key: {storageclass.STANDARD}}, storageclass.STANDARD},
+		{"empty", http.Header{key: {""}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &http.Request{Header: http.Header{}, Form: map[string][]string{xhttp.AmzStorageClass: {storageclass.RRS}}}
+			if err := setSnowballEntryConditions(req.Header, tc.hdrs); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := getRequestHeaderOrQueryValue(req, xhttp.AmzStorageClass); !ok || got != tc.want {
+				t.Errorf("policy storage class = %q, present=%t, want %q", got, ok, tc.want)
+			}
+		})
 	}
 }
 
@@ -195,6 +228,121 @@ func TestAPISnowballEntryTags(t *testing.T) {
 			})
 		}
 	}})
+}
+
+func TestAPISnowballEntryPolicy(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:          t,
+		wrapDisk:   func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: testAPISnowballEntryPolicy,
+	})
+}
+
+func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+	enableBucketObjectLock(t, bucket)
+	// Admit the upload prefix separately from the objects under it.
+	user := createTestPolicyUser(t, fmt.Sprintf(`{
+		"Version":"2012-10-17",
+		"Statement":[
+			{"Effect":"Allow","Action":"s3:PutObject","Resource":["arn:aws:s3:::%[1]s/import/","arn:aws:s3:::%[1]s/import/docs/*"]},
+			{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/import/tagged/*",
+			 "Condition":{"StringEquals":{"s3:RequestObjectTag/stage":"ready"}}},
+			{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/import/reduced/*",
+			 "Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}},
+			{"Effect":"Allow","Action":["s3:PutObjectRetention","s3:PutObjectLegalHold"],"Resource":"arn:aws:s3:::%[1]s/import/docs/locked/*"}
+		]
+	}`, bucket))
+
+	put := func(t *testing.T, archive string, entry tar.Header, headers map[string]string, wantErr APIErrorCode) ObjectInfo {
+		t.Helper()
+		var body bytes.Buffer
+		tw := tar.NewWriter(&body)
+		if err := tw.WriteHeader(&entry); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		headers[xhttp.AmzSnowballExtract] = "true"
+		headers[xhttp.MinIOSnowballPrefix] = "import"
+		rec := retentionAuthzRequest(t, router, user, http.MethodPut, getPutObjectURL("", bucket, archive), body.Bytes(), headers)
+		info, err := obj.GetObjectInfo(t.Context(), bucket, "import/"+entry.Name, ObjectOptions{})
+		if wantErr != ErrNone {
+			want := errorCodes.ToAPIErr(wantErr)
+			if rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code || !isErrObjectNotFound(err) {
+				t.Fatalf("got %d %s, lookup %v, want %s and no object", rec.Code, rec.Body, err, want.Code)
+			}
+			return ObjectInfo{}
+		}
+		if rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("got %d %s, lookup %v", rec.Code, rec.Body, err)
+		}
+		return info
+	}
+
+	for _, tc := range []struct {
+		name, field, archive, entry string
+		wantErr                     APIErrorCode
+	}{
+		{"tagged/ready", xhttp.AmzObjectTagging, "stage=archive", "stage=ready", ErrNone},
+		{"tagged/plain", xhttp.AmzObjectTagging, "stage=ready", "", ErrAccessDenied},
+		{"tagged/draft", xhttp.AmzObjectTagging, "stage=ready", "stage=draft", ErrAccessDenied},
+		{"reduced/override", xhttp.AmzStorageClass, storageclass.STANDARD, storageclass.RRS, ErrNone},
+		{"reduced/inherit", xhttp.AmzStorageClass, storageclass.RRS, "", ErrNone},
+		{"reduced/standard", xhttp.AmzStorageClass, storageclass.RRS, storageclass.STANDARD, ErrAccessDenied},
+		{"docs/invalid", xhttp.AmzStorageClass, storageclass.STANDARD, "unknown", ErrInvalidStorageClass},
+	} {
+		t.Run(instance+"/"+tc.name, func(t *testing.T) {
+			entry := tar.Header{Name: tc.name}
+			if tc.entry != "" {
+				entry.PAXRecords = map[string]string{"minio.metadata." + tc.field: tc.entry}
+			}
+			info := put(t, "archive.tar", entry, map[string]string{tc.field: tc.archive}, tc.wantErr)
+			if tc.wantErr != ErrNone {
+				return
+			}
+			if tc.field == xhttp.AmzObjectTagging && info.UserTags != tc.entry {
+				t.Errorf("stored tags = %q, want %q", info.UserTags, tc.entry)
+			}
+			if tc.field == xhttp.AmzStorageClass && info.StorageClass != storageclass.RRS {
+				t.Errorf("stored class = %q, want %q", info.StorageClass, storageclass.RRS)
+			}
+		})
+	}
+
+	until := UTCNow().Add(24 * time.Hour).Truncate(time.Second)
+	for _, tc := range []struct {
+		name, archive string
+		retain, hold  bool
+		wantErr       APIErrorCode
+	}{
+		{"docs/locked/both", "archive.tar", true, true, ErrNone},
+		{"docs/retain", "import/docs/locked/archive.tar", true, false, ErrAccessDenied},
+		{"docs/hold", "import/docs/locked/archive.tar", false, true, ErrAccessDenied},
+	} {
+		t.Run(instance+"/"+tc.name, func(t *testing.T) {
+			headers := make(map[string]string)
+			if tc.retain {
+				headers[xhttp.AmzObjectLockMode] = "GOVERNANCE"
+				headers[xhttp.AmzObjectLockRetainUntilDate] = until.Format(time.RFC3339)
+			}
+			if tc.hold {
+				headers[xhttp.AmzObjectLockLegalHold] = "ON"
+			}
+			info := put(t, tc.archive, tar.Header{Name: tc.name}, headers, tc.wantErr)
+			if tc.wantErr != ErrNone {
+				return
+			}
+			ret := objectlock.GetObjectRetentionMeta(info.UserDefined)
+			if ret.Mode != objectlock.RetGovernance || !ret.RetainUntilDate.Equal(until) {
+				t.Errorf("stored retention = %+v, want GOVERNANCE until %s", ret, until)
+			}
+			if hold := objectlock.GetObjectLegalHoldMeta(info.UserDefined); hold.Status != objectlock.LegalHoldOn {
+				t.Errorf("stored legal hold = %q, want ON", hold.Status)
+			}
+		})
+	}
 }
 
 func TestExtractReplicationMetadataNilHeader(t *testing.T) {

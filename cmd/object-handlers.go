@@ -2969,23 +2969,35 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 }
 
-// extractSnowballMetadata applies the same tag validation as PutObject to
-// each entry before restoring any trusted replication fields.
-func extractSnowballMetadata(ctx context.Context, hdrs textproto.MIMEHeader, replicaTrusted bool) (map[string]string, error) {
-	meta, err := extractMetadata(ctx, hdrs)
-	if err != nil {
-		return nil, err
-	}
-	if raw := meta[xhttp.AmzObjectTagging]; raw != "" {
+// setSnowballEntryConditions mirrors the metadata merge on the entry's private
+// authorization request. Only storage class falls back to the archive value.
+func setSnowballEntryConditions(authHeader, hdrs http.Header) error {
+	authHeader.Del(xhttp.AmzObjectTagging)
+	if raw := hdrs.Get(xhttp.AmzObjectTagging); raw != "" {
 		if _, err := tags.ParseObjectTags(raw); err != nil {
 			// Report tag encoding errors as InvalidTag too. Returning an
 			// entry error lets untar honor the archive's ignore-errors option.
-			return nil, miniogo.ErrorResponse{
+			return miniogo.ErrorResponse{
 				Code:       "InvalidTag",
 				Message:    err.Error(),
 				StatusCode: http.StatusBadRequest,
 			}
 		}
+		authHeader.Set(xhttp.AmzObjectTagging, raw)
+	}
+	if values := hdrs.Values(xhttp.AmzStorageClass); len(values) > 0 {
+		if values[0] != "" && !storageclass.IsValid(values[0]) {
+			return errInvalidStorageClass
+		}
+		authHeader.Set(xhttp.AmzStorageClass, values[0])
+	}
+	return nil
+}
+
+func extractSnowballMetadata(ctx context.Context, hdrs textproto.MIMEHeader, replicaTrusted bool) (map[string]string, error) {
+	meta, err := extractMetadata(ctx, hdrs)
+	if err != nil {
+		return nil, err
 	}
 	if replicaTrusted {
 		if err := extractReplicationMetadataFromMime(ctx, hdrs, meta); err != nil {
@@ -3016,8 +3028,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
-	object, err := unescapePath(vars["object"])
-	if err != nil {
+	if _, err := unescapePath(vars["object"]); err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
@@ -3134,9 +3145,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	trustedReqParams := extractReqParams(trustedRequest)
 	cleanReqParams := extractReqParams(cleanRequest)
 
-	retPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authRequestBase, policy.PutObjectRetentionAction)
-	holdPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authRequestBase, policy.PutObjectLegalHoldAction)
-
 	getObjectInfo := objectAPI.GetObjectInfo
 
 	respElements := map[string]string{
@@ -3163,7 +3171,24 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
 		size := info.Size()
+
+		// Read PAX records once so policy and storage use the same values.
+		var versionID string
+		var hdrs http.Header
+		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
+			versionID = tarHdrs.PAXRecords["minio.versionId"]
+			hdrs = make(http.Header)
+			for key, value := range tarHdrs.PAXRecords {
+				if name, ok := strings.CutPrefix(key, "minio.metadata."); ok {
+					hdrs.Set(name, value)
+				}
+			}
+		}
+
 		entryAuthReq := authRequestBase.Clone(ctx)
+		if err := setSnowballEntryConditions(entryAuthReq.Header, hdrs); err != nil {
+			return err
+		}
 		entryS3Err := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectAction, nil, tarCred, tarOwner)
 		if entryS3Err != ErrNone {
 			setTarS3Err(entryS3Err)
@@ -3182,6 +3207,8 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			entryCtx = trustedRequestCtx
 			entryReq = entryStorageReq.WithContext(trustedRequestCtx)
 			reqParams = trustedReqParams
+		} else {
+			stripReplicationRequestHeaders(entryAuthReq.Header)
 		}
 		metadata := map[string]string{
 			xhttp.AmzStorageClass: sc, // save same storage-class as incoming stream.
@@ -3225,23 +3252,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			metadata[ReservedMetadataPrefixLower+ReplicaTimestamp] = UTCNow().Format(time.RFC3339Nano)
 		}
 
-		var (
-			versionID string
-			hdrs      http.Header
-		)
-
-		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
-			versionID = tarHdrs.PAXRecords["minio.versionId"]
-			hdrs = make(http.Header)
-			for k, v := range tarHdrs.PAXRecords {
-				if k == "minio.versionId" {
-					continue
-				}
-				if after, ok0 := strings.CutPrefix(k, "minio.metadata."); ok0 {
-					k = after
-					hdrs.Set(k, v)
-				}
-			}
+		if hdrs != nil {
 			if !entryTrusted {
 				stripReplicationRequestHeaders(hdrs)
 			}
@@ -3270,6 +3281,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 		opts.IndexCB = idxCb
 
+		// Check lock permissions on the extracted key using the same client
+		// headers as the entry's PutObject check, without bucket SSE defaults.
+		retPerms := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectRetentionAction, nil, tarCred, tarOwner)
+		holdPerms := ErrNone
+		if objectlock.IsObjectLockLegalHoldRequested(entryReq.Header) {
+			holdPerms = isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectLegalHoldAction, nil, tarCred, tarOwner)
+		}
 		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowed(entryCtx, entryReq, bucket, object, getObjectInfo, retPerms, holdPerms, replicaTrusted)
 		if s3err == ErrNone && retentionMode.Valid() {
 			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
