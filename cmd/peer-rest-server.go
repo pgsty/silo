@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/madmin-go/v3/logger/log"
@@ -1146,6 +1147,11 @@ func (s *peerRESTServer) SpeedTestHandler(w http.ResponseWriter, r *http.Request
 	concurrentStr := r.Form.Get(peerRESTConcurrent)
 	storageClass := r.Form.Get(peerRESTStorageClass)
 	bucketName := r.Form.Get(peerRESTBucket)
+	runID := r.Form.Get(peerRESTRunID)
+	if runID != "" && uuid.Validate(runID) != nil {
+		s.writeErrorResponse(w, errInvalidArgument)
+		return
+	}
 	enableSha256 := r.Form.Get(peerRESTEnableSha256) == "true"
 	enableMultipart := r.Form.Get(peerRESTEnableMultipart) == "true"
 
@@ -1178,6 +1184,7 @@ func (s *peerRESTServer) SpeedTestHandler(w http.ResponseWriter, r *http.Request
 		duration:        duration,
 		storageClass:    storageClass,
 		bucketName:      bucketName,
+		runID:           runID,
 		enableSha256:    enableSha256,
 		enableMultipart: enableMultipart,
 		creds:           u.Credentials,

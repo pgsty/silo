@@ -41,9 +41,19 @@ type speedTestOpts struct {
 	autotune         bool
 	storageClass     string
 	bucketName       string
+	runID            string
 	enableSha256     bool
 	enableMultipart  bool
 	creds            auth.Credentials
+}
+
+// The temporary bucket and older peers use the original shared prefix.
+// A custom bucket gets a separate prefix for each run across all nodes.
+func speedTestPrefix(runID string) string {
+	if runID == "" {
+		return speedTest + SlashSeparator
+	}
+	return pathJoin(speedTest, runID) + SlashSeparator
 }
 
 // Get the max throughput and iops numbers.
@@ -170,6 +180,7 @@ func objectSpeedTest(ctx context.Context, opts speedTestOpts) chan madmin.SpeedT
 				duration:        opts.duration,
 				storageClass:    opts.storageClass,
 				bucketName:      opts.bucketName,
+				runID:           opts.runID,
 				enableSha256:    opts.enableSha256,
 				enableMultipart: opts.enableMultipart,
 				creds:           opts.creds,

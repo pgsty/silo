@@ -749,6 +749,9 @@ func (client *peerRESTClient) SpeedTest(ctx context.Context, opts speedTestOpts)
 	values.Set(peerRESTDuration, opts.duration.String())
 	values.Set(peerRESTStorageClass, opts.storageClass)
 	values.Set(peerRESTBucket, opts.bucketName)
+	if opts.runID != "" {
+		values.Set(peerRESTRunID, opts.runID)
+	}
 	values.Set(peerRESTEnableSha256, strconv.FormatBool(opts.enableSha256))
 	values.Set(peerRESTEnableMultipart, strconv.FormatBool(opts.enableMultipart))
 	values.Set(peerRESTAccessKey, opts.creds.AccessKey)

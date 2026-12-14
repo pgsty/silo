@@ -91,7 +91,7 @@ func selfSpeedTest(ctx context.Context, opts speedTestOpts) (res SpeedTestResult
 	uploadsCtx, uploadsCancel := context.WithTimeout(ctx, opts.duration)
 	defer uploadsCancel()
 
-	objNamePrefix := pathJoin(speedTest, mustGetUUID())
+	objNamePrefix := speedTestPrefix(opts.runID) + mustGetUUID()
 
 	userMetadata := make(map[string]string)
 	userMetadata[globalObjectPerfUserMetadata] = "true" // Bypass S3 API freeze

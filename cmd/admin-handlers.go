@@ -1691,45 +1691,71 @@ func (a adminAPIHandlers) NetperfHandler(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-func isAllowedRWAccess(r *http.Request, cred auth.Credentials, bucketName string) (rd, wr bool) {
-	owner := cred.AccessKey == globalActiveCred.AccessKey
-
-	// Set prefix value for "s3:prefix" policy conditionals.
-	r.Header.Set("prefix", "")
-
-	// Set delimiter value for "s3:delimiter" policy conditionals.
-	r.Header.Set("delimiter", SlashSeparator)
-
-	isAllowedAccess := func(bucketName string) (rd, wr bool) {
-		if globalIAMSys.IsAllowed(policy.Args{
+// checkSpeedTestBucket checks the caller's data permissions before any
+// workers start or cleanup is scheduled.
+func checkSpeedTestBucket(ctx context.Context, r *http.Request, cred auth.Credentials, bucket, prefix string, noClear bool) APIError {
+	allowed := func(bucket, object string, action policy.Action) bool {
+		return globalIAMSys.IsAllowed(policy.Args{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
-			Action:          policy.GetObjectAction,
-			BucketName:      bucketName,
+			Action:          action,
+			BucketName:      bucket,
+			ObjectName:      object,
 			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
+			IsOwner:         cred.AccessKey == globalActiveCred.AccessKey,
 			Claims:          cred.Claims,
-		}) {
-			rd = true
-		}
-
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.PutObjectAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			wr = true
-		}
-
-		return rd, wr
+		})
 	}
-	return isAllowedAccess(bucketName)
+
+	// Preserve the existing temporary bucket check when root access is off.
+	if !globalAPIConfig.permitRootAccess() {
+		r.Header.Set("prefix", "")
+		r.Header.Set("delimiter", SlashSeparator)
+		if !allowed(globalObjectPerfBucket, "", policy.GetObjectAction) || !allowed(globalObjectPerfBucket, "", policy.PutObjectAction) {
+			return APIError{
+				Code:           "XMinioSpeedtestInsufficientPermissions",
+				Description:    fmt.Sprintf("%s does not have read and write access to '%s' bucket", cred.AccessKey, globalObjectPerfBucket),
+				HTTPStatusCode: http.StatusForbidden,
+			}
+		}
+	}
+	if bucket == "" {
+		return noError
+	}
+	if strings.HasSuffix(bucket, SlashSeparator) || isReservedOrInvalidBucket(bucket, false) {
+		return errorCodes.ToAPIErr(ErrInvalidBucketName)
+	}
+
+	// Workers may use the server's client. Check the caller on the run's
+	// own prefix even when root access is enabled.
+	actions := []policy.Action{policy.GetObjectAction, policy.PutObjectAction}
+	if !noClear {
+		actions = append(actions, policy.DeleteObjectAction)
+	}
+	for _, action := range actions {
+		if !allowed(bucket, prefix, action) {
+			return APIError{
+				Code:           "XMinioSpeedtestInsufficientPermissions",
+				Description:    fmt.Sprintf("%s is not allowed to perform '%s' on '%s' bucket", cred.AccessKey, action, bucket),
+				HTTPStatusCode: http.StatusForbidden,
+			}
+		}
+	}
+	if noClear {
+		return noError
+	}
+
+	// Prefix cleanup removes all versions without checking per-object retention.
+	retention, err := globalBucketObjectLockSys.Get(bucket)
+	if err != nil {
+		return toAPIError(ctx, err)
+	}
+	if retention.LockEnabled {
+		apiErr := errorCodes.ToAPIErr(ErrInvalidArgument)
+		apiErr.Description = "Use 'noclear' to keep speed test objects in buckets with Object Lock enabled"
+		return apiErr
+	}
+	return noError
 }
 
 // ObjectSpeedTestHandler - reports maximum speed of a cluster by performing PUT and
@@ -1745,19 +1771,6 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if !globalAPIConfig.permitRootAccess() {
-		rd, wr := isAllowedRWAccess(r, creds, globalObjectPerfBucket)
-		if !rd || !wr {
-			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, AdminError{
-				Code: "XMinioSpeedtestInsufficientPermissions",
-				Message: fmt.Sprintf("%s does not have read and write access to '%s' bucket", creds.AccessKey,
-					globalObjectPerfBucket),
-				StatusCode: http.StatusForbidden,
-			}), r.URL)
-			return
-		}
-	}
-
 	sizeStr := r.Form.Get(peerRESTSize)
 	durationStr := r.Form.Get(peerRESTDuration)
 	concurrentStr := r.Form.Get(peerRESTConcurrent)
@@ -1767,6 +1780,16 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 	noClear := r.Form.Get("noclear") == "true"
 	enableSha256 := r.Form.Get("enableSha256") == "true"
 	enableMultipart := r.Form.Get("enableMultipart") == "true"
+
+	var runID string
+	if customBucket != "" {
+		runID = mustGetUUID()
+	}
+	prefix := speedTestPrefix(runID)
+	if apiErr := checkSpeedTestBucket(ctx, r, creds, customBucket, prefix, noClear); apiErr.Code != "" {
+		writeErrorResponseJSON(ctx, w, apiErr, r.URL)
+		return
+	}
 
 	size, err := strconv.Atoi(sizeStr)
 	if err != nil {
@@ -1814,7 +1837,7 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 	}
 
 	if !noClear {
-		defer objectAPI.DeleteObject(ctx, customBucket, speedTest+SlashSeparator, ObjectOptions{
+		defer objectAPI.DeleteObject(ctx, customBucket, prefix, ObjectOptions{
 			DeletePrefix: true,
 		})
 	}
@@ -1839,6 +1862,7 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 		autotune:         autotune,
 		storageClass:     storageClass,
 		bucketName:       customBucket,
+		runID:            runID,
 		enableSha256:     enableSha256,
 		enableMultipart:  enableMultipart,
 		creds:            creds,
