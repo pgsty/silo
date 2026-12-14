@@ -1297,8 +1297,8 @@ func TestPoolsLifecycleCheckedExpirySafeguard(t *testing.T) {
 	}
 }
 
-// A pending purge vetoes an approved expiry in the set, also when the read
-// returns it with MethodNotAllowed, as for a delete marker.
+// A pending purge vetoes both a local and an all-pools expiry, even when
+// the read returns it with MethodNotAllowed, as for a delete marker.
 func TestPoolsLifecycleCheckedExpiryPendingPurge(t *testing.T) {
 	for _, marker := range []bool{false, true} {
 		name := "version"
@@ -1339,13 +1339,16 @@ func TestPoolsLifecycleCheckedExpiryPendingPurge(t *testing.T) {
 			if !isErrMethodNotAllowed(err) || pending.VersionPurgeStatus != replication.VersionPurgePending {
 				t.Fatalf("fixture: purge=%q err=%v", pending.VersionPurgeStatus, err)
 			}
-			_, err = s.z.serverPools[0].DeleteObject(ctx, s.bucket, key, ObjectOptions{Versioned: true, VersionID: id, Expiration: ExpirationOptions{Expire: true, CheckedAllPools: true}})
-			if !errors.Is(err, errLifecycleNotApplicable) {
-				t.Errorf("approved expiry of a pending purge: %v", err)
-			}
-			after, err := s.z.serverPools[0].GetObjectInfo(ctx, s.bucket, key, ObjectOptions{VersionID: id})
-			if !isErrMethodNotAllowed(err) || after.VersionPurgeStatus != replication.VersionPurgePending {
-				t.Fatalf("pending purge changed: purge=%q err=%v", after.VersionPurgeStatus, err)
+			for _, checked := range []bool{true, false} {
+				opts := ObjectOptions{Versioned: true, VersionID: id, Expiration: ExpirationOptions{Expire: true, CheckedAllPools: checked}}
+				_, err = s.z.serverPools[0].DeleteObject(ctx, s.bucket, key, opts)
+				if !errors.Is(err, errLifecycleNotApplicable) {
+					t.Errorf("checked=%t expiry of a pending purge: %v", checked, err)
+				}
+				after, err := s.z.serverPools[0].GetObjectInfo(ctx, s.bucket, key, ObjectOptions{VersionID: id})
+				if !isErrMethodNotAllowed(err) || after.VersionPurgeStatus != replication.VersionPurgePending {
+					t.Fatalf("checked=%t pending purge changed: purge=%q err=%v", checked, after.VersionPurgeStatus, err)
+				}
 			}
 		})
 	}
@@ -1711,6 +1714,42 @@ func TestSinglePoolLifecycleBatchNullVersion(t *testing.T) {
 	_, err := s.z.GetObjectInfo(t.Context(), s.bucket, eligible, ObjectOptions{VersionID: nullVersionID})
 	if result.errs[1] != nil || !isErrVersionNotFound(err) {
 		t.Errorf("noncurrent null version: expiry=%v read=%v", result.errs[1], err)
+	}
+}
+
+func TestSinglePoolLifecycleVersionExpiry(t *testing.T) {
+	s := newSplitILM(t, versioning.Enabled, splitILMRules)
+	prior := s.z.serverPools
+	t.Cleanup(func() { s.z.serverPools = prior })
+	s.z.serverPools = prior[:1]
+
+	// The prefix selects the rule. Check both the result of expiring
+	// "target" by ID and the full version history left in the pool.
+	tests := []struct {
+		key      string
+		versions []splitVersion
+		wantErr  error
+		want     []string
+	}{
+		{"exp-current", []splitVersion{splitAt("target", 5, 0)}, errLifecycleNotApplicable, []string{"target"}},
+		{"eav-current", []splitVersion{splitAt("target", 5, 0)}, errLifecycleNotApplicable, []string{"target"}},
+		{"ncv-old", []splitVersion{splitAt("target", 5, 0), splitAt("new", 3, 0)}, nil, []string{"new"}},
+		{"edm-with-data", []splitVersion{splitAt("data", 5, 0), splitMarker("target", 3, 0)}, errLifecycleNotApplicable, []string{"target", "data"}},
+		{"edm-alone", []splitVersion{splitMarker("target", 3, 0)}, nil, nil},
+	}
+	for _, tc := range tests {
+		for _, v := range tc.versions {
+			s.write(tc.key, v)
+		}
+		if err := authorityExpireVersion(t, s, tc.key, s.ids[tc.key+" target"]); !errors.Is(err, tc.wantErr) {
+			t.Errorf("%s: expiry returned %v, want %v", tc.key, err, tc.wantErr)
+		}
+	}
+	remaining := s.view(0)
+	for _, tc := range tests {
+		if got := remaining[tc.key]; !slices.Equal(got, tc.want) {
+			t.Errorf("%s: remaining versions %v, want %v", tc.key, got, tc.want)
+		}
 	}
 }
 
