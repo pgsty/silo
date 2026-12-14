@@ -335,7 +335,7 @@ func TestServerConfigOpenIDMigration(t *testing.T) {
 	disk[subSys][config.Default] = config.KVS{}
 	disk[subSys]["named"] = disk[subSys]["named"][1:]
 	check("OpenID only", before, encode(disk))
-	noncanonical := append(before, '\n')
+	noncanonical := append(bytes.Clone(before), '\n')
 	check("noncanonical JSON", noncanonical, noncanonical)
 
 	disk[subSys]["named"] = append(disk[subSys]["named"], config.KV{Key: openid.UserIDClaim})
