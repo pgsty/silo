@@ -1444,6 +1444,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 
 	if len(fanOutEntries) == 0 {
+		if err := checkMetadataSize(metadata); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+
 		// Count the file before encryption. A streamed form's Content-Length
 		// includes MIME framing, so charge only bytes read from the file part.
 		limit, err := checkBucketQuotaHard(ctx, bucket, max(actualSize, 0))

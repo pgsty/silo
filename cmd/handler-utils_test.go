@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -196,6 +197,125 @@ func TestExtractMetadataHeaders(t *testing.T) {
 			t.Fatalf("Test %d failed: Expected \"%#v\", got \"%#v\"", i+1, testCase.metadata, metadata)
 		}
 	}
+}
+
+func TestExtractMetadataSizeLimits(t *testing.T) {
+	const key = "X-Amz-Meta-Label"
+	otherKey := strings.ToUpper(userMetadataKeyPrefixes[1]) + "TEAM"
+	// Count both prefixes, the comma joining the values, and UTF-8 bytes.
+	label := strings.Repeat("a", maxUserDataSize-len(key)-len("é,")-len(otherKey)-len("ops"))
+	req := &http.Request{
+		Form:   url.Values{otherKey: {"ops"}, "policy": {strings.Repeat("p", maxHeaderSize)}},
+		Header: http.Header{key: {"é", label}},
+	}
+	metadata, err := extractMetadataFromReq(t.Context(), req)
+	if err != nil || metadata[key] != "é,"+label || metadata[otherKey] != "ops" {
+		t.Fatalf("metadata at the user limit was not preserved: %v", err)
+	}
+	req.Form.Set(otherKey, "ops2")
+	if metadata, err = extractMetadataFromReq(t.Context(), req); !errors.Is(err, errMetadataTooLarge) || metadata != nil {
+		t.Fatalf("over user limit: got %d fields, %v", len(metadata), err)
+	}
+	if got := toAPIError(t.Context(), err); got.Code != "MetadataTooLarge" || got.HTTPStatusCode != http.StatusBadRequest {
+		t.Errorf("metadata error = %+v, want MetadataTooLarge (400)", got)
+	}
+
+	const contentType = "text/plain"
+	disposition := strings.Repeat("d", maxHeaderSize-len(xhttp.ContentType)-len(contentType)-len(xhttp.ContentDisposition))
+	req = &http.Request{
+		Form:   url.Values{xhttp.ContentDisposition: {disposition}},
+		Header: http.Header{xhttp.ContentType: {contentType}},
+	}
+	if _, err = extractMetadataFromReq(t.Context(), req); err != nil {
+		t.Fatalf("at total limit: %v", err)
+	}
+	req.Form.Set(xhttp.ContentDisposition, disposition+"d")
+	if _, err = extractMetadataFromReq(t.Context(), req); !errors.Is(err, errMetadataTooLarge) {
+		t.Fatalf("over total limit: got %v", err)
+	}
+	// A replaced value does not contribute to the stored metadata.
+	req.Header.Set(xhttp.ContentDisposition, "inline")
+	if metadata, err = extractMetadataFromReq(t.Context(), req); err != nil || metadata["content-disposition"] != "inline" {
+		t.Fatalf("header override was not preserved: %v", err)
+	}
+}
+
+func TestRequestStorageClassSize(t *testing.T) {
+	atLimit := strings.Repeat("a", maxHeaderSize-len(xhttp.AmzStorageClass))
+	req := &http.Request{Header: http.Header{}, Form: url.Values{xhttp.AmzStorageClass: {atLimit}}}
+	if sc, err := getRequestStorageClass(req); err != nil || sc != atLimit {
+		t.Fatalf("query at limit: got %d bytes, %v", len(sc), err)
+	}
+	req.Form.Set(xhttp.AmzStorageClass, atLimit+"a")
+	req.Form.Set(http.CanonicalHeaderKey(xhttp.AmzStorageClass), "STANDARD")
+	if _, err := getRequestStorageClass(req); !errors.Is(err, errMetadataTooLarge) {
+		t.Fatalf("query over limit: got %v", err)
+	}
+	if _, err := extractMetadataFromReq(t.Context(), req); !errors.Is(err, errMetadataTooLarge) {
+		t.Fatalf("preferred query spelling over limit: got %v", err)
+	}
+	req.Header.Set(xhttp.AmzStorageClass, "STANDARD")
+	if sc, err := getRequestStorageClass(req); err != nil || sc != "STANDARD" {
+		t.Fatalf("header override: got %q, %v", sc, err)
+	}
+	if metadata, err := extractMetadataFromReq(t.Context(), req); err != nil || metadata[xhttp.AmzStorageClass] != "STANDARD" {
+		t.Fatalf("metadata with header override: %v", err)
+	}
+	req.Header.Set(xhttp.AmzStorageClass, "unknown")
+	if _, err := getRequestStorageClass(req); !errors.Is(err, errInvalidStorageClass) {
+		t.Fatalf("invalid header: got %v", err)
+	}
+}
+
+func TestAPIUploadMetadataSize(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject", "PutObject", "NewMultipart"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			const key = "x-amz-meta-team"
+			label := strings.Repeat("a", maxUserDataSize-len(key))
+			src := makeTestTargetURL("", bucket, "source", url.Values{key: {label}})
+			rec := retentionAuthzRequest(t, router, cred, http.MethodPut, src, []byte("report"), nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: PUT at the limit returned %d: %s", instance, rec.Code, rec.Body)
+			}
+			info, err := obj.GetObjectInfo(t.Context(), bucket, "source", ObjectOptions{})
+			if err != nil || info.UserDefined[key] != label {
+				t.Fatalf("%s: stored label length %d, %v, want %d", instance, len(info.UserDefined[key]), err, len(label))
+			}
+			source := getPutObjectURL("", bucket, "source")
+			class := strings.Repeat("a", maxHeaderSize-len(xhttp.AmzStorageClass)+1)
+			for _, tc := range []struct {
+				name, method string
+				query        url.Values
+				headers      map[string]string
+			}{
+				{"put", http.MethodPut, url.Values{key: {label + "a"}}, nil},
+				{"multipart", http.MethodPost, url.Values{"uploads": {""}, key: {label + "a"}}, nil},
+				{"replace", http.MethodPut, url.Values{key: {label + "a"}}, map[string]string{xhttp.AmzCopySource: source, xhttp.AmzMetadataDirective: replaceDirective}},
+				{"copy", http.MethodPut, url.Values{xhttp.AmzStorageClass: {class}}, map[string]string{xhttp.AmzCopySource: source}},
+			} {
+				t.Run(instance+"/"+tc.name, func(t *testing.T) {
+					target := makeTestTargetURL("", bucket, tc.name, tc.query)
+					rec := retentionAuthzRequest(t, router, cred, tc.method, target, nil, tc.headers)
+					if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "MetadataTooLarge" {
+						t.Fatalf("got %d: %s, want MetadataTooLarge (400)", rec.Code, rec.Body)
+					}
+					if tc.method == http.MethodPost {
+						pending, err := obj.ListMultipartUploads(t.Context(), bucket, tc.name, "", "", "", 1)
+						if err != nil || len(pending.Uploads) != 0 {
+							t.Fatalf("pending uploads: %d, %v, want none", len(pending.Uploads), err)
+						}
+						return
+					}
+					if _, err := obj.GetObjectInfo(t.Context(), bucket, tc.name, ObjectOptions{}); !isErrObjectNotFound(err) {
+						t.Fatalf("destination lookup: %v, want object not found", err)
+					}
+				})
+			}
+		},
+	})
 }
 
 func TestExtractMetadataFromRequestUsesHeaderPrecedence(t *testing.T) {

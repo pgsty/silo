@@ -86,21 +86,44 @@ func containsReservedMetadata(header http.Header) bool {
 	return false
 }
 
+// metadataSize counts key and value bytes using the same limits for request
+// headers and for the metadata assembled from the fields of an upload.
+type metadataSize struct {
+	total, user int
+}
+
+func (s *metadataSize) add(key, value string) error {
+	n := len(key) + len(value)
+	s.total += n
+	for _, prefix := range userMetadataKeyPrefixes {
+		if stringsHasPrefixFold(key, prefix) {
+			s.user += n
+			break
+		}
+	}
+	if s.total > maxHeaderSize || s.user > maxUserDataSize {
+		return errMetadataTooLarge
+	}
+	return nil
+}
+
+func checkMetadataSize(metadata map[string]string) error {
+	var size metadataSize
+	for key, value := range metadata {
+		if err := size.add(key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // isHTTPHeaderSizeTooLarge returns true if the provided
 // header is larger than 8 KB or the user-defined metadata
 // is larger than 2 KB.
 func isHTTPHeaderSizeTooLarge(header http.Header) bool {
-	var size, usersize int
+	var size metadataSize
 	for key := range header {
-		length := len(key) + len(header.Get(key))
-		size += length
-		for _, prefix := range userMetadataKeyPrefixes {
-			if stringsHasPrefixFold(key, prefix) {
-				usersize += length
-				break
-			}
-		}
-		if usersize > maxUserDataSize || size > maxHeaderSize {
+		if size.add(key, header.Get(key)) != nil {
 			return true
 		}
 	}

@@ -113,7 +113,7 @@ var userMetadataKeyPrefixes = []string{
 
 // extractMetadataFromReq extracts metadata from HTTP header and HTTP queryString.
 func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[string]string, err error) {
-	metadata, err = extractMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
+	metadata, err = mergeMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +125,9 @@ func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[
 		if value, ok := getRequestHeaderOrQueryValue(r, name); ok {
 			metadata[name] = value
 		}
+	}
+	if err := checkMetadataSize(metadata); err != nil {
+		return nil, err
 	}
 	return metadata, nil
 }
@@ -172,6 +175,19 @@ func getRequestValues(values http.Header, name, preferred string) ([]string, boo
 }
 
 func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (metadata map[string]string, err error) {
+	metadata, err = mergeMetadata(ctx, mimesHeader...)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMetadataSize(metadata); err != nil {
+		return nil, err
+	}
+	return metadata, nil
+}
+
+// mergeMetadata combines and normalizes the fields. Callers check the size
+// after resolving overrides so only the effective values count.
+func mergeMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (metadata map[string]string, err error) {
 	metadata = make(map[string]string)
 
 	for _, hdr := range mimesHeader {
@@ -216,7 +232,7 @@ func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (
 	return metadata, nil
 }
 
-// extractMetadata extracts metadata from map values.
+// extractMetadataFromMime adds supported fields to the caller's metadata.
 func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[string]string) error {
 	if v == nil {
 		bugLogIf(ctx, errInvalidArgument)

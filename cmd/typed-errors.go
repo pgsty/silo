@@ -33,6 +33,9 @@ var errSignatureMismatch = errors.New("Signature does not match")
 // When upload object size is greater than 5G in a single PUT/POST operation.
 var errDataTooLarge = errors.New("Object size larger than allowed limit")
 
+// errMetadataTooLarge indicates that object metadata exceeds the request header limits.
+var errMetadataTooLarge = errors.New("Object metadata exceeds the allowed size")
+
 // When upload object size is less than what was expected.
 var errDataTooSmall = errors.New("Object size smaller than expected")
 

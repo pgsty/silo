@@ -128,7 +128,7 @@ func TestExtractSnowballMetadataTags(t *testing.T) {
 			if got := authHeader.Get(xhttp.AmzObjectTagging); got != raw {
 				t.Errorf("policy tags = %q, want %q", got, raw)
 			}
-			meta, err := extractSnowballMetadata(t.Context(), textproto.MIMEHeader(header), trusted)
+			meta, err := extractSnowballMetadata(t.Context(), textproto.MIMEHeader(header), storageclass.STANDARD, trusted)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -167,6 +167,12 @@ func TestSnowballEntryStorageClass(t *testing.T) {
 			if got, ok := getRequestHeaderOrQueryValue(req, xhttp.AmzStorageClass); !ok || got != tc.want {
 				t.Errorf("policy storage class = %q, present=%t, want %q", got, ok, tc.want)
 			}
+			if tc.hdrs != nil {
+				meta, err := extractSnowballMetadata(t.Context(), textproto.MIMEHeader(tc.hdrs), storageclass.RRS, false)
+				if err != nil || meta[xhttp.AmzStorageClass] != tc.want {
+					t.Errorf("entry storage class = %q, %v, want %q", meta[xhttp.AmzStorageClass], err, tc.want)
+				}
+			}
 		})
 	}
 }
@@ -174,7 +180,8 @@ func TestSnowballEntryStorageClass(t *testing.T) {
 func TestAPISnowballEntryTags(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
-		const tagKey = "minio.metadata." + xhttp.AmzObjectTagging
+		const pax = "minio.metadata."
+		const tagKey = pax + xhttp.AmzObjectTagging
 		for _, tc := range []struct {
 			name   string
 			ignore bool
@@ -189,6 +196,7 @@ func TestAPISnowballEntryTags(t *testing.T) {
 				entries := []tar.Header{{Name: "over-limit", PAXRecords: map[string]string{tagKey: "stage=" + strings.Repeat("a", 257)}}}
 				if tc.ignore {
 					entries = append(entries,
+						tar.Header{Name: "large-label", PAXRecords: map[string]string{pax + "X-Amz-Meta-Label": strings.Repeat("a", maxUserDataSize)}},
 						tar.Header{Name: "tagged", PAXRecords: map[string]string{tagKey: "stage=ready"}},
 						tar.Header{Name: "plain"})
 				}
@@ -219,6 +227,9 @@ func TestAPISnowballEntryTags(t *testing.T) {
 					}
 					return
 				}
+				if _, err := obj.GetObjectInfo(t.Context(), bucket, "large-label", ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Fatalf("large-label entry: got %v, want object not found", err)
+				}
 				for key, want := range map[string]string{"tagged": "stage=ready", "plain": ""} {
 					info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
 					if err != nil || info.UserTags != want {
@@ -239,7 +250,7 @@ func TestAPISnowballEntryPolicy(t *testing.T) {
 	})
 }
 
-func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router http.Handler, owner auth.Credentials, t *testing.T) {
 	// Admit the upload prefix separately from the objects under it.
 	user := createTestPolicyUser(t, fmt.Sprintf(`{
 		"Version":"2012-10-17",
@@ -256,7 +267,7 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 		]
 	}`, bucket))
 
-	put := func(t *testing.T, archive string, entry tar.Header, headers map[string]string, wantErr APIErrorCode) ObjectInfo {
+	putAs := func(t *testing.T, cred auth.Credentials, archive string, entry tar.Header, headers map[string]string, wantErr APIErrorCode) ObjectInfo {
 		t.Helper()
 		var body bytes.Buffer
 		tw := tar.NewWriter(&body)
@@ -268,7 +279,7 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 		}
 		headers[xhttp.AmzSnowballExtract] = "true"
 		headers[xhttp.MinIOSnowballPrefix] = "import"
-		rec := retentionAuthzRequest(t, router, user, http.MethodPut, getPutObjectURL("", bucket, archive), body.Bytes(), headers)
+		rec := retentionAuthzRequest(t, router, cred, http.MethodPut, getPutObjectURL("", bucket, archive), body.Bytes(), headers)
 		info, err := obj.GetObjectInfo(t.Context(), bucket, "import/"+entry.Name, ObjectOptions{})
 		if wantErr != ErrNone {
 			want := errorCodes.ToAPIErr(wantErr)
@@ -282,8 +293,36 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 		}
 		return info
 	}
+	put := func(t *testing.T, archive string, entry tar.Header, headers map[string]string, wantErr APIErrorCode) ObjectInfo {
+		t.Helper()
+		return putAs(t, user, archive, entry, headers, wantErr)
+	}
 
 	const pax = "minio.metadata."
+	t.Run(instance+"/metadata-size", func(t *testing.T) {
+		// The storage class is inherited from the archive and counts alongside
+		// the entry's own content headers.
+		const contentType = "text/plain"
+		n := maxHeaderSize - len(xhttp.AmzStorageClass) - len(storageclass.RRS) -
+			len(xhttp.ContentType) - len(contentType) - len(xhttp.ContentDisposition)
+		entry := tar.Header{Name: "docs/at-limit", PAXRecords: map[string]string{
+			pax + xhttp.ContentType:        contentType,
+			pax + xhttp.ContentDisposition: strings.Repeat("a", n),
+		}}
+		headers := map[string]string{xhttp.AmzStorageClass: storageclass.RRS}
+		put(t, "archive.tar", entry, headers, ErrNone)
+		entry.Name = "docs/replica-at-limit"
+		replicaHeaders := maps.Clone(headers)
+		replicaHeaders[xhttp.MinIOSourceReplicationRequest] = "true"
+		replicaHeaders[xhttp.AmzBucketReplicationStatus] = "REPLICA"
+		info := putAs(t, owner, "archive.tar", entry, replicaHeaders, ErrNone)
+		if info.ReplicationStatus != "REPLICA" || info.UserDefined["content-disposition"] != entry.PAXRecords[pax+xhttp.ContentDisposition] {
+			t.Errorf("replica at limit: status %q, disposition length %d, want REPLICA and %d", info.ReplicationStatus, len(info.UserDefined["content-disposition"]), n)
+		}
+		entry.Name = "docs/over-limit"
+		entry.PAXRecords[pax+xhttp.ContentDisposition] += "a"
+		put(t, "archive.tar", entry, headers, ErrMetadataTooLarge)
+	})
 	t.Run(instance+"/lock-disabled", func(t *testing.T) {
 		put(t, "archive.tar", tar.Header{Name: "docs/locked/disabled", PAXRecords: map[string]string{
 			pax + xhttp.AmzObjectLockLegalHold: "ON",

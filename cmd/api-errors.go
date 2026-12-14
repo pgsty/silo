@@ -2233,6 +2233,8 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrInvalidRange
 	case errDataTooLarge:
 		apiErr = ErrEntityTooLarge
+	case errMetadataTooLarge:
+		apiErr = ErrMetadataTooLarge
 	case errDataTooSmall:
 		apiErr = ErrEntityTooSmall
 	case errAuthentication:

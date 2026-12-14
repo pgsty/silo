@@ -253,6 +253,83 @@ func TestFanOutMetadata(t *testing.T) {
 	}
 }
 
+func TestPostPolicyMetadataSize(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			// newPostRequestV4Generic supplies the UUID and content encoding.
+			// Count the stored tags, excluding the XML wrapper and policy.
+			const tagging = "<Tagging><TagSet><Tag><Key>team</Key><Value>ops</Value></Tag></TagSet></Tagging>"
+			const tag = "team=ops"
+			n := maxHeaderSize - len("x-amz-meta-uuid") - len("1234") - len(xhttp.ContentEncoding) - len("gzip") -
+				len(xhttp.ContentDisposition) - len(xhttp.AmzObjectTagging) - len(tag)
+			for _, tc := range []struct {
+				prefix string
+				size   int
+				status int
+			}{
+				{"at-limit", n, http.StatusNoContent},
+				{"over-limit", n + 1, http.StatusBadRequest},
+			} {
+				t.Run(instance+"/"+tc.prefix, func(t *testing.T) {
+					now, region := UTCNow(), globalMinioDefaultRegion
+					var policy struct {
+						Expiration string     `json:"expiration"`
+						Conditions [][]string `json:"conditions"`
+					}
+					if err := json.Unmarshal(buildGenericPolicy(now, cred.AccessKey, region, bucket, tc.prefix, false), &policy); err != nil {
+						t.Fatal(err)
+					}
+					disposition := strings.Repeat("a", tc.size)
+					policy.Conditions = append(policy.Conditions,
+						[]string{"eq", "$content-disposition", disposition},
+						[]string{"eq", "$" + postPolicyBucketTagging, tagging})
+					raw, err := json.Marshal(policy)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req, err := newPostRequestV4Generic("", bucket, tc.prefix, []byte("report"), cred.AccessKey, cred.SecretKey,
+						region, now, raw, map[string]string{xhttp.ContentDisposition: disposition, postPolicyBucketTagging: tagging}, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.status, rec.Body)
+					}
+					info, err := obj.GetObjectInfo(t.Context(), bucket, tc.prefix+"/upload.txt", ObjectOptions{})
+					if tc.status == http.StatusBadRequest {
+						if code := apiErrorCode(t, rec); code != "MetadataTooLarge" || !isErrObjectNotFound(err) {
+							t.Fatalf("POST error %q, lookup %v, want MetadataTooLarge and no object", code, err)
+						}
+					} else if err != nil || info.UserDefined["content-disposition"] != disposition || info.UserTags != tag {
+						t.Fatalf("stored disposition length %d, tags %q, %v, want %d and %q", len(info.UserDefined["content-disposition"]), info.UserTags, err, tc.size, tag)
+					}
+				})
+			}
+		},
+	})
+}
+
+func TestFanOutMetadataSize(t *testing.T) {
+	const tag = "team=ops"
+	padding := strings.Repeat("d", maxHeaderSize-len(xhttp.ContentDisposition)-len(xhttp.AmzObjectTagging)-len(tag))
+	entry := minio.PutObjectFanOutEntry{
+		UserMetadata: map[string]string{xhttp.ContentDisposition: padding, xhttp.AmzObjectTagging: "team=reports"},
+		UserTags:     map[string]string{"team": "ops"},
+	}
+	if metadata, err := fanOutMetadata(t.Context(), entry); err != nil || metadata[xhttp.AmzObjectTagging] != tag {
+		t.Fatalf("entry at limit: %v", err)
+	}
+	entry.UserTags["team"] = "docs"
+	dst := prepareFanOutObjects(t.Context(), []minio.PutObjectFanOutEntry{entry})[0]
+	if !errors.Is(dst.Err, errMetadataTooLarge) || dst.Metadata[xhttp.AmzObjectTagging] != "team=docs" {
+		t.Fatalf("entry over limit: got tags %q, %v", dst.Metadata[xhttp.AmzObjectTagging], dst.Err)
+	}
+}
+
 // Capture the request info used by the deferred audit log on a single upload.
 type postPolicyAuditLayer struct {
 	ObjectLayer
@@ -352,6 +429,7 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					{Key: prefix + "/unsupported.txt", UserMetadata: map[string]string{xhttp.AmzObjectLockLegalHold: "OFF"}},
 					{Key: prefix + "/report.txt", UserMetadata: map[string]string{"X-Amz-Meta-Team": "reports"}},
 					{Key: prefix + "/archive" + globalDirSuffix},
+					{Key: prefix + "/labels.txt", UserMetadata: map[string]string{"X-Amz-Meta-Team": strings.Repeat("a", maxUserDataSize)}},
 				}
 				lockReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
 				objects := prepareFanOutObjects(t.Context(), entries)
@@ -367,6 +445,12 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 				}
 				if infos[2].Name != entries[2].Key || !errors.Is(errs[2], ObjectNameInvalid{Bucket: bucket, Object: entries[2].Key}) {
 					t.Fatalf("third entry = %q, %v, want its key and ObjectNameInvalid", infos[2].Name, errs[2])
+				}
+				if infos[3].Name != entries[3].Key || !errors.Is(errs[3], errMetadataTooLarge) {
+					t.Fatalf("fourth entry = %q, %v, want its key and errMetadataTooLarge", infos[3].Name, errs[3])
+				}
+				if _, err := obj.GetObjectInfo(t.Context(), bucket, entries[3].Key, ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Fatalf("expected oversized entry to be absent, got %v", err)
 				}
 			})
 

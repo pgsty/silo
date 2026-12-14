@@ -1221,6 +1221,21 @@ func (api objectAPIHandlers) HeadObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// Copy and archive uploads also use the storage class independently of the
+// ordinary metadata fields. Keep the historical query fallback, but apply
+// the header size limit to the effective value from either source.
+func getRequestStorageClass(r *http.Request) (string, error) {
+	if header := r.Header.Get(xhttp.AmzStorageClass); header != "" && !storageclass.IsValid(header) {
+		return "", errInvalidStorageClass
+	}
+	sc, _ := getRequestHeaderOrQueryValue(r, xhttp.AmzStorageClass)
+	var size metadataSize
+	if err := size.add(xhttp.AmzStorageClass, sc); err != nil {
+		return "", err
+	}
+	return sc, nil
+}
+
 // Extract metadata relevant for an CopyObject operation based on conditional
 // header values specified in X-Amz-Metadata-Directive.
 func getCpObjMetadataFromHeader(ctx context.Context, r *http.Request, userMeta map[string]string, allowReplication bool) (map[string]string, error) {
@@ -1541,11 +1556,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Validate the storage class header if present. Query values retain the
-	// existing compatibility path, including its historical validation behavior.
-	dstSc, _ := getRequestHeaderOrQueryValue(r, xhttp.AmzStorageClass)
-	if headerStorageClass := r.Header.Get(xhttp.AmzStorageClass); headerStorageClass != "" && !storageclass.IsValid(headerStorageClass) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+	dstSc, err := getRequestStorageClass(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
 	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, dstBucket, dstObject, replicationRequestVersion(r), policy.ReplicateObjectAction, objectAPI.GetObjectInfo)
@@ -2987,8 +3000,11 @@ func setSnowballEntryConditions(authHeader, hdrs http.Header) error {
 	return nil
 }
 
-func extractSnowballMetadata(ctx context.Context, hdrs textproto.MIMEHeader, replicaTrusted bool) (map[string]string, error) {
-	meta, err := extractMetadata(ctx, hdrs)
+func extractSnowballMetadata(ctx context.Context, hdrs textproto.MIMEHeader, storageClass string, replicaTrusted bool) (map[string]string, error) {
+	// Check the entry with its inherited class before adding any internal
+	// fields. An explicit entry class, even an empty one, replaces the default.
+	defaults := textproto.MIMEHeader{xhttp.AmzStorageClass: {storageClass}}
+	meta, err := extractMetadata(ctx, defaults, hdrs)
 	if err != nil {
 		return nil, err
 	}
@@ -3032,11 +3048,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Validate the storage class header if present. PutObjectExtract now also
-	// consumes the compatible query value so policy and operation stay aligned.
-	sc, _ := getRequestHeaderOrQueryValue(r, xhttp.AmzStorageClass)
-	if headerStorageClass := r.Header.Get(xhttp.AmzStorageClass); headerStorageClass != "" && !storageclass.IsValid(headerStorageClass) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+	sc, err := getRequestStorageClass(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
 
@@ -3212,6 +3226,20 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		} else {
 			stripReplicationRequestHeaders(entryAuthReq.Header)
 		}
+
+		var entryMetadata map[string]string
+		if hdrs != nil {
+			if !entryTrusted {
+				stripReplicationRequestHeaders(hdrs)
+			}
+			var err error
+			entryMetadata, err = extractSnowballMetadata(entryCtx, textproto.MIMEHeader(hdrs), sc, replicaTrusted)
+			if err != nil {
+				return err
+			}
+		} else {
+			hdrs = entryReq.Header
+		}
 		metadata := map[string]string{
 			xhttp.AmzStorageClass: sc, // save same storage-class as incoming stream.
 		}
@@ -3254,18 +3282,8 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			metadata[ReservedMetadataPrefixLower+ReplicaTimestamp] = UTCNow().Format(time.RFC3339Nano)
 		}
 
-		if hdrs != nil {
-			if !entryTrusted {
-				stripReplicationRequestHeaders(hdrs)
-			}
-			m, err := extractSnowballMetadata(entryCtx, textproto.MIMEHeader(hdrs), replicaTrusted)
-			if err != nil {
-				return err
-			}
-			maps.Copy(metadata, m)
-		} else {
-			hdrs = entryReq.Header
-		}
+		// Entry fields override archive defaults and replication fields.
+		maps.Copy(metadata, entryMetadata)
 
 		opts, err := putOpts(entryCtx, bucket, object, versionID, hdrs, metadata, entryTrusted)
 		if err != nil {

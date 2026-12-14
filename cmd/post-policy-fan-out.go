@@ -88,7 +88,9 @@ func fanOutMetadata(ctx context.Context, entry minio.PutObjectFanOutEntry) (map[
 		return nil, err
 	}
 	metadata[xhttp.AmzObjectTagging] = tgs.String()
-	return metadata, nil
+	// Keep the resolved tags and class for policy evaluation even when
+	// the size error will prevent this entry from being written.
+	return metadata, checkMetadataSize(metadata)
 }
 
 // Prepare each entry once so authorization and storage use the same metadata.
