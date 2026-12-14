@@ -703,7 +703,9 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 					break
 				}
 				if delay > 0 {
-					time.Sleep(delay + time.Duration(rand.Float64()*float64(delay)))
+					if err := sleepContext(ctx, delay+time.Duration(rand.Float64()*float64(delay))); err != nil {
+						return // Leave the unfinished version pending.
+					}
 				}
 			}
 			progress.done(seq, result.Name, counts)

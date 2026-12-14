@@ -15,9 +15,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	polplugin "github.com/minio/minio/internal/config/policy/plugin"
+	"github.com/minio/minio/internal/crypto"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
 	"github.com/tinylib/msgp/msgp"
@@ -345,5 +347,182 @@ func TestBatchPersistenceFencesOlderExecutors(t *testing.T) {
 	}
 	if err := loaded.load(f.ctx, f.obj, getJobPath(*job)); !errors.Is(err, errNoSuchJob) {
 		t.Fatalf("canceled manifest recreated: %v", err)
+	}
+}
+
+// batchRetryLayer lists one version. Object reads fail transiently, and a
+// delete succeeds on its second attempt. Keep report I/O off the fake clock.
+type batchRetryLayer struct {
+	ObjectLayer
+	item     ObjectInfo
+	attempts atomic.Int32
+}
+
+func (a *batchRetryLayer) Walk(_ context.Context, _, _ string, results chan<- itemOrErr[ObjectInfo], _ WalkOptions) error {
+	results <- itemOrErr[ObjectInfo]{Item: a.item}
+	close(results)
+	return nil
+}
+
+func (a *batchRetryLayer) GetObjectNInfo(_ context.Context, bucket, _ string, _ *HTTPRangeSpec, _ http.Header, _ ObjectOptions) (*GetObjectReader, error) {
+	if bucket != a.item.Bucket {
+		return nil, errConfigNotFound
+	}
+	a.attempts.Add(1)
+	return nil, errErasureReadQuorum
+}
+
+func (a *batchRetryLayer) PutObject(context.Context, string, string, *PutObjReader, ObjectOptions) (ObjectInfo, error) {
+	return ObjectInfo{}, nil
+}
+
+func (a *batchRetryLayer) GetObjectInfo(context.Context, string, string, ObjectOptions) (ObjectInfo, error) {
+	a.attempts.Add(1)
+	return ObjectInfo{}, errErasureReadQuorum
+}
+
+func (a *batchRetryLayer) DeleteObject(context.Context, string, string, ObjectOptions) (ObjectInfo, error) {
+	if a.attempts.Add(1) == 1 {
+		return ObjectInfo{}, errErasureWriteQuorum
+	}
+	return a.item, nil
+}
+
+func TestBatchRetryDelay(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	vc, err := globalBucketVersioningSys.Get(f.bucket)
+	mustIAM(t, err)
+	item := ObjectInfo{
+		Bucket: f.bucket, Name: "key", VersionID: mustGetUUID(),
+		UserDefined: map[string]string{crypto.MetaSealedKeyS3: "test-key"},
+	}
+	// A remote delete marker lets a pull exercise the same local delete
+	// as expiration, without network or disk I/O during the retry.
+	// This test stays serial because it replaces the shared transport.
+	previous := getRemoteInstanceTransport()
+	remoteInstanceTransport = atomic.Value{}
+	t.Cleanup(func() {
+		remoteInstanceTransport = atomic.Value{}
+		if previous != nil {
+			setRemoteInstanceTransport(previous)
+		}
+	})
+	setRemoteInstanceTransport(batchLockTransport(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case r.URL.Query().Has("location"):
+			body = "<LocationConstraint>us-east-1</LocationConstraint>"
+		case r.URL.Query().Has("versions"):
+			body = "<ListVersionsResult><DeleteMarker><Key>key</Key><VersionId>" + item.VersionID + "</VersionId><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>"
+		default:
+			return nil, fmt.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewBufferString(body)), ContentLength: int64(len(body)), Request: r}, nil
+	}))
+
+	unavailable := batchUnavailable("test", errErasureReadQuorum)
+	for _, tc := range []struct {
+		name, mode string
+		attempts   int
+		cancelWith error
+	}{
+		{"expire", "expire", 2, context.Canceled},
+		{"rotate", "rotate", 2, context.Canceled},
+		{"push", "push", 2, context.Canceled},
+		{"pull", "pull", 2, context.Canceled},
+		{"push-final", "push", 1, context.Canceled},
+		{"pull-final", "pull", 1, context.Canceled},
+		{"push-pause", "push", 2, unavailable},
+		{"pull-pause", "pull", 2, unavailable},
+		{"push-final-pause", "push", 1, unavailable},
+		{"pull-final-pause", "pull", 1, unavailable},
+		{"pull-retry", "pull", 2, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := &batchRetryLayer{ObjectLayer: f.obj, item: item}
+				job := BatchJobRequest{ID: tc.name, Started: UTCNow(), Submitter: batchRootSubmitter(t)}
+				retry := BatchJobRetry{Attempts: tc.attempts, Delay: 5 * time.Second}
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				start := time.Now()
+				if tc.cancelWith != nil {
+					time.AfterFunc(time.Second, func() { cancel(tc.cancelWith) })
+				}
+
+				var err error
+				switch tc.mode {
+				case "expire":
+					job.Expire = &BatchJobExpire{Bucket: f.bucket}
+					ri := &batchJobInfo{JobID: job.ID}
+					var counts batchCounts
+					err = job.Expire.expireVersions(ctx, api, vc, job, ri, expireObjInfo{ObjectInfo: item}, retry.Attempts, retry.Delay, &counts)
+					if counts != (batchCounts{}) || ri.Objects != 0 {
+						t.Errorf("canceled expiration counted an outcome: %+v, removed %d", counts, ri.Objects)
+					}
+				case "rotate":
+					job.KeyRotate = &BatchJobKeyRotateV1{Bucket: f.bucket, Encryption: BatchJobKeyRotateEncryption{Type: sses3}}
+					job.KeyRotate.Flags.Retry = retry
+					err = job.KeyRotate.Start(ctx, api, job)
+					m := globalBatchJobsMetrics.report(job.ID).Jobs[job.ID]
+					if m.Complete || m.Failed || m.KeyRotate == nil || m.KeyRotate.Object != "" || m.KeyRotate.ObjectsFailed != 0 {
+						t.Errorf("canceled rotation advanced progress: %+v", m)
+					}
+				case "push":
+					job.Replicate = &BatchJobReplicateV1{
+						Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: f.bucket},
+						Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceS3, Bucket: "remote", Endpoint: "https://target.invalid"},
+					}
+					job.Replicate.Flags.Retry = retry
+					err = job.Replicate.Start(ctx, api, job)
+				case "pull":
+					pull := batchPullJob(f.bucket)
+					pull.Source.Endpoint = "https://source.invalid"
+					pull.Source.Creds = BatchJobReplicateCredentials{AccessKey: "ak", SecretKey: "sk"}
+					pull.Flags.Retry = retry
+					job.Replicate = &pull
+					err = pull.StartFromSource(ctx, api, job)
+				}
+
+				elapsed := time.Since(start)
+				attempts := api.attempts.Load()
+				if tc.cancelWith == nil {
+					// Finishing the first pass cancels only the attempt context.
+					mustIAM(t, err)
+					m := globalBatchJobsMetrics.report(job.ID).Jobs[job.ID]
+					if !m.Complete || m.Failed || attempts != 2 || elapsed < retry.Delay || elapsed >= 2*retry.Delay {
+						t.Fatalf("live job made %d attempts in %v, want success after one retry delay: %+v", attempts, elapsed, m)
+					}
+					return
+				}
+				if attempts != 1 || elapsed != time.Second {
+					t.Fatalf("got %d attempts in %v, want one attempt and an interrupted wait at 1s", attempts, elapsed)
+				}
+				if job.Replicate != nil {
+					m := globalBatchJobsMetrics.report(job.ID).Jobs[job.ID]
+					if m.Complete || m.RetryAttempts != 1 {
+						t.Fatalf("unexpected replication progress: %+v", m)
+					}
+					if tc.attempts == 1 {
+						// The final failed pass has already reported its outcome.
+						mustIAM(t, err)
+						if !m.Failed || m.PausedReason != "" {
+							t.Fatalf("interrupted final delay changed failure: %+v", m)
+						}
+						return
+					}
+					if isBatchJobUnavailable(tc.cancelWith) {
+						if m.PausedReason == "" || m.Failed {
+							t.Fatalf("interrupted retry did not pause: %+v", m)
+						}
+					} else if m.PausedReason != "" {
+						t.Fatalf("ordinary cancellation paused the job: %+v", m)
+					}
+				}
+				if !errors.Is(err, tc.cancelWith) {
+					t.Fatalf("got %v, want %v", err, tc.cancelWith)
+				}
+			})
+		})
 	}
 }

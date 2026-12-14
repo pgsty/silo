@@ -499,7 +499,9 @@ func (r *BatchJobExpire) expireVersions(ctx context.Context, api ObjectLayer, vc
 		}
 		batchLogIf(ctx, fmt.Errorf("Failed to expire %s/%s versionID=%s due to %v (attempts=%d)", r.Bucket, exp.Name, exp.VersionID, err, attempts))
 		if attempts < retryAttempts {
-			time.Sleep(delay)
+			if err := sleepContext(ctx, delay); err != nil {
+				return err
+			}
 		}
 	}
 	if exp.DeleteMarker {

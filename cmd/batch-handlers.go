@@ -592,19 +592,19 @@ func (f *BatchReplicateFilter) matchesMetadata(oi *ObjectInfo) bool {
 }
 
 // StartFromSource starts the batch replication job from remote source, resumes if there was a pending job via "job.ID"
-func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLayer, job BatchJobRequest) error {
+func (r *BatchJobReplicateV1) StartFromSource(jobCtx context.Context, api ObjectLayer, job BatchJobRequest) error {
 	ri := &batchJobInfo{
 		JobID:     job.ID,
 		JobType:   string(job.Type()),
 		StartTime: job.Started,
 	}
-	if err := ri.loadOrInit(ctx, api, job); err != nil {
+	if err := ri.loadOrInit(jobCtx, api, job); err != nil {
 		return batchUnavailable("loading job progress", err)
 	}
 	if ri.Complete {
 		return nil
 	}
-	if done, err := ri.startAuthorized(ctx, api, job); done || err != nil {
+	if done, err := ri.startAuthorized(jobCtx, api, job); done || err != nil {
 		return err
 	}
 	ri.resetReplicationAttempt()
@@ -661,7 +661,7 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 		// one of source/target is s3, skip delete marker and all versions under the same object name.
 		s3Type := r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3
 		minioSrc := r.Source.Type == BatchJobReplicateResourceMinIO
-		ctx, cancelCause := context.WithCancelCause(ctx)
+		ctx, cancelCause := context.WithCancelCause(jobCtx)
 		stop := func(err error) {
 			if isBatchJobAuthzError(err) {
 				ri.refuse(err)
@@ -828,11 +828,29 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 		if done {
 			break
 		}
-		retry = true // indicate we are retrying..
-		time.Sleep(delay + time.Duration(rnd.Float64()*float64(delay)))
+		wait := delay + time.Duration(rnd.Float64()*float64(delay))
+		if err := ri.waitReplicationRetry(jobCtx, api, job, wait, attempts == retryAttempts); err != nil {
+			return err
+		}
+		retry = true
 	}
 
 	return nil
+}
+
+// waitReplicationRetry uses the job context because finishReplicationAttempt
+// has canceled the pass context. Keep the delay after the last failed pass,
+// but interrupting it cannot change the outcome already reported.
+func (ri *batchJobInfo) waitReplicationRetry(jobCtx context.Context, api ObjectLayer, job BatchJobRequest, delay time.Duration, lastAttempt bool) error {
+	if sleepContext(jobCtx, delay) == nil || lastAttempt {
+		return nil
+	}
+	cause := context.Cause(jobCtx)
+	if isBatchJobUnavailable(cause) {
+		// The failed pass has already reset its counters for the next run.
+		return ri.savePaused(jobCtx, api, job, cause)
+	}
+	return cause
 }
 
 // finishReplicationAttempt finalizes one replication pass (pull or push),
@@ -1557,19 +1575,19 @@ func (ri *batchJobInfo) resetReplicationAttempt() {
 }
 
 // Start start the batch replication job, resumes if there was a pending job via "job.ID"
-func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job BatchJobRequest) error {
+func (r *BatchJobReplicateV1) Start(jobCtx context.Context, api ObjectLayer, job BatchJobRequest) error {
 	ri := &batchJobInfo{
 		JobID:     job.ID,
 		JobType:   string(job.Type()),
 		StartTime: job.Started,
 	}
-	if err := ri.loadOrInit(ctx, api, job); err != nil {
+	if err := ri.loadOrInit(jobCtx, api, job); err != nil {
 		return batchUnavailable("loading job progress", err)
 	}
 	if ri.Complete {
 		return nil
 	}
-	if done, err := ri.startAuthorized(ctx, api, job); done || err != nil {
+	if done, err := ri.startAuthorized(jobCtx, api, job); done || err != nil {
 		return err
 	}
 	ri.resetReplicationAttempt()
@@ -1613,7 +1631,7 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 			walkCh = make(chan itemOrErr[ObjectInfo], 100)
 			slowCh = make(chan itemOrErr[ObjectInfo], 100)
 		)
-		ctx, cancelCause := context.WithCancelCause(ctx)
+		ctx, cancelCause := context.WithCancelCause(jobCtx)
 		stop := func(err error) {
 			if isBatchJobAuthzError(err) {
 				ri.refuse(err)
@@ -1791,8 +1809,11 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		if done {
 			break
 		}
-		retry = true // indicate we are retrying..
-		time.Sleep(delay + time.Duration(rnd.Float64()*float64(delay)))
+		wait := delay + time.Duration(rnd.Float64()*float64(delay))
+		if err := ri.waitReplicationRetry(jobCtx, api, job, wait, attempts == retryAttempts); err != nil {
+			return err
+		}
+		retry = true
 	}
 
 	return nil
