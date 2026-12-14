@@ -199,6 +199,16 @@ func resolveWriteReplicationTrust(ctx context.Context, r *http.Request, bucket, 
 	return ctx, r, trusted, replica, ErrNone
 }
 
+// enableReplicaLockReconcile is for trusted replica writes. Peers send no
+// bypass header. Check the separate permission on the destination version
+// under the write lock, since multipart completion gets its version from the upload.
+func (opts *ObjectOptions) enableReplicaLockReconcile(ctx context.Context, r *http.Request, bucket, object string) {
+	opts.ReplicaLockReconcile = true
+	opts.replicaGovernanceBypass = func(versionID, existingTags string) bool {
+		return authorizeTargetWithTags(ctx, r, policy.BypassGovernanceRetentionAction, bucket, object, normalizeVersionID(versionID), existingTags, nil) == ErrNone
+	}
+}
+
 // resolveReadReplicationTrust evaluates the replication marker on read handlers
 // (GET, HEAD, GetObjectAttributes) and applies/strips trust when the marker header is present.
 func resolveReadReplicationTrust(ctx context.Context, r *http.Request, bucket, object string) (context.Context, *http.Request, bool) {

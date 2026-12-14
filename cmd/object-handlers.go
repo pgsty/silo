@@ -2095,7 +2095,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		applyReplicatedObjectLock(srcInfo.UserDefined, storedLock, replicaTrusted,
 			retentionMode, retentionDate, legalHold,
 			dstOpts.ReplicationSourceRetentionTimestamp, dstOpts.ReplicationSourceLegalholdTimestamp)
-		dstOpts.ReplicaLockReconcile = replicaTrusted && dstOpts.VersionID != ""
+		if replicaTrusted && dstOpts.VersionID != "" {
+			dstOpts.enableReplicaLockReconcile(ctx, r, dstBucket, dstObject)
+		}
 
 		if replicaTrusted {
 			// An SSE-C key rotation snapshots every stored reserved key into
@@ -2707,7 +2709,9 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		// object layer re-run it against the version read under the write lock
 		// that guards the replacement, so a newer hold or retention committed in
 		// between is not rolled back, across all pools and encryption modes.
-		opts.ReplicaLockReconcile = isReplicaTrusted(ctx) && opts.VersionID != ""
+		if isReplicaTrusted(ctx) && opts.VersionID != "" {
+			opts.enableReplicaLockReconcile(ctx, r, bucket, object)
+		}
 	}
 	if s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)

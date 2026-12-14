@@ -1226,7 +1226,9 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 	opts.checkMultipartQuota = enforceBucketQuotaHard
 	// Reconcile Object Lock against the destination version under the write lock
 	// for trusted SSE-C multipart replication completions (see CompleteMultipartUpload).
-	opts.ReplicaLockReconcile = trustedReplication
+	if trustedReplication {
+		opts.enableReplicaLockReconcile(ctx, r, bucket, object)
+	}
 
 	// First, we compute the ETag of the multipart object.
 	// The ETag of a multi-part object is always:

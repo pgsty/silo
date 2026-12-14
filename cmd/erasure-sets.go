@@ -905,6 +905,7 @@ func (s *erasureSets) CopyObject(ctx context.Context, srcBucket, srcObject, dstB
 		DataMovement:               dstOpts.DataMovement,
 		replicaObjectInfo:          dstOpts.replicaObjectInfo,
 		replicaContentGuard:        dstOpts.replicaContentGuard,
+		replicaGovernanceBypass:    dstOpts.replicaGovernanceBypass,
 	}
 
 	return dstSet.putObject(ctx, dstBucket, dstObject, srcInfo.PutObjReader, putOpts)

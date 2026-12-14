@@ -2108,7 +2108,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 			return ObjectInfo{}, err
 		}
 		stored := mergedPoolObjectInfo(copies)
-		reconcileStoredObjectLock(srcInfo.UserDefined, storedObjectLockState(stored.UserDefined))
+		dstOpts.reconcileStoredObjectLock(srcInfo.UserDefined, &stored)
 		reconcileStoredObjectTags(srcInfo.UserDefined, stored.UserTags, stored.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
 		dstOpts.replicaObjectInfo = z.replicaObjectInfo
 		idx := poolIdx
@@ -2177,6 +2177,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		DataMovement:               dstOpts.DataMovement,
 		replicaObjectInfo:          dstOpts.replicaObjectInfo,
 		replicaContentGuard:        dstOpts.replicaContentGuard,
+		replicaGovernanceBypass:    dstOpts.replicaGovernanceBypass,
 	}
 
 	return z.serverPools[poolIdx].PutObject(ctx, dstBucket, dstObject, srcInfo.PutObjReader, putOpts)

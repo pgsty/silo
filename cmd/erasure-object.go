@@ -150,7 +150,7 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 				return oi, err
 			}
 		}
-		reconcileStoredObjectLock(srcInfo.UserDefined, storedObjectLockState(stored.UserDefined))
+		dstOpts.reconcileStoredObjectLock(srcInfo.UserDefined, &stored)
 		reconcileStoredObjectTags(srcInfo.UserDefined, stored.UserTags, stored.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
 	}
 
@@ -1462,7 +1462,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		// present. A missing version keeps the incoming accepted state; an
 		// existing version contributes independently ordered lock and tags.
 		if opts.ReplicaLockReconcile && err == nil {
-			reconcileStoredObjectLock(opts.UserDefined, storedObjectLockState(obj.UserDefined))
+			opts.reconcileStoredObjectLock(opts.UserDefined, &obj)
 			reconcileStoredObjectTags(opts.UserDefined, obj.UserTags, obj.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
 		}
 	}

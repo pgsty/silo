@@ -231,6 +231,57 @@ func TestPoolsReplicaComplianceMetadataCopyOrder(t *testing.T) {
 	}
 }
 
+func TestReplicaRetentionReconciliation(t *testing.T) {
+	now := UTCNow()
+	retention := func(mode string, duration time.Duration, stamp string) objectLockState {
+		return objectLockState{mode: mode, retainUntil: now.Add(duration).Format(time.RFC3339Nano), retentionTimestamp: stamp}
+	}
+	current := retention("GOVERNANCE", 24*time.Hour, objectLockTestStamp1000)
+	shorter := retention("GOVERNANCE", time.Hour, objectLockTestStamp1100)
+	longer := retention("GOVERNANCE", 48*time.Hour, objectLockTestStamp1100)
+	removed := objectLockState{retentionTimestamp: objectLockTestStamp1100}
+	compliance := retention("COMPLIANCE", 24*time.Hour, objectLockTestStamp1000)
+	bypass := ObjectOptions{replicaGovernanceBypass: func(versionID, tags string) bool {
+		return versionID == "target" && tags == "state=stored"
+	}}
+	move := ObjectOptions{DataMovement: true}
+	for _, tc := range []struct {
+		name             string
+		stored, incoming objectLockState
+		opts             ObjectOptions
+		accept           bool
+	}{
+		{"shorten", current, shorter, ObjectOptions{}, false},
+		{"extend", current, longer, ObjectOptions{}, true},
+		{"change-mode", current, retention("COMPLIANCE", 48*time.Hour, objectLockTestStamp1100), ObjectOptions{}, false},
+		{"remove", current, removed, ObjectOptions{}, false},
+		{"expired", retention("GOVERNANCE", -time.Hour, objectLockTestStamp1000), removed, ObjectOptions{}, true},
+		{"authorized-shorten", current, shorter, bypass, true},
+		{"stale", current, objectLockState{retentionTimestamp: objectLockTestStamp0900}, bypass, false},
+		{"compliance", compliance, removed, bypass, false},
+		{"move-governance", current, removed, move, true},
+		{"move-compliance", compliance, removed, move, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := ObjectInfo{VersionID: "target", UserTags: "state=stored", UserDefined: make(map[string]string)}
+			tc.stored.restoreRetention(dst.UserDefined)
+			metadata := make(map[string]string)
+			tc.incoming.restoreRetention(metadata)
+			hold := objectLockState{legalHold: "ON", legalHoldTimestamp: objectLockTestStamp1100}
+			hold.restoreLegalHold(metadata)
+			tc.opts.reconcileStoredObjectLock(metadata, &dst)
+			want := tc.stored
+			if tc.accept {
+				want = tc.incoming
+			}
+			want.legalHold, want.legalHoldTimestamp = hold.legalHold, hold.legalHoldTimestamp
+			if got := storedObjectLockState(metadata); got != want {
+				t.Fatalf("got %+v want %+v", got, want)
+			}
+		})
+	}
+}
+
 func TestAPIReplicaRetentionTimestampAuthorization(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
@@ -238,11 +289,21 @@ func TestAPIReplicaRetentionTimestampAuthorization(t *testing.T) {
 		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
 			basic := `"s3:GetObject","s3:PutObject","s3:ReplicateObject"`
 			noRetention := newObjectAttributesAuthzUser(t, backend, bucket, basic)
-			withRetention := newObjectAttributesAuthzUser(t, backend, bucket, basic+`,"s3:PutObjectRetention"`)
+			retention := basic + `,"s3:PutObjectRetention"`
+			withRetention := newObjectAttributesAuthzUser(t, backend, bucket, retention)
+			withBypass := newObjectAttributesAuthzUser(t, backend, bucket, retention+`,"s3:BypassGovernanceRetention"`)
 			for _, operation := range []string{"put", "copy", "multipart"} {
-				for _, authorized := range []bool{false, true} {
+				for _, peer := range []struct {
+					name              string
+					cred              auth.Credentials
+					retention, bypass bool
+				}{
+					{"basic", noRetention, false, false},
+					{"retention", withRetention, true, false},
+					{"bypass", withBypass, true, true},
+				} {
 					for _, timestamp := range []bool{false, true} {
-						key := fmt.Sprintf("replica-permission/%s/%t/%t", operation, authorized, timestamp)
+						key := fmt.Sprintf("replica-permission/%s/%s/%t", operation, peer.name, timestamp)
 						meta := poolLockMetadata("GOVERNANCE", "", objectLockTestStamp0900, "")
 						id := putObjectLockVersion(t, obj, bucket, key, meta)
 						headers := map[string]string{xhttp.MinIOSourceReplicationRequest: "true", xhttp.AmzBucketReplicationStatus: "REPLICA"}
@@ -260,23 +321,36 @@ func TestAPIReplicaRetentionTimestampAuthorization(t *testing.T) {
 							path += "&uploads"
 							body = ""
 						}
-						cred := noRetention
-						if authorized {
-							cred = withRetention
-						}
-						rec := r5Request(t, router, cred, method, path, body, headers)
+						rec := r5Request(t, router, peer.cred, method, path, body, headers)
 						want := http.StatusOK
-						if timestamp && !authorized {
+						if timestamp && !peer.retention {
 							want = http.StatusForbidden
 						}
 						if rec.Code != want {
 							t.Fatalf("%s: %d want %d: %s", key, rec.Code, want, rec.Body.String())
 						}
-						if want == http.StatusForbidden || !timestamp {
-							got := readObjectLockFields(t, obj, bucket, key, id)
-							if got.mode != "GOVERNANCE" || got.retentionStamp != objectLockTestStamp0900 {
-								t.Fatalf("unrequested/denied retention changed: %+v", got)
+						if operation == "multipart" && rec.Code == http.StatusOK {
+							var init InitiateMultipartUploadResponse
+							if err := xmlDecoder(rec.Body, &init, int64(rec.Body.Len())); err != nil {
+								t.Fatal(err)
 							}
+							part, err := obj.PutObjectPart(t.Context(), bucket, key, init.UploadID, 1,
+								mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{})
+							if err != nil {
+								t.Fatal(err)
+							}
+							rec = completeMultipartUploadHTTP(t, router, peer.cred, bucket, key, init.UploadID,
+								[]string{part.ETag}, nil, map[string]string{xhttp.MinIOSourceReplicationRequest: "true"})
+							if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "CompleteMultipartUploadResult") {
+								t.Fatalf("%s completion: %d %s", key, rec.Code, rec.Body.String())
+							}
+						}
+						wantLock := objectLockFields{mode: "GOVERNANCE", retainUntil: objectLockTestRetainUntil, retentionStamp: objectLockTestStamp0900}
+						if timestamp && peer.bypass {
+							wantLock = objectLockFields{retentionStamp: objectLockTestStamp1000}
+						}
+						if got := readObjectLockFields(t, obj, bucket, key, id); got != wantLock {
+							t.Fatalf("%s: got %+v want %+v", key, got, wantLock)
 						}
 					}
 				}

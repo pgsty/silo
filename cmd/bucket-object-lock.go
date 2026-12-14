@@ -599,22 +599,26 @@ func (s objectLockState) legalHoldIsOlderThan(src time.Time) bool {
 }
 
 // A peer's ordering timestamp cannot override an unexpired COMPLIANCE lock.
-// Otherwise it could first remove retention with a same-content retransmit,
-// then replace the now-unprotected version in a second request.
 func (s objectLockState) complianceWouldWeaken(incoming objectLockState) bool {
-	if s.mode != string(objectlock.RetCompliance) {
+	return s.mode == string(objectlock.RetCompliance) && s.retentionWouldWeaken(incoming)
+}
+
+// retentionWouldWeaken reports a removal, mode change or shorter deadline
+// while the destination retention is still active.
+func (s objectLockState) retentionWouldWeaken(incoming objectLockState) bool {
+	if !objectlock.RetMode(s.mode).Valid() {
 		return false
 	}
 	until, err := time.Parse(time.RFC3339Nano, s.retainUntil)
 	if err != nil {
 		return true
 	}
-	now, err := objectlock.UTCNowNTP()
-	if err == nil && !until.After(now) {
+	nextUntil, nextErr := time.Parse(time.RFC3339Nano, incoming.retainUntil)
+	if incoming.mode == s.mode && nextErr == nil && !nextUntil.Before(until) {
 		return false
 	}
-	nextUntil, nextErr := time.Parse(time.RFC3339Nano, incoming.retainUntil)
-	return incoming.mode != string(objectlock.RetCompliance) || nextErr != nil || nextUntil.Before(until)
+	now, err := objectlock.UTCNowNTP()
+	return err != nil || until.After(now)
 }
 
 // restoreRetention and restoreLegalHold put the stored state back into
@@ -738,15 +742,20 @@ func applyReplicatedObjectLock(metadata map[string]string, stored objectLockStat
 // which for a stored removal means clearing the incoming value and keeping only
 // the removal's timestamp. Only the two lock keys and their reserved timestamps
 // move; a non-replica write never sets the flag that invokes this.
-func reconcileStoredObjectLock(metadata map[string]string, stored objectLockState) {
+func (opts *ObjectOptions) reconcileStoredObjectLock(metadata map[string]string, dst *ObjectInfo) {
+	stored := storedObjectLockState(dst.UserDefined)
 	incoming := storedObjectLockState(metadata)
 
 	incomingRetentionTS, _ := time.Parse(time.RFC3339Nano, incoming.retentionTimestamp)
-	if !stored.retentionIsOlderThan(incomingRetentionTS) || stored.complianceWouldWeaken(incoming) {
-		// The stored retention is at least as new as the incoming one (or the
-		// incoming update is unordered): drop the incoming value and put the stored
-		// state back, which may itself be a removal (value keys absent, timestamp
-		// present).
+	acceptRetention := stored.retentionIsOlderThan(incomingRetentionTS)
+	if acceptRetention && stored.retentionWouldWeaken(incoming) {
+		// Only GOVERNANCE can be bypassed. Internal moves preserve the
+		// server's own ordered revisions without a peer authorization check.
+		acceptRetention = stored.mode == string(objectlock.RetGovernance) &&
+			(opts.DataMovement || opts.replicaGovernanceBypass != nil && opts.replicaGovernanceBypass(dst.VersionID, dst.UserTags))
+	}
+	if !acceptRetention {
+		// Preserve the stored revision together with its value, even for a removal.
 		delete(metadata, strings.ToLower(xhttp.AmzObjectLockMode))
 		delete(metadata, strings.ToLower(xhttp.AmzObjectLockRetainUntilDate))
 		delete(metadata, ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp)

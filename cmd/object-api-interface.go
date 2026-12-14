@@ -134,6 +134,8 @@ type ObjectOptions struct {
 	replicaObjectInfo GetObjectInfoFn
 	// Verifies protected content in every pool before a replica commits.
 	replicaContentGuard replicaContentGuardFn
+	// Authorizes a replica retention change against the stored destination.
+	replicaGovernanceBypass func(versionID, existingTags string) bool
 	// Receives a set lookup's per-drive answers before quorum resolution.
 	metaEvidence *metaEvidence
 	// Selected under the object locks, before copy encryption/compression.
