@@ -5068,7 +5068,6 @@ func (c *SiteReplicationSys) healGroupPolicies(ctx context.Context, objAPI Objec
 // heal all users and their service accounts that are present on this site,
 // provided current cluster has the most recent update.
 func (c *SiteReplicationSys) healUsers(ctx context.Context, objAPI ObjectLayer, user string, info srStatusInfo) error {
-	// create user if missing; fix user policy mapping if missing
 	us := info.UserStats[user]
 
 	if !c.isEnabled() {
@@ -5132,31 +5131,15 @@ func (c *SiteReplicationSys) healUsers(ctx context.Context, objAPI ObjectLayer, 
 			continue
 		}
 		if creds.IsTemp() && !creds.IsExpired() {
-			var parentPolicy string
-			u, err := globalIAMSys.GetUserInfo(ctx, creds.ParentUser)
-			if err != nil {
-				// Parent may be "virtual" (for ldap, oidc, client tls auth,
-				// custom auth plugin), so in such cases we apply no parent
-				// policy. The session token will contain info about policy to
-				// be applied.
-				if !errors.Is(err, errNoSuchUser) {
-					replLogOnceIf(ctx,
-						fmt.Errorf("Unable to heal temporary credentials from peer site %s -> %s : %w", latestPeerName, peerName, err),
-						fmt.Sprintf("heal-user-%s", user))
-					continue
-				}
-			} else {
-				parentPolicy = u.PolicyName
-			}
-			// Call hook for site replication.
+			// healUserPolicies sends the parent's mapping separately with
+			// its own user type and revision. Only the credential uses lastUpdate.
 			if err := c.IAMChangeHook(ctx, madmin.SRIAMItem{
 				Type: madmin.SRIAMItemSTSAcc,
 				STSCredential: &madmin.SRSTSCredential{
-					AccessKey:           creds.AccessKey,
-					SecretKey:           creds.SecretKey,
-					SessionToken:        creds.SessionToken,
-					ParentUser:          creds.ParentUser,
-					ParentPolicyMapping: parentPolicy,
+					AccessKey:    creds.AccessKey,
+					SecretKey:    creds.SecretKey,
+					SessionToken: creds.SessionToken,
+					ParentUser:   creds.ParentUser,
 				},
 				UpdatedAt: lastUpdate,
 			}); err != nil {

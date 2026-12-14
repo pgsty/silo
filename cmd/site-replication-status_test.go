@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
 )
 
 // Pause before the real IAM loader, which can itself read replication state.
@@ -207,6 +208,74 @@ func TestSiteReplicationMetaInfoCachedPeerState(t *testing.T) {
 	mustIAM(t, err)
 	if got.State.Name != "" || got.State.Peers != nil {
 		t.Fatal("returned cached peer state that was not requested")
+	}
+}
+
+func TestSiteReplicationHealSTSAndParentPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		userType IAMUserType
+	}{
+		{"builtin", regUser},
+		{"external", stsUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := newSvcAccSite(t)
+			parent := site.parent.AccessKey
+			if tc.userType == stsUser {
+				parent = "uid=reader,dc=example,dc=org"
+				site.sys.store.IAMStorageAPI.(*IAMObjectStore).usersSysType = LDAPUsersSysType
+			}
+			policyAt, err := site.sys.PolicyDBSet(site.ctx, parent, "readonly", tc.userType, false)
+			mustIAM(t, err)
+			key, err := getTokenSigningKey()
+			mustIAM(t, err)
+			cred, err := auth.GetNewCredentialsWithMetadata(map[string]any{
+				parentClaim: parent, expClaim: UTCNow().Add(time.Hour).Unix(),
+			}, key)
+			mustIAM(t, err)
+			cred.ParentUser = parent
+			ctx := withIAMReplicationTime(site.ctx, policyAt.Add(time.Second))
+			credAt, err := site.sys.SetTempUser(ctx, cred.AccessKey, cred, "")
+			mustIAM(t, err)
+
+			// The peer is missing both records from the local status report.
+			c := &globalSiteReplicationSys
+			meta, err := c.SiteReplicationMetaInfo(site.ctx, site.obj, madmin.SRStatusOptions{Users: true, PeerState: true})
+			mustIAM(t, err)
+			info := srStatusInfo{Sites: meta.State.Peers, UserStats: map[string]map[string]srUserStatsSummary{
+				cred.AccessKey: {
+					meta.DeploymentID: {userInfo: srUserInfo{UserInfo: meta.UserInfoMap[cred.AccessKey]}},
+					"remote":          {SRUserStatsSummary: madmin.SRUserStatsSummary{UserInfoMismatch: true}},
+				},
+				parent: {
+					meta.DeploymentID: {userPolicy: srPolicyMapping{SRPolicyMapping: meta.UserPolicies[parent]}},
+					"remote":          {},
+				},
+			}}
+			mustIAM(t, c.healUsers(site.ctx, site.obj, cred.AccessKey, info))
+			mustIAM(t, c.healUserPolicies(site.ctx, site.obj, parent, info))
+
+			site.mu.Lock()
+			defer site.mu.Unlock()
+			if len(site.sent) != 2 {
+				t.Fatalf("sent %d items, want a credential and a policy mapping", len(site.sent))
+			}
+			first, second := site.sent[0], site.sent[1]
+			got := first.STSCredential
+			if first.Type != madmin.SRIAMItemSTSAcc || got == nil || !first.UpdatedAt.Equal(credAt) ||
+				got.AccessKey != cred.AccessKey || got.SecretKey != cred.SecretKey || got.SessionToken != cred.SessionToken || got.ParentUser != parent {
+				t.Fatal("healing did not preserve the STS credential and its revision")
+			}
+			if got.ParentPolicyMapping != "" || first.PolicyMapping != nil {
+				t.Error("credential healing included a parent policy mapping")
+			}
+			mapping := second.PolicyMapping
+			if second.Type != madmin.SRIAMItemPolicyMapping || mapping == nil || !second.UpdatedAt.Equal(policyAt) ||
+				mapping.UserOrGroup != parent || mapping.IsGroup || mapping.UserType != int(tc.userType) || mapping.Policy != "readonly" {
+				t.Error("policy healing did not preserve the parent mapping and its revision")
+			}
+		})
 	}
 }
 
