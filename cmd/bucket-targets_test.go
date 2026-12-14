@@ -24,7 +24,49 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/bucket/replication"
 )
+
+func TestRemoteTargetClientBucketScope(t *testing.T) {
+	target := madmin.BucketTarget{SourceBucket: "source", TargetBucket: "archive", Type: madmin.ReplicationService}
+	target.Arn = generateARN(&target, "")
+	client := &TargetClient{ARN: target.Arn, Bucket: target.TargetBucket}
+	sys := &BucketTargetSys{
+		targetsMap: map[string][]madmin.BucketTarget{
+			target.SourceBucket: {target},
+			"other":             {{Arn: "other-arn"}},
+			"empty":             {},
+		},
+		arnRemotesMap: map[string]arnTarget{target.Arn: {Client: client}},
+		// Keep cache misses local to this test without loading bucket metadata.
+		arnErrsMap: map[string]arnErrs{target.Arn: {updateInProgress: true}},
+	}
+
+	if got := sys.GetRemoteTargetClient(target.SourceBucket, target.Arn); got != client {
+		t.Fatal("configured target did not return its cached client")
+	}
+	for _, bucket := range []string{"other", "empty", "missing", ""} {
+		if sys.GetRemoteTargetClient(bucket, target.Arn) != nil {
+			t.Fatalf("bucket %q returned a client for an unlisted target", bucket)
+		}
+	}
+
+	old := globalBucketTargetSys
+	globalBucketTargetSys = sys
+	defer func() { globalBucketTargetSys = old }()
+
+	dst := replication.Destination{ARN: target.Arn, Bucket: target.TargetBucket}
+	want := errorCodes.ToAPIErr(ErrRemoteTargetNotFoundError)
+	for name, cfg := range map[string]replication.Config{
+		"role": {RoleArn: target.Arn},
+		"rule": {Rules: []replication.Rule{{Destination: dst}}},
+	} {
+		_, got := validateReplicationDestination(t.Context(), "other", &cfg, nil)
+		if got.Code != want.Code || got.HTTPStatusCode != want.HTTPStatusCode {
+			t.Errorf("%s destination returned %q (%d), want %q (%d)", name, got.Code, got.HTTPStatusCode, want.Code, want.HTTPStatusCode)
+		}
+	}
+}
 
 func TestRemoteTargetClientLazyRefresh(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testRemoteTargetClientLazyRefresh})

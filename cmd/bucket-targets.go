@@ -523,10 +523,18 @@ func (sys *BucketTargetSys) incTargetErr(bucket, arn string) {
 	}
 }
 
-// GetRemoteTargetClient returns minio-go client for replication target instance
+// GetRemoteTargetClient returns the client for a replication target configured on bucket.
 func (sys *BucketTargetSys) GetRemoteTargetClient(bucket, arn string) *TargetClient {
+	var tgt arnTarget
 	sys.RLock()
-	tgt := sys.arnRemotesMap[arn]
+	// The client cache is shared across buckets. Check membership under the same lock.
+	targets := sys.targetsMap[bucket]
+	for i := range targets {
+		if targets[i].Arn == arn {
+			tgt = sys.arnRemotesMap[arn]
+			break
+		}
+	}
 	sys.RUnlock()
 
 	if tgt.Client != nil {
