@@ -402,7 +402,7 @@ func TestParseSelectStatementNesting(t *testing.T) {
 	where := func(condition string) string {
 		return "select * from S3Object s where " + condition
 	}
-	nots := strings.Repeat("nOt ", maxNestingDepth)
+	nots := strings.Repeat("NoT ", maxNestingDepth)
 	for _, tc := range []struct {
 		name    string
 		query   string
