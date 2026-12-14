@@ -4,6 +4,8 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -12,6 +14,8 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	etcd "go.etcd.io/etcd/client/v3"
 )
 
 // An administrator edits an identity through a server whose cache missed
@@ -332,37 +336,67 @@ func TestIAMNormalizeStoredAccessKey(t *testing.T) {
 	}
 }
 
+// Serve a single stored identity without a live etcd server.
+type iamIdentityKV struct {
+	etcd.KV
+	item *mvccpb.KeyValue
+}
+
+func (kv iamIdentityKV) Get(_ context.Context, key string, _ ...etcd.OpOption) (*etcd.GetResponse, error) {
+	if string(kv.item.Key) != key {
+		return &etcd.GetResponse{}, nil
+	}
+	return &etcd.GetResponse{Count: 1, Kvs: []*mvccpb.KeyValue{kv.item}}, nil
+}
+
 func TestIAMLoadStoredAccessKey(t *testing.T) {
 	ctx, _, obj := prepareIAMRevisionFixture(t)
 	objects := newIAMObjectStore(obj, MinIOUsersSysType)
-	etcd := newIAMEtcdStore(nil, MinIOUsersSysType)
 	for _, tc := range []struct {
 		key, stored string
 		valid       bool
 	}{
 		{"reader", "reader", true},
-		{"legacy-reader", "", true},
+		{"team/legacy-reader", "", true},
 		{"editor", "other-editor", false},
 	} {
+		// Seed the batch fixture even when only one subtest is selected.
+		u := newUserIdentity(auth.Credentials{AccessKey: tc.stored, SecretKey: "test-password"})
+		path := getUserIdentityPath(tc.key, regUser)
+		mustIAM(t, objects.saveIAMConfig(ctx, &u, path))
 		t.Run(tc.key, func(t *testing.T) {
-			u := newUserIdentity(auth.Credentials{AccessKey: tc.stored})
-			mustIAM(t, objects.saveIAMConfig(ctx, &u, getUserIdentityPath(tc.key, regUser)))
-			got, objErr := objects.loadUserIdentity(ctx, tc.key, regUser)
-			loaded := make(map[string]UserIdentity)
-			etcdErr := etcd.addUser(ctx, tc.key, regUser, u, loaded)
-			if !tc.valid {
-				if !errors.Is(objErr, errNoSuchUser) || got.Credentials.AccessKey != "" {
-					t.Errorf("object store returned key %q, err=%v", got.Credentials.AccessKey, objErr)
+			data, err := json.Marshal(u)
+			mustIAM(t, err)
+			item := &mvccpb.KeyValue{Key: []byte(path), Value: data}
+			ies := newIAMEtcdStore(&etcd.Client{KV: iamIdentityKV{item: item}}, MinIOUsersSysType)
+			for _, store := range []IAMStorageAPI{objects, ies} {
+				loaded := make(map[string]UserIdentity)
+				loadErr := store.loadUser(ctx, tc.key, regUser, loaded)
+				secret, keyErr := store.loadSecretKey(ctx, tc.key, regUser)
+				if !tc.valid {
+					if !errors.Is(loadErr, errNoSuchUser) || len(loaded) != 0 {
+						t.Errorf("%T: loaded %d identities, err=%v", store, len(loaded), loadErr)
+					}
+					if !errors.Is(keyErr, errNoSuchUser) || secret != "" {
+						t.Errorf("%T: expected no secret, err=%v", store, keyErr)
+					}
+					continue
 				}
-				if !errors.Is(etcdErr, errNoSuchUser) || len(loaded) != 0 {
-					t.Errorf("etcd added %d identities, err=%v", len(loaded), etcdErr)
+				mustIAM(t, loadErr)
+				mustIAM(t, keyErr)
+				if loaded[tc.key].Credentials.AccessKey != tc.key || secret != u.Credentials.SecretKey {
+					t.Errorf("%T: stored credentials did not round trip", store)
 				}
-				return
 			}
-			mustIAM(t, objErr)
-			mustIAM(t, etcdErr)
-			if got.Credentials.AccessKey != tc.key || loaded[tc.key].Credentials.AccessKey != tc.key {
-				t.Errorf("want key %q, got object=%q, etcd=%q", tc.key, got.Credentials.AccessKey, loaded[tc.key].Credentials.AccessKey)
+			listed := make(map[string]UserIdentity)
+			err = ies.getUserKV(ctx, item, regUser, listed, iamConfigUsersPrefix)
+			if tc.valid {
+				mustIAM(t, err)
+				if listed[tc.key].Credentials.AccessKey != tc.key {
+					t.Error("etcd listing lost the stored name")
+				}
+			} else if !errors.Is(err, errNoSuchUser) || len(listed) != 0 {
+				t.Errorf("etcd listing returned %d identities, err=%v", len(listed), err)
 			}
 		})
 	}
@@ -370,8 +404,40 @@ func TestIAMLoadStoredAccessKey(t *testing.T) {
 	// Concurrent object loads use a nonempty key to identify records to cache.
 	u := newUserIdentity(auth.Credentials{AccessKey: "expired-reader", Expiration: UTCNow().Add(-time.Hour)})
 	mustIAM(t, objects.saveIAMConfig(ctx, &u, getUserIdentityPath("expired-reader", regUser)))
-	got, err := objects.loadUserIdentity(ctx, "expired-reader", regUser)
-	if !errors.Is(err, errNoSuchUser) || got.Credentials.AccessKey != "" {
-		t.Errorf("expired record returned key %q, err=%v", got.Credentials.AccessKey, err)
+	got, err := objects.loadUserConcurrent(ctx, regUser, "reader/"+iamIdentityFile, "editor/"+iamIdentityFile, "expired-reader/"+iamIdentityFile)
+	mustIAM(t, err)
+	if got[0].Credentials.AccessKey != "reader" || got[1].Credentials.AccessKey != "" || got[2].Credentials.AccessKey != "" {
+		t.Error("only the current matching identity should be cacheable")
+	}
+}
+
+func TestIAMRejectNoncanonicalAccessKey(t *testing.T) {
+	// No storage is attached. Rejection must precede reads and expiry cleanup.
+	ctx := t.Context()
+	objects := newIAMObjectStore(nil, MinIOUsersSysType)
+	ies := newIAMEtcdStore(nil, MinIOUsersSysType)
+	expired := UTCNow().Add(-time.Hour)
+	for _, key := range []string{"", "/reader", "reader/", "team//reader", "team/./reader"} {
+		loaded := make(map[string]UserIdentity)
+		for _, store := range []IAMStorageAPI{objects, ies} {
+			if err := store.loadUser(ctx, key, regUser, loaded); !errors.Is(err, errNoSuchUser) {
+				t.Errorf("%T: load %q: %v", store, key, err)
+			}
+			if secret, err := store.loadSecretKey(ctx, key, regUser); !errors.Is(err, errNoSuchUser) || secret != "" {
+				t.Errorf("%T: expected no secret for %q, err=%v", store, key, err)
+			}
+		}
+		for _, u := range []UserIdentity{
+			{Credentials: auth.Credentials{Expiration: expired}},
+			{Deleted: true, ExpiresAt: expired},
+		} {
+			if err := ies.addUser(ctx, key, stsUser, u, loaded); !errors.Is(err, errNoSuchUser) {
+				t.Errorf("etcd accepted invalid name %q during expiry: %v", key, err)
+			}
+		}
+		item := &mvccpb.KeyValue{Key: []byte(iamConfigUsersPrefix + key + "/" + iamIdentityFile), Value: []byte("{}")}
+		if err := ies.getUserKV(ctx, item, regUser, loaded, iamConfigUsersPrefix); !errors.Is(err, errNoSuchUser) || len(loaded) != 0 {
+			t.Errorf("etcd listing: %q loaded %d identities, err=%v", key, len(loaded), err)
+		}
 	}
 }

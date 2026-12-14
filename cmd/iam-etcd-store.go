@@ -234,19 +234,28 @@ func (ies *IAMEtcdStore) loadPolicyDocs(ctx context.Context, m map[string]Policy
 }
 
 func (ies *IAMEtcdStore) getUserKV(ctx context.Context, userkv *mvccpb.KeyValue, userType IAMUserType, m map[string]UserIdentity, basePrefix string) error {
+	// Keep the original spelling until the name has been validated.
+	key := string(userkv.Key)
+	relative, inPrefix := strings.CutPrefix(key, basePrefix)
+	user, isIdentity := strings.CutSuffix(relative, SlashSeparator+iamIdentityFile)
+	if !inPrefix || !isIdentity || !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	var u UserIdentity
-	err := ies.decodeIAMConfig(ctx, &u, userkv.Value, string(userkv.Key))
+	err := ies.decodeIAMConfig(ctx, &u, userkv.Value, key)
 	if err != nil {
 		if err == errConfigNotFound {
 			return errNoSuchUser
 		}
 		return err
 	}
-	user := extractPathPrefixAndSuffix(string(userkv.Key), basePrefix, path.Base(string(userkv.Key)))
 	return ies.addUser(ctx, user, userType, u, m)
 }
 
 func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMUserType, u UserIdentity, m map[string]UserIdentity) error {
+	if !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	if u.Deleted {
 		if userType == stsUser && !u.ExpiresAt.IsZero() && UTCNow().After(u.ExpiresAt) {
 			bestEffortIAMExpiration(ctx, ies, getUserIdentityPath(user, userType))
@@ -283,6 +292,9 @@ func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMU
 }
 
 func (ies *IAMEtcdStore) loadSecretKey(ctx context.Context, user string, userType IAMUserType) (string, error) {
+	if !isCanonicalIAMAccessKey(user) {
+		return "", errNoSuchUser
+	}
 	var u UserIdentity
 	err := ies.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -291,13 +303,16 @@ func (ies *IAMEtcdStore) loadSecretKey(ctx context.Context, user string, userTyp
 		}
 		return "", err
 	}
-	if u.Deleted {
+	if u.Deleted || !u.bindAccessKey(user) {
 		return "", errNoSuchUser
 	}
 	return u.Credentials.SecretKey, nil
 }
 
 func (ies *IAMEtcdStore) loadUser(ctx context.Context, user string, userType IAMUserType, m map[string]UserIdentity) error {
+	if !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	var u UserIdentity
 	err := ies.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {

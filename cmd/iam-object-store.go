@@ -308,6 +308,9 @@ func (iamOS *IAMObjectStore) loadPolicyDocs(ctx context.Context, m map[string]Po
 }
 
 func (iamOS *IAMObjectStore) loadSecretKey(ctx context.Context, user string, userType IAMUserType) (string, error) {
+	if !isCanonicalIAMAccessKey(user) {
+		return "", errNoSuchUser
+	}
 	var u UserIdentity
 	err := iamOS.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -316,13 +319,16 @@ func (iamOS *IAMObjectStore) loadSecretKey(ctx context.Context, user string, use
 		}
 		return "", err
 	}
-	if u.Deleted {
+	if u.Deleted || !u.bindAccessKey(user) {
 		return "", errNoSuchUser
 	}
 	return u.Credentials.SecretKey, nil
 }
 
 func (iamOS *IAMObjectStore) loadUserIdentity(ctx context.Context, user string, userType IAMUserType) (UserIdentity, error) {
+	if !isCanonicalIAMAccessKey(user) {
+		return UserIdentity{}, errNoSuchUser
+	}
 	var u UserIdentity
 	err := iamOS.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
