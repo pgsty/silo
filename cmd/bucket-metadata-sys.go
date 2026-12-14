@@ -247,16 +247,9 @@ func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket
 				meta.ReplicationConfigXML = configData
 				meta.ReplicationConfigUpdatedAt = updatedAt
 			case bucketTargetsFile:
-				var err error
-				meta.BucketTargetsConfigJSON, meta.BucketTargetsConfigMetaJSON, err = encryptBucketMetadata(ctx, meta.Name, configData, kms.Context{
-					bucket:            meta.Name,
-					bucketTargetsFile: bucketTargetsFile,
-				})
-				if err != nil {
-					return false, fmt.Errorf("Error encrypting bucket target metadata %w", err)
+				if err := meta.setBucketTargets(ctx, configData, updatedAt); err != nil {
+					return false, err
 				}
-				meta.BucketTargetsConfigUpdatedAt = updatedAt
-				meta.BucketTargetsConfigMetaUpdatedAt = updatedAt
 			default:
 				return false, fmt.Errorf("Unknown bucket %s metadata update requested %s", bucket, configFile)
 			}
@@ -265,6 +258,19 @@ func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket
 		return true, nil
 	})
 	return result, err
+}
+
+func (meta *BucketMetadata) setBucketTargets(ctx context.Context, data []byte, updatedAt time.Time) error {
+	encrypted, metadata, err := encryptBucketMetadata(ctx, meta.Name, data, kms.Context{
+		meta.Name:         meta.Name,
+		bucketTargetsFile: bucketTargetsFile,
+	})
+	if err != nil {
+		return fmt.Errorf("Error encrypting bucket target metadata %w", err)
+	}
+	meta.BucketTargetsConfigJSON, meta.BucketTargetsConfigMetaJSON = encrypted, metadata
+	meta.BucketTargetsConfigUpdatedAt, meta.BucketTargetsConfigMetaUpdatedAt = updatedAt, updatedAt
+	return nil
 }
 
 func (sys *BucketMetadataSys) save(ctx context.Context, meta BucketMetadata) error {

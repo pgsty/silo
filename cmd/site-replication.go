@@ -495,40 +495,15 @@ func (c *SiteReplicationSys) AddPeerClusters(ctx context.Context, psites []madmi
 
 	// VALIDATIONS COMPLETE.
 
-	// Create a common service account for all clusters, with root
-	// permissions.
-
-	// Create a local service account.
-
-	// Generate a secret key for the service account if not created already.
-	var secretKey string
-	var svcCred auth.Credentials
-	sa, _, err := globalIAMSys.getServiceAccount(ctx, siteReplicatorSvcAcc)
-	switch err {
-	case errNoSuchServiceAccount:
-		_, secretKey, err = auth.GenerateCredentials()
-		if err != nil {
-			return madmin.ReplicateAddStatus{}, errSRServiceAccount(fmt.Errorf("unable to create local service account: %w", err))
-		}
-		svcCred, _, err = globalIAMSys.NewServiceAccount(ctx, sites[selfIdx].AccessKey, nil, newServiceAccountOpts{
-			accessKey:                  siteReplicatorSvcAcc,
-			secretKey:                  secretKey,
-			allowSiteReplicatorAccount: true,
-		})
-		if err != nil {
-			return madmin.ReplicateAddStatus{}, errSRServiceAccount(fmt.Errorf("unable to create local service account: %w", err))
-		}
-	case nil:
-		svcCred = sa.Credentials
-		secretKey = svcCred.SecretKey
-	default:
-		return madmin.ReplicateAddStatus{}, errSRBackendIssue(err)
+	svcCred, err := replicatorAccount(ctx, sites[selfIdx].AccessKey, currDeploymentIDsSet.IsEmpty())
+	if err != nil {
+		return madmin.ReplicateAddStatus{}, errSRServiceAccount(fmt.Errorf("unable to prepare local service account: %w", err))
 	}
 
 	currTime := time.Now()
 	joinReq := madmin.SRPeerJoinReq{
 		SvcAcctAccessKey: svcCred.AccessKey,
-		SvcAcctSecretKey: secretKey,
+		SvcAcctSecretKey: svcCred.SecretKey,
 		Peers:            make(map[string]madmin.PeerInfo),
 		UpdatedAt:        currTime,
 	}
@@ -621,9 +596,7 @@ func (c *SiteReplicationSys) AddPeerClusters(ctx context.Context, psites []madmi
 		}, nil
 	}
 
-	if !globalSiteReplicatorCred.IsValid() {
-		globalSiteReplicatorCred.Set(svcCred.SecretKey)
-	}
+	globalSiteReplicatorCred.Set(svcCred.SecretKey)
 	result := madmin.ReplicateAddStatus{
 		Success: true,
 		Status:  madmin.ReplicateAddStatusSuccess,
@@ -638,30 +611,34 @@ func (c *SiteReplicationSys) AddPeerClusters(ctx context.Context, psites []madmi
 
 // PeerJoinReq - internal API handler to respond to a peer cluster's request to join.
 func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJoinReq) error {
-	var ourName string
-	for d, p := range arg.Peers {
-		if d == globalDeploymentID() {
-			ourName = p.Name
-			break
-		}
-	}
+	ourName := arg.Peers[globalDeploymentID()].Name
 	if ourName == "" {
 		return errSRSelfNotFound
 	}
 
-	sa, _, err := globalIAMSys.GetServiceAccount(ctx, arg.SvcAcctAccessKey)
-	if err == errNoSuchServiceAccount {
-		sa, _, err = globalIAMSys.NewServiceAccount(ctx, arg.SvcAcctParent, nil, newServiceAccountOpts{
+	prevPeers := c.cloneState().Peers
+	reserved := arg.SvcAcctAccessKey == siteReplicatorSvcAcc
+	if reserved && !auth.IsSecretKeyValid(arg.SvcAcctSecretKey) {
+		return errSRServiceAccount(auth.ErrInvalidSecretKeyLength)
+	}
+	account, _, err := globalIAMSys.getServiceAccount(ctx, arg.SvcAcctAccessKey)
+	creating := err == errNoSuchServiceAccount
+	switch {
+	case creating:
+		account.Credentials, _, err = globalIAMSys.NewServiceAccount(ctx, arg.SvcAcctParent, nil, newServiceAccountOpts{
 			accessKey:                  arg.SvcAcctAccessKey,
 			secretKey:                  arg.SvcAcctSecretKey,
-			allowSiteReplicatorAccount: arg.SvcAcctAccessKey == siteReplicatorSvcAcc,
+			allowSiteReplicatorAccount: reserved,
 		})
+	case err == nil && reserved && account.Credentials.SecretKey != arg.SvcAcctSecretKey:
+		// A new group or a retry after a partial join may supply a new key.
+		err = replaceReplicatorSecret(ctx, arg.Peers, account.Credentials.SecretKey, arg.SvcAcctSecretKey)
+		account.Credentials.SecretKey = arg.SvcAcctSecretKey
 	}
 	if err != nil {
-		return errSRServiceAccount(fmt.Errorf("unable to create service account on %s: %v", ourName, err))
+		return errSRServiceAccount(fmt.Errorf("unable to prepare service account on %s: %w", ourName, err))
 	}
 
-	prevPeers := c.cloneState().Peers
 	peers := make(map[string]madmin.PeerInfo, len(arg.Peers))
 	for dID, pi := range arg.Peers {
 		if existingPeer, ok := prevPeers[dID]; ok {
@@ -683,8 +660,8 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 	if err = c.saveToDisk(ctx, state); err != nil {
 		return errSRBackendIssue(fmt.Errorf("unable to save cluster-replication state to drive on %s: %v", ourName, err))
 	}
-	if !globalSiteReplicatorCred.IsValid() {
-		globalSiteReplicatorCred.Set(sa.SecretKey)
+	if reserved || creating && !globalSiteReplicatorCred.IsValid() {
+		globalSiteReplicatorCred.Set(account.Credentials.SecretKey)
 	}
 
 	return nil
@@ -713,7 +690,8 @@ func (c *SiteReplicationSys) GetIDPSettings(ctx context.Context) madmin.IDPSetti
 // requiring the join principal to list all the site's IAM policies.
 type srIAMSettings struct {
 	madmin.IDPSettings
-	Builtins map[string]srBuiltinPolicy `json:"builtins,omitempty"`
+	Builtins           map[string]srBuiltinPolicy `json:"builtins,omitempty"`
+	ReplicatorRotation bool                       `json:"replicatorRotation,omitempty"`
 }
 
 type srBuiltinPolicy struct {
@@ -766,10 +744,14 @@ func siteBuiltinPolicies(ctx context.Context) (map[string]srBuiltinPolicy, error
 	return policies, nil
 }
 
-func peerIAMSettings(ctx context.Context, client *madmin.AdminClient) (settings srIAMSettings, err error) {
+func fetchPeerIAMSettings(ctx context.Context, client *madmin.AdminClient, builtins bool) (settings srIAMSettings, err error) {
+	q := url.Values{"api-version": {madmin.SiteReplAPIVersion}}
+	if builtins {
+		q.Set("builtins", "true")
+	}
 	resp, err := client.ExecuteMethod(ctx, http.MethodGet, madmin.RequestData{
 		RelPath:     adminAPIVersionPrefix + "/site-replication/peer/idp-settings",
-		QueryValues: url.Values{"api-version": {madmin.SiteReplAPIVersion}, "builtins": {"true"}},
+		QueryValues: q,
 	})
 	if resp != nil {
 		defer xhttp.DrainBody(resp.Body)
@@ -780,7 +762,13 @@ func peerIAMSettings(ctx context.Context, client *madmin.AdminClient) (settings 
 	if resp.StatusCode != http.StatusOK {
 		return settings, fmt.Errorf("IAM settings: %s", resp.Status)
 	}
-	if err = json.NewDecoder(resp.Body).Decode(&settings); err != nil || settings.Builtins != nil {
+	err = json.NewDecoder(resp.Body).Decode(&settings)
+	return settings, err
+}
+
+func peerIAMSettings(ctx context.Context, client *madmin.AdminClient) (settings srIAMSettings, err error) {
+	settings, err = fetchPeerIAMSettings(ctx, client, true)
+	if err != nil || settings.Builtins != nil {
 		return settings, err
 	}
 
@@ -2416,22 +2404,19 @@ var errMissingSRConfig = fmt.Errorf("unable to find site replication configurati
 
 // RemovePeerCluster - removes one or more clusters from site replication configuration.
 func (c *SiteReplicationSys) RemovePeerCluster(ctx context.Context, objectAPI ObjectLayer, rreq madmin.SRRemoveReq) (st madmin.ReplicateRemoveStatus, err error) {
-	if !c.isEnabled() {
+	snapshot, enabled := c.stateSnapshot()
+	if !enabled {
 		return st, errSRNotEnabled
 	}
-	info, err := c.GetClusterInfo(ctx)
-	if err != nil {
-		return st, errSRBackendIssue(err)
+	if !rreq.RemoveAll && len(rreq.SiteNames) == 0 {
+		return st, errSRInvalidRequest(errInvalidArgument)
 	}
-	peerMap := make(map[string]madmin.PeerInfo)
-	peerByID := make(map[string]madmin.PeerInfo, len(info.Sites))
+	peerMap := make(map[string]madmin.PeerInfo, len(snapshot.Peers))
 	var rmvEndpoints []string
 	siteNames := rreq.SiteNames
-	updatedPeers := make(map[string]madmin.PeerInfo)
+	updatedPeers := maps.Clone(snapshot.Peers)
 
-	for _, pi := range info.Sites {
-		updatedPeers[pi.DeploymentID] = pi
-		peerByID[pi.DeploymentID] = pi
+	for _, pi := range snapshot.Peers {
 		peerMap[pi.Name] = pi
 		if rreq.RemoveAll {
 			siteNames = append(siteNames, pi.Name)
@@ -2445,11 +2430,36 @@ func (c *SiteReplicationSys) RemovePeerCluster(ctx context.Context, objectAPI Ob
 		rmvEndpoints = append(rmvEndpoints, pinfo.Endpoint)
 		delete(updatedPeers, pinfo.DeploymentID)
 	}
+	_, staying := updatedPeers[globalDeploymentID()]
+	if !staying && len(updatedPeers) > 0 {
+		// A remaining site must coordinate rotation or final teardown.
+		return snapshot.delegateRemoval(ctx, updatedPeers, rreq)
+	}
+	var oldKey string
+	if len(updatedPeers) > 1 {
+		if snapshot.bucketScope == "" {
+			return st, errSRBackendIssue(errSRBucketConflict)
+		}
+		if snapshot.ServiceAccountAccessKey != siteReplicatorSvcAcc {
+			return st, errSRServiceAccount(errors.New("cannot rotate a non-standard replication account"))
+		}
+		creds, err := snapshot.getPeerCreds()
+		if err != nil {
+			return st, errSRServiceAccount(err)
+		}
+		// Finish the coordinated change even if the caller disconnects.
+		ctx = bgContext(ctx)
+		oldKey = creds.SecretKey
+		if err = rotateReplicatorSecret(ctx, updatedPeers, oldKey); err != nil {
+			return st, err
+		}
+	}
+
 	var wg sync.WaitGroup
 	var errsMu sync.Mutex
-	errs := make(map[string]error, len(info.Sites))
+	errs := make(map[string]error, len(snapshot.Peers))
 
-	for _, v := range info.Sites {
+	for _, v := range snapshot.Peers {
 		wg.Add(1)
 		if v.DeploymentID == globalDeploymentID() {
 			go func() {
@@ -2463,7 +2473,13 @@ func (c *SiteReplicationSys) RemovePeerCluster(ctx context.Context, objectAPI Ob
 		}
 		go func(pi madmin.PeerInfo) {
 			defer wg.Done()
-			admClient, err := c.getAdminClient(ctx, pi.DeploymentID)
+			var admClient *madmin.AdminClient
+			var err error
+			if _, kept := updatedPeers[pi.DeploymentID]; !kept && oldKey != "" {
+				admClient, err = getAdminClient(pi.Endpoint, snapshot.ServiceAccountAccessKey, oldKey)
+			} else {
+				admClient, err = snapshot.getAdminClient(pi.DeploymentID)
+			}
 			if err != nil {
 				errsMu.Lock()
 				errs[pi.DeploymentID] = errSRPeerResp(fmt.Errorf("unable to create admin client for %s: %w", pi.Name, err))
@@ -2496,14 +2512,14 @@ func (c *SiteReplicationSys) RemovePeerCluster(ctx context.Context, objectAPI Ob
 				return madmin.ReplicateRemoveStatus{
 					ErrDetail: err.Error(),
 					Status:    madmin.ReplicateRemoveStatusPartial,
-				}, errSRPeerResp(fmt.Errorf("unable to update peer %s: %w", peerByID[dID].Name, err))
+				}, errSRPeerResp(fmt.Errorf("unable to update peer %s: %w", snapshot.Peers[dID].Name, err))
 			}
 			errdID = dID
 		}
 	}
 
-	// force local config to be cleared even if peers failed since the remote targets are deleted
-	// by now from the replication config and user intended to forcibly clear all site replication
+	// Force local teardown for RemoveAll even if a peer is unavailable.
+	var state srState
 	if rreq.RemoveAll {
 		if err = c.removeFromDisk(ctx); err != nil {
 			return madmin.ReplicateRemoveStatus{
@@ -2511,35 +2527,27 @@ func (c *SiteReplicationSys) RemovePeerCluster(ctx context.Context, objectAPI Ob
 				ErrDetail: fmt.Sprintf("unable to remove cluster-replication state on local: %v", err),
 			}, nil
 		}
-		if errdID != "" {
-			err := errs[errdID]
+	} else {
+		if len(updatedPeers) > 1 {
+			state = srState{
+				bucketScope:             srMembershipScope(snapshot.bucketScope, updatedPeers),
+				Name:                    snapshot.Name,
+				Peers:                   updatedPeers,
+				ServiceAccountAccessKey: snapshot.ServiceAccountAccessKey,
+			}
+		}
+		if err = c.saveToDisk(ctx, state); err != nil {
 			return madmin.ReplicateRemoveStatus{
 				Status:    madmin.ReplicateRemoveStatusPartial,
-				ErrDetail: err.Error(),
-			}, nil
-		}
-		return madmin.ReplicateRemoveStatus{
-			Status: madmin.ReplicateRemoveStatusSuccess,
-		}, nil
-	}
-
-	// Update cluster state
-	var state srState
-	if _, member := updatedPeers[globalDeploymentID()]; member && len(updatedPeers) > 1 {
-		state = srState{
-			bucketScope:             srMembershipScope(c.cloneState().bucketScope, updatedPeers),
-			Name:                    info.Name,
-			Peers:                   updatedPeers,
-			ServiceAccountAccessKey: info.ServiceAccountAccessKey,
+				ErrDetail: fmt.Sprintf("unable to save cluster-replication state on local: %v", err),
+			}, err
 		}
 	}
-	if err = c.saveToDisk(ctx, state); err != nil {
-		return madmin.ReplicateRemoveStatus{
-			Status:    madmin.ReplicateRemoveStatusPartial,
-			ErrDetail: fmt.Sprintf("unable to save cluster-replication state on local: %v", err),
-		}, err
+	if len(state.Peers) == 0 {
+		if err := removeReplicatorAccount(ctx, snapshot.ServiceAccountAccessKey); err != nil {
+			return madmin.ReplicateRemoveStatus{Status: madmin.ReplicateRemoveStatusPartial, ErrDetail: err.Error()}, errSRServiceAccount(err)
+		}
 	}
-
 	st = madmin.ReplicateRemoveStatus{
 		Status: madmin.ReplicateRemoveStatusSuccess,
 	}
@@ -2617,6 +2625,11 @@ func (c *SiteReplicationSys) InternalRemoveReq(ctx context.Context, objectAPI Ob
 	if err := c.saveToDisk(ctx, state); err != nil {
 		return errSRBackendIssue(fmt.Errorf("unable to save cluster-replication state to drive on %s: %v", ourName, err))
 	}
+	if len(state.Peers) == 0 {
+		if err := removeReplicatorAccount(ctx, snapshot.ServiceAccountAccessKey); err != nil {
+			return errSRServiceAccount(err)
+		}
+	}
 	return nil
 }
 
@@ -2633,8 +2646,8 @@ func (c *SiteReplicationSys) RemoveRemoteTargetsForEndpoint(ctx context.Context,
 				m[t.Arn] = t
 			}
 		}
-		// all remote targets from self are to be delinked
-		if unlinkSelf {
+		// Leaving a group should not remove independent bucket targets.
+		if unlinkSelf && t.Credentials.AccessKey == siteReplicatorSvcAcc {
 			m[t.Arn] = t
 		}
 	}
@@ -5785,12 +5798,18 @@ func (s *siteReplicatorCred) Get(ctx context.Context) (string, error) {
 		return secretKey, nil
 	}
 
-	secretKey, err := globalIAMSys.store.loadSecretKey(ctx, siteReplicatorSvcAcc, svcUser)
-	if err != nil {
-		return "", err
+	// Serialize a cold load with changes to the account. An earlier read
+	// must not publish its result after a rotation or invalidation.
+	s.Lock()
+	defer s.Unlock()
+	if s.secretKey == "" {
+		key, err := globalIAMSys.store.loadSecretKey(ctx, siteReplicatorSvcAcc, svcUser)
+		if err != nil {
+			return "", err
+		}
+		s.secretKey = key
 	}
-	s.Set(secretKey)
-	return secretKey, nil
+	return s.secretKey, nil
 }
 
 func (s *siteReplicatorCred) Set(secretKey string) {

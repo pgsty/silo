@@ -180,6 +180,9 @@ func (sys *IAMSys) LoadServiceAccount(ctx context.Context, accessKey string) err
 		return errServerNotInitialized
 	}
 
+	if accessKey == siteReplicatorSvcAcc {
+		defer globalSiteReplicatorCred.Set("")
+	}
 	return sys.store.UserNotificationHandler(ctx, accessKey, svcUser)
 }
 
@@ -232,11 +235,10 @@ func (sys *IAMSys) Load(ctx context.Context, firstTime bool) error {
 	atomic.StoreUint64(&sys.LastRefreshTimeUnixNano, uint64(loadStartTime.Add(loadDuration).UnixNano()))
 	atomic.AddUint64(&sys.TotalRefreshSuccesses, 1)
 
-	if !globalSiteReplicatorCred.IsValid() {
-		sa, _, err := sys.getServiceAccount(ctx, siteReplicatorSvcAcc)
-		if err == nil {
-			globalSiteReplicatorCred.Set(sa.Credentials.SecretKey)
-		}
+	// A full refresh also recovers from missed account notifications.
+	// The next signing operation loads the current value from storage.
+	if sys == globalIAMSys {
+		globalSiteReplicatorCred.Set("")
 	}
 
 	if firstTime {
@@ -559,7 +561,7 @@ func (sys *IAMSys) loadWatchedEvent(ctx context.Context, event iamWatchEvent) (e
 		err = sys.store.UserNotificationHandler(ctx, accessKey, stsUser)
 	case svcPrefix:
 		accessKey := path.Dir(strings.TrimPrefix(event.keyPath, iamConfigServiceAccountsPrefix))
-		err = sys.store.UserNotificationHandler(ctx, accessKey, svcUser)
+		err = sys.LoadServiceAccount(ctx, accessKey)
 	case groupsPrefix:
 		group := path.Dir(strings.TrimPrefix(event.keyPath, iamConfigGroupsPrefix))
 		err = sys.store.GroupNotificationHandler(ctx, group)

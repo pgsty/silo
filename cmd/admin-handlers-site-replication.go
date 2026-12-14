@@ -91,7 +91,13 @@ func (a adminAPIHandlers) SRPeerJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := globalSiteReplicationSys.PeerJoinReq(ctx, joinArg); err != nil {
+	var err error
+	if joinArg.SvcAcctAccessKey == siteReplicatorSvcAcc && joinArg.SvcAcctParent == "" {
+		err = globalSiteReplicationSys.peerRotateReplicator(ctx, joinArg, cred)
+	} else {
+		err = globalSiteReplicationSys.PeerJoinReq(ctx, joinArg)
+	}
+	if err != nil {
 		adminLogIf(ctx, err)
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 		return
@@ -318,7 +324,7 @@ func (a adminAPIHandlers) SRPeerGetIDPSettings(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	settings := srIAMSettings{IDPSettings: globalSiteReplicationSys.GetIDPSettings(ctx)}
+	settings := srIAMSettings{IDPSettings: globalSiteReplicationSys.GetIDPSettings(ctx), ReplicatorRotation: true}
 	if r.URL.Query().Get("builtins") == "true" {
 		var err error
 		settings.Builtins, err = siteBuiltinPolicies(ctx)

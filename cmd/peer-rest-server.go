@@ -928,6 +928,8 @@ func (s *peerRESTServer) ReloadSiteReplicationConfigHandler(mss *grid.MSS) (np g
 		return np, grid.NewRemoteErr(errServerNotInitialized)
 	}
 
+	// A membership change may also replace the shared signing key.
+	globalSiteReplicatorCred.Set("")
 	peersLogIf(context.Background(), globalSiteReplicationSys.Init(context.Background(), objAPI))
 	return np, nerr
 }
