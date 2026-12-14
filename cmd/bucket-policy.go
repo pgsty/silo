@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
 	miniogopolicy "github.com/minio/minio-go/v7/pkg/policy"
 	"github.com/minio/minio-go/v7/pkg/tags"
@@ -181,6 +182,22 @@ func addRequestConditionValues(args map[string][]string, key string, values []st
 	}
 }
 
+// versionIDForPolicy expresses a named version as the object layer reports it.
+// Keep non-UUID values intact for the handler's normal validation.
+func versionIDForPolicy(versionID string) string {
+	if versionID == nullVersionID {
+		return nullVersionID
+	}
+	id, err := uuid.Parse(versionID)
+	if err != nil {
+		return versionID
+	}
+	if id == uuid.Nil {
+		return nullVersionID
+	}
+	return id.String()
+}
+
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	return getConditionValuesWithExistingTags(r, lc, cred, "")
 }
@@ -275,7 +292,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 	// Null conditions distinguish an absent key from a present key with an
 	// empty value. Only expose s3:versionid when the request names a version.
 	if vid != "" {
-		args["versionid"] = []string{vid}
+		args["versionid"] = []string{versionIDForPolicy(vid)}
 	}
 
 	if lc != "" {

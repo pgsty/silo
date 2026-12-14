@@ -415,7 +415,7 @@ func (p batchJobPrincipal) conditionValues(req batchAuthzRequest) map[string][]s
 	}
 	values["authType"] = []string{batchAuthzMarker}
 	if req.versionID != "" {
-		values["versionid"] = []string{req.versionID}
+		values["versionid"] = []string{versionIDForPolicy(req.versionID)}
 	}
 	if req.tags != "" {
 		if t, err := tags.ParseObjectTags(req.tags); err == nil {

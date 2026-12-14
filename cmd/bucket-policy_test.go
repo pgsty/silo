@@ -419,6 +419,55 @@ func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 	}
 }
 
+func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
+	const version = "7f4b6b5f-bf25-4e98-95df-90cba8070dd8"
+	const target = "http://minio.local/bkt/obj"
+	// An explicit object target takes precedence over a request-level version.
+	r, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Form = url.Values{xhttp.VersionID: {"8cde5204-d3f4-4db5-80d8-ebe0f9be39e8"}}
+	p := batchJobPrincipal{accessKey: "user"}
+
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"canonical", version, version},
+		{"uppercase", strings.ToUpper(version), version},
+		{"compact", strings.ReplaceAll(version, "-", ""), version},
+		{"braces", "{" + version + "}", version},
+		{"urn", "urn:uuid:" + version, version},
+		{"zero UUID", "00000000-0000-0000-0000-000000000000", nullVersionID},
+		{"null", nullVersionID, nullVersionID},
+		{"unparsed", "not-a-uuid", "not-a-uuid"},
+		{"absent", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(source string, values map[string][]string) {
+				t.Helper()
+				got, ok := values["versionid"]
+				if tc.want == "" {
+					if ok {
+						t.Errorf("%s: expected absent versionid, got %q", source, got)
+					}
+					return
+				}
+				if !slices.Equal(got, []string{tc.want}) {
+					t.Errorf("%s: versionid = %q, want [%q]", source, got, tc.want)
+				}
+			}
+			query := url.Values{xhttp.VersionID: {tc.input}}.Encode()
+			check("query", condValuesForRequest(t, target+"?"+query, nil))
+			check("copy source", condValuesForRequest(t, target, map[string]string{
+				xhttp.AmzCopySource: "/bkt/source?" + query,
+			}))
+			check("object", buildAuthConditionValues(r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
+			check("batch", p.conditionValues(batchAuthzRequest{versionID: tc.input}))
+		})
+	}
+}
+
 func TestGetConditionValuesUsesEffectiveRequestTags(t *testing.T) {
 	rawURL := "http://minio.local/bkt/obj?" + url.Values{
 		strings.ToLower(xhttp.AmzObjectTagging): {"security=public&virus=true"},

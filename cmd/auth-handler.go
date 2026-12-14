@@ -459,7 +459,7 @@ func buildAuthConditionValues(r *http.Request, action policy.Action, versionID, 
 		if versionID == "" {
 			delete(values, "versionid")
 		} else {
-			values["versionid"] = []string{versionID}
+			values["versionid"] = []string{versionIDForPolicy(versionID)}
 		}
 	}
 	return values
@@ -575,8 +575,7 @@ func authorizeReplicationDelete(ctx context.Context, r *http.Request) APIErrorCo
 		return ErrNone
 	}
 	cred := reqInfo.Cred
-	values := getConditionValuesWithTags(r, "", cred, "", nil)
-	values["versionid"] = []string{reqInfo.VersionID}
+	values := buildAuthConditionValues(r, policy.DeleteObjectVersionAction, reqInfo.VersionID, "", cred, "", nil)
 	if !globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
