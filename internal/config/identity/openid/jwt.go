@@ -143,8 +143,16 @@ var (
 )
 
 func updateClaimsExpiry(dsecs string, claims map[string]any) error {
-	expStr := claims["exp"]
-	if expStr == "" {
+	// ID tokens require an expiry even when a session duration is requested.
+	rawExp := claims[expClaim]
+	if rawExp == nil || rawExp == "" {
+		return ErrTokenExpired
+	}
+	exp, err := auth.ExpToInt64(rawExp)
+	if err != nil {
+		return err
+	}
+	if exp == 0 {
 		return ErrTokenExpired
 	}
 
@@ -153,22 +161,19 @@ func updateClaimsExpiry(dsecs string, claims map[string]any) error {
 		return nil
 	}
 
-	if _, err := auth.ExpToInt64(expStr); err != nil {
-		return err
-	}
-
 	defaultExpiryDuration, err := GetDefaultExpiration(dsecs)
 	if err != nil {
 		return err
 	}
 
-	claims["exp"] = time.Now().UTC().Add(defaultExpiryDuration).Unix() // update with new expiry.
+	claims[expClaim] = time.Now().UTC().Add(defaultExpiryDuration).Unix() // update with new expiry.
 	return nil
 }
 
 const (
 	audClaim = "aud"
 	azpClaim = "azp"
+	expClaim = "exp"
 	issClaim = "iss"
 	subClaim = "sub"
 
@@ -232,8 +237,9 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 	}
 
 	mclaims := jwtgo.MapClaims(claims)
-	// Parsing into a reused map must not supply an issuer absent from the token.
+	// The signed token must supply its own issuer and expiry even when the map is reused.
 	delete(mclaims, issClaim)
+	delete(mclaims, expClaim)
 	jwtToken, err := jp.ParseWithClaims(token, &mclaims, keyFuncCallback)
 	if err != nil {
 		// Key rotation can change verification results, but cannot fix

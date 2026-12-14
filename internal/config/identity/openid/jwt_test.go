@@ -51,6 +51,11 @@ func TestUpdateClaimsExpiry(t *testing.T) {
 		expectedFailure bool
 	}{
 		{"", "", true},
+		{nil, "", true},
+		{nil, "900", true},
+		{"0", "", true},
+		{json.Number("0"), "900", true},
+		{"-1", "", true},
 		{"-1", "0", true},
 		{"-1", "900", true},
 		{"1574812326", "900", false},
@@ -280,6 +285,58 @@ func TestJWTAcceptsRS256(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected only the initial JWKS fetch, got %d requests", hits.Load())
+	}
+}
+
+func TestJWTExpiry(t *testing.T) {
+	t.Setenv(config.EnvMinioStsDuration, "")
+	const kid = "current"
+	key := mustGenerateRSAKey(t)
+	cfg := newTestOpenIDConfig(t, "https://idp.example/keys", "app", "")
+	cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &key.PublicKey})
+
+	validExp := time.Now().Add(time.Hour).Unix()
+	for _, tc := range []struct {
+		name    string
+		exp     any
+		wantErr error
+	}{
+		{"missing", nil, ErrTokenExpired},
+		{"zero", 0, ErrTokenExpired},
+		{"valid", validExp, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := jwtgo.MapClaims{"iss": testIssuer, "aud": "app", "sub": "user"}
+			if tc.exp != nil {
+				claims["exp"] = tc.exp
+			}
+			token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, claims)
+			token.Header["kid"] = kid
+			signed, err := token.SignedString(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, dsecs := range []string{"", "900"} {
+				// An expiry from a previous validation cannot supply a missing claim.
+				out := map[string]any{"exp": validExp}
+				earliest := time.Now().Add(15 * time.Minute).Unix()
+				err := cfg.Validate(t.Context(), DummyRoleARN, signed, "", dsecs, out)
+				if err != tc.wantErr {
+					t.Fatalf("duration %q: got %v, want %v", dsecs, err, tc.wantErr)
+				}
+				if err != nil {
+					continue
+				}
+				if dsecs == "" {
+					if out["exp"] != float64(validExp) {
+						t.Errorf("expected original expiry, got %v", out["exp"])
+					}
+				} else if got, ok := out["exp"].(int64); !ok || got < earliest || got > time.Now().Add(15*time.Minute).Unix() {
+					t.Errorf("expected 15 minute session, got expiry %v", out["exp"])
+				}
+			}
+		})
 	}
 }
 
