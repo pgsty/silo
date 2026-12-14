@@ -499,6 +499,19 @@ func (c *iamCache) lookupGroup(store iamMappingLoader, name string) (GroupInfo, 
 	return readGroupInfo(context.Background(), store, name)
 }
 
+// STS parent mappings may be loaded on demand. Check the current revision
+// both for cached entries and after a storage read.
+func (c *iamCache) stsParentPolicy(ctx context.Context, store iamMappingLoader, name string) (MappedPolicy, bool, error) {
+	if mp, ok := c.cachedMappedPolicy(name, stsUser, false); ok {
+		return mp, true, nil
+	}
+	if err := store.loadMappedPolicy(ctx, name, stsUser, false, c.iamSTSPolicyMap); err != nil && !errors.Is(err, errNoSuchPolicy) {
+		return MappedPolicy{}, false, err
+	}
+	mp, ok := c.cachedMappedPolicy(name, stsUser, false)
+	return mp, ok, nil
+}
+
 // policyDBGet - lower-level helper; does not take locks.
 //
 // If a group is passed, it returns policies associated with the group.
@@ -560,31 +573,25 @@ func (c *iamCache) policyDBGet(store iamMappingLoader, name string, isGroup bool
 		policies = set.CreateStringSet(mp.toSlice()...)
 		updatedAt = mp.UpdatedAt
 	} else {
-		u, ok := c.cachedRegularUser(name)
-		if ok && !u.Credentials.IsValid() {
+		u, regular := c.cachedRegularUser(name)
+		if regular && !u.Credentials.IsValid() {
 			return nil, time.Time{}, nil
 		}
 
-		// For internal IDP regular/service account user accounts, the policy
-		// mapping is iamUserPolicyMap. For STS accounts, the parent user would be
-		// passed here and we lookup the mapping in iamSTSPolicyMap.
 		mp, ok := c.cachedMappedPolicy(name, regUser, false)
 		if !ok {
 			if err := store.loadMappedPolicy(context.TODO(), name, regUser, false, c.iamUserPolicyMap); err != nil && !errors.Is(err, errNoSuchPolicy) {
 				return nil, time.Time{}, err
 			}
 			mp, ok = c.cachedMappedPolicy(name, regUser, false)
-			if !ok {
-				// Since user "name" could be a parent user of an STS account, we look up
-				// mappings for those too.
-				mp, ok = c.cachedMappedPolicy(name, stsUser, false)
-				if !ok {
-					// Attempt to load parent user mapping for STS accounts
-					if err := store.loadMappedPolicy(context.TODO(), name, stsUser, false, c.iamSTSPolicyMap); err != nil && !errors.Is(err, errNoSuchPolicy) {
-						return nil, time.Time{}, err
-					}
-					mp, _ = c.cachedMappedPolicy(name, stsUser, false)
-				}
+		}
+		// Only a virtual parent can inherit an STS mapping. A regular
+		// user without a direct mapping may still have group policies.
+		if !ok && !regular {
+			var err error
+			mp, _, err = c.stsParentPolicy(context.TODO(), store, name)
+			if err != nil {
+				return nil, time.Time{}, err
 			}
 		}
 		policies = set.CreateStringSet(mp.toSlice()...)
@@ -3144,7 +3151,8 @@ func (store *IAMStoreSys) AddUser(ctx context.Context, accessKey string, ureq ma
 		}(),
 	})
 
-	if err := store.saveUserIdentity(ctx, accessKey, regUser, &u); err != nil {
+	op := &iamRegularUserUpsert{user: &u, cache: cache}
+	if err := store.saveIAMRevision(ctx, getUserIdentityPath(accessKey, regUser), op); err != nil {
 		return updatedAt, err
 	}
 	if err := cache.updateUserWithClaims(accessKey, u); err != nil {

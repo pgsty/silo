@@ -167,12 +167,13 @@ func TestBatchAuthorizeSkipsDeletedMappedPolicy(t *testing.T) {
 	f := newBatchAuthzFixture(t)
 	batchAuthzPolicy(f.ctx, t, f.sys, "mapped-full", batchAuthzFullAccess)
 	batchAuthzPolicy(f.ctx, t, f.sys, "mapped-deleted", `{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::batch-authz/*"]}`)
-	parent := iamAdminUser(f.ctx, t, f.sys, "mapped-parent", "")
-	_, err := f.sys.PolicyDBSet(f.ctx, parent.AccessKey, "mapped-full,mapped-deleted", stsUser, false)
+	// The mapping belongs to a virtual parent with no local user record.
+	const parent = "mapped-parent"
+	_, err := f.sys.PolicyDBSet(f.ctx, parent, "mapped-full,mapped-deleted", stsUser, false)
 	mustIAM(t, err)
-	cred, err := auth.GetNewCredentialsWithMetadata(map[string]any{parentClaim: parent.AccessKey, "exp": UTCNow().Add(time.Hour).Unix()}, globalActiveCred.SecretKey)
+	cred, err := auth.GetNewCredentialsWithMetadata(map[string]any{parentClaim: parent, "exp": UTCNow().Add(time.Hour).Unix()}, globalActiveCred.SecretKey)
 	mustIAM(t, err)
-	cred.ParentUser = parent.AccessKey
+	cred.ParentUser = parent
 	_, err = f.sys.SetTempUser(f.ctx, cred.AccessKey, cred, "")
 	mustIAM(t, err)
 	sub, err := newBatchJobSubmitter(cred)

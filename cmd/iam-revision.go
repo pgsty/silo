@@ -53,6 +53,11 @@ type iamIdentityEdit struct {
 	unchanged bool
 }
 
+type iamRegularUserUpsert struct {
+	user  *UserIdentity
+	cache *iamCache
+}
+
 type iamIdentityCreate struct {
 	UserIdentity
 }
@@ -484,8 +489,10 @@ func prepareIAMGroupRevocation(ctx context.Context, store IAMStorageAPI, path st
 // under a cross-node revision lock before it is cached.
 func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item any, opts ...options) error {
 	return withIAMRevisionLock(ctx, store, path, func(ctx context.Context) error {
-		previous, err := loadIAMRevision(ctx, store, path)
-		if err != nil {
+		var previous iamRevision
+		err := store.loadIAMConfig(ctx, &previous, path)
+		missing := errors.Is(err, errConfigNotFound)
+		if err != nil && !missing {
 			return err
 		}
 		// Check the live owner under the same lock as the snapshot, edit
@@ -496,6 +503,19 @@ func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item
 		}
 		retained := false
 		switch op := item.(type) {
+		case *iamRegularUserUpsert:
+			// Only a new user needs a free name. Decide from the stored
+			// record under the user lock, even if this node's cache is cold.
+			if missing || previous.Deleted {
+				_, mapped, err := op.cache.stsParentPolicy(ctx, store, op.user.Credentials.AccessKey)
+				if err != nil {
+					return err
+				}
+				if mapped {
+					return errIAMActionNotAllowed
+				}
+			}
+			item = op.user
 		case *iamIdentityCreate:
 			if item, err = prepareIAMIdentityCreate(ctx, store, path, op); err != nil {
 				return err

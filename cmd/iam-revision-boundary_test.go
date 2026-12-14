@@ -19,6 +19,7 @@ import (
 	"github.com/minio/minio/internal/grid"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"github.com/puzpuzpuz/xsync/v3"
 	etcd "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/namespace"
 )
@@ -398,6 +399,15 @@ func TestIAMParentPolicySources(t *testing.T) {
 		AccessKey: name, SecretKey: "regular-secret", Status: auth.AccountOn, Groups: []string{"editors"},
 	})
 	cache.iamUsersMap[name] = regular
+	cache.iamSTSPolicyMap.Store(name, newMappedPolicy("external"))
+	for _, derived := range []bool{false, true} {
+		got, err := sys.resolveMappedPolicyNames(cache, loader, name, derived, nil, claims, false)
+		mustIAM(t, err)
+		if !slices.Equal(got, []string{"edit"}) {
+			t.Fatalf("group-only regular user (derived=%t) policies = %v, want [edit]", derived, got)
+		}
+	}
+
 	cache.iamUserPolicyMap.Store(name, newMappedPolicy("read"))
 	got, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false)
 	mustIAM(t, err)
@@ -409,6 +419,72 @@ func TestIAMParentPolicySources(t *testing.T) {
 	cache.iamUsersMap[name] = regular
 	if _, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false); !errors.Is(err, errNoSuchPolicy) {
 		t.Fatalf("expected disabled regular parent to be rejected, got %v", err)
+	}
+}
+
+type iamUnavailableMappingStore struct{ IAMStorageAPI }
+
+func (iamUnavailableMappingStore) loadMappedPolicy(context.Context, string, IAMUserType, bool, *xsync.MapOf[string, MappedPolicy]) error {
+	return errErasureReadQuorum
+}
+
+func TestIAMSTSParentNameReservation(t *testing.T) {
+	ctx, sys, obj := prepareIAMRevisionFixture(t)
+	const name = "mapped-parent"
+	req := madmin.AddOrUpdateUserReq{SecretKey: "regular-user-password", Status: madmin.AccountEnabled}
+
+	unavailable := &IAMStoreSys{IAMStorageAPI: iamUnavailableMappingStore{newIAMObjectStore(obj, MinIOUsersSysType)}}
+	if _, err := unavailable.AddUser(ctx, name, req); !errors.Is(err, errErasureReadQuorum) {
+		t.Fatalf("creating a user with unavailable mappings returned %v", err)
+	}
+
+	_, err := sys.PolicyDBSet(ctx, name, "readwrite", stsUser, false)
+	mustIAM(t, err)
+
+	cold := &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, MinIOUsersSysType)}
+	for _, store := range []*IAMStoreSys{sys.store, cold} {
+		if _, err := store.AddUser(ctx, name, req); !errors.Is(err, errIAMActionNotAllowed) {
+			t.Fatalf("creating a regular user with a reserved name returned %v", err)
+		}
+		if _, ok := store.GetUser(name); ok {
+			t.Fatal("refused creation cached a user")
+		}
+		got, err := store.PolicyDBGet(name)
+		mustIAM(t, err)
+		if !slices.Equal(got, []string{"readwrite"}) {
+			t.Fatalf("virtual parent policies = %v, want [readwrite]", got)
+		}
+	}
+
+	if err := sys.store.loadIAMConfig(ctx, &UserIdentity{}, getUserIdentityPath(name, regUser)); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("expected no stored user after refused creation, got %v", err)
+	}
+
+	// Removing the mapping frees the name for a new regular user.
+	_, err = sys.PolicyDBSet(ctx, name, "", stsUser, false)
+	mustIAM(t, err)
+	_, err = sys.CreateUser(ctx, name, req)
+	mustIAM(t, err)
+
+	// Older stores can have both records. Updates must work on either
+	// node, and the regular user still has no direct or group policy.
+	_, err = sys.PolicyDBSet(ctx, name, "readwrite", stsUser, false)
+	mustIAM(t, err)
+	req.Status = madmin.AccountDisabled
+	_, err = cold.AddUser(ctx, name, req)
+	mustIAM(t, err)
+	if u, ok := cold.GetUser(name); !ok || u.Credentials.Status != auth.AccountOff {
+		t.Fatal("cold update did not disable the existing user")
+	}
+	req.Status = madmin.AccountEnabled
+	for _, store := range []*IAMStoreSys{sys.store, cold} {
+		_, err = store.AddUser(ctx, name, req)
+		mustIAM(t, err)
+		got, err := store.PolicyDBGet(name)
+		mustIAM(t, err)
+		if len(got) != 0 {
+			t.Fatalf("unmapped regular user policies = %v, want none", got)
+		}
 	}
 }
 
