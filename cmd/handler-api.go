@@ -309,21 +309,25 @@ func (t *apiConfig) getRequestPools() (all, preAuth chan struct{}) {
 	return t.requestsPool, t.preAuthPool
 }
 
-// Form uploads carry credentials in the body. Anonymous requests can also
-// require reading the body before checking bucket policy conditions.
+// needsPreAuthSlot reports whether the body may be read without an
+// upfront S3 signature. Signature verification stays with the handler.
 func needsPreAuthSlot(r *http.Request) bool {
 	if r.ContentLength == 0 {
 		return false
 	}
-	switch getRequestAuthType(r) {
-	case authTypeAnonymous, authTypePostPolicy, authTypeJWT, authTypeSTS:
-		// JWT and STS do not supply S3 credentials.
+	// Match the POST policy route first. It uses credentials in the form.
+	if r.Method == http.MethodPost && isRequestPostPolicySignatureV4(r) {
 		return true
-	case authTypeStreamingUnsignedTrailer:
-		// An unsigned payload can still have a signed request header.
-		return r.Header.Get(xhttp.Authorization) == ""
 	}
-	return false
+	switch getRequestAuthType(r) {
+	case authTypeSigned, authTypeSignedV2, authTypePresigned, authTypePresignedV2:
+		return false
+	case authTypeStreamingSigned, authTypeStreamingSignedTrailer, authTypeStreamingUnsignedTrailer:
+		// The streaming type is selected by the payload header alone.
+		return r.Header.Get(xhttp.Authorization) == ""
+	default:
+		return true
+	}
 }
 
 // maxClients throttles the S3 API calls.
