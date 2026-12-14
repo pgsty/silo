@@ -205,6 +205,110 @@ func TestIAMAdminGroupMembershipActions(t *testing.T) {
 	}
 }
 
+func TestIAMAdminPolicyMappingActions(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	api := adminAPIHandlers{}
+	const (
+		builtin    = adminPathPrefix + adminAPIVersionPrefix + "/idp/builtin/policy-entities"
+		ldap       = adminPathPrefix + adminAPIVersionPrefix + "/idp/ldap/policy-entities"
+		listGroups = `{"Effect":"Allow","Action":"admin:ListGroups"}`
+		denyUsers  = `{"Effect":"Deny","Action":"admin:ListUsers"}`
+	)
+	user := func(name, statements string) auth.Credentials {
+		t.Helper()
+		batchAuthzPolicy(ctx, t, sys, name, statements)
+		return iamAdminUser(ctx, t, sys, name, name)
+	}
+	list := func(t *testing.T, name string, caller auth.Credentials, want int) {
+		t.Helper()
+		rec := iamAdminCall(t, caller, http.MethodGet, builtin, nil, nil, api.ListPolicyMappingEntities)
+		assertIAMAdminStatus(t, name, rec, want)
+	}
+
+	groups := user("mapping-groups", listGroups)
+	restricted := user("mapping-restricted", listGroups+","+denyUsers)
+	list(t, "owner", globalActiveCred, http.StatusOK)
+	list(t, "single grant", groups, http.StatusOK)
+	list(t, "no grant", iamAdminUser(ctx, t, sys, "mapping-none", ""), http.StatusForbidden)
+	list(t, "later deny", restricted, http.StatusForbidden)
+	list(t, "earlier deny", user("mapping-users", `{"Effect":"Allow","Action":"admin:ListUsers"},
+		{"Effect":"Deny","Action":"admin:ListGroups"}`), http.StatusForbidden)
+	list(t, "unmatched condition", user("mapping-conditional", listGroups+`,
+		{"Effect":"Deny","Action":"admin:ListUserPolicies","Condition":{"Bool":{"aws:SecureTransport":"true"}}}`), http.StatusOK)
+	rec := iamAdminCall(t, restricted, http.MethodGet, ldap, nil, nil, api.ListLDAPPolicyMappingEntities)
+	assertIAMAdminStatus(t, "LDAP mapping permission", rec, http.StatusForbidden)
+
+	member := iamAdminUser(ctx, t, sys, "mapping-member", "mapping-groups")
+	batchAuthzPolicy(ctx, t, sys, "mapping-limit", `{"Effect":"Deny","Action":"admin:ListUserPolicies","Condition":{"Bool":{"aws:SecureTransport":"false"}}}`)
+	_, err := sys.AddUsersToGroup(ctx, "mapping-team", []string{member.AccessKey})
+	mustIAM(t, err)
+	_, err = sys.PolicyDBSet(ctx, "mapping-team", "mapping-limit", regUser, true)
+	mustIAM(t, err)
+	list(t, "matching group condition", member, http.StatusForbidden)
+
+	for _, tc := range []struct {
+		name    string
+		parent  auth.Credentials
+		session string
+		want    int
+	}{
+		{"mapping-inherited", groups, "", http.StatusOK},
+		{"mapping-parent-deny", restricted, "", http.StatusForbidden},
+		{"mapping-session", groups, listGroups, http.StatusOK},
+		{"mapping-session-deny", groups, listGroups + "," + denyUsers, http.StatusForbidden},
+	} {
+		doc := ""
+		if tc.session != "" {
+			doc = `{"Version":"2012-10-17","Statement":[` + tc.session + `]}`
+		}
+		caller := iamAdminServiceAccount(ctx, t, sys, tc.parent.AccessKey, tc.name, doc)
+		list(t, tc.name, caller, tc.want)
+	}
+
+	t.Run("plugin", func(t *testing.T) {
+		startRecordingAuthzPlugin(t, func(args policy.Args) bool { return args.Action != "admin:ListUsers" })
+		list(t, "plugin grants second action", restricted, http.StatusOK)
+	})
+
+	// Pool readers have independent permissions, even with a decommission restriction.
+	reader := user("pool-reader", `{"Effect":"Allow","Action":"admin:ServerInfo"},
+		{"Effect":"Deny","Action":"admin:Decommission"}`)
+	req := iamAdminRequest(t, reader, http.MethodGet, adminPathPrefix+adminAPIVersionPrefix+"/pools/list", nil)
+	rec = httptest.NewRecorder()
+	if obj, _ := validateAdminReq(newContext(req, rec, "ListPools"), rec, req, policy.ServerInfoAdminAction, policy.DecommissionAdminAction); obj == nil {
+		t.Errorf("pool read permission rejected: %s", rec.Body.String())
+	}
+}
+
+func TestIAMAdminPolicyAssociationActions(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	target := iamAdminUser(ctx, t, sys, "mapping-target", "")
+	router := mux.NewRouter()
+	registerAdminRouter(router, true)
+	const (
+		update = `{"Effect":"Allow","Action":"admin:UpdatePolicyAssociation"}`
+		legacy = `{"Effect":"Allow","Action":"admin:AttachUserOrGroupPolicy"}`
+	)
+	for _, tc := range []struct {
+		name, operation, statements string
+		want                        int
+	}{
+		{"deny-update", "attach", legacy + `,{"Effect":"Deny","Action":"admin:UpdatePolicyAssociation"}`, http.StatusForbidden},
+		{"legacy-attach", "attach", legacy, http.StatusOK},
+		{"deny-legacy", "detach", update + `,{"Effect":"Deny","Action":"admin:AttachUserOrGroupPolicy"}`, http.StatusForbidden},
+		{"update-detach", "detach", update, http.StatusOK},
+	} {
+		batchAuthzPolicy(ctx, t, sys, tc.name, tc.statements)
+		caller := iamAdminUser(ctx, t, sys, tc.name, tc.name)
+		path := adminPathPrefix + adminAPIVersionPrefix + "/idp/builtin/policy/" + tc.operation
+		req := iamAdminRequest(t, caller, http.MethodPost, path, madmin.PolicyAssociationReq{User: target.AccessKey, Policies: []string{"readonly"}})
+		req.Header.Set("Content-Type", "application/octet-stream")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assertIAMAdminStatus(t, tc.name, rec, tc.want)
+	}
+}
+
 func TestIAMAdminServiceAccountBodyLimit(t *testing.T) {
 	iamAdminFixture(t)
 	api := adminAPIHandlers{}

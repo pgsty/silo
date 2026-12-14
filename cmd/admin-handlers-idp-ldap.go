@@ -54,7 +54,7 @@ func (a adminAPIHandlers) ListLDAPPolicyMappingEntities(w http.ResponseWriter, r
 
 	// Check authorization.
 
-	objectAPI, cred := validateAdminReq(ctx, w, r,
+	objectAPI, cred := validatePolicyMappingReq(ctx, w, r,
 		policy.ListGroupsAdminAction, policy.ListUsersAdminAction, policy.ListUserPoliciesAdminAction)
 	if objectAPI == nil {
 		return
