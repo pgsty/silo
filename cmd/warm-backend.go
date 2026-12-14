@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -44,12 +45,23 @@ type WarmBackend interface {
 	InUse(ctx context.Context) (bool, error)
 }
 
-const probeObject = "probeobject"
+// putWarmBackendProbe returns the probe key and how to remove this write.
+func putWarmBackendProbe(ctx context.Context, w WarmBackend) (string, func() error, error) {
+	switch b := w.(type) {
+	case *warmBackendS3:
+		return b.putProbe(ctx, minio.PutObjectOptions{SendContentMd5: true, StorageClass: b.StorageClass})
+	case *warmBackendMinIO:
+		return b.putProbe(ctx, minio.PutObjectOptions{DisableContentSha256: true, PartSize: minPartSize, StorageClass: b.StorageClass})
+	}
+	object := "probeobject-" + mustGetUUID()
+	version, err := w.Put(ctx, object, strings.NewReader("Silo!"), 5)
+	return object, func() error { return w.Remove(ctx, object, version) }, err
+}
 
 // checkWarmBackend checks if tier config credentials have sufficient privileges
 // to perform all operations defined in the WarmBackend interface.
 func checkWarmBackend(ctx context.Context, w WarmBackend) error {
-	remoteVersionID, err := w.Put(ctx, probeObject, strings.NewReader("Silo!"), 5)
+	probeObject, remove, err := putWarmBackendProbe(ctx, w)
 	if err != nil {
 		if _, ok := err.(BackendDown); ok {
 			return err
@@ -63,6 +75,8 @@ func checkWarmBackend(ctx context.Context, w WarmBackend) error {
 	r, err := w.Get(ctx, probeObject, "", WarmBackendGetOpts{})
 	xhttp.DrainBody(r)
 	if err != nil {
+		// Clean up the successful PUT without masking the read failure.
+		_ = remove()
 		if _, ok := err.(BackendDown); ok {
 			return err
 		}
@@ -78,7 +92,7 @@ func checkWarmBackend(ctx context.Context, w WarmBackend) error {
 			}
 		}
 	}
-	if err = w.Remove(ctx, probeObject, remoteVersionID); err != nil {
+	if err = remove(); err != nil {
 		if _, ok := err.(BackendDown); ok {
 			return err
 		}

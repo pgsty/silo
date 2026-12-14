@@ -501,14 +501,41 @@ func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, a
 	return err
 }
 
+// Walk filters raw metadata before FileInfo.ToObjectInfo resolves the
+// storage class. A transition tier or a remote LIST class takes precedence
+// over the stored header. STANDARD is normally omitted on disk and by HEAD.
+func batchStorageClass(oi *ObjectInfo) string {
+	if oi.StorageClass != "" {
+		return oi.StorageClass
+	}
+	for k, v := range oi.UserDefined {
+		if strings.EqualFold(k, xhttp.AmzStorageClass) && v != "" {
+			return v
+		}
+	}
+	return globalMinioDefaultStorageClass
+}
+
+func (r *BatchJobReplicateV1) selectFile(info FileInfo) bool {
+	return r.selectVersion(&ObjectInfo{
+		ModTime:      info.ModTime,
+		IsLatest:     info.IsLatest,
+		DeleteMarker: info.Deleted,
+		StorageClass: info.TransitionTier,
+		UserTags:     info.Metadata[xhttp.AmzObjectTagging],
+		UserDefined:  info.Metadata,
+	})
+}
+
 // selectVersion applies the same inclusion filters in both directions.
 // Generic S3 jobs only copy the current object. A matching older version
 // must never replace a nonmatching current version or a delete marker.
-func (r *BatchJobReplicateV1) selectVersion(modTime time.Time, latest bool, tagStr string, metadata map[string]string) bool {
-	if !latest && (r.Source.Type == BatchJobReplicateResourceS3 || r.Target.Type == BatchJobReplicateResourceS3) {
+func (r *BatchJobReplicateV1) selectVersion(oi *ObjectInfo) bool {
+	if !oi.IsLatest && (r.Source.Type == BatchJobReplicateResourceS3 || r.Target.Type == BatchJobReplicateResourceS3) {
 		return false
 	}
 	f := &r.Flags.Filter
+	modTime := oi.ModTime
 	if f.OlderThan > 0 && time.Since(modTime) < f.OlderThan.D() ||
 		f.NewerThan > 0 && time.Since(modTime) >= f.NewerThan.D() ||
 		!f.CreatedAfter.IsZero() && modTime.Before(f.CreatedAfter) ||
@@ -517,10 +544,10 @@ func (r *BatchJobReplicateV1) selectVersion(modTime time.Time, latest bool, tagS
 	}
 	// Preserve the push path's precedence and any-match semantics.
 	if len(f.Tags) != 0 {
-		if tagStr == "" {
+		if oi.UserTags == "" {
 			return false
 		}
-		t, err := tags.ParseObjectTags(tagStr)
+		t, err := tags.ParseObjectTags(oi.UserTags)
 		if err != nil {
 			return false
 		}
@@ -535,7 +562,14 @@ func (r *BatchJobReplicateV1) selectVersion(modTime time.Time, latest bool, tagS
 		return false
 	}
 	for _, kv := range f.Metadata {
-		for k, v := range metadata {
+		if strings.EqualFold(kv.Key, xhttp.AmzStorageClass) {
+			// A delete marker has no storage class, even if LIST supplies one.
+			if !oi.DeleteMarker && kv.Match(BatchJobKV{Key: xhttp.AmzStorageClass, Value: batchStorageClass(oi)}) {
+				return true
+			}
+			continue
+		}
+		for k, v := range oi.UserDefined {
 			if (stringsHasPrefixFold(k, "x-amz-meta-") || isStandardHeader(k)) && kv.Match(BatchJobKV{Key: k, Value: v}) {
 				return true
 			}
@@ -704,10 +738,10 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 						continue
 					}
 				}
+				// S3 ListObjects only returns current objects and omits IsLatest.
+				oi.IsLatest = true
 			}
-			// An S3 source uses ListObjects, which only returns current objects
-			// and does not populate IsLatest.
-			if !r.selectVersion(oi.ModTime, !minioSrc || oi.IsLatest, oi.UserTags, oi.UserDefined) {
+			if !r.selectVersion(&oi) {
 				continue
 			}
 			if obj.Key != prevObj {
@@ -855,6 +889,14 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 
 	oi.UserDefined = make(map[string]string, len(objInfo.Metadata))
 	for k, v := range objInfo.Metadata {
+		// HEAD carries the class in a canonicalized header instead of
+		// StorageClass. Keep just the spelling used by the object layer.
+		if strings.EqualFold(k, xhttp.AmzStorageClass) {
+			if oi.StorageClass == "" {
+				oi.StorageClass = v[0]
+			}
+			continue
+		}
 		oi.UserDefined[k] = v[0]
 	}
 
@@ -866,12 +908,16 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 		oi.ContentEncoding = ce
 	}
 
-	_, ok = oi.UserDefined[xhttp.AmzStorageClass]
-	if !ok {
-		oi.UserDefined[xhttp.AmzStorageClass] = objInfo.StorageClass
+	if oi.StorageClass != "" {
+		oi.UserDefined[xhttp.AmzStorageClass] = oi.StorageClass
 	}
 
-	maps.Copy(oi.UserDefined, objInfo.UserMetadata)
+	// LIST carries the original keys in UserMetadata. HEAD already supplied
+	// them in Metadata and strips x-amz-meta- from the UserMetadata copy.
+	// Merging that copy would turn user fields into system headers.
+	if objInfo.Metadata == nil {
+		maps.Copy(oi.UserDefined, objInfo.UserMetadata)
+	}
 
 	return oi
 }
@@ -1498,10 +1544,6 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
 
-	selectObj := func(info FileInfo) bool {
-		return r.selectVersion(info.ModTime, info.IsLatest, info.Metadata[xhttp.AmzObjectTagging], info.Metadata)
-	}
-
 	u, err := url.Parse(r.Target.Endpoint)
 	if err != nil {
 		return err
@@ -1618,7 +1660,7 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 			for _, prefix := range prefixes {
 				prefixWalkCh := make(chan itemOrErr[ObjectInfo], 100)
 				if err := api.Walk(ctx, r.Source.Bucket, prefix, prefixWalkCh, WalkOptions{
-					Filter:   selectObj,
+					Filter:   r.selectFile,
 					AskDisks: walkQuorum,
 				}); err != nil {
 					cancelCause(batchListingError(err))

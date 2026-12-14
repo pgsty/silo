@@ -103,20 +103,9 @@ func (api adminAPIHandlers) AddTierHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Refresh from the disk in case we had missed notifications about edits from peers.
-	if err := globalTierConfigMgr.Reload(ctx, objAPI); err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
-	err = globalTierConfigMgr.Add(ctx, cfg, ignoreInUse)
-	if err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
-	err = globalTierConfigMgr.Save(ctx, objAPI)
-	if err != nil {
+	if err := globalTierConfigMgr.update(ctx, objAPI, cfg.Name, func(next *TierConfigMgr) error {
+		return next.Add(ctx, cfg, ignoreInUse)
+	}); err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 		return
 	}
@@ -168,18 +157,9 @@ func (api adminAPIHandlers) EditTierHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Refresh from the disk in case we had missed notifications about edits from peers.
-	if err := globalTierConfigMgr.Reload(ctx, objAPI); err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
-	if err := globalTierConfigMgr.Edit(ctx, scName, creds); err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
-	if err := globalTierConfigMgr.Save(ctx, objAPI); err != nil {
+	if err := globalTierConfigMgr.update(ctx, objAPI, scName, func(next *TierConfigMgr) error {
+		return next.Edit(ctx, scName, creds)
+	}); err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 		return
 	}
@@ -200,17 +180,9 @@ func (api adminAPIHandlers) RemoveTierHandler(w http.ResponseWriter, r *http.Req
 	tier := vars["tier"]
 	force := r.Form.Get("force") == "true"
 
-	if err := globalTierConfigMgr.Reload(ctx, objAPI); err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
-	if err := globalTierConfigMgr.Remove(ctx, tier, force); err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
-	if err := globalTierConfigMgr.Save(ctx, objAPI); err != nil {
+	if err := globalTierConfigMgr.update(ctx, objAPI, tier, func(next *TierConfigMgr) error {
+		return next.Remove(ctx, tier, force)
+	}); err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 		return
 	}
