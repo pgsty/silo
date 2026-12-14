@@ -3087,7 +3087,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	}
 
 	// Keep the archive size check, then budget the extracted objects against
-	// the same available space. The archive itself is never stored.
+	// the same available space. Only entries count towards bucket usage.
 	limit, err := checkBucketQuotaHard(ctx, bucket, size)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -3371,7 +3371,31 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return nil
 	}
 
-	err = untar(ctx, hreader, putObjectTar, opts)
+	// A digest in the request headers covers the entire upload. Verify it
+	// before untar can publish the first entry. Chunked uploads with only
+	// a trailing checksum can still stream directly into untar.
+	body := &snowballBody{src: hreader}
+	var archive io.Reader = body
+	checksum := hreader.ContentCRCType()
+	if size > 0 && (md5hex != "" || sha256hex != "" || (checksum.IsSet() && !checksum.Trailing())) {
+		staged, err := body.stage(ctx, objectAPI)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		defer staged.Close()
+		archive = staged
+	}
+
+	err = untar(ctx, archive, putObjectTar, opts)
+	// The tar end marker can precede padding, the last chunk and trailers.
+	// Finish the upload before returning its ETag and checksum. Preserve
+	// the original body error even if a decoder buffered or wrapped it.
+	if body.err != nil && body.err != io.EOF {
+		err = body.err
+	} else if err == nil && body.err == nil {
+		_, err = io.Copy(io.Discard, body)
+	}
 	if code := APIErrorCode(tarS3Err.Load()); code != ErrNone {
 		s3Err = code
 		if err == nil {

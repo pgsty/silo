@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"compress/bzip2"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -35,7 +36,9 @@ import (
 	"github.com/klauspost/compress/s2"
 	"github.com/klauspost/compress/zstd"
 	gzip "github.com/klauspost/pgzip"
+	"github.com/minio/minio/internal/hash"
 	xioutil "github.com/minio/minio/internal/ioutil"
+	"github.com/minio/sio"
 	"github.com/pierrec/lz4/v4"
 )
 
@@ -96,6 +99,77 @@ var magicHeaders = []struct {
 		header: []byte{0x42, 0x5a, 'h'},
 		f:      formatBZ2,
 	},
+}
+
+// snowballBody remembers the terminal read, including an error returned
+// together with the last bytes. A chunk decoder must not be read past EOF.
+type snowballBody struct {
+	src *hash.Reader
+	err error
+}
+
+func (b *snowballBody) Read(p []byte) (n int, err error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	n, b.err = b.src.Read(p)
+	return n, b.err
+}
+
+// stage keeps the archive in temporary storage with a per-request key.
+// Only a complete, verified upload may be opened for extraction.
+func (b *snowballBody) stage(ctx context.Context, obj ObjectLayer) (*GetObjectReader, error) {
+	var key [32]byte
+	rand.Read(key[:])
+	cfg := sio.Config{Key: key[:], MinVersion: sio.Version20}
+	sealed, err := sio.EncryptReader(b, cfg)
+	if err != nil {
+		return nil, err
+	}
+	info := ObjectInfo{Bucket: minioMetaTmpBucket, Name: mustGetUUID(), Size: b.src.Size()}
+	size := info.EncryptedSize()
+	data, err := hash.NewReader(ctx, sealed, size, "", "", size)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := ObjectOptions{NoAuditLog: true}
+	remove := func() {
+		_, err := obj.DeleteObject(context.WithoutCancel(ctx), info.Bucket, info.Name, opts)
+		if err != nil && !isErrObjectNotFound(err) {
+			internalLogIf(ctx, err)
+		}
+	}
+
+	_, err = obj.PutObject(ctx, info.Bucket, info.Name, NewPutObjReader(data), opts)
+	// hash.Reader checks the supplied digests on EOF. Do not rely on
+	// PutObject alone to propagate the final read error.
+	switch {
+	case b.err != nil && b.err != io.EOF:
+		err = b.err
+	case err == nil && b.err == nil:
+		err = IncompleteBody{}
+	}
+	if err != nil {
+		remove()
+		return nil, err
+	}
+
+	stored, err := obj.GetObjectNInfo(ctx, info.Bucket, info.Name, nil, nil, opts)
+	cleanup := func() {
+		stored.Close() // Release the read lock before deleting the object.
+		remove()
+	}
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	archive, err := sio.DecryptReader(stored, cfg)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	return NewGetObjectReaderFromReader(archive, info, opts, cleanup)
 }
 
 type untarOptions struct {
