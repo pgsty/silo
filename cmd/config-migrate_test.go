@@ -30,6 +30,7 @@ import (
 
 	"github.com/minio/minio/internal/config"
 	xldap "github.com/minio/minio/internal/config/identity/ldap"
+	"github.com/minio/minio/internal/config/identity/openid"
 	"github.com/minio/minio/internal/config/notify"
 	"github.com/minio/minio/internal/event/target"
 )
@@ -265,19 +266,92 @@ func TestInitConfigSubsystemReturnsLegacyDatabaseTargetError(t *testing.T) {
 	}
 }
 
-func TestServerConfigLDAPProxyMigration(t *testing.T) {
+func newServerConfigTestStore(t *testing.T) ObjectLayer {
+	t.Helper()
 	// prepareFS loads the single-drive defaults into the global storage class.
 	setTestStandardParity(t, 0)
-	ctx := t.Context()
-	obj, dir, err := prepareFS(ctx)
+	obj, dir, err := prepareFS(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
-	defer obj.Shutdown(context.Background())
 	oldDir := globalConfigDir
 	globalConfigDir = &ConfigDir{path: t.TempDir()}
-	defer func() { globalConfigDir = oldDir }()
+	t.Cleanup(func() {
+		globalConfigDir = oldDir
+		_ = obj.Shutdown(context.Background())
+		_ = os.RemoveAll(dir)
+	})
+	return obj
+}
+
+func TestServerConfigOpenIDMigration(t *testing.T) {
+	ctx := t.Context()
+	obj := newServerConfigTestStore(t)
+	file := path.Join(minioConfigPrefix, minioConfigFile)
+	encode := func(cfg config.Config) []byte {
+		t.Helper()
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	check := func(name string, before, want []byte) {
+		t.Run(name, func(t *testing.T) {
+			if err := saveConfig(ctx, obj, file, before); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 2 {
+				wrote := false
+				store := &hookBeforeWrite{ObjectLayer: obj, key: file, before: func() { wrote = true }}
+				if _, err := readConfigWithoutMigrate(ctx, store); err != nil {
+					t.Fatal(err)
+				}
+				if wrote != (i == 0 && !bytes.Equal(before, want)) {
+					t.Fatalf("load %d: unexpected write status %t", i, wrote)
+				}
+				got, err := readConfig(ctx, obj, file)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("load %d: got %s, want %s, err %v", i, got, want, err)
+				}
+			}
+		})
+	}
+
+	const subSys = config.IdentityOpenIDSubSys
+	for _, key := range []string{openid.UserIDClaim, openid.UserReadableClaim} {
+		check(key, encode(config.Config{subSys: {"named": {{Key: key}}}}),
+			encode(config.Config{subSys: {"named": {}}}))
+	}
+	disk := config.Config{
+		subSys: {
+			config.Default: {{Key: openid.UserIDClaim}, {Key: openid.UserReadableClaim}},
+			"named":        {{Key: openid.UserIDClaim}, {Key: openid.UserReadableClaim, Value: "name"}},
+			"duplicate":    {{Key: openid.UserIDClaim}, {Key: openid.UserIDClaim, Value: "uid"}},
+		},
+		"other": {config.Default: {{Key: openid.UserIDClaim}}},
+	}
+	before := encode(disk)
+	disk[subSys][config.Default] = config.KVS{}
+	disk[subSys]["named"] = disk[subSys]["named"][1:]
+	check("OpenID only", before, encode(disk))
+	noncanonical := append(before, '\n')
+	check("noncanonical JSON", noncanonical, noncanonical)
+
+	disk[subSys]["named"] = append(disk[subSys]["named"], config.KV{Key: openid.UserIDClaim})
+	disk[subSys][config.Default] = config.KVS{{Key: openid.UserIDClaim}, {Key: openid.UserIDClaim, Value: "uid"}}
+	ambiguous := encode(disk)
+	check("duplicate default claim", ambiguous, ambiguous)
+	disk[subSys][config.Default] = config.KVS{}
+	disk[config.IdentityLDAPSubSys] = map[string]config.KVS{config.Default: {{Key: xldap.STSTrustedProxies}}}
+	disk[ldapProxyStorage] = map[string]config.KVS{config.Default: {{Key: xldap.STSTrustedProxies, Value: "192.0.2.7/32"}}}
+	conflict := encode(disk)
+	check("LDAP conflict", conflict, conflict)
+}
+
+func TestServerConfigLDAPProxyMigration(t *testing.T) {
+	ctx := t.Context()
+	obj := newServerConfigTestStore(t)
 
 	// Simulate the previous writer, including a subsystem not registered
 	// in this binary. Migration must not save the merged runtime config.
@@ -315,7 +389,7 @@ func TestServerConfigLDAPProxyMigration(t *testing.T) {
 	}
 	// A second node that read the original data may not overwrite a
 	// concurrent write. Restarting must not rewrite an upgraded object.
-	if err := migrateLDAPProxyConfig(ctx, obj, before, initial); !isErrPreconditionFailed(err) {
+	if err := migrateServerConfigForLegacyReaders(ctx, obj, before, initial); !isErrPreconditionFailed(err) {
 		t.Fatalf("stale migration was not rejected: %v", err)
 	}
 	if _, err := readConfigWithoutMigrate(ctx, obj); err != nil {
@@ -330,8 +404,9 @@ func TestServerConfigLDAPProxyMigration(t *testing.T) {
 	// Move it back exactly once, so a released SILO can also read the list.
 	const allowed = "192.0.2.7/32"
 	old := config.Config{
-		config.IdentityLDAPSubSys: {config.Default: {{Key: config.Comment, Value: "keep"}}},
-		ldapProxyStorage:          {config.Default: {{Key: xldap.STSTrustedProxies, Value: allowed}}},
+		config.IdentityLDAPSubSys:   {config.Default: {{Key: config.Comment, Value: "keep"}}},
+		ldapProxyStorage:            {config.Default: {{Key: xldap.STSTrustedProxies, Value: allowed}}},
+		config.IdentityOpenIDSubSys: {"named": {{Key: openid.UserReadableClaim}}},
 	}
 	data, err := json.Marshal(old)
 	if err != nil {
@@ -350,6 +425,9 @@ func TestServerConfigLDAPProxyMigration(t *testing.T) {
 		if err != nil || json.Unmarshal(raw, &stored) != nil || stored[ldapProxyStorage] != nil ||
 			stored[config.IdentityLDAPSubSys][config.Default].Get(xldap.STSTrustedProxies) != allowed {
 			t.Fatalf("proxy setting not readable on rollback: %v", err)
+		}
+		if _, present := stored[config.IdentityOpenIDSubSys]["named"].Lookup(openid.UserReadableClaim); present {
+			t.Fatal("proxy migration left an empty OpenID claim for a second rewrite")
 		}
 		if i > 0 && !info.ModTime.Equal(migrated.ModTime) {
 			t.Fatal("restart rewrote the explicit list")

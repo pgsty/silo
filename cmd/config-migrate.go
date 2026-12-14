@@ -50,21 +50,16 @@ func Load(configFile string, data any) (quick.Config, error) {
 	return quick.LoadConfig(configFile, globalEtcdClient, data)
 }
 
-// Earlier SILO builds wrote the LDAP proxy key even on fresh disks. Only
-// rewrite the exact config we read, without merged defaults, environment
-// overrides, or losing unrecognized fields. A concurrent edit wins.
-func migrateLDAPProxyConfig(ctx context.Context, objAPI ObjectLayer, data []byte, info ObjectInfo) error {
-	if info.ETag == "" || !bytes.Contains(data, []byte(xldap.STSTrustedProxies)) {
+// Normalize LDAP and OpenID settings in one conditional write of the exact
+// config we read, without merged defaults or environment overrides.
+func migrateServerConfigForLegacyReaders(ctx context.Context, objAPI ObjectLayer, data []byte, info ObjectInfo) error {
+	if info.ETag == "" || (!bytes.Contains(data, []byte(xldap.STSTrustedProxies)) &&
+		!bytes.Contains(data, []byte(openid.UserIDClaim)) && !bytes.Contains(data, []byte(openid.UserReadableClaim))) {
 		return nil
 	}
 	var disk config.Config
 	if err := json.Unmarshal(data, &disk); err != nil {
 		return err
-	}
-	_, extension := disk[ldapProxyStorage]
-	value, inline := disk[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies)
-	if !extension && (!inline || value != "") {
-		return nil
 	}
 	// Only normalize the canonical JSON produced by the previous writer.
 	original, err := json.Marshal(disk)
@@ -73,14 +68,15 @@ func migrateLDAPProxyConfig(ctx context.Context, objAPI ObjectLayer, data []byte
 	}
 	// Only migrate an unambiguous extension. Do not rewrite a conflict,
 	// including an inline reset next to an older list.
+	_, extension := disk[ldapProxyStorage]
 	if extension && !restoreLDAPProxySetting(disk) {
 		return nil
 	}
-	projected := serverConfigForStorage(disk)
-	if _, remains := projected[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); !extension && remains {
+	changed := omitEmptyConfigDefaults(disk)
+	if !changed && !extension {
 		return nil
 	}
-	return writeServerConfig(ctx, objAPI, projected, ObjectOptions{
+	return writeServerConfig(ctx, objAPI, disk, ObjectOptions{
 		MaxParity: true, HasIfMatch: true,
 		CheckPrecondFn: func(current ObjectInfo) bool {
 			return current.ETag != info.ETag || !current.ModTime.Equal(info.ModTime)
@@ -143,13 +139,13 @@ func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.C
 		newCfg, err := readServerConfig(ctx, objAPI, data)
 		if err == nil {
 			if canRewrite {
-				err := migrateLDAPProxyConfig(ctx, objAPI, data, info)
+				err := migrateServerConfigForLegacyReaders(ctx, objAPI, data, info)
 				if isErrPreconditionFailed(err) || isErrObjectNotFound(err) || isErrVersionNotFound(err) {
 					return readServerConfig(ctx, objAPI, nil)
 				}
 				if err != nil {
 					// Compatibility maintenance must not prevent startup on a readable store.
-					configLogIf(ctx, fmt.Errorf("unable to normalize LDAP proxy configuration for legacy readers: %w", err))
+					configLogIf(ctx, fmt.Errorf("unable to normalize server configuration for legacy readers: %w", err))
 				}
 			}
 			return newCfg, nil

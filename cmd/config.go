@@ -31,6 +31,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/config"
 	xldap "github.com/minio/minio/internal/config/identity/ldap"
+	"github.com/minio/minio/internal/config/identity/openid"
 	"github.com/minio/minio/internal/kms"
 )
 
@@ -135,29 +136,59 @@ func saveServerConfigHistory(ctx context.Context, objAPI ObjectLayer, kv []byte)
 // recognize an explicit proxy list in identity_ldap.
 const ldapProxyStorage = "silo_identity_ldap"
 
-// Omit the empty default, which unmodified MinIO rejects even with LDAP
-// disabled. Preserve explicit lists where previous SILO can read and edit
-// them. Never retain a second copy that could outlive an explicit reset.
+// Copy only the maps whose entries may change. The live config can share
+// KVS backing arrays with the registered defaults.
 func serverConfigForStorage(cfg config.Config) config.Config {
-	targets := cfg[config.IdentityLDAPSubSys]
-	kvs := targets[config.Default]
-	proxies, ok := kvs.LookupKV(xldap.STSTrustedProxies)
-	if !ok || proxies.Value != "" {
-		return cfg
+	disk := maps.Clone(cfg)
+	for _, subSys := range []string{config.IdentityLDAPSubSys, config.IdentityOpenIDSubSys} {
+		if targets, ok := cfg[subSys]; ok {
+			disk[subSys] = maps.Clone(targets)
+		}
 	}
-	// New can share its KVS backing arrays with the registered defaults.
-	kvs = kvs.Clone()
-	kvs.Delete(proxies.Key)
-	if _, duplicate := kvs.Lookup(proxies.Key); duplicate {
-		// Do not expose a shadowed allowlist in malformed input.
-		return cfg
+	omitEmptyConfigDefaults(disk)
+	return disk
+}
+
+// Older MinIO readers reject these keys even when the provider is disabled.
+// Only omit unique, empty defaults. Removing the first occurrence of a
+// duplicate could expose a shadowed value.
+func omitEmptyConfigDefaults(disk config.Config) bool {
+	omit := func(targets map[string]config.KVS, target, key string) bool {
+		kvs := targets[target]
+		if v, ok := kvs.Lookup(key); !ok || v != "" {
+			return false
+		}
+		kvs = kvs.Clone()
+		kvs.Delete(key)
+		if _, duplicate := kvs.Lookup(key); duplicate {
+			return false
+		}
+		targets[target] = kvs
+		return true
 	}
-	cfg = maps.Clone(cfg)
-	targets = maps.Clone(targets)
-	targets[config.Default] = kvs
-	cfg[config.IdentityLDAPSubSys] = targets
-	delete(cfg, ldapProxyStorage)
-	return cfg
+
+	changed := omit(disk[config.IdentityLDAPSubSys], config.Default, xldap.STSTrustedProxies)
+	if changed {
+		// Never retain a second copy that could outlive an explicit reset.
+		delete(disk, ldapProxyStorage)
+	}
+	targets := disk[config.IdentityOpenIDSubSys]
+	for _, key := range []string{openid.UserIDClaim, openid.UserReadableClaim} {
+		if omit(targets, config.Default, key) {
+			changed = true
+		}
+		// Config.Merge can fill missing named keys from the configured
+		// default target. Keep explicit blanks if that key remains there.
+		if _, present := targets[config.Default].Lookup(key); present {
+			continue
+		}
+		for target := range targets {
+			if omit(targets, target, key) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // Read the extension only alongside its LDAP configuration. An inline
