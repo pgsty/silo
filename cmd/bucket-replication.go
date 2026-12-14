@@ -811,6 +811,13 @@ func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationI
 	return rinfo
 }
 
+// isSnowballExtractMetadata matches the upload directive in both forms accepted
+// by the SDK, which adds X-Amz-Meta- to bare metadata keys. Omit it from replica
+// writes and comparisons so a replica stays in sync without this directive.
+func isSnowballExtractMetadata(key string) bool {
+	return equals(key, xhttp.AmzSnowballExtract, strings.TrimPrefix(xhttp.AmzSnowballExtract, "X-Amz-Meta-"))
+}
+
 func getCopyObjMetadata(oi ObjectInfo, sc string) map[string]string {
 	meta := make(map[string]string, len(oi.UserDefined))
 	for k, v := range oi.UserDefined {
@@ -818,7 +825,7 @@ func getCopyObjMetadata(oi ObjectInfo, sc string) map[string]string {
 			continue
 		}
 
-		if equals(k, xhttp.AmzBucketReplicationStatus, xhttp.AmzObjectTagging) {
+		if equals(k, xhttp.AmzBucketReplicationStatus, xhttp.AmzObjectTagging) || isSnowballExtractMetadata(k) {
 			continue
 		}
 
@@ -954,7 +961,7 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 			if stringsHasPrefixFold(k, ReservedMetadataPrefixLower) {
 				continue
 			}
-			if isStandardHeader(k) {
+			if isStandardHeader(k) || isSnowballExtractMetadata(k) {
 				continue
 			}
 		}
@@ -1149,7 +1156,7 @@ func getReplicationAction(oi1 ObjectInfo, oi2 minio.ObjectInfo, opType replicati
 	// compare metadata on both maps to see if meta is identical
 	compareMeta1 := make(map[string]string)
 	for k, v := range oi1.UserDefined {
-		if emptyLockValue(k, v) {
+		if emptyLockValue(k, v) || isSnowballExtractMetadata(k) {
 			continue
 		}
 		var found bool
@@ -1168,7 +1175,7 @@ func getReplicationAction(oi1 ObjectInfo, oi2 minio.ObjectInfo, opType replicati
 	compareMeta2 := make(map[string]string)
 	for k, v := range oi2.Metadata {
 		val := strings.Join(v, ",")
-		if emptyLockValue(k, val) {
+		if emptyLockValue(k, val) || isSnowballExtractMetadata(k) {
 			continue
 		}
 		var found bool

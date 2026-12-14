@@ -738,6 +738,59 @@ func newMatchingReplicationPair() (ObjectInfo, minio.ObjectInfo) {
 	return src, tgt
 }
 
+func TestReplicationOmitsSnowballExtractMetadata(t *testing.T) {
+	const keep = "X-Amz-Meta-Snowball-Auto-Extract-Note"
+	for _, key := range []string{
+		xhttp.AmzSnowballExtract,
+		strings.ToLower(xhttp.AmzSnowballExtract),
+		"Snowball-Auto-Extract",
+		"sNoWbAlL-aUtO-eXtRaCt",
+	} {
+		t.Run(key, func(t *testing.T) {
+			src, dst := newMatchingReplicationPair()
+			src.UserDefined[key] = "true"
+			src.UserDefined[keep] = "archive"
+			opts, _, err := putReplicationOpts(t.Context(), "", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(opts.UserMetadata, map[string]string{keep: "archive"}) {
+				t.Errorf("unexpected PUT metadata: %v", opts.UserMetadata)
+			}
+			if hdr := opts.Header(); hdr.Values(xhttp.AmzSnowballExtract) != nil || hdr.Get(keep) != "archive" {
+				t.Errorf("unexpected PUT headers: %v", hdr)
+			}
+			batch, _, err := batchReplicationOpts(t.Context(), "", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(batch.UserMetadata, opts.UserMetadata) {
+				t.Errorf("batch metadata = %v, want %v", batch.UserMetadata, opts.UserMetadata)
+			}
+			meta := getCopyObjMetadata(src, "")
+			if _, ok := meta[key]; ok || meta[keep] != "archive" {
+				t.Errorf("unexpected COPY metadata: %v", meta)
+			}
+			if src.UserDefined[key] != "true" {
+				t.Error("replication modified source metadata")
+			}
+
+			dst.Metadata.Set(keep, "archive")
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateNone {
+				t.Errorf("matching metadata: got %s, want %s", got, replicateNone)
+			}
+			dst.Metadata.Set(xhttp.AmzSnowballExtract, "false")
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateNone {
+				t.Errorf("legacy replica: got %s, want %s", got, replicateNone)
+			}
+			dst.Metadata.Del(keep)
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateMetadata {
+				t.Errorf("missing user metadata: got %s, want %s", got, replicateMetadata)
+			}
+		})
+	}
+}
+
 func TestReplicationObjectTags(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
