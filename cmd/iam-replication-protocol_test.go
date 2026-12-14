@@ -6,6 +6,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
 )
 
 func TestIAMRevisionProtocolDoesNotFallBackToLegacy(t *testing.T) {
@@ -191,5 +193,85 @@ func TestIAMPolicyDeleteWireRoundTrip(t *testing.T) {
 	mustIAM(t, err)
 	if !r.Deleted || !r.timestamp().Equal(stamp) {
 		t.Fatal("lost policy tombstone")
+	}
+}
+
+func TestIAMUserReplicationStatusSnapshot(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	const key = "snapshot-user"
+	req := madmin.AddOrUpdateUserReq{SecretKey: "snapshot-user-secret", Status: madmin.AccountEnabled}
+	_, err := sys.CreateUser(ctx, key, req)
+	mustIAM(t, err)
+	at, err := sys.SetUserStatus(ctx, key, madmin.AccountDisabled)
+	mustIAM(t, err)
+
+	edit := &madmin.SRIAMUser{AccessKey: key, UserReq: &madmin.AddOrUpdateUserReq{Status: madmin.AccountDisabled}}
+	item, err := globalSiteReplicationSys.replicationItem(ctx, madmin.SRIAMItem{
+		Type: madmin.SRIAMItemIAMUser, IAMUser: edit, UpdatedAt: at,
+	})
+	mustIAM(t, err)
+	if edit.UserReq.SecretKey != "" {
+		t.Fatal("building the snapshot changed the caller's status request")
+	}
+	if item.IAMUser == nil || item.IAMUser.UserReq == nil || item.IAMUser.UserReq.Status != madmin.AccountDisabled {
+		t.Fatal("snapshot did not carry the disabled status")
+	}
+
+	// A new peer should need only the latest item.
+	data, err := json.Marshal(item)
+	mustIAM(t, err)
+	var received iamReplicationItem
+	mustIAM(t, json.Unmarshal(data, &received))
+	peerCtx, peer, _ := prepareIAMRevisionFixture(t)
+	mustIAM(t, applyIAMReplicationItem(peerCtx, received))
+	u, ok := peer.store.GetUser(key)
+	if !ok || u.Credentials.SecretKey != req.SecretKey || u.Credentials.Status != auth.AccountOff || !u.UpdatedAt.Equal(at) {
+		t.Fatal("peer did not store the complete user at the status revision")
+	}
+}
+
+func TestIAMUserReplicationCurrentRevision(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	key := f.parent.AccessKey
+	at, err := f.sys.SetUserStatus(f.ctx, key, madmin.AccountDisabled)
+	mustIAM(t, err)
+	edit := madmin.SRIAMItem{
+		Type: madmin.SRIAMItemIAMUser, UpdatedAt: at,
+		IAMUser: &madmin.SRIAMUser{AccessKey: key, UserReq: &madmin.AddOrUpdateUserReq{Status: madmin.AccountDisabled}},
+	}
+
+	// Another node writes to the same store while the sender still has
+	// the disabled user in its cache.
+	other := f.sibling(t)
+	mustIAM(t, other.DeleteUser(f.ctx, key, regUser))
+	if _, err = globalSiteReplicationSys.replicationItem(f.ctx, edit); !errors.Is(err, errIAMStaleUpdate) {
+		t.Fatalf("edit after deletion returned %v, want a stale update", err)
+	}
+	deleted, err := loadIAMRevision(f.ctx, other, getUserIdentityPath(key, regUser))
+	mustIAM(t, err)
+	req := madmin.AddOrUpdateUserReq{SecretKey: "snapshot-new-secret", Status: madmin.AccountEnabled}
+	recreated, err := other.AddUser(f.ctx, key, req)
+	mustIAM(t, err)
+
+	item, err := globalSiteReplicationSys.replicationItem(f.ctx, edit)
+	mustIAM(t, err)
+	if item.IAMUser == nil || item.IAMUser.AccessKey != key || item.IAMUser.UserReq == nil || *item.IAMUser.UserReq != req {
+		t.Fatal("snapshot did not carry the recreated user")
+	}
+	if !item.UpdatedAt.Equal(recreated) || deleted.RevokedBefore.IsZero() || !item.RevokedBefore.Equal(deleted.RevokedBefore) {
+		t.Fatal("snapshot did not carry the recreated user's revision and revocation boundary")
+	}
+}
+
+func TestIAMUserReplicationRequiresSecret(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	const key = "incomplete-user"
+	u := newUserIdentity(auth.Credentials{AccessKey: key, Status: auth.AccountOn})
+	mustIAM(t, sys.store.saveIAMConfig(ctx, &u, getUserIdentityPath(key, regUser)))
+	_, err := globalSiteReplicationSys.replicationItem(ctx, madmin.SRIAMItem{
+		Type: madmin.SRIAMItemIAMUser, IAMUser: &madmin.SRIAMUser{AccessKey: key}, UpdatedAt: u.UpdatedAt,
+	})
+	if !errors.Is(err, auth.ErrInvalidSecretKeyLength) {
+		t.Fatalf("incomplete stored user returned %v, want invalid secret key length", err)
 	}
 }

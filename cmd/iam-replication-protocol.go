@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
@@ -252,17 +253,42 @@ func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SR
 		applyIAMBoundaryEnvelope(&out, r)
 	}
 	if item.Type == madmin.SRIAMItemIAMUser && item.IAMUser != nil {
-		r, err := loadIAMRevision(ctx, globalIAMSys.store, getUserIdentityPath(item.IAMUser.AccessKey, regUser))
-		if err != nil {
-			return out, err
-		}
+		key := item.IAMUser.AccessKey
 		if item.IAMUser.IsDeleteReq {
+			r, err := loadIAMRevision(ctx, globalIAMSys.store, getUserIdentityPath(key, regUser))
+			if err != nil {
+				return out, err
+			}
 			applyIAMBoundaryEnvelope(&out, r)
 		} else {
-			if r.Deleted || r.timestamp().After(item.UpdatedAt) {
+			// Peers order whole users by revision. Even a status edit must
+			// carry the secret and status from the same stored revision.
+			stored := make(map[string]UserIdentity, 1)
+			err := globalIAMSys.store.loadUser(ctx, key, regUser, stored)
+			if err != nil && !errors.Is(err, errNoSuchUser) {
+				return out, err
+			}
+			u, ok := stored[key]
+			if !ok {
 				return out, errIAMStaleUpdate
 			}
-			out.RevokedBefore = r.RevokedBefore
+			// An empty secret would be interpreted as a status-only edit.
+			if !auth.IsSecretKeyValid(u.Credentials.SecretKey) {
+				return out, auth.ErrInvalidSecretKeyLength
+			}
+			status := madmin.AccountEnabled
+			if u.Credentials.Status == auth.AccountOff {
+				status = madmin.AccountDisabled
+			}
+			out.IAMUser = &madmin.SRIAMUser{
+				AccessKey: key,
+				UserReq: &madmin.AddOrUpdateUserReq{
+					SecretKey: u.Credentials.SecretKey,
+					Status:    status,
+				},
+			}
+			out.UpdatedAt = u.UpdatedAt
+			out.RevokedBefore = u.RevokedBefore
 		}
 	}
 	return out, nil
