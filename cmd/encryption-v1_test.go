@@ -124,6 +124,21 @@ var decryptObjectMetaTests = []struct {
 		request: &http.Request{Header: http.Header{xhttp.AmzServerSideEncryptionCustomerAlgorithm: []string{xhttp.AmzEncryptionAES}}},
 		expErr:  errObjectTampered,
 	},
+	{
+		info:    ObjectInfo{IsDir: true, UserDefined: map[string]string{crypto.MetaSealedKeySSEC: ""}},
+		request: &http.Request{Method: http.MethodGet},
+		expErr:  errEncryptedObject,
+	},
+	{
+		info:    ObjectInfo{IsDir: true, UserDefined: map[string]string{crypto.MetaSealedKeyS3: ""}},
+		request: &http.Request{Method: http.MethodHead},
+		expErr:  nil,
+	},
+	{
+		info:    ObjectInfo{IsDir: true},
+		request: &http.Request{Method: http.MethodGet, Header: http.Header{xhttp.AmzServerSideEncryptionCustomerAlgorithm: []string{xhttp.AmzEncryptionAES}}},
+		expErr:  nil,
+	},
 }
 
 func TestDecryptObjectInfo(t *testing.T) {

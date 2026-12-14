@@ -104,6 +104,19 @@ func testAPIZeroByteSSECAuthenticatesKey(obj ObjectLayer, instanceType, bucketNa
 		t.Fatalf("%s: missing-key GET returned %d, want %d: %s", instanceType, rec.Code, http.StatusBadRequest, rec.Body.String())
 	}
 
+	dirObject := "ssec/directory/"
+	putCopyChecksumSource(t, apiRouter, credentials, bucketName, dirObject, nil, correctHeaders)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := ssecZeroByteRequest(t, apiRouter, credentials, method, bucketName, dirObject, correctHeaders)
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("%s: directory %s with key returned %d with %d bytes", instanceType, method, rec.Code, rec.Body.Len())
+		}
+		rec = ssecZeroByteRequest(t, apiRouter, credentials, method, bucketName, dirObject, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: directory %s without key returned %d, want %d", instanceType, method, rec.Code, http.StatusBadRequest)
+		}
+	}
+
 	nonEmptyObject := "ssec/one-byte"
 	putCopyChecksumSource(t, apiRouter, credentials, bucketName, nonEmptyObject, []byte{1}, correctHeaders)
 	if rec := ssecZeroByteRequest(t, apiRouter, credentials, http.MethodGet, bucketName, nonEmptyObject, wrongHeaders); rec.Code != http.StatusForbidden {
