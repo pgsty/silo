@@ -27,9 +27,10 @@ import (
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 )
 
-// Checks on CopyObject arguments, bucket and object.
+// CopyObject writes its destination under the same name rules as PutObject.
+// The source is an existing object and uses checkGetObjArgs.
 func checkCopyObjArgs(ctx context.Context, bucket, object string) error {
-	return checkBucketAndObjectNames(ctx, bucket, object)
+	return checkPutObjectArgs(ctx, bucket, object)
 }
 
 // Checks on GetObject arguments, bucket and object.

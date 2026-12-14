@@ -2108,7 +2108,12 @@ func (z *erasureServerPools) prepareCopyObject(ctx context.Context, srcBucket, s
 	if err := checkCopyObjArgs(ctx, dstBucket, dstObject); err != nil {
 		return copyObjectPlan{}, err
 	}
-	srcObject, dstObject = encodeDirObject(srcObject), encodeDirObject(dstObject)
+	return z.planCopyObject(ctx, srcBucket, encodeDirObject(srcObject), dstBucket, encodeDirObject(dstObject), srcInfo, srcOpts, dstOpts)
+}
+
+// planCopyObject takes validated, encoded names. The directory suffix added
+// for storage does not count toward the destination key length.
+func (z *erasureServerPools) planCopyObject(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (copyObjectPlan, error) {
 	sameObject := isStringEqual(pathJoin(srcBucket, srcObject), pathJoin(dstBucket, dstObject))
 	reference := sameObject && !copyRewritesObjectData(srcInfo.metadataOnly && !srcInfo.Legacy, srcOpts, dstOpts)
 	inPlace := reference && (dstOpts.VersionID != "" && srcOpts.VersionID == dstOpts.VersionID || !dstOpts.Versioned && srcOpts.VersionID == "")
@@ -2140,7 +2145,7 @@ func (z *erasureServerPools) prepareCopyObject(ctx context.Context, srcBucket, s
 }
 
 func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (objInfo ObjectInfo, err error) {
-	if err := checkCopyObjArgs(ctx, srcBucket, srcObject); err != nil {
+	if err := checkGetObjArgs(ctx, srcBucket, srcObject); err != nil {
 		return ObjectInfo{}, err
 	}
 	if err := checkCopyObjArgs(ctx, dstBucket, dstObject); err != nil {
@@ -2174,7 +2179,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 	}
 
 	if dstOpts.copyPlan == nil {
-		plan, err := z.prepareCopyObject(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
+		plan, err := z.planCopyObject(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
 		if err != nil {
 			return ObjectInfo{}, err
 		}

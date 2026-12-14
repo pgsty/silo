@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,55 @@ import (
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/kms"
 )
+
+func TestCopyObjectNameLimits(t *testing.T) {
+	ctx := t.Context()
+	z, bucket, router := ldCopyAPI(t, "pools")
+
+	// Measure the logical key independently of local filesystem path limits.
+	dir := strings.Repeat(strings.Repeat("d", 127)+"/", 8)
+	if err := checkCopyObjArgs(ctx, bucket, dir); err != nil {
+		t.Fatalf("1024-byte directory key: %v", err)
+	}
+	tooLong := strings.TrimSuffix(dir, "/") + "é" // 1024 runes, 1025 bytes
+	for _, tc := range []struct {
+		dst  string
+		want error
+	}{
+		{tooLong, ObjectNameTooLong{Bucket: bucket, Object: tooLong}},
+		{"/dst", ObjectNamePrefixAsSlash{Bucket: bucket, Object: "/dst"}},
+	} {
+		_, err := z.prepareCopyObject(ctx, bucket, "src", bucket, tc.dst, ObjectInfo{}, ObjectOptions{}, ObjectOptions{})
+		if err != tc.want {
+			t.Errorf("prepareCopyObject: got %v, want %v", err, tc.want)
+		}
+		// A supplied plan must still honor the destination checks.
+		_, err = z.CopyObject(ctx, bucket, "src", bucket, tc.dst, ObjectInfo{}, ObjectOptions{}, ObjectOptions{copyPlan: &copyObjectPlan{}})
+		if err != tc.want {
+			t.Errorf("CopyObject: got %v, want %v", err, tc.want)
+		}
+	}
+
+	// Supply the reader for a legacy source. Exercise the full-length marker
+	// through placement wherever the filesystem accepts its encoded name.
+	marker := dir
+	if checkPathLength(encodeDirObject(dir)) == errFileNameTooLong {
+		marker = "marker/"
+	}
+	src := ObjectInfo{PutObjReader: ldReader(strings.NewReader(""), 0)}
+	if _, err := z.CopyObject(ctx, bucket, tooLong, bucket, marker, src, ObjectOptions{}, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := z.GetObjectInfo(ctx, bucket, marker, ObjectOptions{}); err != nil || !info.IsDir || info.Name != marker {
+		t.Fatalf("copied marker: name=%q, IsDir=%v, err=%v", info.Name, info.IsDir, err)
+	}
+
+	ldMustPut(t, z, bucket, "src", "data")
+	rec := ldCopyRequest(ctx, t, router, bucket, "src", tooLong, nil)
+	if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "KeyTooLongError" {
+		t.Fatalf("copy response: %d %s", rec.Code, rec.Body.String())
+	}
+}
 
 // Place uploaded versions in specific pools, while retaining the real HTTP
 // encryption/compression pipeline and the normal pools-layer copy operation.
