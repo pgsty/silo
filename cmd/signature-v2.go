@@ -35,21 +35,40 @@ import (
 	"github.com/minio/minio/internal/auth"
 )
 
-// Whitelist resource list that will be used in query string for signature-V2 calculation.
-//
-// This list should be kept alphabetically sorted, do not hastily edit.
+// resourceList defines the canonical order of SigV2 subresources.
+// Keep it sorted and include the subresources used by registerAPIRouter
+// for both header-signed and presigned requests. Preserve list-type as
+// an ordinary listing option for compatibility with legacy SigV2 clients.
 var resourceList = []string{
+	"accelerate",
 	"acl",
+	"analytics",
+	"attributes",
 	"cors",
 	"delete",
 	"encryption",
+	"events",
+	"intelligent-tiering",
+	"inventory",
+	"lambdaArn",
 	"legal-hold",
 	"lifecycle",
 	"location",
 	"logging",
+	"metadata",
+	"metrics",
 	"notification",
+	"object-lock",
+	"ownershipControls",
 	"partNumber",
 	"policy",
+	"policyStatus",
+	"publicAccessBlock",
+	"replication",
+	"replication-check",
+	"replication-metrics",
+	"replication-reset",
+	"replication-reset-status",
 	"requestPayment",
 	"response-cache-control",
 	"response-content-disposition",
@@ -57,6 +76,7 @@ var resourceList = []string{
 	"response-content-language",
 	"response-content-type",
 	"response-expires",
+	"restore",
 	"retention",
 	"select",
 	"select-type",

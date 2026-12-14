@@ -25,7 +25,10 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"testing"
+
+	"github.com/minio/mux"
 
 	xhttp "github.com/minio/minio/internal/http"
 )
@@ -43,6 +46,37 @@ func TestResourceListSorting(t *testing.T) {
 	}
 }
 
+func TestV2RouterSubresources(t *testing.T) {
+	router := mux.NewRouter()
+	registerAPIRouter(router)
+	var visited int
+	err := router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		templates, err := route.GetQueriesTemplates()
+		if err != nil {
+			// A valid route without query matchers also returns an error here.
+			return route.GetError()
+		}
+		visited += len(templates)
+		for _, tmpl := range templates {
+			key, _, _ := strings.Cut(tmpl, "=")
+			want := "/bucket?" + key
+			if key == "list-type" {
+				want = "/bucket"
+			}
+			if got := canonicalizedResourceV2("/bucket", url.Values{key: {""}}); got != want {
+				t.Errorf("route query %q: got %q, want %q", tmpl, got, want)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if visited == 0 {
+		t.Fatal("no query templates found in the S3 router")
+	}
+}
+
 func TestCanonicalizedResourceV2(t *testing.T) {
 	const resource = "/bucket/month%20end"
 	for _, tc := range []struct {
@@ -51,6 +85,11 @@ func TestCanonicalizedResourceV2(t *testing.T) {
 	}{
 		{"", resource},
 		{"prefix=R%26D", resource},
+		{"versionId=2&attributes", resource + "?attributes&versionId=2"},
+		{"list-type=2&metadata=true&prefix=logs", resource + "?metadata=true"},
+		{"versions&metadata=true", resource + "?metadata=true&versions"},
+		{"versionId=2&restore=", resource + "?restore&versionId=2"},
+		{"events=s3%3AObjectRemoved%3A%2A&prefix=logs&events=s3%3AObjectCreated%3A%2A", resource + "?events=s3:ObjectRemoved:*&events=s3:ObjectCreated:*"},
 		{"uploads&acl=", resource + "?acl&uploads"},
 		{"response-content-type=text%2Fplain%3B+charset%3Dutf-8", resource + "?response-content-type=text/plain; charset=utf-8"},
 		{"versionId=a%2Bb%2526", resource + "?versionId=a+b%26"},
@@ -69,6 +108,7 @@ func TestCanonicalizedResourceV2(t *testing.T) {
 
 func TestParseV2QueryInvalid(t *testing.T) {
 	for _, rawQuery := range []string{
+		"events=R%26D",
 		"acl&prefix=%",
 		"versionId=R%26D&versionId=final",
 		"versionId=draft&versionId=R%26D",
@@ -231,6 +271,53 @@ func signAndAuthenticateV2(t *testing.T, r *http.Request, presigned bool) APIErr
 	r.RequestURI = r.URL.RequestURI()
 	r.Form = r.URL.Query()
 	return isReqAuthenticatedV2(r)
+}
+
+func TestV2SubresourceSignatures(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	cred := globalActiveCred
+	now := UTCNow()
+	for _, presigned := range []bool{false, true} {
+		for _, query := range []string{"replication", "list-type=2&prefix=logs"} {
+			r := httptest.NewRequest(http.MethodGet, "/bucket?"+query, nil)
+			if got := signAndAuthenticateV2(t, r, presigned); got != ErrNone {
+				t.Errorf("presigned=%t query=%q: got %s, want success", presigned, query, niceError(got))
+			}
+		}
+
+		// Use literal canonical resources so the expected signatures are
+		// independent of the server's resourceList in both modes.
+		date := now.Format(http.TimeFormat)
+		if presigned {
+			date = fmt.Sprint(now.Unix() + 600)
+		}
+		for _, tc := range []struct {
+			query, resource string
+			want            APIErrorCode
+		}{
+			{"replication", "/bucket", ErrSignatureDoesNotMatch},
+			{"events=s3:ObjectCreated:*", "/bucket?events=s3:ObjectCreated:*", ErrNone},
+			{"events=s3:ObjectCreated:*", "/bucket?events=s3:ObjectRemoved:*", ErrSignatureDoesNotMatch},
+		} {
+			r := httptest.NewRequest(http.MethodGet, "/bucket?"+tc.query, nil)
+			sig := calculateSignatureV2("GET\n\n\n"+date+"\n"+tc.resource, cred.SecretKey)
+			if presigned {
+				q := r.URL.Query()
+				q.Set(xhttp.AmzAccessKeyID, cred.AccessKey)
+				q.Set(xhttp.Expires, date)
+				q.Set(xhttp.AmzSignatureV2, sig)
+				r.URL.RawQuery = q.Encode()
+				r.RequestURI = r.URL.RequestURI()
+			} else {
+				r.Header.Set(xhttp.Date, date)
+				r.Header.Set(xhttp.Authorization, signV2Algorithm+" "+cred.AccessKey+":"+sig)
+			}
+			r.Form = r.URL.Query()
+			if got := isReqAuthenticatedV2(r); got != tc.want {
+				t.Errorf("presigned=%t query=%q resource=%q: got %s, want %s", presigned, tc.query, tc.resource, niceError(got), niceError(tc.want))
+			}
+		}
+	}
 }
 
 func TestV2QueryMetadata(t *testing.T) {
