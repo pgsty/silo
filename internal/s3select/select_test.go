@@ -1529,6 +1529,37 @@ true`,
 	}
 }
 
+func TestCSVOutputFieldDelimiter(t *testing.T) {
+	const request = `<SelectObjectContentRequest>
+	<Expression>SELECT * FROM S3Object</Expression>
+	<ExpressionType>SQL</ExpressionType>
+	<InputSerialization><CSV/></InputSerialization>
+	<OutputSerialization><CSV>%s</CSV></OutputSerialization>
+</SelectObjectContentRequest>`
+	for _, tc := range []struct {
+		name   string
+		option string
+		want   string
+	}{
+		{"omitted", "", "east,west\n"},
+		{"empty", "<FieldDelimiter/>", "east,west\n"},
+		{"custom", "<FieldDelimiter>|</FieldDelimiter>", "east|west\n"},
+		{"space", "<FieldDelimiter> </FieldDelimiter>", "east west\n"},
+		{"unicode", "<FieldDelimiter>·</FieldDelimiter>", "east·west\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := fmt.Sprintf(request, tc.option)
+			got, err := evaluateSelectForTest(t, []byte(req), []byte("east,west\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCSVInput(t *testing.T) {
 	testTable := []struct {
 		requestXML     []byte

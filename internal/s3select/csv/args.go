@@ -182,7 +182,10 @@ func (args *WriterArgs) UnmarshalXML(d *xml.Decoder, start xml.StartElement) err
 			case "RecordDelimiter":
 				args.RecordDelimiter = s
 			case "FieldDelimiter":
-				args.FieldDelimiter = s
+				// Keep the default for an empty element, as in ReaderArgs.
+				if len(s) != 0 {
+					args.FieldDelimiter = s
+				}
 			case "QuoteCharacter":
 				switch utf8.RuneCountInString(s) {
 				case 0:
