@@ -518,82 +518,61 @@ func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
 	// The caller regains ownership of w even when evaluation panics.
 	defer writer.Close()
 
-	var outputQueue []sql.Record
-
-	// Create queue based on the type.
-	if s3Select.statement.IsAggregated() {
-		outputQueue = make([]sql.Record, 0, 1)
-	} else {
-		outputQueue = make([]sql.Record, 0, 100)
-	}
-	var err error
-	sendRecord := func() bool {
-		buf := bufPool.Get()
-		buf.Reset()
-
-		// Consume each batch once, even if marshaling fails.
-		batch := outputQueue
-		outputQueue = outputQueue[:0]
-		for _, outputRecord := range batch {
-			if outputRecord == nil {
-				continue
-			}
-			before := buf.Len()
-			if err = s3Select.marshal(buf, outputRecord); err != nil {
-				bufPool.Put(buf)
-				return false
-			}
-			if buf.Len()-before > maxRecordSize {
-				sizeErr := sql.ErrOverMaxRecordSize
-				writer.FinishWithError(sizeErr.ErrorCode(), sizeErr.ErrorMessage())
-				bufPool.Put(buf)
-				return false
-			}
-		}
-
-		if err = writer.SendRecord(buf); err != nil {
-			// FIXME: log this error.
-			err = nil
+	// Batch encoded bytes instead of holding a batch of decoded records.
+	// The last complete record may take the batch past maxRecordSize.
+	const maxBatchRecords = 100
+	var buf *bytes.Buffer
+	var buffered int
+	defer func() {
+		if buf != nil {
 			bufPool.Put(buf)
+		}
+	}()
+	flush := func() bool {
+		if buffered == 0 {
+			return true
+		}
+		if writer.SendRecord(buf) != nil {
 			return false
 		}
+		// The writer now owns this buffer and returns it to the pool.
+		buf = nil
+		buffered = 0
 		return true
 	}
 
-	var rec sql.Record
-OuterLoop:
-	for {
-		if s3Select.statement.LimitReached() {
-			if !sendRecord() {
-				break
-			}
-			if err = writer.Finish(s3Select.getProgress()); err != nil {
-				// FIXME: log this error.
-				err = nil
-			}
-			break
+	appendRecord := func(record sql.Record) error {
+		if buf == nil {
+			buf = bufPool.Get()
+			buf.Reset()
 		}
+		before := buf.Len()
+		if err := s3Select.marshal(buf, record); err != nil {
+			buf.Truncate(before)
+			return err
+		}
+		if buf.Len()-before > maxRecordSize {
+			buf.Truncate(before)
+			return sql.ErrOverMaxRecordSize
+		}
+		buffered++
+		return nil
+	}
 
+	var rec, dst sql.Record
+	var err error
+OuterLoop:
+	for !s3Select.statement.LimitReached() {
 		if rec, err = s3Select.recordReader.Read(rec); err != nil {
 			if err != io.EOF {
 				break
 			}
-
+			err = nil
 			if s3Select.statement.IsAggregated() {
-				outputRecord := s3Select.outputRecord()
-				if err = s3Select.statement.AggregateResult(outputRecord); err != nil {
-					break
+				result := s3Select.outputRecord()
+				if err = s3Select.statement.AggregateResult(result); err == nil {
+					err = appendRecord(result)
 				}
-				outputQueue = append(outputQueue, outputRecord)
-			}
-
-			if !sendRecord() {
-				break
-			}
-
-			if err = writer.Finish(s3Select.getProgress()); err != nil {
-				// FIXME: log this error.
-				err = nil
 			}
 			break
 		}
@@ -603,74 +582,63 @@ OuterLoop:
 			break
 		}
 
-		for _, inputRecord := range inputRecords {
+		for i, inputRecord := range inputRecords {
 			if s3Select.statement.IsAggregated() {
 				if err = s3Select.statement.AggregateRow(*inputRecord); err != nil {
 					break OuterLoop
 				}
+				continue
+			}
+
+			if dst == nil {
+				dst = s3Select.outputRecord()
 			} else {
-				var outputRecord sql.Record
-				// We will attempt to reuse the records in the table.
-				// The type of these should not change.
-				// The queue should always have at least one entry left for this to work.
-				outputQueue = outputQueue[:len(outputQueue)+1]
-				if t := outputQueue[len(outputQueue)-1]; t != nil {
-					// If the output record is already set, we reuse it.
-					outputRecord = t
-					outputRecord.Reset()
-				} else {
-					// Create new one
-					outputRecord = s3Select.outputRecord()
-					outputQueue[len(outputQueue)-1] = outputRecord
-				}
-				outputRecord, err = s3Select.statement.Eval(*inputRecord, outputRecord)
-				if outputRecord == nil || err != nil {
-					// This should not be written.
-					// Remove it from the queue.
-					outputQueue = outputQueue[:len(outputQueue)-1]
-					if err != nil {
-						break OuterLoop
+				dst.Reset()
+			}
+			var result sql.Record
+			if result, err = s3Select.statement.Eval(*inputRecord, dst); err != nil {
+				break OuterLoop
+			}
+			if result == nil {
+				continue
+			}
+			dst = result
+			if err = appendRecord(result); err != nil {
+				// A terminal read error used to precede a generic encoding
+				// error in a partial batch. Check only the next read if the
+				// current batch has room and LIMIT allows it.
+				wouldRead := i+1 == len(inputRecords) && buffered+1 < maxBatchRecords && !s3Select.statement.LimitReached()
+				var serr SelectError
+				if wouldRead && !errors.As(err, &serr) {
+					if _, readErr := s3Select.recordReader.Read(rec); readErr != nil && readErr != io.EOF {
+						err = readErr
 					}
-					continue
 				}
-
-				outputQueue[len(outputQueue)-1] = outputRecord
-				if s3Select.statement.LimitReached() {
-					if !sendRecord() {
-						break OuterLoop
-					}
-					if err = writer.Finish(s3Select.getProgress()); err != nil {
-						// FIXME: log this error.
-						err = nil
-					}
-					return
-				}
-
-				if len(outputQueue) < cap(outputQueue) {
-					continue
-				}
-
-				if !sendRecord() {
-					break OuterLoop
-				}
+				break OuterLoop
+			}
+			if s3Select.statement.LimitReached() {
+				break OuterLoop
+			}
+			if (buffered >= maxBatchRecords || buf.Len() >= maxRecordSize) && !flush() {
+				return
 			}
 		}
 	}
 
-	if err != nil {
-		selectErr := err
-		if len(outputQueue) > 0 {
-			// Preserve the original error even if the pending batch cannot be encoded.
-			sendRecord()
-		}
-
-		var serr SelectError
-		if errors.As(selectErr, &serr) {
-			_ = writer.FinishWithError(serr.ErrorCode(), serr.ErrorMessage())
-			return
-		}
-		_ = writer.FinishWithError("InternalError", selectErr.Error())
+	if !flush() {
+		return
 	}
+	if err == nil {
+		_ = writer.Finish(s3Select.getProgress())
+		return
+	}
+
+	var serr SelectError
+	if errors.As(err, &serr) {
+		_ = writer.FinishWithError(serr.ErrorCode(), serr.ErrorMessage())
+		return
+	}
+	_ = writer.FinishWithError("InternalError", err.Error())
 }
 
 // Close - closes opened S3 object.

@@ -241,6 +241,118 @@ type testRecordReader func(sql.Record) (sql.Record, error)
 func (r testRecordReader) Read(dst sql.Record) (sql.Record, error) { return r(dst) }
 func (testRecordReader) Close() error                              { return nil }
 
+func TestEvaluateOutputBatching(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		records int
+		size    int
+	}{
+		{"bytes", 2, maxRecordSize / 2},
+		{"count", 100, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := sql.ParseSelectStatement("SELECT * FROM S3Object")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &S3Select{
+				statement: &stmt,
+				Input:     InputSerialization{format: jsonFormat},
+				Output:    OutputSerialization{format: jsonFormat},
+			}
+			s.Output.JSONArgs.RecordDelimiter = "\n"
+			w := &testResponseWriter{}
+			var want bytes.Buffer
+			synctest.Test(t, func(t *testing.T) {
+				n := 0
+				s.recordReader = testRecordReader(func(dst sql.Record) (sql.Record, error) {
+					if n > tc.records {
+						return nil, io.EOF
+					}
+					if n == tc.records-1 || n == tc.records {
+						// Let the writer stage any batch before supplying another row.
+						synctest.Wait()
+						if got, want := bytes.Contains(w.response, recordsHeader), n == tc.records; got != want {
+							t.Errorf("Records event after %d rows: got %t, want %t", n, got, want)
+						}
+					}
+					value := "tail"
+					if n < tc.records {
+						value = fmt.Sprintf("%0*d", tc.size-len(`{"v":""}`)-1, n)
+					}
+					n++
+					fmt.Fprintf(&want, "{\"v\":%q}\n", value)
+					if dst == nil {
+						dst = s.outputRecord()
+					}
+					dst.Reset()
+					return dst.Set("v", sql.FromString(value))
+				})
+				s.Evaluate(w)
+				if n != tc.records+1 {
+					t.Fatalf("read %d rows, want %d", n, tc.records+1)
+				}
+			})
+			got, err := decodeEvents(t, w.response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want.Bytes()) {
+				t.Fatalf("unexpected record data, got %d bytes, want %d", len(got), want.Len())
+			}
+			if !bytes.Contains(w.response, newStatsMessage(-1, -1, int64(want.Len()))) {
+				t.Fatalf("missing final stats for %d returned bytes", want.Len())
+			}
+		})
+	}
+}
+
+func TestEvaluateOutputRecordSize(t *testing.T) {
+	const request = `<SelectRequest>
+		<Expression>SELECT * FROM S3Object</Expression>
+		<ExpressionType>SQL</ExpressionType>
+		<InputSerialization><JSON><Type>LINES</Type></JSON></InputSerialization>
+		<OutputSerialization><JSON><RecordDelimiter>&#13;&#10;</RecordDelimiter></JSON></OutputSerialization>
+	</SelectRequest>`
+	for _, size := range []int{maxRecordSize, maxRecordSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			s, err := NewS3Select(strings.NewReader(request))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Isolate the output limit and count both bytes of the delimiter.
+			value := strings.Repeat("x", size-len(`{"v":""}`)-2)
+			rows := []string{"first", value}
+			s.recordReader = testRecordReader(func(sql.Record) (sql.Record, error) {
+				if len(rows) == 0 {
+					if size > maxRecordSize {
+						t.Error("read past the output size error")
+					}
+					return nil, io.EOF
+				}
+				v := rows[0]
+				rows = rows[1:]
+				return s.outputRecord().Set("v", sql.FromString(v))
+			})
+			w := &testResponseWriter{}
+			s.Evaluate(w)
+			got, err := decodeEvents(t, w.response)
+			want := `{"v":"first"}` + "\r\n"
+			if size == maxRecordSize {
+				if err != nil {
+					t.Fatal(err)
+				}
+				want += `{"v":"` + value + `"}` + "\r\n"
+			} else if err == nil || !strings.Contains(err.Error(), "OverMaxRecordSize") {
+				t.Fatalf("expected OverMaxRecordSize, got %v", err)
+			}
+			if string(got) != want {
+				t.Fatalf("unexpected record data, got %d bytes, want %d", len(got), len(want))
+			}
+		})
+	}
+}
+
 type failingJSONRecord struct {
 	sql.Record
 	writes int
@@ -248,8 +360,9 @@ type failingJSONRecord struct {
 
 func (r *failingJSONRecord) Clone(sql.Record) sql.Record { return r }
 
-func (r *failingJSONRecord) WriteJSON(io.Writer) error {
+func (r *failingJSONRecord) WriteJSON(w io.Writer) error {
 	r.writes++
+	_, _ = io.WriteString(w, "partial")
 	return io.ErrShortWrite
 }
 
@@ -261,11 +374,13 @@ func TestEvaluateMarshalError(t *testing.T) {
 		name    string
 		query   string
 		readErr error
+		prefix  bool
 		want    []byte
 	}{
-		{"end of input", "SELECT * FROM S3Object", io.EOF, marshalEvent},
-		{"limit", "SELECT * FROM S3Object LIMIT 1", io.EOF, marshalEvent},
-		{"prior read error", "SELECT * FROM S3Object", readErr, readEvent},
+		{"end of input", "SELECT * FROM S3Object", io.EOF, false, marshalEvent},
+		{"limit", "SELECT * FROM S3Object LIMIT 1", readErr, false, marshalEvent},
+		{"prior read error", "SELECT * FROM S3Object", readErr, false, readEvent},
+		{"complete row before error", "SELECT * FROM S3Object", io.EOF, true, append(newRecordsMessage([]byte(`{"v":1}`)), marshalEvent...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt, err := sql.ParseSelectStatement(tc.query)
@@ -277,13 +392,16 @@ func TestEvaluateMarshalError(t *testing.T) {
 				statement: &stmt,
 				Input:     InputSerialization{format: jsonFormat},
 				Output:    OutputSerialization{format: jsonFormat},
-				recordReader: testRecordReader(func(prev sql.Record) (sql.Record, error) {
-					if prev == nil {
-						return record, nil
-					}
-					return nil, tc.readErr
-				}),
 			}
+			s.recordReader = testRecordReader(func(prev sql.Record) (sql.Record, error) {
+				if prev == nil && tc.prefix {
+					return s.outputRecord().Set("v", sql.FromInt(1))
+				}
+				if prev != record {
+					return record, nil
+				}
+				return nil, tc.readErr
+			})
 			w := &testResponseWriter{}
 			synctest.Test(t, func(t *testing.T) {
 				s.Evaluate(w)
@@ -292,7 +410,7 @@ func TestEvaluateMarshalError(t *testing.T) {
 				t.Fatalf("got %d marshal attempts, want one", record.writes)
 			}
 			if !bytes.Equal(w.response, tc.want) {
-				t.Fatalf("got %q, want a single error event %q", w.response, tc.want)
+				t.Fatalf("got %q, want %q", w.response, tc.want)
 			}
 		})
 	}
