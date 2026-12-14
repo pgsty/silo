@@ -444,6 +444,15 @@ func (s *TestSuiteIAM) TestSTSWithTags(c *check) {
       } }
     },
     {
+      "Effect": "Allow",
+      "Action": "s3:PutObjectTagging",
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {
+        "StringEquals": { "s3:RequestObjectTag/security": "public", "s3:RequestObjectTag/virus": "true" },
+        "Null": { "s3:ExistingObjectTag/virus": "true" }
+      }
+    },
+    {
       "Effect":     "Allow",
       "Action":     "s3:DeleteObject",
       "Resource":    "arn:aws:s3:::%s/*"
@@ -469,7 +478,7 @@ func (s *TestSuiteIAM) TestSTSWithTags(c *check) {
       }
     }
   ]
-}`, bucket, bucket, bucket, bucket, bucket)
+}`, bucket, bucket, bucket, bucket, bucket, bucket)
 	err = s.adm.AddCannedPolicy(ctx, policy, policyBytes)
 	if err != nil {
 		c.Fatalf("policy add error: %v", err)

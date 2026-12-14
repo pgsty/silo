@@ -175,6 +175,11 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		return
 	}
 
+	if s3Error := authorizeUploadTags(ctx, r, bucket, object, "", requestTags); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+		return
+	}
+
 	// A validated raw SSE-C replica upload carries source ciphertext in every
 	// part; the destination must not add its own encryption or compression.
 	rawSSECReplica := isRawSSECReplica(r.Header, replicaTrusted)

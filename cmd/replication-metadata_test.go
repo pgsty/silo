@@ -256,7 +256,7 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 		"Version":"2012-10-17",
 		"Statement":[
 			{"Effect":"Allow","Action":"s3:PutObject","Resource":["arn:aws:s3:::%[1]s/import/","arn:aws:s3:::%[1]s/import/docs/*"]},
-			{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/import/tagged/*",
+			{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectTagging"],"Resource":"arn:aws:s3:::%[1]s/import/tagged/*",
 			 "Condition":{"StringEquals":{"s3:RequestObjectTag/stage":"ready"}}},
 			{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/import/reduced/*",
 			 "Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}},
@@ -334,6 +334,8 @@ func testAPISnowballEntryPolicy(obj ObjectLayer, instance, bucket string, router
 		name, field, archive, entry string
 		wantErr                     APIErrorCode
 	}{
+		{"docs/plain", xhttp.AmzObjectTagging, "stage=archive", "", ErrNone},
+		{"docs/tagged", xhttp.AmzObjectTagging, "", "stage=ready", ErrAccessDenied},
 		{"tagged/ready", xhttp.AmzObjectTagging, "stage=archive", "stage=ready", ErrNone},
 		{"tagged/plain", xhttp.AmzObjectTagging, "stage=ready", "", ErrAccessDenied},
 		{"tagged/draft", xhttp.AmzObjectTagging, "stage=ready", "stage=draft", ErrAccessDenied},

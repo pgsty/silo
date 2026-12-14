@@ -1466,6 +1466,15 @@ func preserveCopyTransformMetadata(dst, src map[string]string) {
 	}
 }
 
+// authorizeUploadTags checks tags supplied with a new object or explicitly
+// replaced in place. Trusted replication carries tags under ReplicateObject.
+func authorizeUploadTags(ctx context.Context, r *http.Request, bucket, object, existingTags, requestTags string) APIErrorCode {
+	if (requestTags == "" && existingTags == "") || isTrustedReplication(ctx) {
+		return ErrNone
+	}
+	return authorizeTargetWithTags(ctx, r, policy.PutObjectTaggingAction, bucket, object, "", existingTags, &requestTags)
+}
+
 // CopyObjectHandler - Copy Object
 // ----------
 // This implementation of the PUT operation adds an object to a bucket
@@ -1497,7 +1506,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	cpSrcPath, vid := parseCopySource(r)
 	ctx, r = withCopySourceVersion(ctx, r, vid)
 
-	if isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
+	replaceTags := isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective))
+	if replaceTags {
 		if s3Error := checkRequestAuthType(ctx, r, policy.PutObjectAction, dstBucket, dstObject); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 			return
@@ -1739,7 +1749,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 	}
-	if !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
+	if !replaceTags {
 		copiedTags := srcInfo.UserTags
 		// Carrying tags to the destination requires the same source access
 		// as returning them on GET or HEAD.
@@ -2132,7 +2142,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	objTags := srcInfo.UserTags
 	// If x-amz-tagging-directive header is REPLACE, get passed tags.
-	if isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
+	if replaceTags {
 		objTags = r.Header.Get(xhttp.AmzObjectTagging)
 		if _, err := tags.ParseObjectTags(objTags); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -2157,6 +2167,19 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			}
 		}
 	} else {
+		// Only an in-place COPY implicitly preserves tags. REPLACE writes
+		// the requested set even when its contents happen to match.
+		sameVersion := cpSrcDstSame && selfCopyTargetsSameVersion(srcInfo.VersionID, dstOpts)
+		if !sameVersion || replaceTags {
+			var existingTags string
+			if sameVersion {
+				existingTags = srcInfo.UserTags
+			}
+			if s3Error := authorizeUploadTags(ctx, authReq, dstBucket, dstObject, existingTags, objTags); s3Error != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+				return
+			}
+		}
 		srcInfo.UserDefined[xhttp.AmzObjectTagging] = objTags
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp] = monotonicMetadataTimestamp(UTCNow().Format(time.RFC3339Nano), localTagTimestamp)
 	}
@@ -2267,7 +2290,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// metadataOnly is true indicating that we are not overwriting the object.
 	// if encryption is enabled we do not need explicit "REPLACE" metadata to
 	// be enabled as well - this is to allow for key-rotation.
-	if !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) && !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) &&
+	if !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) && !replaceTags &&
 		srcInfo.metadataOnly && srcOpts.VersionID == "" &&
 		!crypto.Requested(r.Header) &&
 		!crypto.IsSourceEncrypted(srcInfo.UserDefined) {
@@ -2662,6 +2685,11 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	if _, ok := r.Header[xhttp.MinIOSourceReplicationCheck]; ok {
 		// requests to just validate replication settings and permissions are not allowed to write data
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrReplicationPermissionCheckError), r.URL)
+		return
+	}
+
+	if s3Err := authorizeUploadTags(ctx, r, bucket, object, "", requestTags); s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
 
@@ -3225,6 +3253,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			reqParams = trustedReqParams
 		} else {
 			stripReplicationRequestHeaders(entryAuthReq.Header)
+			// setSnowballEntryConditions installed only this entry's validated tags.
+			if entryAuthReq.Header.Get(xhttp.AmzObjectTagging) != "" {
+				if code := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectTaggingAction, nil, tarCred, tarOwner); code != ErrNone {
+					setTarS3Err(code)
+					return errors.New(errorCodes.ToAPIErr(code).Code)
+				}
+			}
 		}
 
 		var entryMetadata map[string]string

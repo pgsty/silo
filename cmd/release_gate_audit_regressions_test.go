@@ -662,7 +662,7 @@ func TestObjectTagAndVersionAuthSymmetry(t *testing.T) {
 
 			// User A:
 			// - Can read/tag ONLY objects/versions tagged env=dev.
-			// - Can write dst/* ONLY when RequestObjectTag/env == dev (plus unconditional PutObject on prod-readable copy test).
+			// - Can write and tag dst-* only when RequestObjectTag/env == dev.
 			userAPolicy := fmt.Sprintf(`{
 				"Version": "2012-10-17",
 				"Statement": [
@@ -688,7 +688,7 @@ func TestObjectTagAndVersionAuthSymmetry(t *testing.T) {
 					},
 					{
 						"Effect": "Allow",
-						"Action": ["s3:PutObject"],
+						"Action": ["s3:PutObject", "s3:PutObjectTagging"],
 						"Resource": ["arn:aws:s3:::%s/dst-*"],
 						"Condition": {"StringEquals": {"s3:RequestObjectTag/env": ["dev"]}}
 					},
@@ -968,7 +968,7 @@ func TestCopyObjectSourceTagAuthorization(t *testing.T) {
 				t.Helper()
 				return createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
 					{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::%[1]s/src-*"},
-					{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/dst-*"}
+					{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectTagging"],"Resource":"arn:aws:s3:::%[1]s/dst-*"}
 					%[2]s]}`, bucket, extra))
 			}
 			resource := "arn:aws:s3:::" + bucket + "/src-*"
@@ -1029,6 +1029,150 @@ func TestCopyObjectSourceTagAuthorization(t *testing.T) {
 					}
 				})
 			}
+		},
+	})
+}
+
+func TestObjectUploadTagAuthorization(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:        t,
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:GetObjectTagging"],"Resource":"arn:aws:s3:::%[1]s/*"},
+				{"Effect":"Allow","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/tagged/*",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/stage":"ready"}}},
+				{"Effect":"Allow","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/source",
+				 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"ready","s3:RequestObjectTag/stage":"reviewed"}}},
+				{"Effect":"Allow","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/source",
+				 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"reviewed"},"Null":{"s3:RequestObjectTag/stage":"true"}}},
+				{"Effect":"Allow","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/source",
+				 "Condition":{"Null":{"s3:ExistingObjectTag/stage":"true"},"StringEquals":{"s3:RequestObjectTag/stage":"draft"}}},
+				{"Effect":"Allow","Action":"s3:ReplicateObject","Resource":"arn:aws:s3:::%[1]s/replica/*"}
+			]}`, bucket))
+
+			const ready = "stage=ready"
+			_, err := obj.PutObject(t.Context(), bucket, "source", mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""),
+				ObjectOptions{UserDefined: map[string]string{xhttp.AmzObjectTagging: ready}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := "/" + bucket + "/source"
+			for _, tc := range []struct {
+				key      string
+				headers  map[string]string
+				status   int
+				wantTags string
+			}{
+				{"plain", nil, http.StatusOK, ""},
+				{"plain-put", map[string]string{xhttp.AmzObjectTagging: ready}, http.StatusForbidden, ""},
+				{"tagged/put", map[string]string{xhttp.AmzObjectTagging: ready}, http.StatusOK, ready},
+				{"tagged/draft", map[string]string{xhttp.AmzObjectTagging: "stage=draft"}, http.StatusForbidden, ""},
+				{"plain-copy", map[string]string{xhttp.AmzCopySource: source}, http.StatusForbidden, ""},
+				{"tagged/copy", map[string]string{xhttp.AmzCopySource: source}, http.StatusOK, ready},
+				{"plain-copy-without-tags", map[string]string{xhttp.AmzCopySource: source, xhttp.AmzTagDirective: "REPLACE"}, http.StatusOK, ""},
+				{"plain-replace", map[string]string{xhttp.AmzCopySource: source, xhttp.AmzTagDirective: "REPLACE", xhttp.AmzObjectTagging: ready}, http.StatusForbidden, ""},
+				{"plain-batch", map[string]string{xhttp.AmzObjectTagging: ready, xhttp.MinIOSourceReplicationRequest: "true"}, http.StatusForbidden, ""},
+				{"replica/batch", map[string]string{xhttp.AmzObjectTagging: ready, xhttp.MinIOSourceReplicationRequest: "true"}, http.StatusOK, ready},
+			} {
+				t.Run(backend+"/"+tc.key, func(t *testing.T) {
+					rec := retentionAuthzRequest(t, router, user, http.MethodPut, getPutObjectURL("", bucket, tc.key), nil, tc.headers)
+					if rec.Code != tc.status {
+						t.Fatalf("status %d, want %d: %s", rec.Code, tc.status, rec.Body)
+					}
+					info, err := obj.GetObjectInfo(t.Context(), bucket, tc.key, ObjectOptions{})
+					if tc.status == http.StatusForbidden {
+						if !isErrObjectNotFound(err) || apiErrorCode(t, rec) != "AccessDenied" {
+							t.Fatalf("expected denied write and no destination: %s, %v", rec.Body, err)
+						}
+					} else if err != nil || info.UserTags != tc.wantTags {
+						t.Fatalf("stored tags = %q, err = %v, want %q", info.UserTags, err, tc.wantTags)
+					}
+				})
+			}
+
+			for _, tc := range []struct {
+				key, tags string
+				status    int
+			}{
+				{"plain-mpu", "", http.StatusOK},
+				{"plain-tagged-mpu", ready, http.StatusForbidden},
+				{"tagged/mpu", ready, http.StatusOK},
+			} {
+				t.Run(backend+"/"+tc.key, func(t *testing.T) {
+					target := getNewMultipartURL("", bucket, tc.key)
+					if tc.tags != "" {
+						target += "&x-amz-tagging=" + url.QueryEscape(tc.tags)
+					}
+					rec := retentionAuthzRequest(t, router, user, http.MethodPost, target, nil, nil)
+					if rec.Code != tc.status {
+						t.Fatalf("status %d, want %d: %s", rec.Code, tc.status, rec.Body)
+					}
+					if tc.status == http.StatusForbidden {
+						pending, err := obj.ListMultipartUploads(t.Context(), bucket, tc.key, "", "", "", 1)
+						if err != nil || len(pending.Uploads) != 0 || apiErrorCode(t, rec) != "AccessDenied" {
+							t.Fatalf("expected denied initiation and no pending upload: %s, %d, %v", rec.Body, len(pending.Uploads), err)
+						}
+						return
+					}
+					var init InitiateMultipartUploadResponse
+					if err := xml.Unmarshal(rec.Body.Bytes(), &init); err != nil {
+						t.Fatal(err)
+					}
+					info, err := obj.GetMultipartInfo(t.Context(), bucket, tc.key, init.UploadID, ObjectOptions{})
+					if err != nil || info.UserDefined[xhttp.AmzObjectTagging] != tc.tags {
+						t.Errorf("multipart tags = %q, err = %v, want %q", info.UserDefined[xhttp.AmzObjectTagging], err, tc.tags)
+					}
+					if err := obj.AbortMultipartUpload(t.Context(), bucket, tc.key, init.UploadID, ObjectOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+
+			t.Run(backend+"/self-copy", func(t *testing.T) {
+				copySelf := func(directive, requested string, status int, wantTags string) {
+					t.Helper()
+					headers := map[string]string{xhttp.AmzCopySource: source, xhttp.AmzMetadataDirective: "REPLACE"}
+					if directive != "" {
+						headers[xhttp.AmzTagDirective] = directive
+					}
+					if requested != "" {
+						headers[xhttp.AmzObjectTagging] = requested
+					}
+					rec := retentionAuthzRequest(t, router, user, http.MethodPut, source, nil, headers)
+					if rec.Code != status {
+						t.Fatalf("self-copy %q %q: status %d, want %d: %s", directive, requested, rec.Code, status, rec.Body)
+					}
+					info, err := obj.GetObjectInfo(t.Context(), bucket, "source", ObjectOptions{})
+					if err != nil || info.UserTags != wantTags {
+						t.Fatalf("self-copy %q %q: stored tags = %q, err = %v, want %q", directive, requested, info.UserTags, err, wantTags)
+					}
+				}
+				copySelf("", "", http.StatusOK, ready)
+				copySelf("REPLACE", ready, http.StatusForbidden, ready)
+				copySelf("REPLACE", "", http.StatusForbidden, ready)
+				copySelf("REPLACE", "stage=reviewed", http.StatusOK, "stage=reviewed")
+				copySelf("REPLACE", "stage=draft", http.StatusForbidden, "stage=reviewed")
+				copySelf("REPLACE", "", http.StatusOK, "")
+
+				// A new version has no existing tags, even at the same key.
+				if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig, enabledBucketVersioningConfig); err != nil {
+					t.Fatal(err)
+				}
+				original, err := obj.PutObject(t.Context(), bucket, "source", mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""),
+					ObjectOptions{Versioned: true, UserDefined: map[string]string{xhttp.AmzObjectTagging: ready}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				copySelf("COPY", "", http.StatusForbidden, ready)
+				copySelf("REPLACE", "stage=reviewed", http.StatusForbidden, ready)
+				copySelf("REPLACE", "stage=draft", http.StatusOK, "stage=draft")
+				info, err := obj.GetObjectInfo(t.Context(), bucket, "source", ObjectOptions{VersionID: original.VersionID})
+				if err != nil || info.UserTags != ready {
+					t.Fatalf("original version tags = %q, err = %v, want %q", info.UserTags, err, ready)
+				}
+			})
 		},
 	})
 }

@@ -586,7 +586,11 @@ func TestPostPolicyUploadConditions(t *testing.T) {
 		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
 			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
 				{"Effect":"Allow","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*",
-				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":["blue","green","yellow"],"s3:x-amz-storage-class":"STANDARD"}}},
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":["blue","green","yellow","red"],"s3:x-amz-storage-class":"STANDARD"}}},
+				{"Effect":"Deny","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/*",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":"red"}}},
+				{"Effect":"Deny","Action":"s3:PutObjectTagging",
+				 "Resource":["arn:aws:s3:::%[1]s/untagged-only/upload.txt","arn:aws:s3:::%[1]s/copies/upload.txt"]},
 				{"Effect":"Deny","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*/upload.txt",
 				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":"yellow"}}},
 				{"Effect":"Deny","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*/b.txt",
@@ -600,9 +604,13 @@ func TestPostPolicyUploadConditions(t *testing.T) {
 				status int
 			}{
 				{"form", false, "blue", "STANDARD", http.StatusNoContent},
+				{"form-tag-permission", false, "red", "STANDARD", http.StatusForbidden},
+				{"untagged-only", false, "blue", "STANDARD", http.StatusForbidden},
 				{"form-tag", false, "yellow", "STANDARD", http.StatusForbidden},
 				{"form-class", false, "blue", "REDUCED_REDUNDANCY", http.StatusForbidden},
+				// The form key needs only the fan-out action. Both destinations need tagging.
 				{"copies", true, "green", "STANDARD", http.StatusOK},
+				{"second-tag-permission", true, "red", "STANDARD", http.StatusForbidden},
 				{"second-form-key", true, "yellow", "STANDARD", http.StatusForbidden},
 				{"second-destination", true, "blue", "STANDARD", http.StatusForbidden},
 				{"second-class", true, "green", "REDUCED_REDUNDANCY", http.StatusForbidden},

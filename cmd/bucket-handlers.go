@@ -1375,7 +1375,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if objectlock.IsObjectLockLegalHoldRequested(formValues) {
 		actions = append(actions, policy.PutObjectLegalHoldAction)
 	}
-	isAllowed := func(key string, metadata map[string]string) bool {
+	isAllowed := func(key string, metadata map[string]string, destination bool) bool {
 		authArgs.ObjectName = key
 		authArgs.ConditionValues = conditions.forPostUpload(metadata)
 		for _, action := range actions {
@@ -1384,16 +1384,22 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				return false
 			}
 		}
+		// A fan-out form key authorizes the request, but only the actual
+		// destinations store tags.
+		if destination && metadata[xhttp.AmzObjectTagging] != "" {
+			authArgs.Action = policy.PutObjectTaggingAction
+			return globalIAMSys.IsAllowed(authArgs)
+		}
 		return true
 	}
-	if len(entries) == 0 && !isAllowed(object, metadata) {
+	if len(entries) == 0 && !isAllowed(object, metadata, true) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
 	// The form key must be authorized for each object's conditions too.
 	fanOutEntries := prepareFanOutObjects(ctx, entries)
 	for _, dst := range fanOutEntries {
-		if !isAllowed(object, dst.Metadata) {
+		if !isAllowed(object, dst.Metadata, false) {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 			return
 		}
@@ -1437,7 +1443,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 	// Authorize all destinations before starting the first batch of writes.
 	for _, dst := range fanOutEntries {
-		if !isAllowed(dst.Key, dst.Metadata) {
+		if !isAllowed(dst.Key, dst.Metadata, true) {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 			return
 		}
