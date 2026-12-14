@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -381,9 +382,15 @@ func TestPoolsConditionalPutVersionSelection(t *testing.T) {
 				}
 				return oi.ETag != want.ETag
 			}
+			// An accepted preflight is checked again at commit unless
+			// the write lock already covers both.
+			wantCalls := 2
+			if opts.NoLock || opts.DataMovement {
+				wantCalls = 1
+			}
 			oi, err := z.PutObject(ctx, bucket, object, mustGetPutObjReader(t, strings.NewReader("replacement"), 11, "", ""), opts)
-			if err != nil || called != 1 {
-				t.Fatalf("PUT err=%v callback calls=%d", err, called)
+			if err != nil || called != wantCalls {
+				t.Fatalf("PUT err=%v callback calls=%d, want %d", err, called, wantCalls)
 			}
 			if oi.VersionID != addressed.VersionID {
 				t.Fatalf("destination version changed: %s", oi.VersionID)
@@ -486,62 +493,184 @@ func TestPoolsConditionalPutConcurrentHTTP(t *testing.T) {
 }
 
 func TestPoolsConditionalPutSerializesMutation(t *testing.T) {
-	for _, deletion := range []bool{false, true} {
-		t.Run(fmt.Sprintf("delete=%t", deletion), func(t *testing.T) {
+	for _, pools := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pools=%d", pools), func(t *testing.T) {
+			z, bucket := bulkDeletePools(t, pools)
+			for _, action := range []string{"metadata", "delete", "replace", "create", "unconditional"} {
+				t.Run(action, func(t *testing.T) {
+					object := "pending-" + action
+					defer conditionalPutPool(t, z, object, 0)()
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+					var current ObjectInfo
+					var opts ObjectOptions
+					if action == "create" {
+						opts.CheckPrecondFn = func(ObjectInfo) bool { return true }
+					} else {
+						current = putConsistencyObject(t, z, bucket, object, pools-1, "original", ObjectOptions{})
+						if action != "unconditional" {
+							opts.HasIfMatch = true
+							opts.CheckPrecondFn = func(oi ObjectInfo) bool { return oi.ETag != current.ETag }
+						}
+					}
+					finish := pausePutObject(ctx, t, z, bucket, object, "replacement", opts)
+					oi, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{})
+					if action == "create" {
+						if !isErrObjectNotFound(err) {
+							t.Fatalf("before create: %v", err)
+						}
+					} else if err != nil || oi.ETag != current.ETag {
+						t.Fatalf("read during upload: ETag=%q, err=%v", oi.ETag, err)
+					}
+
+					// A second operation can finish before the first body is ready.
+					switch action {
+					case "delete":
+						_, err = z.DeleteObject(ctx, bucket, object, ObjectOptions{})
+					case "metadata":
+						_, err = z.PutObjectMetadata(ctx, bucket, object, ObjectOptions{EvalMetadataFn: func(oi *ObjectInfo, _ error) (ReplicateDecision, error) {
+							oi.UserDefined["x-amz-meta-before-put"] = "present"
+							return ReplicateDecision{}, nil
+						}})
+					default:
+						// For two pools, place the intervening write in the other pool.
+						defer conditionalPutPool(t, z, object, pools-1)()
+						_, err = z.PutObject(ctx, bucket, object, mustGetPutObjReader(t, strings.NewReader("other"), 5, "", ""), ObjectOptions{})
+					}
+					if err != nil {
+						t.Fatalf("mutation during upload: %v", err)
+					}
+
+					err = finish()
+					want := "replacement"
+					switch action {
+					case "delete":
+						if !isErrObjectNotFound(err) {
+							t.Fatalf("If-Match after deletion: %v", err)
+						}
+						if _, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) {
+							t.Fatalf("delete lost: %v", err)
+						}
+						return
+					case "replace", "create":
+						if !isErrPreconditionFailed(err) {
+							t.Fatalf("condition after intervening PUT: %v", err)
+						}
+						want = "other"
+					default:
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					if body := bulkDeleteBody(t, z, bucket, object, ""); body != want {
+						t.Fatalf("got %q, want %q", body, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPoolsConditionalPutRejectsBeforeBody(t *testing.T) {
+	for _, pools := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pools=%d", pools), func(t *testing.T) {
+			z, bucket := bulkDeletePools(t, pools)
+			const object = "existing"
+			putConsistencyObject(t, z, bucket, object, pools-1, "current", ObjectOptions{})
+			defer conditionalPutPool(t, z, object, 0)()
+			for _, canceled := range []bool{false, true} {
+				ctx, cancel := context.WithCancel(t.Context())
+				const payload = "replacement"
+				body := strings.NewReader(payload)
+				_, err := z.PutObject(ctx, bucket, object, mustGetPutObjReader(t, body, body.Size(), "", ""), ObjectOptions{
+					CheckPrecondFn: func(ObjectInfo) bool {
+						if canceled {
+							cancel()
+							return false
+						}
+						return true
+					},
+				})
+				cancel()
+				var want error = PreConditionFailed{}
+				if canceled {
+					want = context.Canceled
+				}
+				if !errors.Is(err, want) || body.Len() != len(payload) {
+					t.Fatalf("PUT err=%v, want %v with unread body, unread bytes=%d", err, want, body.Len())
+				}
+			}
+		})
+	}
+}
+
+func TestPoolsPutDestinationChanged(t *testing.T) {
+	for _, state := range []string{"decommission", "rebalance"} {
+		t.Run(state, func(t *testing.T) {
 			z, bucket := consistencyPools(t)
-			object := "conditional-mutation"
-			current := putConsistencyObject(t, z, bucket, object, 1, "current", ObjectOptions{MTime: UTCNow().Add(-time.Minute)})
+			const object = "pending-destination"
 			defer conditionalPutPool(t, z, object, 0)()
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			gate := &consistencyGateReader{Reader: strings.NewReader("replacement"), entered: make(chan struct{}), resume: make(chan struct{})}
-			release := func() { gate.release.Do(func() { close(gate.resume) }) }
-			defer release()
-			reader := mustGetPutObjReader(t, gate, 11, "", "")
-			written := make(chan error, 1)
-			go func() {
-				_, err := z.PutObject(ctx, bucket, object, reader, ObjectOptions{HasIfMatch: true, CheckPrecondFn: func(oi ObjectInfo) bool { return oi.ETag != current.ETag }})
-				written <- err
-			}()
-			select {
-			case <-gate.entered:
-			case err := <-written:
-				t.Fatalf("PUT failed before body read: %v", err)
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
+			finish := pausePutObject(ctx, t, z, bucket, object, "new", ObjectOptions{})
+			if state == "decommission" {
+				z.poolMetaMutex.Lock()
+				z.poolMeta.Pools[0].Decommission = &PoolDecommissionInfo{}
+				z.poolMetaMutex.Unlock()
+			} else {
+				z.rebalMu.Lock()
+				z.rebalMeta = &rebalanceMeta{PoolStats: []*rebalanceStats{{Participating: true, Info: rebalanceInfo{Status: rebalStarted}}, {}}}
+				z.rebalMu.Unlock()
 			}
-			mutated := make(chan error, 1)
-			go func() {
-				var err error
-				if deletion {
-					_, err = z.DeleteObject(ctx, bucket, object, ObjectOptions{})
-				} else {
-					_, err = z.PutObjectMetadata(ctx, bucket, object, ObjectOptions{EvalMetadataFn: func(oi *ObjectInfo, _ error) (ReplicateDecision, error) {
-						oi.UserDefined["x-amz-meta-after-put"] = "present"
-						return ReplicateDecision{}, nil
-					}})
-				}
-				mutated <- err
-			}()
-			select {
-			case err := <-mutated:
-				t.Fatalf("mutation escaped PUT lock: %v", err)
-			case <-time.After(100 * time.Millisecond):
+			if err := finish(); !errors.As(err, &SlowDown{}) {
+				t.Fatalf("PUT after %s started: %v, want SlowDown", state, err)
 			}
-			release()
-			if err := <-written; err != nil {
+			if _, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("unexpected destination after %s: %v", state, err)
+			}
+		})
+	}
+}
+
+func TestPoolsReplicaPutMetadataDuringUpload(t *testing.T) {
+	for _, pools := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pools=%d", pools), func(t *testing.T) {
+			z, bucket := bulkDeletePools(t, pools)
+			const object = "pending-replica"
+			defer conditionalPutPool(t, z, object, 0)()
+			const old, recent = "2026-09-09T09:00:00Z", "2026-09-09T10:00:00Z"
+			meta := poolLockMetadata("GOVERNANCE", "OFF", old, old)
+			meta[xhttp.AmzObjectTagging] = "k=old"
+			meta[ReservedMetadataPrefixLower+TaggingTimestamp] = old
+			oi := putConsistencyObject(t, z, bucket, object, pools-1, "data", ObjectOptions{Versioned: true, UserDefined: maps.Clone(meta)})
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			finish := pausePutObject(ctx, t, z, bucket, object, "data", ObjectOptions{
+				Versioned: true, VersionID: oi.VersionID, MTime: oi.ModTime,
+				ReplicaLockReconcile: true, ReplicationRequest: true, UserDefined: meta,
+			})
+			_, err := z.PutObjectMetadata(ctx, bucket, object, ObjectOptions{
+				VersionID: oi.VersionID, MTime: oi.ModTime,
+				EvalMetadataFn: func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+					current.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = "ON"
+					current.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp] = recent
+					current.UserDefined[xhttp.AmzObjectTagging] = "k=new"
+					current.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp] = recent
+					return ReplicateDecision{}, nil
+				},
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := <-mutated; err != nil {
+			if err := finish(); err != nil {
 				t.Fatal(err)
 			}
-			oi, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{})
-			if deletion {
-				if !isErrObjectNotFound(err) {
-					t.Fatalf("delete lost: %v", err)
-				}
-			} else if err != nil || oi.UserDefined["x-amz-meta-after-put"] != "present" || oi.ETag != fmt.Sprintf("%x", md5.Sum([]byte("replacement"))) {
-				t.Fatalf("metadata/PUT lost: %+v %v", oi, err)
+			got, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: oi.VersionID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hold := storedObjectLockState(got.UserDefined).legalHold; hold != "ON" || got.UserTags != "k=new" {
+				t.Fatalf("stored hold=%q, tags=%q", hold, got.UserTags)
 			}
 		})
 	}

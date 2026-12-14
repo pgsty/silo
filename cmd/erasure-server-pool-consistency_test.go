@@ -808,12 +808,39 @@ type consistencyGateReader struct {
 	io.Reader
 	entered, resume chan struct{}
 	once            sync.Once
-	release         sync.Once
 }
 
 func (r *consistencyGateReader) Read(p []byte) (int, error) {
 	r.once.Do(func() { close(r.entered); <-r.resume })
 	return r.Reader.Read(p)
+}
+
+// pausePutObject returns once PUT starts reading the body. The returned
+// function resumes the upload and waits for its result, also on test cleanup.
+func pausePutObject(ctx context.Context, t *testing.T, z *erasureServerPools, bucket, object, body string, opts ObjectOptions) func() error {
+	t.Helper()
+	gate := &consistencyGateReader{Reader: strings.NewReader(body), entered: make(chan struct{}), resume: make(chan struct{})}
+	reader := mustGetPutObjReader(t, gate, int64(len(body)), "", "")
+	done := make(chan struct{})
+	var err error
+	go func() {
+		_, err = z.PutObject(ctx, bucket, object, reader, opts)
+		close(done)
+	}()
+	finish := sync.OnceValue(func() error {
+		close(gate.resume)
+		<-done
+		return err
+	})
+	t.Cleanup(func() { _ = finish() })
+	select {
+	case <-gate.entered:
+	case <-done:
+		t.Fatalf("PUT ended before reading the body: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return finish
 }
 
 func TestPoolsReplicaSerializesMetadataAndHealing(t *testing.T) {
@@ -827,61 +854,34 @@ func TestPoolsReplicaSerializesMetadataAndHealing(t *testing.T) {
 			z.poolMetaMutex.Lock()
 			z.poolMeta.Pools[0].Decommission = &PoolDecommissionInfo{}
 			z.poolMetaMutex.Unlock()
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			gate := &consistencyGateReader{Reader: strings.NewReader("data"), entered: make(chan struct{}), resume: make(chan struct{})}
-			release := func() { gate.release.Do(func() { close(gate.resume) }) }
-			defer release()
-			reader := mustGetPutObjReader(t, gate, 4, "", "")
-			written := make(chan error, 1)
-			go func() {
+			// Hold the replica at rename, when it owns the commit lock.
+			defer conditionalPutSwapDisks(z.serverPools[1], object, func(d StorageAPI) StorageAPI { return ldGateDisk{d} })()
+			reader := mustGetPutObjReader(t, strings.NewReader("data"), 4, "", "")
+			waited, writeErr, mutationErr := ldOverlapRun(t, func(ctx context.Context) error {
 				_, err := z.PutObject(ctx, bucket, object, reader, ObjectOptions{
 					Versioned: true, VersionID: oi.VersionID, MTime: oi.ModTime,
 					ReplicaLockReconcile: true, UserDefined: maps.Clone(meta),
 				})
-				written <- err
-			}()
-			select {
-			case <-gate.entered:
-			case err := <-written:
-				t.Fatalf("write failed before consuming the body: %v", err)
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			mutated := make(chan error, 1)
-			go func() {
-				var err error
+				return err
+			}, func(ctx context.Context) error {
 				if heal {
-					_, err = z.healObjectInPool(ctx, z.serverPools[1].getHashedSet(object), bucket, object, oi.VersionID, madmin.HealOpts{})
-				} else {
-					_, err = z.PutObjectMetadata(ctx, bucket, object, ObjectOptions{
-						VersionID: oi.VersionID, MTime: oi.ModTime,
-						EvalMetadataFn: func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
-							current.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = "ON"
-							current.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp] = recent
-							return ReplicateDecision{}, nil
-						},
-					})
+					_, err := z.healObjectInPool(ctx, z.serverPools[1].getHashedSet(object), bucket, object, oi.VersionID, madmin.HealOpts{})
+					return err
 				}
-				mutated <- err
-			}()
-			var early bool
-			select {
-			case err := <-mutated:
-				early = true
-				t.Errorf("mutation completed during the paused replica write: %v", err)
-			case <-time.After(250 * time.Millisecond):
+				_, err := z.PutObjectMetadata(ctx, bucket, object, ObjectOptions{
+					VersionID: oi.VersionID, MTime: oi.ModTime,
+					EvalMetadataFn: func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+						current.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = "ON"
+						current.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp] = recent
+						return ReplicateDecision{}, nil
+					},
+				})
+				return err
+			})
+			if !waited || writeErr != nil || mutationErr != nil {
+				t.Fatalf("waited=%t, replica commit=%v, mutation=%v", waited, writeErr, mutationErr)
 			}
-			release()
-			if err := <-written; err != nil {
-				t.Fatal(err)
-			}
-			if !early {
-				if err := <-mutated; err != nil {
-					t.Fatal(err)
-				}
-			}
-			got, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: oi.VersionID})
+			got, err := z.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{VersionID: oi.VersionID})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1388,7 +1388,9 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		return z.serverPools[0].PutObject(ctx, bucket, object, data, opts)
 	}
 
-	if !opts.NoLock {
+	// Data movement and metadata rewrites choose and retire copies under
+	// one write lock. Other PUTs can stage the body without holding it.
+	if !opts.NoLock && (opts.DataMovement || isMinioMetaBucketName(bucket)) {
 		lk := z.NewNSLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
@@ -1396,44 +1398,101 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.NoLock = true
 	}
-	opts.NoLock = true
 
-	// Public write conditions compare the logical current object while the
-	// pools-layer write lock is held. The destination selected by capacity may
-	// be empty or stale, and draining pools can still hold the current object.
-	// Replica callbacks retain their existing addressed-version semantics and
-	// metadata reconciliation at the set layer.
-	if opts.CheckPrecondFn != nil && !opts.ReplicationRequest &&
-		!opts.ReplicaLockReconcile && !opts.DataMovement {
-		if err := z.checkCurrentPreconditions(ctx, bucket, object, opts); err != nil {
-			return ObjectInfo{}, err
+	// Public conditions compare the logical current object across all pools,
+	// including draining ones. Never repeat them against the selected set's
+	// local copy. Replica conditions still compare the addressed version.
+	var checkCurrent func(context.Context) error
+	if opts.CheckPrecondFn != nil && !opts.ReplicationRequest && !opts.ReplicaLockReconcile && !opts.DataMovement {
+		current := opts
+		checkCurrent = func(ctx context.Context) error {
+			return z.checkCurrentPreconditions(ctx, bucket, object, current)
 		}
-		// Do not repeat an accepted condition against the destination's copy.
 		opts.CheckPrecondFn = nil
 	}
 
-	if opts.DataMovement {
-		resolve, err := z.checkDataMovementCopies(ctx, bucket, object, opts)
+	idx, err := z.preparePutObject(ctx, bucket, object, data.Size(), &opts, checkCurrent)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	var held *LockContext
+	if !opts.NoLock {
+		lk := z.NewNSLock(bucket, object)
+		defer func() {
+			if held != nil {
+				lk.Unlock(*held)
+			}
+		}()
+		opts.lockPutObject = func(ctx context.Context) (context.Context, error) {
+			lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+			if err != nil {
+				return ctx, err
+			}
+			held = &lkctx
+			// The selected pool may have stopped accepting new writes
+			// while we staged the data. Retry with a fresh allocation.
+			if z.IsSuspended(idx) || z.IsPoolRebalancing(idx) {
+				return lkctx.Context(), SlowDown{}
+			}
+			if checkCurrent != nil {
+				err = checkCurrent(lkctx.Context())
+			}
+			return lkctx.Context(), err
+		}
+	}
+
+	oi, err := z.serverPools[idx].PutObject(ctx, bucket, object, data, opts)
+	if err == nil && opts.ReplicaLockReconcile && !opts.DataMovement {
+		if held != nil {
+			ctx = held.Context()
+		}
+		err = z.retireReplicaCopies(ctx, bucket, object, idx, oi)
+	}
+	return oi, err
+}
+
+// preparePutObject selects the destination and rejects a failed condition
+// before reading the body. Unless the caller already holds the write lock,
+// this read lock covers only the lookup. Commit must check the condition again.
+func (z *erasureServerPools) preparePutObject(ctx context.Context, bucket, object string, size int64, opts *ObjectOptions, checkCurrent func(context.Context) error) (int, error) {
+	if !opts.NoLock {
+		lk := z.NewNSLock(bucket, object)
+		held, err := lk.GetRLock(ctx, globalOperationTimeout)
 		if err != nil {
-			return ObjectInfo{}, err
+			return -1, err
+		}
+		defer unlockPutLookup(ctx, lk, held)
+		ctx = held.Context()
+	}
+	if checkCurrent != nil {
+		if err := checkCurrent(ctx); err != nil {
+			return -1, err
+		}
+	}
+	if opts.DataMovement {
+		resolve, err := z.checkDataMovementCopies(ctx, bucket, object, *opts)
+		if err != nil {
+			return -1, err
 		}
 		opts.replicaObjectInfo = resolve
+		opts.ReplicaLockReconcile = true
 	}
 
 	var idx int
 	var err error
 	if isMinioMetaBucketName(bucket) {
-		idx, err = z.metaWritePool(ctx, bucket, object, data.Size(), &opts)
+		idx, err = z.metaWritePool(ctx, bucket, object, size, opts)
 	} else {
-		idx, err = z.getWritePoolIdx(ctx, bucket, object, data.Size(), true)
+		idx, err = z.getWritePoolIdx(ctx, bucket, object, size, true)
 	}
 	if err != nil {
-		return ObjectInfo{}, err
+		return -1, err
 	}
 
 	if opts.DataMovement && idx == opts.SrcPoolIdx {
-		return ObjectInfo{}, DataMovementOverwriteErr{
+		return -1, DataMovementOverwriteErr{
 			Bucket:    bucket,
 			Object:    object,
 			VersionID: opts.VersionID,
@@ -1441,20 +1500,16 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		}
 	}
 
-	if opts.ReplicaLockReconcile || opts.DataMovement {
-		opts.ReplicaLockReconcile = true
-	}
 	// Public overwrites need all pools for Object Lock. Unaddressed replica
 	// callbacks retain their set-local reads unless reconciliation is needed.
 	if opts.replicaObjectInfo == nil && (opts.ReplicaLockReconcile || !opts.ReplicationRequest) {
 		opts.replicaObjectInfo = z.replicaObjectInfo
 	}
 	opts.replicaContentGuard = z.guardReplicaContent
-	oi, err := z.serverPools[idx].PutObject(ctx, bucket, object, data, opts)
-	if err == nil && opts.ReplicaLockReconcile && !opts.DataMovement {
-		err = z.retireReplicaCopies(ctx, bucket, object, idx, oi)
+	if !opts.NoLock && opts.CheckPrecondFn != nil {
+		err = z.serverPools[idx].getHashedSet(object).checkPutObject(ctx, bucket, object, *opts, nil)
 	}
-	return oi, err
+	return idx, err
 }
 
 func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, objectPrefix bool) error {

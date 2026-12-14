@@ -477,6 +477,15 @@ func (er erasureObjects) getObjectWithFileInfo(ctx context.Context, bucket, obje
 	return nil
 }
 
+// Release a PUT preflight before taking a fresh write lock for the commit.
+func unlockPutLookup(ctx context.Context, lk RWLocker, held LockContext) {
+	if dl, ok := lk.(*distLockInstance); ok {
+		dl.rUnlockBeforeWrite(ctx, held)
+	} else {
+		lk.RUnlock(held)
+	}
+}
+
 // GetObjectInfo - reads object metadata and replies back ObjectInfo.
 func (er erasureObjects) GetObjectInfo(ctx context.Context, bucket, object string, opts ObjectOptions) (info ObjectInfo, err error) {
 	if !opts.NoAuditLog {
@@ -490,8 +499,8 @@ func (er erasureObjects) GetObjectInfo(ctx context.Context, bucket, object strin
 		if err != nil {
 			return ObjectInfo{}, err
 		}
-		if dl, ok := lk.(*distLockInstance); ok && opts.putLookup {
-			defer dl.rUnlockBeforeWrite(ctx, lkctx)
+		if opts.putLookup {
+			defer unlockPutLookup(ctx, lk, lkctx)
 		} else {
 			defer lk.RUnlock(lkctx)
 		}
@@ -1417,6 +1426,45 @@ func (er erasureObjects) PutObject(ctx context.Context, bucket string, object st
 	return er.putObject(ctx, bucket, object, data, opts)
 }
 
+// checkPutObject evaluates the condition under the caller's object lock.
+// A nil metadata map is a read-only preflight. Only the write lock holder
+// reconciles replica metadata, on the map that will be committed.
+func (er erasureObjects) checkPutObject(ctx context.Context, bucket, object string, opts ObjectOptions, metadata map[string]string) error {
+	getObjectInfo := er.getObjectInfo
+	if opts.replicaObjectInfo != nil {
+		getObjectInfo = opts.replicaObjectInfo
+	}
+	opts.NoLock = true
+	obj, err := getObjectInfo(ctx, bucket, object, opts)
+	if err != nil {
+		// Only confirmed absence permits a create. A missing version keeps
+		// the replica's incoming lock and tag revisions.
+		if (!isErrVersionNotFound(err) && !isErrObjectNotFound(err)) || (opts.CheckPrecondFn != nil && opts.HasIfMatch) {
+			return err
+		}
+		return nil
+	}
+	if opts.CheckPrecondFn != nil && opts.CheckPrecondFn(obj) {
+		return PreConditionFailed{}
+	}
+	if opts.ReplicaLockReconcile && metadata != nil {
+		opts.reconcileStoredObjectLock(metadata, &obj)
+		reconcileStoredObjectTags(metadata, obj.UserTags, obj.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
+	}
+	return nil
+}
+
+// Direct set writes and single-pool PUTs use the destination set's lock.
+func (er erasureObjects) preflightPutObject(ctx context.Context, bucket, object string, opts ObjectOptions) error {
+	lk := er.NewNSLock(bucket, object)
+	held, err := lk.GetRLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return err
+	}
+	defer unlockPutLookup(ctx, lk, held)
+	return er.checkPutObject(held.Context(), bucket, object, opts, nil)
+}
+
 // putObject wrapper for erasureObjects PutObject
 func (er erasureObjects) putObject(ctx context.Context, bucket string, object string, r *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
 	if !opts.NoAuditLog {
@@ -1425,46 +1473,23 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 
 	data := r.Reader
 
-	if opts.CheckPrecondFn != nil || opts.ReplicaLockReconcile {
-		if !opts.NoLock {
-			ns := er.NewNSLock(bucket, object)
-			lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
-			if err != nil {
-				return ObjectInfo{}, err
-			}
-			ctx = lkctx.Context()
-			defer ns.Unlock(lkctx)
-			opts.NoLock = true
-		}
-
-		getObjectInfo := er.getObjectInfo
-		if opts.replicaObjectInfo != nil {
-			getObjectInfo = opts.replicaObjectInfo
-		}
-		obj, err := getObjectInfo(ctx, bucket, object, opts)
-		// A destination read that fails for a reason other than not-found must not
-		// be taken as a passed precondition or as absent lock state.
-		if err != nil && !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
+	// Refuse an already failed condition before reading the body. Pooled
+	// writes do this during pool selection. A caller holding the write lock
+	// for the whole operation needs just one check.
+	userDefined := cloneMSS(opts.UserDefined)
+	checkStored := opts.CheckPrecondFn != nil || opts.ReplicaLockReconcile
+	if opts.NoLock && checkStored {
+		if err := er.checkPutObject(ctx, bucket, object, opts, userDefined); err != nil {
 			return objInfo, err
 		}
-		if opts.CheckPrecondFn != nil {
-			if err == nil && opts.CheckPrecondFn(obj) {
-				return objInfo, PreConditionFailed{}
-			}
-			// if object doesn't exist return error for If-Match conditional requests
-			// If-None-Match should be allowed to proceed for non-existent objects
-			if err != nil && opts.HasIfMatch && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
-				return objInfo, err
-			}
+	} else if opts.lockPutObject == nil && opts.CheckPrecondFn != nil {
+		if err := er.preflightPutObject(ctx, bucket, object, opts); err != nil {
+			return objInfo, err
 		}
-
-		// Re-read under the write lock, using the pools-layer resolver when
-		// present. A missing version keeps the incoming accepted state; an
-		// existing version contributes independently ordered lock and tags.
-		if opts.ReplicaLockReconcile && err == nil {
-			opts.reconcileStoredObjectLock(opts.UserDefined, &obj)
-			reconcileStoredObjectTags(opts.UserDefined, obj.UserTags, obj.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
-		}
+	}
+	// The request may have ended while releasing the preflight read lock.
+	if err := ctx.Err(); err != nil {
+		return objInfo, err
 	}
 
 	// Validate input data size and it can never be less than -1.
@@ -1472,8 +1497,6 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		bugLogIf(ctx, errInvalidArgument, logger.ErrorKind)
 		return ObjectInfo{}, toObjectErr(errInvalidArgument)
 	}
-
-	userDefined := cloneMSS(opts.UserDefined)
 
 	storageDisks := er.getDisks()
 
@@ -1640,6 +1663,30 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		compIndex = opts.IndexCB()
 	}
 
+	// Nothing from the upload stream remains to be read. Decide the
+	// condition and stamp the version under the lock that guards rename.
+	if !opts.NoLock {
+		if opts.lockPutObject != nil {
+			ctx, err = opts.lockPutObject(ctx)
+			if err != nil {
+				return objInfo, err
+			}
+		} else {
+			lk := er.NewNSLock(bucket, object)
+			held, err := lk.GetLock(ctx, globalOperationTimeout)
+			if err != nil {
+				return objInfo, err
+			}
+			ctx = held.Context()
+			defer lk.Unlock(held)
+		}
+		if checkStored {
+			if err := er.checkPutObject(ctx, bucket, object, opts, userDefined); err != nil {
+				return objInfo, err
+			}
+		}
+	}
+
 	modTime := opts.MTime
 	if opts.MTime.IsZero() {
 		modTime = UTCNow()
@@ -1734,16 +1781,6 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		if opts.DataMovement {
 			partsMetadata[index].SetDataMov()
 		}
-	}
-
-	if !opts.NoLock {
-		lk := er.NewNSLock(bucket, object)
-		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
-		if err != nil {
-			return ObjectInfo{}, err
-		}
-		ctx = lkctx.Context()
-		defer lk.Unlock(lkctx)
 	}
 
 	if err := checkWriteOverwriteUnderLock(ctx, bucket, object, fi.VersionID, er.getObjectInfo, opts, false); err != nil {
