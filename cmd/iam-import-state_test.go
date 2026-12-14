@@ -64,6 +64,111 @@ func iamImportAs(t *testing.T, caller auth.Credentials, data []byte) *httptest.R
 	return rec
 }
 
+func iamExportArchive(t *testing.T) []byte {
+	t.Helper()
+	rec := iamAdminCall(t, globalActiveCred, http.MethodGet, "/minio/admin/v3/export-iam", nil, nil, adminAPIHandlers{}.ExportIAM)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export-iam: %d %s", rec.Code, rec.Body.String())
+	}
+	return rec.Body.Bytes()
+}
+
+func iamExportedGroups(t *testing.T, data []byte) map[string]GroupInfo {
+	t.Helper()
+	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	mustIAM(t, err)
+	file, err := archive.Open(pathJoin(iamAssetsDir, allGroupsFile))
+	mustIAM(t, err)
+	defer file.Close()
+	var groups map[string]GroupInfo
+	mustIAM(t, json.NewDecoder(file).Decode(&groups))
+	return groups
+}
+
+func TestIAMExportGroupMemberships(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	const current, former, removed, renewed = "export-current", "export-former", "export-removed", "export-renewed"
+	members := []string{current, former, removed, renewed}
+	for _, user := range members {
+		iamAdminUser(ctx, t, sys, user, "")
+	}
+	grant, err := sys.AddUsersToGroup(ctx, "team", members)
+	mustIAM(t, err)
+	for _, user := range []string{former, removed, renewed} {
+		mustIAM(t, sys.DeleteUser(ctx, user, false))
+	}
+	iamAdminUser(ctx, t, sys, former, "")
+	iamAdminUser(ctx, t, sys, renewed, "")
+	regrant, err := sys.AddUsersToGroup(ctx, "team", []string{renewed})
+	mustIAM(t, err)
+
+	// A group boundary also applies to a grant at the exact cutoff.
+	empty := GroupInfo{
+		Version: 1, Status: statusDisabled, UpdatedAt: grant, RevokedBefore: grant,
+		Members: []string{current}, MemberGrants: map[string]time.Time{current: grant},
+	}
+	mustIAM(t, sys.store.saveIAMConfig(ctx, &empty, getGroupInfoPath("empty")))
+	legacy := newGroupInfo([]string{current, former})
+	mustIAM(t, sys.store.saveIAMConfig(ctx, &legacy, getGroupInfoPath("legacy")))
+
+	data := iamExportArchive(t)
+	groups := iamExportedGroups(t, data)
+	team := groups["team"]
+	if !slices.Equal(team.Members, []string{current, renewed}) || len(team.MemberGrants) != 2 ||
+		!team.MemberGrants[current].Equal(grant) || !team.MemberGrants[renewed].Equal(regrant) {
+		t.Errorf("expected current and renewed memberships with their grant times, got %+v", team)
+	}
+	if gi := groups["empty"]; gi.Status != statusDisabled || gi.Members == nil || len(gi.Members) != 0 || len(gi.MemberGrants) != 0 || !gi.RevokedBefore.Equal(grant) {
+		t.Errorf("expected an empty disabled group with its boundary intact, got %+v", gi)
+	}
+	if gi := groups["legacy"]; !slices.Equal(gi.Members, []string{current}) || len(gi.MemberGrants) != 0 {
+		t.Errorf("expected the current legacy member without a synthesized grant, got %+v", gi)
+	}
+
+	_, target := iamAdminFixture(t)
+	rec := iamImportCall(t, data)
+	var result madmin.ImportIAMResult
+	mustIAM(t, json.Unmarshal(rec.Body.Bytes(), &result))
+	if len(result.Failed.Groups) != 0 || len(result.Added.Groups) != 3 {
+		t.Fatalf("group import failed: %s", rec.Body.String())
+	}
+	for name, want := range groups {
+		got, err := target.GetGroupDescription(name)
+		mustIAM(t, err)
+		if got.Status != want.Status || !slices.Equal(got.Members, want.Members) {
+			t.Errorf("group %s after import: status=%s members=%v, want %s %v", name, got.Status, got.Members, want.Status, want.Members)
+		}
+	}
+}
+
+func TestIAMExportGroupRevisions(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	const first, second = "export-first", "export-second"
+	iamAdminUser(ctx, t, sys, first, "")
+	iamAdminUser(ctx, t, sys, second, "")
+	cutoff := UTCNow().Add(-time.Minute)
+	later := cutoff.Add(time.Second)
+	gi := GroupInfo{
+		Version: 1, Status: statusEnabled, UpdatedAt: later, Members: []string{first, second},
+		MemberGrants: map[string]time.Time{first: cutoff, second: later, "unlisted": later},
+	}
+	for _, name := range []string{"updated", "deleted"} {
+		path := getGroupInfoPath(name)
+		mustIAM(t, sys.store.saveIAMConfig(ctx, &gi, path))
+		// Model a revision observed after the group's stored snapshot.
+		data, err := json.Marshal(iamRevision{UpdatedAt: later.Add(time.Second), RevokedBefore: cutoff, Deleted: name == "deleted"})
+		mustIAM(t, err)
+		sys.store.revisionIndex().observe(path, data)
+	}
+	groups := iamExportedGroups(t, iamExportArchive(t))
+	if _, ok := groups["deleted"]; ok {
+		t.Error("export included a group with a newer deletion")
+	}
+	if got := groups["updated"]; !slices.Equal(got.Members, []string{second}) || len(got.MemberGrants) != 1 || !got.MemberGrants[second].Equal(later) {
+		t.Errorf("expected only the member granted after the group cutoff, got %+v", got)
+	}
+}
+
 func TestIAMImportExportState(t *testing.T) {
 	for _, target := range []string{"fresh", "existing"} {
 		t.Run(target, func(t *testing.T) {
@@ -86,10 +191,7 @@ func TestIAMImportExportState(t *testing.T) {
 				sessionPolicy: sp, expiration: &expires, name: "disabled service", claims: map[string]any{"identity-attribute": "preserved"},
 			})
 			mustIAM(t, err)
-			exported := iamAdminCall(t, globalActiveCred, http.MethodGet, "/minio/admin/v3/export-iam", nil, nil, adminAPIHandlers{}.ExportIAM)
-			if exported.Code != http.StatusOK {
-				t.Fatalf("export-iam: %d %s", exported.Code, exported.Body.String())
-			}
+			exported := iamExportArchive(t)
 			if target == "fresh" {
 				ctx, sys = iamAdminFixture(t)
 			} else {
@@ -102,7 +204,7 @@ func TestIAMImportExportState(t *testing.T) {
 				_, err = sys.SetGroupStatus(ctx, "import-enabled", false)
 				mustIAM(t, err)
 			}
-			rec := iamImportCall(t, exported.Body.Bytes())
+			rec := iamImportCall(t, exported)
 			var result madmin.ImportIAMResult
 			mustIAM(t, json.Unmarshal(rec.Body.Bytes(), &result))
 			if len(result.Failed.Groups) != 0 || len(result.Failed.ServiceAccounts) != 0 || len(result.Added.ServiceAccounts) != 1 {

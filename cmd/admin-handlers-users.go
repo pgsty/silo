@@ -2363,8 +2363,7 @@ func (a adminAPIHandlers) ExportIAM(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case allGroupsFile:
-			groups := make(map[string]GroupInfo)
-			err := globalIAMSys.store.loadGroups(ctx, groups)
+			groups, err := globalIAMSys.store.groupsForExport(ctx)
 			if err != nil {
 				writeErrorResponse(ctx, w, exportError(ctx, err, iamFile, ""), r.URL)
 				return

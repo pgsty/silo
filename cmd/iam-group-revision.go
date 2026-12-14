@@ -71,6 +71,48 @@ func (c *iamCache) effectiveGroupMembers(gi GroupInfo) []string {
 	return members
 }
 
+// ExportIAM loads regular users first so the revision index includes their
+// current revocation boundaries, including those of deleted users.
+func (store *IAMStoreSys) groupsForExport(ctx context.Context) (map[string]GroupInfo, error) {
+	groups := make(map[string]GroupInfo)
+	if err := store.loadGroups(ctx, groups); err != nil {
+		return nil, err
+	}
+
+	// Import grants membership to every listed user. Filter the private
+	// copies from storage using the same revision checks as group lookups.
+	cache := store.rlock()
+	defer store.runlock()
+	for name, gi := range groups {
+		// A newer group revision may have been observed during the load.
+		r := cache.revisions.get(getGroupInfoPath(name))
+		if r.Deleted {
+			delete(groups, name)
+			continue
+		}
+		boundary := gi.RevokedBefore
+		if r.RevokedBefore.After(boundary) {
+			boundary = r.RevokedBefore
+		}
+
+		members := gi.Members[:0]
+		grants := make(map[string]time.Time, len(gi.MemberGrants))
+		for _, member := range gi.Members {
+			at, recorded := gi.MemberGrants[member]
+			if !cache.groupMemberAllowed(member, at, boundary) {
+				continue
+			}
+			members = append(members, member)
+			if recorded {
+				grants[member] = at
+			}
+		}
+		gi.Members, gi.MemberGrants = members, grants
+		groups[name] = gi
+	}
+	return groups, nil
+}
+
 func (c *iamCache) effectiveUserGroups(user string) []string {
 	var groups []string
 	for group := range c.iamUserGroupMemberships[user] {
