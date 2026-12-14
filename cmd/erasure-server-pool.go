@@ -1566,12 +1566,33 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return z.deleteAllVersions(ctx, bucket, object, opts)
 	}
 
-	// A delete marker that names a version replaces that version in
-	// whichever pool holds it.
-	if opts.RefuseLockedOverwrite && opts.DeleteMarker && opts.VersionID != "" && !z.SinglePool() {
-		goi, gerr := z.replicaObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true, NoAuditLog: true})
-		if err := refuseLockedMarkerOverwrite(ctx, bucket, object, opts.VersionID, goi, gerr); err != nil {
-			return ObjectInfo{Name: decodeDirObject(object), VersionID: opts.VersionID}, err
+	// A marker can be routed to a pool other than the one holding the
+	// named version. Conditional deletes run the retention callback in
+	// deleteObjectReconciled after the precondition has passed.
+	checkMarkerRetention := opts.EvalRetentionBypassFn != nil && opts.CheckPrecondFn == nil
+	if opts.DeleteMarker && opts.VersionID != "" && !z.SinglePool() && (opts.RefuseLockedOverwrite || checkMarkerRetention) {
+		copies, lookupErr := z.objectPoolInfos(ctx, bucket, object, ObjectOptions{
+			VersionID: opts.VersionID, Versioned: opts.Versioned, VersionSuspended: opts.VersionSuspended, NoAuditLog: true,
+		})
+		if data := dataBehindMarker(copies); len(data) > 0 {
+			copies = data
+		}
+		goi, gerr := replicaCopiesInfo(copies, lookupErr, bucket, object, opts.VersionID)
+		if opts.RefuseLockedOverwrite {
+			if err := refuseLockedMarkerOverwrite(ctx, bucket, object, opts.VersionID, goi, gerr); err != nil {
+				return ObjectInfo{Name: decodeDirObject(object), VersionID: opts.VersionID}, err
+			}
+		}
+		if checkMarkerRetention {
+			// A marker write sees an existing marker as absent at the set.
+			if goi.DeleteMarker && isErrMethodNotAllowed(gerr) {
+				gerr = toObjectErr(errFileNotFound, bucket, object)
+			}
+			if err := opts.EvalRetentionBypassFn(goi, gerr); err != nil {
+				return ObjectInfo{Name: decodeDirObject(object), VersionID: opts.VersionID}, err
+			}
+			// The destination alone cannot decide the merged retention state.
+			opts.EvalRetentionBypassFn = nil
 		}
 	}
 

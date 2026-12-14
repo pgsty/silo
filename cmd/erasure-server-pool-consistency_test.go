@@ -461,6 +461,107 @@ func TestPoolsDeleteVersionCallbacks(t *testing.T) {
 	}
 }
 
+func TestPoolsMarkerWriteRetention(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	const object = "marker-write"
+	held := putConsistencyObject(t, z, bucket, object, 0, "held", ObjectOptions{
+		Versioned: true, MTime: UTCNow().Add(-time.Hour), UserDefined: batchLockMeta("LEGALHOLD"),
+	})
+	putConsistencyObject(t, z, bucket, object, 1, "current", ObjectOptions{Versioned: true})
+
+	opts := ObjectOptions{Versioned: true, ReplicationRequest: true, DeleteMarker: true, VersionID: held.VersionID}
+	opts.SetReplicaStatus(replication.Replica)
+	calls := 0
+	opts.EvalRetentionBypassFn = func(oi ObjectInfo, err error) error {
+		calls++
+		if err != nil || oi.VersionID != held.VersionID || oi.ETag != held.ETag || !isObjectInfoLocked(t.Context(), oi) {
+			t.Fatalf("expected the held version, got %+v, %v", oi, err)
+		}
+		return ObjectLocked{}
+	}
+	opts.CheckPrecondFn = func(ObjectInfo) bool { return true }
+	if _, err := z.DeleteObject(t.Context(), bucket, object, opts); !errors.As(err, &PreConditionFailed{}) || calls != 0 {
+		t.Fatalf("failed precondition: %v, retention calls=%d", err, calls)
+	}
+	opts.CheckPrecondFn = nil
+	if _, err := z.DeleteObject(t.Context(), bucket, object, opts); !errors.As(err, &ObjectLocked{}) || calls != 1 {
+		t.Fatalf("marker write: %v, retention calls=%d", err, calls)
+	}
+	if oi, err := z.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{VersionID: held.VersionID}); err != nil || oi.ETag != held.ETag {
+		t.Fatalf("held version changed: %+v, %v", oi, err)
+	}
+
+	// A new marker ID is independent of the held version.
+	opts.VersionID = mustGetUUID()
+	opts.RefuseLockedOverwrite = true
+	calls = 0
+	opts.EvalRetentionBypassFn = func(_ ObjectInfo, err error) error {
+		calls++
+		if !isErrVersionNotFound(err) {
+			t.Fatalf("expected a new marker ID, got %v", err)
+		}
+		return nil
+	}
+	if _, err := z.DeleteObject(t.Context(), bucket, object, opts); err != nil || calls != 1 {
+		t.Fatalf("new marker: %v, retention calls=%d", err, calls)
+	}
+	if !replicaDeleteMarkerExists(t, z, bucket, object, opts.VersionID) {
+		t.Fatal("new marker missing")
+	}
+}
+
+func TestPoolsDeleteVersionMixedCopies(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	for _, held := range []bool{true, false} {
+		object := fmt.Sprintf("mixed-copies-held-%t", held)
+		put := ObjectOptions{Versioned: true, MTime: UTCNow().Add(-time.Hour)}
+		if held {
+			put.UserDefined = batchLockMeta("LEGALHOLD")
+		}
+		data := putConsistencyObject(t, z, bucket, object, 0, "data", put)
+		marker := ObjectOptions{Versioned: true, VersionID: data.VersionID, DeleteMarker: true, MTime: UTCNow()}
+		if _, err := z.serverPools[1].DeleteObject(t.Context(), bucket, object, marker); err != nil {
+			t.Fatal(err)
+		}
+
+		metadata := 0
+		opts := ObjectOptions{Versioned: true, VersionID: data.VersionID}
+		opts.EvalRetentionBypassFn = func(oi ObjectInfo, err error) error {
+			return enforceRetentionBypassForDelete(t.Context(), &http.Request{}, bucket,
+				ObjectToDelete{ObjectV: ObjectV{ObjectName: object, VersionID: data.VersionID}}, oi, err)
+		}
+		opts.EvalMetadataFn = func(oi *ObjectInfo, err error) (ReplicateDecision, error) {
+			metadata++
+			if !oi.DeleteMarker || !isErrMethodNotAllowed(err) {
+				t.Errorf("metadata lost the marker: %+v, %v", oi, err)
+			}
+			return ReplicateDecision{}, nil
+		}
+		_, err := z.DeleteObject(t.Context(), bucket, object, opts)
+		read := ObjectOptions{VersionID: data.VersionID}
+		if held {
+			if !errors.As(err, &ObjectLocked{}) || metadata != 0 {
+				t.Fatalf("held version: %v, metadata calls=%d", err, metadata)
+			}
+			if oi, err := z.serverPools[0].GetObjectInfo(t.Context(), bucket, object, read); err != nil || oi.ETag != data.ETag {
+				t.Fatalf("data changed: %+v, %v", oi, err)
+			}
+			if !replicaDeleteMarkerExists(t, z, bucket, object, data.VersionID) {
+				t.Fatal("marker changed on rejection")
+			}
+			continue
+		}
+		if err != nil || metadata != 1 {
+			t.Fatalf("unprotected version: %v, metadata calls=%d", err, metadata)
+		}
+		for i, pool := range z.serverPools {
+			if _, err := pool.GetObjectInfo(t.Context(), bucket, object, read); !isErrVersionNotFound(err) {
+				t.Errorf("pool %d retained a copy: %v", i, err)
+			}
+		}
+	}
+}
+
 func TestPoolsDeleteVersionSpecialCalls(t *testing.T) {
 	z, bucket := consistencyPools(t)
 	t.Run("incoming-marker-replication", func(t *testing.T) {

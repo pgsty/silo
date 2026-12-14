@@ -411,8 +411,24 @@ func (z *erasureServerPools) retireReplicaCopies(ctx context.Context, bucket, ob
 	})
 }
 
-// deleteObjectReconciled evaluates any condition once against the logical
-// version, then removes all its copies under the same lock as pooled writers.
+// dataBehindMarker returns the data copies of an addressed version when
+// its newest copy is a marker. Keep the original order and slice intact for
+// metadata callbacks and cleanup.
+func dataBehindMarker(copies []PoolObjInfo) []PoolObjInfo {
+	if len(copies) < 2 || !copies[0].ObjInfo.DeleteMarker {
+		return nil
+	}
+	var data []PoolObjInfo
+	for _, c := range copies[1:] {
+		if !c.ObjInfo.DeleteMarker {
+			data = append(data, c)
+		}
+	}
+	return data
+}
+
+// deleteObjectReconciled checks the logical version and removes its copies
+// under the same lock as pooled writers.
 func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
 	copies, err := z.objectPoolInfos(ctx, bucket, object, opts)
 	if err != nil {
@@ -470,12 +486,19 @@ func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket,
 			}
 			logical = mergedPoolObjectInfo(versions)
 		}
-		// Keep the retention gate first. These callbacks independently evaluate
-		// the logical version and run once before any deletion; the handler only
-		// sweeps metadata's transition state after a successful delete.
+		// Check retention before scheduling replication or deleting any copy.
 		if opts.EvalRetentionBypassFn != nil {
 			if err := opts.EvalRetentionBypassFn(logical, gerr); err != nil {
 				return ObjectInfo{}, err
+			}
+			// An addressed delete also removes data behind a marker. Check
+			// its merged protection while keeping the marker for metadata.
+			if opts.VersionID != "" {
+				if data := dataBehindMarker(copies); len(data) > 0 {
+					if err := opts.EvalRetentionBypassFn(mergedPoolObjectInfo(data), nil); err != nil {
+						return ObjectInfo{}, err
+					}
+				}
 			}
 			opts.EvalRetentionBypassFn = nil
 			if !opts.Versioned && !opts.DeleteMarker && opts.VersionID == "" {
