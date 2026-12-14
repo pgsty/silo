@@ -1194,3 +1194,58 @@ func TestReplicationActionForTargetTimestampOnlyRemoval(t *testing.T) {
 		})
 	}
 }
+
+func TestReplicationMRFObjectVersions(t *testing.T) {
+	runMarkerReplicationTest(t, func(f markerReplicationFixture) {
+		const name = "history"
+		put := func(versionID string, modTime time.Time) {
+			t.Helper()
+			_, err := f.obj.PutObject(f.ctx, f.bucket, name, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{
+				Versioned: true,
+				VersionID: versionID,
+				MTime:     modTime,
+				UserDefined: map[string]string{
+					ReservedMetadataPrefixLower + ReplicationStatus: f.target.arn + "=FAILED;",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		latestID := mustGetUUID()
+		now := UTCNow().Truncate(time.Second)
+		earlier := now.Add(-time.Hour)
+		put(nullVersionID, earlier)
+		put(latestID, now)
+
+		// Replay each entry after both versions exist. Only an empty key selects the latest.
+		for _, tc := range []struct {
+			key, wantID string
+			wantTime    time.Time
+		}{
+			{nullVersionID, nullVersionID, earlier},
+			{latestID, latestID, now},
+			{"", latestID, now},
+		} {
+			f.pool.saveMRFEntries(f.ctx, map[string]MRFReplicateEntry{
+				tc.key: {Bucket: f.bucket, Object: name, RetryCount: 2},
+			})
+			if err := f.pool.queueMRFHeal(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case op := <-f.pool.workers[0]:
+				got, ok := op.(ReplicateObjectInfo)
+				if !ok {
+					t.Fatalf("queued %T, want ReplicateObjectInfo", op)
+				}
+				if got.VersionID != tc.wantID || !got.ModTime.Equal(tc.wantTime) || got.RetryCount != 2 {
+					t.Fatalf("MRF key %q queued version %q at %v, retry %d, want %q at %v, retry 2",
+						tc.key, got.VersionID, got.ModTime, got.RetryCount, tc.wantID, tc.wantTime)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("no MRF retry for key %q", tc.key)
+			}
+		}
+	})
+}

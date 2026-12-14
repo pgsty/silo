@@ -4085,8 +4085,11 @@ func (p *ReplicationPool) queueMRFHeal() error {
 		for vID, e := range mrfRec.Entries {
 			ctx, cancel := context.WithTimeout(p.ctx, time.Second) // Do not waste more than a second on this.
 
+			// Request versioned metadata for explicit lookups so the null
+			// version keeps its ID. An empty ID would select the latest version.
 			oi, err := p.objLayer.GetObjectInfo(ctx, e.Bucket, e.Object, ObjectOptions{
 				VersionID: vID,
+				Versioned: vID != "",
 			})
 			cancel()
 			// A versioned marker lookup returns its metadata with a 405. Only
