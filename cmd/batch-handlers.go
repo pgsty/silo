@@ -72,6 +72,10 @@ const (
 	// Allow extra space for MessagePack field names and encoding overhead.
 	maxBatchJobEncodedSize = 4 * maxBatchJobBodySize
 
+	// In-memory Snowball uploads buffer the entire archive. Limit object data
+	// to the default batch of 100 objects smaller than 5 MiB each.
+	maxSnowballInMemoryBytes = 500 * humanize.MiByte
+
 	redactedText = "**REDACTED**"
 )
 
@@ -1065,6 +1069,53 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 	return oi
 }
 
+// groupSnowballObjects sends ineligible entries to slowCh and reuses the
+// batch slice after each synchronous write. Keep draining the walk on cancel.
+func (r *BatchJobReplicateV1) groupSnowballObjects(ctx context.Context, walkCh <-chan itemOrErr[ObjectInfo], slowCh chan<- itemOrErr[ObjectInfo], write func([]ObjectInfo)) {
+	opts := r.Source.Snowball
+	smallerThan, _ := humanize.ParseBytes(*opts.SmallerThan) // Already validated.
+	batchSize := opts.boundedBatchSize()
+	batch := make([]ObjectInfo, 0, batchSize)
+	var batchBytes int64
+	flush := func() {
+		if len(batch) > 0 && ctx.Err() == nil {
+			write(batch)
+		}
+		batch = batch[:0]
+		batchBytes = 0
+	}
+
+	for obj := range walkCh {
+		if ctx.Err() != nil {
+			continue
+		}
+		size := obj.Item.Size
+		if obj.Err != nil || obj.Item.DeleteMarker || !obj.Item.VersionPurgeStatus.Empty() ||
+			size >= int64(smallerThan) || obj.Item.Name == "" ||
+			!batchSnowballPreservesKey(batchTargetKey(r.Target.Prefix, obj.Item.Name)) {
+			slowCh <- obj
+			continue
+		}
+
+		if *opts.InMemory {
+			if size < 0 || size > maxSnowballInMemoryBytes {
+				slowCh <- obj
+				continue
+			}
+			if size > maxSnowballInMemoryBytes-batchBytes {
+				flush()
+			}
+			batchBytes += size
+		}
+
+		batch = append(batch, obj.Item)
+		if len(batch) == batchSize {
+			flush()
+		}
+	}
+	flush()
+}
+
 func (r BatchJobReplicateV1) writeAsArchive(ctx context.Context, objAPI ObjectLayer, remoteClnt *minio.Client, entries []ObjectInfo, prefix string, sub *batchJobSubmitter) error {
 	// Snowball packs entries as regular tar files after trimming a leading
 	// slash, and extraction skips "." and cleans regular-file paths. Send the
@@ -1724,55 +1775,26 @@ func (r *BatchJobReplicateV1) Start(jobCtx context.Context, api ObjectLayer, job
 
 		if r.Source.Snowball.Disable != nil && !*r.Source.Snowball.Disable && r.Source.Type.isMinio() && r.Target.Type.isMinio() {
 			go func() {
-				// Already validated before arriving here
-				smallerThan, _ := humanize.ParseBytes(*r.Source.Snowball.SmallerThan)
-
-				batchSize := r.Source.Snowball.boundedBatchSize()
-				batch := make([]ObjectInfo, 0, batchSize)
-				writeFn := func(batch []ObjectInfo) {
-					if len(batch) > 0 {
-						if err := r.writeAsArchive(ctx, api, c.Client, batch, r.Target.Prefix, job.Submitter); err != nil {
-							if isBatchJobStopped(err) {
-								stop(err)
-								return
-							}
-							if ctx.Err() != nil {
-								return
-							}
-							batchLogOnceIf(ctx, err, job.ID+"writeAsArchive")
-							for _, b := range batch {
-								slowCh <- itemOrErr[ObjectInfo]{Item: b}
-							}
-						} else {
-							ri.trackCurrentBucketBatch(r.Source.Bucket, batch)
-							globalBatchJobsMetrics.save(job.ID, ri)
-							// persist in-memory state to disk after every 10secs.
-							batchLogOnceIf(ctx, ri.updateAfter(ctx, api, 10*time.Second, job), job.ID+"updateAfter")
+				r.groupSnowballObjects(ctx, walkCh, slowCh, func(batch []ObjectInfo) {
+					if err := r.writeAsArchive(ctx, api, c.Client, batch, r.Target.Prefix, job.Submitter); err != nil {
+						if isBatchJobStopped(err) {
+							stop(err)
+							return
 						}
+						if ctx.Err() != nil {
+							return
+						}
+						batchLogOnceIf(ctx, err, job.ID+"writeAsArchive")
+						for _, b := range batch {
+							slowCh <- itemOrErr[ObjectInfo]{Item: b}
+						}
+					} else {
+						ri.trackCurrentBucketBatch(r.Source.Bucket, batch)
+						globalBatchJobsMetrics.save(job.ID, ri)
+						// persist in-memory state to disk after every 10secs.
+						batchLogOnceIf(ctx, ri.updateAfter(ctx, api, 10*time.Second, job), job.ID+"updateAfter")
 					}
-				}
-				for obj := range walkCh {
-					if context.Cause(ctx) != nil {
-						continue
-					}
-					if obj.Err != nil || obj.Item.DeleteMarker || !obj.Item.VersionPurgeStatus.Empty() ||
-						obj.Item.Size >= int64(smallerThan) || obj.Item.Name == "" ||
-						!batchSnowballPreservesKey(batchTargetKey(r.Target.Prefix, obj.Item.Name)) {
-						slowCh <- obj
-						continue
-					}
-
-					batch = append(batch, obj.Item)
-
-					if len(batch) < batchSize {
-						continue
-					}
-					writeFn(batch)
-					batch = batch[:0]
-				}
-				if context.Cause(ctx) == nil {
-					writeFn(batch)
-				}
+				})
 				xioutil.SafeClose(slowCh)
 			}()
 		} else {

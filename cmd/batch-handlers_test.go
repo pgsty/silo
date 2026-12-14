@@ -20,6 +20,7 @@ package cmd
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
@@ -100,5 +101,61 @@ expire:
 	job.Expire.Prefix[1] += "a"
 	if err := job.validateDefinition(limit); !errors.Is(err, errBatchJobTooLarge) {
 		t.Fatalf("one byte over the limit: got %v, want %v", err, errBatchJobTooLarge)
+	}
+}
+
+func TestBatchSnowballGrouping(t *testing.T) {
+	// Exercise the real byte limit with listing metadata only.
+	const mib = 1 << 20
+	items := []ObjectInfo{
+		{Name: "a", Size: 100 * mib},
+		{Name: "b", Size: 100 * mib},
+		{Name: "c", Size: 300 * mib},
+		{Name: "d", Size: 500*mib + 1},
+		{Name: "e", Size: 1},
+		{Name: "f", Size: 500*mib - 1},
+		{Name: "g", Size: 0},
+		{Name: "h", Size: 500 * mib},
+		{Name: "i", Size: 1024 * mib},
+	}
+	for _, tt := range []struct {
+		name     string
+		inMemory bool
+		batch    int
+		archives []string
+		single   []string
+	}{
+		{"memory", true, 100, []string{"a,b,c", "e,f,g", "h"}, []string{"d", "i"}},
+		{"count resets bytes", true, 2, []string{"a,b", "c,e", "f,g", "h"}, []string{"d", "i"}},
+		{"disk", false, 100, []string{"a,b,c,d,e,f,g,h"}, []string{"i"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var r BatchJobReplicateV1
+			r.Source.Snowball = BatchJobSnowball{
+				Batch: ptr(tt.batch), InMemory: ptr(tt.inMemory), SmallerThan: ptr("1GiB"),
+			}
+			walk := make(chan itemOrErr[ObjectInfo], len(items))
+			slow := make(chan itemOrErr[ObjectInfo], len(items))
+			for _, item := range items {
+				walk <- itemOrErr[ObjectInfo]{Item: item}
+			}
+			close(walk)
+
+			var archives, single []string
+			r.groupSnowballObjects(t.Context(), walk, slow, func(batch []ObjectInfo) {
+				var names []string
+				for _, obj := range batch {
+					names = append(names, obj.Name)
+				}
+				archives = append(archives, strings.Join(names, ","))
+			})
+			close(slow)
+			for obj := range slow {
+				single = append(single, obj.Item.Name)
+			}
+			if !slices.Equal(archives, tt.archives) || !slices.Equal(single, tt.single) {
+				t.Fatalf("archives %q, individual %q, want %q and %q", archives, single, tt.archives, tt.single)
+			}
+		})
 	}
 }
