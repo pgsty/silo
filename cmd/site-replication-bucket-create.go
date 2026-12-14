@@ -214,18 +214,23 @@ func srExpectedCreated(ctx context.Context) time.Time {
 }
 
 func verifySRSource(ctx context.Context, obj ObjectLayer, bucket string, at time.Time) error {
+	_, err := readVerifiedSRSource(ctx, obj, bucket, at)
+	return err
+}
+
+func readVerifiedSRSource(ctx context.Context, obj ObjectLayer, bucket string, at time.Time) (BucketMetadata, error) {
 	if obj == nil {
-		return errServerNotInitialized
+		return BucketMetadata{}, errServerNotInitialized
 	}
 	if !at.After(timeSentinel) {
-		return errSRBucketConflict
+		return BucketMetadata{}, errSRBucketConflict
 	}
 	meta, err := readBucketMetadata(ctx, obj, bucket)
 	if err != nil || !meta.Created.Equal(at) || meta.Name != bucket {
-		return errSRBucketConflict
+		return BucketMetadata{}, errSRBucketConflict
 	}
 	_, err = obj.GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true})
-	return err
+	return meta, err
 }
 
 func sendSRBucketRequest(ctx context.Context, client *madmin.AdminClient, path string, q url.Values, content []byte) error {

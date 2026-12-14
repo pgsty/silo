@@ -21,6 +21,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -270,20 +272,61 @@ func testHealObjectLockMetadataUsesObjectLockField(obj ObjectLayer, instanceType
 	}
 }
 
+const healBucketRetentionXML = `<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>`
+
+// Use the peer admin handlers and read back the stored document. A successful
+// response alone cannot distinguish an applied update from an ordering no-op.
+func TestHealBucketObjectLockReceiver(t *testing.T) {
+	site := newRemovalFixture(t, "remote")
+	router := mux.NewRouter()
+	registerAdminRouter(router, true)
+	peer := httptest.NewServer(replicationTestPeerHandler(router.ServeHTTP))
+	defer peer.Close()
+	client, err := getAdminClient(peer.URL, siteReplicatorSvcAcc, site.key)
+	mustIAM(t, err)
+	created := UTCNow().Add(-2 * time.Hour)
+	for _, tc := range []struct {
+		name          string
+		updated, want time.Time
+	}{
+		{"delayed", created.Add(time.Hour), created.Add(time.Hour)},
+		{"legacy", time.Time{}, created},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bucket := getRandomBucketName()
+			info := bucketConfigTestInfo(bucket, objectLockConfig, []byte(healBucketRetentionXML), tc.updated, created)
+			lock, err := bucketConfigStateFromInfo(bucket, objectLockConfig, info.meta.SRBucketInfo)
+			mustIAM(t, err)
+			mustIAM(t, client.SRPeerBucketOps(t.Context(), bucket, madmin.MakeWithVersioningBktOp, map[string]string{
+				"createdAt": created.Format(time.RFC3339Nano), "scope": site.state.bucketScope, "versioningEnabled": "true", "lockEnabled": "true",
+			}))
+			item := newBucketConfigReplicationEvent(bucket, objectLockConfig, lock)
+			mustIAM(t, sendSRBucketMeta(withSRCreation(t.Context(), created), client, item))
+			got, err := readBucketMetadata(t.Context(), site.obj, bucket)
+			mustIAM(t, err)
+			if !got.Created.Equal(created) || !got.ObjectLockConfigUpdatedAt.Equal(tc.want) || string(got.ObjectLockConfigXML) != healBucketRetentionXML {
+				t.Fatalf("stored creation %s, lock %q at %s, want retention at %s", got.Created, got.ObjectLockConfigXML, got.ObjectLockConfigUpdatedAt, tc.want)
+			}
+		})
+	}
+}
+
 func TestHealBucketObjectLock(t *testing.T) {
 	site := newSvcAccSite(t)
 	c := &globalSiteReplicationSys
-	retention := []byte(`<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>`)
+	retention := []byte(healBucketRetentionXML)
+	plain := []string{"make", "configure"}
 	for _, tc := range []struct {
-		name   string
-		config []byte
-		reject bool
-		want   []string
+		name               string
+		config             []byte
+		reject, disconnect bool
+		want, existing     []string
 	}{
-		{"unlocked", nil, false, []string{"make", "configure"}},
-		{"enabled", enabledBucketObjectLockConfig, false, []string{"make", "configure"}},
-		{"retention", retention, false, []string{"make", "lock", "configure"}},
-		{"retention rejected", retention, true, []string{"make", "lock"}},
+		{name: "unlocked", want: plain},
+		{name: "enabled", config: enabledBucketObjectLockConfig, want: plain},
+		{name: "retention", config: retention, want: []string{"make", "lock", "configure"}, existing: plain},
+		{name: "rejected", config: retention, reject: true, want: []string{"make", "lock"}, existing: []string{"make"}},
+		{name: "disconnected", config: retention, disconnect: true, want: []string{"make"}, existing: plain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bucket := getRandomBucketName()
@@ -299,78 +342,150 @@ func TestHealBucketObjectLock(t *testing.T) {
 			local := bucketConfigTestInfo(bucket, objectLockConfig, tc.config, meta.ObjectLockConfigUpdatedAt, meta.Created)
 			local.HasBucket = true
 
-			var mu sync.Mutex
-			var calls []string
-			peer := httptest.NewServer(replicationTestPeerHandler(func(w http.ResponseWriter, r *http.Request) {
-				q := r.URL.Query()
-				mu.Lock()
-				defer mu.Unlock()
-				switch {
-				case q.Has("location"):
-					_, _ = w.Write([]byte(`<LocationConstraint/>`))
-				case q.Has("versioning"):
-					_, _ = w.Write(enabledBucketVersioningConfig)
-				case q.Has("object-lock"):
-					_, _ = w.Write(tc.config)
-				case q.Get("operation") == string(madmin.MakeWithVersioningBktOp):
-					calls = append(calls, "make")
-					if q.Get("createdAt") != created || (q.Get("lockEnabled") == "true") != locked {
-						t.Errorf("unexpected creation options: %v", q)
-					}
-				case strings.HasSuffix(r.URL.Path, "/site-replication/peer/bucket-meta"):
-					calls = append(calls, "lock")
-					var item madmin.SRBucketMeta
-					if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
-						t.Error(err)
-					}
-					if q.Get("targetCreatedAt") != created || item.Type != madmin.SRBucketMetaTypeObjectLockConfig ||
-						item.Bucket != bucket || !item.UpdatedAt.Equal(meta.ObjectLockConfigUpdatedAt) || item.Tags != nil ||
-						item.ObjectLockConfig == nil || *item.ObjectLockConfig != base64.StdEncoding.EncodeToString(tc.config) {
-						t.Errorf("unexpected lock event for creation %q: %+v", q.Get("targetCreatedAt"), item)
-					}
-					if tc.reject {
-						w.WriteHeader(http.StatusConflict)
-					}
-				case q.Get("operation") == string(madmin.ConfigureReplBktOp):
-					calls = append(calls, "configure")
-				}
-			}))
-			defer peer.Close()
-			peers := site.peers(peer.URL)
-			stats := map[string]srBucketStatsSummary{globalDeploymentID(): local, "remote": {}}
-			if tc.reject {
-				// An existing peer still confirms the generation, but needs no
-				// bootstrap metadata and must not configure after a rejection.
-				existing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodPut && r.URL.Query().Get("operation") != string(madmin.MakeWithVersioningBktOp) {
-						t.Errorf("unexpected update to existing peer: %s", r.URL.Path)
+			newPeer := func(id string, want []string) string {
+				var mu sync.Mutex
+				var calls []string
+				disconnect := tc.disconnect && id == "remote"
+				var peer *httptest.Server
+				peer = httptest.NewUnstartedServer(replicationTestPeerHandler(func(w http.ResponseWriter, r *http.Request) {
+					q := r.URL.Query()
+					mu.Lock()
+					defer mu.Unlock()
+					switch {
+					case q.Has("location"):
+						_, _ = w.Write([]byte(`<LocationConstraint/>`))
+					case q.Has("versioning"):
+						_, _ = w.Write(enabledBucketVersioningConfig)
+					case q.Has("object-lock"):
+						_, _ = w.Write(tc.config)
+					case q.Get("operation") == string(madmin.MakeWithVersioningBktOp):
+						calls = append(calls, "make")
+						if r.Method != http.MethodPut || q.Get("createdAt") != created || (q.Get("lockEnabled") == "true") != locked {
+							t.Errorf("%s: unexpected creation options: %v", id, q)
+						}
+						if disconnect {
+							// Finish this request but accept no follow-up connection.
+							if err := peer.Listener.Close(); err != nil {
+								t.Error(err)
+							}
+						}
+					case strings.HasSuffix(r.URL.Path, "/site-replication/peer/bucket-meta"):
+						calls = append(calls, "lock")
+						var item madmin.SRBucketMeta
+						if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
+							t.Error(err)
+						}
+						if r.Method != http.MethodPut || q.Get("targetCreatedAt") != created || item.Type != madmin.SRBucketMetaTypeObjectLockConfig ||
+							item.Bucket != bucket || !item.UpdatedAt.Equal(meta.ObjectLockConfigUpdatedAt) || item.Tags != nil ||
+							item.ObjectLockConfig == nil || *item.ObjectLockConfig != base64.StdEncoding.EncodeToString(tc.config) {
+							t.Errorf("%s: unexpected lock event for creation %q: %+v", id, q.Get("targetCreatedAt"), item)
+						}
+						if tc.reject {
+							w.WriteHeader(http.StatusConflict)
+						}
+					case q.Get("operation") == string(madmin.ConfigureReplBktOp):
+						calls = append(calls, "configure")
+						if r.Method != http.MethodPut || q.Get("targetCreatedAt") != created {
+							t.Errorf("%s: unexpected configure options: %v", id, q)
+						}
+						if ids := q["confirmedPeer"]; tc.disconnect && (len(ids) != 2 || !slices.Contains(ids, globalDeploymentID()) || !slices.Contains(ids, "existing")) {
+							t.Errorf("%s: confirmed peers = %v", id, ids)
+						}
+					case r.Method == http.MethodPut:
+						t.Errorf("%s: unexpected update: %s", id, r.URL.Path)
 					}
 				}))
-				defer existing.Close()
-				peers["existing"] = madmin.PeerInfo{Name: "existing", DeploymentID: "existing", Endpoint: existing.URL}
+				if disconnect {
+					peer.Config.SetKeepAlivesEnabled(false)
+				}
+				peer.Start()
+				t.Cleanup(func() {
+					peer.Close()
+					mu.Lock()
+					defer mu.Unlock()
+					if !slices.Equal(calls, want) {
+						t.Errorf("%s: peer operations = %v, want %v", id, calls, want)
+					}
+				})
+				return peer.URL
+			}
+
+			peers := site.peers(newPeer("remote", tc.want))
+			stats := map[string]srBucketStatsSummary{globalDeploymentID(): local, "remote": {}}
+			if tc.existing != nil {
+				peers["existing"] = madmin.PeerInfo{Name: "existing", DeploymentID: "existing", Endpoint: newPeer("existing", tc.existing)}
 				stats["existing"] = local
+			}
+			info := srStatusInfo{Sites: peers, BucketStats: map[string]map[string]srBucketStatsSummary{bucket: stats}}
+			if tc.existing != nil && !tc.reject && !tc.disconnect {
+				// This peer joined after the status snapshot.
+				peers = maps.Clone(peers)
+				peers["joined"] = madmin.PeerInfo{Name: "joined", DeploymentID: "joined", Endpoint: newPeer("joined", tc.want)}
 			}
 			c.Lock()
 			c.state.Peers = peers
 			c.state.bucketScope = "group"
 			c.Unlock()
-			info := srStatusInfo{Sites: peers, BucketStats: map[string]map[string]srBucketStatsSummary{bucket: stats}}
 			err = c.healBucket(site.ctx, site.obj, bucket, info)
+			if !tc.reject && !tc.disconnect {
+				mustIAM(t, err)
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), replicateBucketMetadata) {
+				t.Fatalf("expected metadata error, got %v", err)
+			}
+			cfg, _, err := globalBucketMetadataSys.GetReplicationConfig(site.ctx, bucket)
 			if tc.reject {
-				if err == nil || !strings.Contains(err.Error(), replicateBucketMetadata) {
-					t.Fatalf("expected metadata rejection, got %v", err)
-				}
-				_, _, err := globalBucketMetadataSys.GetReplicationConfig(site.ctx, bucket)
 				if _, ok := err.(BucketReplicationConfigNotFound); !ok {
 					t.Fatalf("expected no local replication after metadata rejection, got %v", err)
 				}
-			} else if err != nil {
-				t.Fatal(err)
+			} else if err != nil || cfg == nil || len(cfg.Rules) != 1 || cfg.Rules[0].ID != "site-repl-existing" {
+				t.Fatalf("expected only the confirmed peer, got %v, %v", cfg, err)
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if !slices.Equal(calls, tc.want) {
-				t.Fatalf("peer operations = %v, want %v", calls, tc.want)
+		})
+	}
+}
+
+func TestHealBucketObjectLockSource(t *testing.T) {
+	site := newSvcAccSite(t)
+	peer := httptest.NewServer(replicationTestPeerHandler(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected peer call: %s", r.URL.Path)
+	}))
+	defer peer.Close()
+	c := &globalSiteReplicationSys
+	peers := site.peers(peer.URL)
+	c.Lock()
+	c.state.Peers = peers
+	c.state.bucketScope = "group"
+	c.Unlock()
+
+	bucket := getRandomBucketName()
+	mustIAM(t, site.obj.MakeBucket(site.ctx, bucket, MakeBucketOptions{LockEnabled: true}))
+	data := []byte(healBucketRetentionXML)
+	updated, err := globalBucketMetadataSys.Update(site.ctx, bucket, objectLockConfig, data)
+	mustIAM(t, err)
+	meta, err := readBucketMetadata(site.ctx, site.obj, bucket)
+	mustIAM(t, err)
+	for _, tc := range []struct {
+		name     string
+		config   []byte
+		at       time.Time
+		conflict bool
+	}{
+		{"before creation", data, meta.Created.Add(-time.Second), true},
+		{"stale document", enabledBucketObjectLockConfig, meta.Created, true},
+		{"stale revision", data, updated.Add(time.Second), true},
+		{"invalid document", []byte("invalid"), updated, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := bucketConfigTestInfo(bucket, objectLockConfig, tc.config, tc.at, meta.Created)
+			local.HasBucket = true
+			info := srStatusInfo{Sites: peers, BucketStats: map[string]map[string]srBucketStatsSummary{
+				bucket: {globalDeploymentID(): local, "remote": {}},
+			}}
+			err := c.healBucket(site.ctx, site.obj, bucket, info)
+			if err == nil || errors.Is(err, errSRBucketConflict) != tc.conflict {
+				t.Fatalf("source error = %v, want conflict = %v", err, tc.conflict)
 			}
 		})
 	}

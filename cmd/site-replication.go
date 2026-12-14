@@ -966,7 +966,12 @@ func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, 
 	return c.makeBucketWithPeers(ctx, bucket, opts, nil)
 }
 
-func (c *SiteReplicationSys) makeBucketWithPeers(ctx context.Context, bucket string, opts MakeBucketOptions, lockForPeer map[string]madmin.SRBucketMeta) error {
+type srBucketLockHeal struct {
+	existing set.StringSet
+	item     madmin.SRBucketMeta
+}
+
+func (c *SiteReplicationSys) makeBucketWithPeers(ctx context.Context, bucket string, opts MakeBucketOptions, lock *srBucketLockHeal) error {
 	state, ok := c.stateSnapshot()
 	if !ok {
 		return nil
@@ -994,11 +999,11 @@ func (c *SiteReplicationSys) makeBucketWithPeers(ctx context.Context, bucket str
 		}
 		// A healed peer must accept its default retention before it can
 		// participate in replication. Keep this part of make confirmation.
-		if item, ok := lockForPeer[id]; ok {
+		if lock != nil && !lock.existing.Contains(id) {
 			if err := verifySRSource(ctx, obj, bucket, opts.CreatedAt); err != nil {
 				return err
 			}
-			err := sendSRBucketMeta(withSRCreation(ctx, opts.CreatedAt), client, item)
+			err := sendSRBucketMeta(withSRCreation(ctx, opts.CreatedAt), client, lock.item)
 			return state.annotatePeerErr(p.Name, replicateBucketMetadata, err)
 		}
 		return nil
@@ -4811,10 +4816,11 @@ func (c *SiteReplicationSys) healBucket(ctx context.Context, objAPI ObjectLayer,
 		return c.DeleteBucketHook(ctx, objAPI, bucket)
 	}
 	at := here.meta.CreatedAt
-	if err := verifySRSource(ctx, objAPI, bucket, at); err != nil {
+	source, err := readVerifiedSRSource(ctx, objAPI, bucket, at)
+	if err != nil {
 		return err
 	}
-	var missing []string
+	missing := false
 	for id, peer := range bs {
 		if id == "" || id == local {
 			continue
@@ -4828,30 +4834,36 @@ func (c *SiteReplicationSys) healBucket(ctx context.Context, objAPI ObjectLayer,
 		if peer.BucketMarkedDeleted && !at.After(peer.meta.DeletedAt) {
 			return errSRBucketConflict
 		}
-		missing = append(missing, id)
+		missing = true
 	}
-	if len(missing) == 0 {
+	if !missing {
 		return nil
 	}
 	lock, err := bucketConfigStateFromInfo(bucket, objectLockConfig, here.meta.SRBucketInfo)
 	if err != nil {
 		return err
 	}
-	opts := MakeBucketOptions{CreatedAt: at, LockEnabled: len(lock.data) != 0, srScope: state.bucketScope}
-	var lockForPeer map[string]madmin.SRBucketMeta
-	// Make already installs the plain Enabled document. Missing peers have
-	// no creation time in this snapshot, so normal metadata heal skips them.
-	if opts.LockEnabled && !bytes.Equal(lock.data, enabledBucketObjectLockConfig) {
-		if !lock.candidate() {
-			return errSRBucketConflict
-		}
-		item := newBucketConfigReplicationEvent(bucket, objectLockConfig, lock)
-		lockForPeer = make(map[string]madmin.SRBucketMeta, len(missing))
-		for _, id := range missing {
-			lockForPeer[id] = item
-		}
+	// A concurrent retention update does not change the bucket generation.
+	// Retry with fresh status if the source document or its revision changed.
+	source.defaultTimestamps()
+	if !bytes.Equal(lock.data, source.ObjectLockConfigXML) ||
+		len(lock.data) != 0 && (!lock.candidate() || !lock.at.Equal(source.ObjectLockConfigUpdatedAt)) {
+		return errSRBucketConflict
 	}
-	return c.makeBucketWithPeers(ctx, bucket, opts, lockForPeer)
+	opts := MakeBucketOptions{CreatedAt: at, LockEnabled: len(lock.data) != 0, srScope: state.bucketScope}
+	var restore *srBucketLockHeal
+	// Make installs plain Enabled. Any peer without a confirmed bucket in
+	// this snapshot (including a newly joined peer) needs the full rule.
+	if opts.LockEnabled && !bytes.Equal(lock.data, enabledBucketObjectLockConfig) {
+		existing := set.NewStringSet()
+		for id, peer := range bs {
+			if peer.HasBucket {
+				existing.Add(id)
+			}
+		}
+		restore = &srBucketLockHeal{existing: existing, item: newBucketConfigReplicationEvent(bucket, objectLockConfig, lock)}
+	}
+	return c.makeBucketWithPeers(ctx, bucket, opts, restore)
 }
 
 func (c *SiteReplicationSys) healBucketReplicationConfig(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo, opts *validateReplicationDestinationOptions) error {
