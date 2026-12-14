@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -70,10 +71,12 @@ func (evnot *EventNotifier) GetARNList() []string {
 
 // Loads notification policies for all buckets into EventNotifier.
 func (evnot *EventNotifier) set(bucket string, meta BucketMetadata) {
-	config := meta.notificationConfig
-	if config == nil {
+	if meta.notificationConfig == nil {
 		return
 	}
+	// SetRegion rewrites queue ARNs. The resident snapshot is shared with readers.
+	config := *meta.notificationConfig
+	config.QueueList = slices.Clone(config.QueueList)
 	region := globalSite.Region()
 	config.SetRegion(region)
 	if err := config.Validate(region, globalEventNotifier.targetList); err != nil {

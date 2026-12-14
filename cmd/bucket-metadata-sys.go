@@ -839,6 +839,13 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []stri
 			continue
 		}
 		sys.clearLoadState(buckets[i])
+		// Startup fills gaps. A writer, peer reload or GetConfig may already
+		// have published this bucket while the batch was loading. Use that
+		// snapshot for the notification and replication targets below too.
+		if current, ok := sys.metadataMap[buckets[i]]; ok {
+			bucketMetas[i] = current
+			continue
+		}
 		sys.metadataMap[buckets[i]] = meta
 	}
 	sys.Unlock()

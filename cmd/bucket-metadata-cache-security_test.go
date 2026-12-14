@@ -30,19 +30,20 @@ import (
 	"time"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/event"
 )
 
 type metadataCacheLoadBarrier struct {
 	ObjectLayer
-	key          string
-	read, resume chan struct{}
-	once         sync.Once
+	key    string
+	onRead func()
+	once   sync.Once
 }
 
 func (b *metadataCacheLoadBarrier) GetObjectNInfo(ctx context.Context, bucket, key string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
 	r, err := b.ObjectLayer.GetObjectNInfo(ctx, bucket, key, rs, h, opts)
 	if bucket == minioMetaBucket && key == b.key {
-		b.once.Do(func() { close(b.read); <-b.resume })
+		b.once.Do(b.onRead)
 	}
 	return r, err
 }
@@ -60,11 +61,16 @@ func TestBucketMetadataLoadPreservesConcurrentPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			globalBucketMetadataSys.Remove(bucket)
-			barrier := &metadataCacheLoadBarrier{ObjectLayer: obj, key: pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile), read: make(chan struct{}), resume: make(chan struct{})}
+			read, resume := make(chan struct{}), make(chan struct{})
+			barrier := &metadataCacheLoadBarrier{
+				ObjectLayer: obj,
+				key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+				onRead:      func() { close(read); <-resume },
+			}
 			previous := newObjectLayerFn()
 			setObjectLayer(barrier)
 			defer setObjectLayer(previous)
-			release := sync.OnceFunc(func() { close(barrier.resume) })
+			release := sync.OnceFunc(func() { close(resume) })
 			defer release()
 			type result struct {
 				meta     BucketMetadata
@@ -77,7 +83,7 @@ func TestBucketMetadataLoadPreservesConcurrentPublication(t *testing.T) {
 				done <- result{meta, reloaded, err}
 			}()
 			select {
-			case <-barrier.read:
+			case <-read:
 			case <-time.After(10 * time.Second):
 				t.Fatal("metadata load did not reach disk")
 			}
@@ -94,6 +100,51 @@ func TestBucketMetadataLoadPreservesConcurrentPublication(t *testing.T) {
 			cached, err := globalBucketMetadataSys.Get(bucket)
 			if err != nil || cached.objectLockConfig == nil || cached.objectLockConfig.ObjectLockEnabled != "Enabled" {
 				t.Fatalf("cached lock lost: %+v %v", cached, err)
+			}
+		},
+	})
+}
+
+func TestBucketMetadataStartupLoad(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, bucket string, _ http.Handler, _ auth.Credentials, t *testing.T) {
+			sys := NewBucketMetadataSys()
+			sys.objAPI = obj
+			sys.concurrentLoad(t.Context(), []string{bucket})
+			meta, err := sys.Get(bucket)
+			if err != nil || meta.Created.IsZero() {
+				t.Fatalf("%s: initial load: created=%v err=%v", backend, meta.Created, err)
+			}
+
+			// Start again with an empty cache. Publish a notification change
+			// while the startup worker is reading the original configuration.
+			sys.Reset()
+			target := event.TargetID{ID: "photos", Name: "webhook"}
+			arn := target.ToARN("us-west-2")
+			queue := event.Queue{ARN: arn}
+			queue.Events = []event.Name{event.ObjectCreatedPut}
+			meta.notificationConfig = &event.Config{QueueList: []event.Queue{queue}}
+			defer globalEventNotifier.RemoveNotification(bucket)
+
+			sys.objAPI = &metadataCacheLoadBarrier{
+				ObjectLayer: obj,
+				key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+				onRead:      func() { sys.Set(bucket, meta) },
+			}
+			sys.concurrentLoad(t.Context(), []string{bucket})
+
+			got, err := sys.Get(bucket)
+			if err != nil || got.notificationConfig == nil || len(got.notificationConfig.QueueList) != 1 {
+				t.Fatalf("%s: missing published notification configuration: %+v err=%v", backend, got.notificationConfig, err)
+			}
+			if gotARN := got.notificationConfig.QueueList[0].ARN; gotARN != arn {
+				t.Errorf("%s: startup changed the published queue ARN from %v to %v", backend, arn, gotARN)
+			}
+			targets := globalEventNotifier.rulesForBucket(bucket).Match(event.ObjectCreatedPut, "image.jpg")
+			if _, ok := targets[target]; !ok {
+				t.Fatalf("%s: startup did not install the published target: %v", backend, targets)
 			}
 		},
 	})
