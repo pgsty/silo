@@ -32,11 +32,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio/internal/bucket/lifecycle"
 	"github.com/minio/minio/internal/bucket/versioning"
+	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/pubsub"
 	"github.com/minio/mux"
 )
 
@@ -101,6 +104,11 @@ func (l *restoreIsolationLayer) wait(t *testing.T) error {
 func restoreIsolationPOST(t *testing.T, r *restoreTest, layer ObjectLayer, versionID string) *httptest.ResponseRecorder {
 	t.Helper()
 	body := []byte(`<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Days>1</Days></RestoreRequest>`)
+	return restoreIsolationPOSTBody(t, r, layer, versionID, body)
+}
+
+func restoreIsolationPOSTBody(t *testing.T, r *restoreTest, layer ObjectLayer, versionID string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
 	path := "/" + r.bucket + "/" + r.object + "?restore"
 	if versionID != "" {
 		path += "&versionId=" + url.QueryEscape(versionID)
@@ -826,6 +834,62 @@ func TestExpireRestoredNeedsOwnReason(t *testing.T) {
 				t.Error("cache cleanup removed a restored copy whose own deadline has not passed")
 			}
 		})
+	}
+}
+
+func TestRestorePOSTSelect(t *testing.T) {
+	r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+	initConfigSubsystem(t.Context(), r.z)
+	oi, _ := restoreIsolationSeed(t, r, 0, false, false)
+	tier := globalTierConfigMgr.drivercache["WARM"].(*restoreTestTier)
+	gets := tier.gets.Load()
+	before := nativeRestoreSnapshot(t, r)
+
+	events := make(chan event.Event, 2)
+	done := make(chan struct{})
+	defer close(done)
+	filter := func(e event.Event) bool { return e.S3.Bucket.Name == r.bucket }
+	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectRestoreAll), events, done, filter); err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte(`<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+		<Type>SELECT</Type>
+		<SelectParameters>
+			<Expression>SELECT * FROM S3Object LIMIT 1</Expression>
+			<ExpressionType>SQL</ExpressionType>
+			<InputSerialization><CSV/></InputSerialization>
+			<OutputSerialization><CSV/></OutputSerialization>
+		</SelectParameters>
+		<OutputLocation><S3>
+			<BucketName>` + r.bucket + `</BucketName><Prefix>results/</Prefix>
+			<Encryption><EncryptionType>AES256</EncryptionType></Encryption>
+		</S3></OutputLocation>
+	</RestoreRequest>`)
+	// Wait for any goroutines started by the handler before checking the tier.
+	synctest.Test(t, func(t *testing.T) {
+		rec := restoreIsolationPOSTBody(t, r, r.z, oi.VersionID, body)
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("SELECT restore returned %d %s", rec.Code, rec.Body.String())
+		}
+		prefix := r.bucket + "/results/"
+		paths := rec.Header()[xhttp.AmzRestoreOutputPath]
+		if len(paths) != 1 || !strings.HasPrefix(paths[0], prefix) || paths[0] == prefix {
+			t.Errorf("expected an output path under %q, got %v", prefix, paths)
+		}
+	})
+
+	if n := tier.gets.Load() - gets; n != 0 {
+		t.Errorf("SELECT restore made %d tier reads", n)
+	}
+	if !reflect.DeepEqual(before, nativeRestoreSnapshot(t, r)) {
+		t.Error("SELECT restore changed the stored version")
+	}
+	if len(events) != 1 {
+		t.Fatalf("got %d restore events, want only the POST event", len(events))
+	}
+	if e := <-events; e.EventName != event.ObjectRestorePost || e.S3.Object.VersionID != oi.VersionID {
+		t.Errorf("unexpected restore event %s for version %q", e.EventName, e.S3.Object.VersionID)
 	}
 }
 
