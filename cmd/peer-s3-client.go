@@ -137,12 +137,10 @@ func (sys *S3PeerSys) HealBucket(ctx context.Context, bucket string, opts madmin
 		poolErrs = append(poolErrs, reduceWriteQuorumErrs(ctx, perPoolErrs, bucketOpIgnoredErrs, quorum))
 	}
 
-	if !opts.Recreate {
-		// when there is no force recreate look for pool
-		// errors to recreate the bucket on all pools.
-		opts.Remove = isAllBucketsNotFound(poolErrs)
-		opts.Recreate = !opts.Remove
-	}
+	// An explicit recreate takes precedence. Otherwise, remove only
+	// when every pool reports the bucket missing.
+	opts.Remove = !opts.Recreate && isAllBucketsNotFound(poolErrs)
+	opts.Recreate = !opts.Remove
 
 	g = errgroup.WithNErrs(len(sys.peerClients))
 	healBucketResults := make([]madmin.HealResultItem, len(sys.peerClients))
