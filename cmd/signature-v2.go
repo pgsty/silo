@@ -155,6 +155,9 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	if !compareSignatureV2(gotSignature, expectedSignature) {
 		return ErrSignatureDoesNotMatch
 	}
+	if code := checkUnsignedHeadersV2(r.Header); code != ErrNone {
+		return code
+	}
 
 	r.Form.Del(xhttp.Expires)
 
@@ -248,6 +251,15 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 	expectedAuth := signatureV2(cred, r.Method, encodedResource, query, r.Header)
 	if !compareSignatureV2(v2Auth, expectedAuth) {
 		return ErrSignatureDoesNotMatch
+	}
+	return checkUnsignedHeadersV2(r.Header)
+}
+
+// SigV2 cannot sign the force-delete header. Clients using it must include
+// it in the signed headers of a SigV4 request.
+func checkUnsignedHeadersV2(headers http.Header) APIErrorCode {
+	if _, present := headers[http.CanonicalHeaderKey(xhttp.MinIOForceDelete)]; present {
+		return ErrUnsignedHeaders
 	}
 	return ErrNone
 }

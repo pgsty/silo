@@ -96,6 +96,35 @@ func TestV4HostQueryParameter(t *testing.T) {
 	}
 }
 
+func TestV4ForceDeleteHeader(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	cred := globalActiveCred
+	for _, presigned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("presigned=%t", presigned), func(t *testing.T) {
+			r := mustNewRequest(http.MethodDelete, "https://storage.example.org/bucket/object", 0, nil, t)
+			r.Header.Set(xhttp.MinIOForceDelete, "true")
+			if presigned {
+				presignBoundaryRequest(t, r, UTCNow(), []string{"host", xhttp.MinIOForceDelete}, cred)
+			} else if err := signRequestV4(r, cred.AccessKey, cred.SecretKey); err != nil {
+				t.Fatal(err)
+			}
+			if got := reqSignatureV4Verify(r, globalSite.Region(), serviceS3); got != ErrNone {
+				t.Fatalf("signed force-delete: %s", niceError(got))
+			}
+		})
+	}
+
+	// Coverage depends on header presence, independent of the boolean value.
+	signed := http.Header{"Host": {"storage.example.org"}}
+	for _, value := range []string{"true", "false", ""} {
+		r := httptest.NewRequest(http.MethodDelete, "/bucket/object", nil)
+		r.Header.Set(xhttp.MinIOForceDelete, value)
+		if got := checkUnsignedHeaders(signed, r); got != ErrUnsignedHeaders {
+			t.Errorf("unsigned force-delete %q: got %s, want %s", value, niceError(got), niceError(ErrUnsignedHeaders))
+		}
+	}
+}
+
 // Canonicalization comma-joins repeated header fields, so a signature over one
 // x-amz-copy-source value containing a comma also covers the same text split
 // into two fields, while the copy handlers act on Header.Get alone. A single

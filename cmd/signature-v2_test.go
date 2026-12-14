@@ -26,6 +26,8 @@ import (
 	"os"
 	"sort"
 	"testing"
+
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 // Tests for 'func TestResourceListSorting(t *testing.T)'.
@@ -210,6 +212,45 @@ func TestDoesPresignedV2SignatureMatch(t *testing.T) {
 			if errCode != testCase.expected {
 				t.Errorf("(%d) expected to get success, instead got %s", i, niceError(errCode))
 			}
+		}
+	}
+}
+
+func TestV2ForceDeleteHeader(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	cred := globalActiveCred
+	for _, presigned := range []bool{false, true} {
+		for _, tc := range []struct {
+			name    string
+			present bool
+			value   string
+			want    APIErrorCode
+		}{
+			{"ordinary", false, "", ErrNone},
+			{"enabled", true, "true", ErrUnsignedHeaders},
+			{"disabled", true, "false", ErrUnsignedHeaders},
+			{"empty", true, "", ErrUnsignedHeaders},
+		} {
+			t.Run(fmt.Sprintf("presigned=%t/%s", presigned, tc.name), func(t *testing.T) {
+				r := httptest.NewRequest(http.MethodDelete, "/bucket/object", nil)
+				if tc.present {
+					r.Header.Set(xhttp.MinIOForceDelete, tc.value)
+				}
+				var err error
+				if presigned {
+					err = preSignV2(r, cred.AccessKey, cred.SecretKey, 600)
+				} else {
+					err = signRequestV2(r, cred.AccessKey, cred.SecretKey)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.RequestURI = r.URL.RequestURI()
+				r.Form = r.URL.Query()
+				if got := isReqAuthenticatedV2(r); got != tc.want {
+					t.Fatalf("got %s, want %s", niceError(got), niceError(tc.want))
+				}
+			})
 		}
 	}
 }

@@ -283,13 +283,16 @@ func signV4TrimAll(input string) string {
 // presigned PUT grant could be turned into a server-side copy that reads any
 // object the signing key can reach.
 //
+// The force-delete header also changes the scope of a delete and must be
+// signed for both regular and presigned requests.
+//
 // Only headers actually sent by the client are inspected. Server-synthesized
 // x-amz-* headers (e.g. x-amz-tagging derived from a request body) are set
 // after signature verification and therefore never reach this walk.
 func checkUnsignedHeaders(signedHeadersMap http.Header, r *http.Request) APIErrorCode {
 	// check headers that arrived on the request
 	for k := range r.Header {
-		if !stringsHasPrefixFold(k, "X-Amz-") {
+		if !stringsHasPrefixFold(k, "X-Amz-") && !strings.EqualFold(k, xhttp.MinIOForceDelete) {
 			continue
 		}
 		// X-Amz-Content-Sha256 carries the payload hash, not an operation or
