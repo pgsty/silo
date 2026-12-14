@@ -75,6 +75,9 @@ type Rule struct {
 
 const xmlNS = "http://s3.amazonaws.com/doc/2006-03-01/"
 
+// ErrMissingAlgorithm identifies incomplete rules accepted by older releases.
+var ErrMissingAlgorithm = errors.New("SSEAlgorithm is missing")
+
 // BucketSSEConfig - represents default bucket encryption configuration
 type BucketSSEConfig struct {
 	XMLNS   string   `xml:"xmlns,attr,omitempty"`
@@ -98,6 +101,9 @@ func ParseBucketSSEConfig(r io.Reader) (*BucketSSEConfig, error) {
 
 	for _, rule := range config.Rules {
 		switch rule.DefaultEncryptionAction.Algorithm {
+		case "":
+			// An absent element never invokes Algorithm.UnmarshalXML.
+			return nil, ErrMissingAlgorithm
 		case AES256:
 			if rule.DefaultEncryptionAction.MasterKeyID != "" {
 				return nil, errors.New("MasterKeyID is allowed with aws:kms only")
@@ -129,21 +135,17 @@ type ApplyOptions struct {
 // Apply applies the SSE bucket configuration on the given HTTP headers and
 // sets the specified SSE headers.
 //
-// Apply does not overwrite any existing SSE headers. Further, it will
-// set minimal SSE-KMS headers if autoEncrypt is true and the BucketSSEConfig
-// is nil.
+// Explicit SSE headers take precedence. If no bucket algorithm is set,
+// AutoEncrypt selects SSE-KMS with the default key.
 func (b *BucketSSEConfig) Apply(headers http.Header, opts ApplyOptions) {
 	if crypto.Requested(headers) {
 		return
 	}
-	if b == nil {
+	switch b.Algo() {
+	case "":
 		if opts.AutoEncrypt {
 			headers.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
 		}
-		return
-	}
-
-	switch b.Algo() {
 	case xhttp.AmzEncryptionAES:
 		headers.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
 	case xhttp.AmzEncryptionKMS:
@@ -154,10 +156,10 @@ func (b *BucketSSEConfig) Apply(headers http.Header, opts ApplyOptions) {
 
 // Algo returns the SSE algorithm specified by the SSE configuration.
 func (b *BucketSSEConfig) Algo() Algorithm {
-	for _, rule := range b.Rules {
-		return rule.DefaultEncryptionAction.Algorithm
+	if b == nil || len(b.Rules) == 0 {
+		return ""
 	}
-	return ""
+	return b.Rules[0].DefaultEncryptionAction.Algorithm
 }
 
 // KeyID returns the KMS key ID specified by the SSE configuration.

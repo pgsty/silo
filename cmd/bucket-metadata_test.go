@@ -18,8 +18,13 @@
 package cmd
 
 import (
+	"bytes"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/minio/madmin-go/v3"
+	bucketsse "github.com/minio/minio/internal/bucket/encryption"
 	"github.com/tinylib/msgp/msgp"
 )
 
@@ -99,5 +104,77 @@ func TestBucketMetadataLegacyTagRewrite(t *testing.T) {
 	}
 	if got.corsConfig != nil || got.corsConfigErr != nil || len(got.CorsConfigXML) != 0 || !got.CorsConfigUpdatedAt.IsZero() {
 		t.Fatal("unexpected CORS state after legacy rewrite")
+	}
+}
+
+func TestBucketMetadataLegacySSE(t *testing.T) {
+	const legacy = `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault/></Rule></ServerSideEncryptionConfiguration>`
+	meta := newBucketMetadata("legacy-sse")
+	meta.Created = time.Unix(100, 0).UTC()
+	meta.VersioningConfigXML = enabledBucketVersioningConfig
+	meta.EncryptionConfigXML = []byte(legacy)
+	storedAt := meta.Created.Add(time.Minute)
+	meta.EncryptionConfigUpdatedAt = storedAt
+	if err := meta.parseAllConfigs(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if meta.sseConfig != nil || !meta.versioningConfig.Enabled() {
+		t.Fatal("expected no bucket default and working versioning")
+	}
+	if string(meta.EncryptionConfigXML) != legacy || !meta.EncryptionConfigUpdatedAt.Equal(storedAt) {
+		t.Fatal("parsing changed stored encryption metadata")
+	}
+	if _, send, err := initialBucketConfigReplicationEvent(meta, bucketSSEConfig); err != nil || send {
+		t.Fatalf("initial sync of inactive rule: send=%v err=%v", send, err)
+	}
+	var info madmin.SRBucketInfo
+	exportBucketConfigsToSRInfo(meta, &info)
+	if info.SSEConfig != nil || !info.SSEConfigUpdatedAt.IsZero() {
+		t.Fatal("inactive rule exported as a live config or deletion")
+	}
+
+	at := storedAt.Add(time.Minute)
+	valid := bucketConfigTestData(meta.Name)[bucketSSEConfig]
+	for _, data := range [][]byte{valid, nil} {
+		updated := meta
+		changed, err := applyBucketConfig(&updated, bucketSSEConfig, data, at)
+		if err != nil || !changed || !updated.EncryptionConfigUpdatedAt.Equal(at) || !bytes.Equal(updated.EncryptionConfigXML, data) {
+			t.Fatalf("repair with %q: changed=%v err=%v", data, changed, err)
+		}
+		if err := updated.parseAllConfigs(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if (updated.sseConfig != nil) != (data != nil) {
+			t.Fatal("unexpected encryption default after repair")
+		}
+		if data != nil {
+			var repaired madmin.SRBucketInfo
+			exportBucketConfigsToSRInfo(updated, &repaired)
+			if repaired.SSEConfig == nil || !repaired.SSEConfigUpdatedAt.Equal(at) {
+				t.Fatal("repaired default missing from site metadata")
+			}
+		}
+	}
+}
+
+func TestBucketMetadataSSEValidation(t *testing.T) {
+	meta := newBucketMetadata("sse-validation")
+	meta.Created = time.Unix(100, 0).UTC()
+	valid := bucketConfigTestData(meta.Name)[bucketSSEConfig]
+	meta.EncryptionConfigXML = valid
+	meta.EncryptionConfigUpdatedAt = meta.Created
+	incomplete := []byte(`<ServerSideEncryptionConfiguration><Rule/></ServerSideEncryptionConfiguration>`)
+	if _, err := validateBucketSSEConfig(bytes.NewReader(incomplete)); !errors.Is(err, bucketsse.ErrMissingAlgorithm) {
+		t.Fatalf("expected missing algorithm on write, got %v", err)
+	}
+	changed, err := applyBucketConfig(&meta, bucketSSEConfig, incomplete, meta.Created.Add(time.Minute))
+	if changed || !errors.Is(err, bucketsse.ErrMissingAlgorithm) || !bytes.Equal(meta.EncryptionConfigXML, valid) || !meta.EncryptionConfigUpdatedAt.Equal(meta.Created) {
+		t.Fatalf("unexpected update with incomplete rule: changed=%v err=%v", changed, err)
+	}
+
+	// Other validation errors remain fatal even for stored metadata.
+	meta.EncryptionConfigXML = []byte(`<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`)
+	if err := meta.parseAllConfigs(t.Context(), nil); err == nil {
+		t.Fatal("accepted KMS configuration without a key")
 	}
 }

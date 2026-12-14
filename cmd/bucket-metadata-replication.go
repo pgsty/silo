@@ -348,9 +348,9 @@ func applyBucketConfig(meta *BucketMetadata, file string, data []byte, at time.T
 	}
 	local, err := newBucketConfigState(meta.Name, file, *current, *currentAt, meta.Created, lockEnabled)
 	if err != nil {
-		if file == bucketCorsConfig {
-			// Allow a valid incoming CORS write or tombstone to replace a legacy
-			// corrupt stored CORS document.
+		if file == bucketCorsConfig || errors.Is(err, bucketsse.ErrMissingAlgorithm) {
+			// A valid write or tombstone can repair a legacy CORS document
+			// or an incomplete encryption rule. Only the local copy is exempt.
 			local = bucketConfigState{at: *currentAt}
 		} else {
 			return false, err

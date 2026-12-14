@@ -384,6 +384,12 @@ func (b *BucketMetadata) parseAllConfigs(ctx context.Context, objectAPI ObjectLa
 
 	if len(b.EncryptionConfigXML) != 0 {
 		b.sseConfig, err = bucketsse.ParseBucketSSEConfig(bytes.NewReader(b.EncryptionConfigXML))
+		if errors.Is(err, bucketsse.ErrMissingAlgorithm) {
+			// Keep the original bytes for repair, but let auto-encryption
+			// apply as it would for a bucket without a default.
+			internalLogOnceIf(ctx, fmt.Errorf("ignoring bucket encryption configuration for %s: %w", b.Name, err), "bucket-sse-config-"+b.Name, logger.WarningKind)
+			err = nil
+		}
 		if err != nil {
 			return err
 		}

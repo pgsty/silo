@@ -20,10 +20,12 @@ package cmd
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	bucketsse "github.com/minio/minio/internal/bucket/encryption"
 )
 
 // Read once at startup. Enable only after every participating node is fixed.
@@ -46,6 +48,10 @@ func decodeStrictBase64(encoded *string) ([]byte, error) {
 func initialBucketConfigReplicationEvent(meta BucketMetadata, file string) (madmin.SRBucketMeta, bool, error) {
 	data, at := replicatedBucketConfig(&meta, file)
 	state, err := newBucketConfigState(meta.Name, file, *data, *at, meta.Created, len(meta.ObjectLockConfigXML) != 0)
+	if errors.Is(err, bucketsse.ErrMissingAlgorithm) {
+		// The stored rule is inactive. Skip it without sending a deletion.
+		return madmin.SRBucketMeta{}, false, nil
+	}
 	if err != nil {
 		return madmin.SRBucketMeta{}, false, err
 	}
@@ -142,7 +148,10 @@ func exportBucketConfigsToSRInfo(meta BucketMetadata, bms *madmin.SRBucketInfo) 
 	exportB64(meta.VersioningConfigXML, meta.VersioningConfigUpdatedAt, &bms.Versioning, &bms.VersioningConfigUpdatedAt, false)
 	exportB64(meta.ObjectLockConfigXML, meta.ObjectLockConfigUpdatedAt, &bms.ObjectLockConfig, &bms.ObjectLockConfigUpdatedAt, false)
 	exportB64(meta.QuotaConfigJSON, meta.QuotaConfigUpdatedAt, &bms.QuotaConfig, &bms.QuotaConfigUpdatedAt, true)
-	exportB64(meta.EncryptionConfigXML, meta.EncryptionConfigUpdatedAt, &bms.SSEConfig, &bms.SSEConfigUpdatedAt, true)
+	// Parsed metadata retains inactive legacy XML for local repair only.
+	if len(meta.EncryptionConfigXML) == 0 || meta.sseConfig != nil {
+		exportB64(meta.EncryptionConfigXML, meta.EncryptionConfigUpdatedAt, &bms.SSEConfig, &bms.SSEConfigUpdatedAt, true)
+	}
 
 	bms.CorsConfigUpdatedAt = meta.CorsConfigUpdatedAt
 	if len(meta.CorsConfigXML) > 0 {

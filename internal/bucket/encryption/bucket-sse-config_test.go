@@ -21,7 +21,10 @@ import (
 	"bytes"
 	"encoding/xml"
 	"errors"
+	"net/http"
 	"testing"
+
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 // TestParseBucketSSEConfig performs basic sanity tests on ParseBucketSSEConfig
@@ -127,6 +130,16 @@ func TestParseBucketSSEConfig(t *testing.T) {
 			expectedErr: errors.New("MasterKeyID contains unsupported characters"),
 			shouldPass:  false,
 		},
+		// 9. The rule must specify an algorithm.
+		{
+			inputXML:    `<ServerSideEncryptionConfiguration><Rule/></ServerSideEncryptionConfiguration>`,
+			expectedErr: ErrMissingAlgorithm,
+		},
+		// 10. A key ID alone does not select an algorithm.
+		{
+			inputXML:    `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><KMSMasterKeyID>key</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`,
+			expectedErr: ErrMissingAlgorithm,
+		},
 	}
 
 	for i, tc := range testCases {
@@ -149,5 +162,39 @@ func TestParseBucketSSEConfig(t *testing.T) {
 		if expectedXML, err := xml.Marshal(tc.expectedConfig); err != nil || !bytes.Equal(expectedXML, []byte(tc.inputXML)) {
 			t.Errorf("Test case %d: Expected bucket encryption XML %s but got %s", i+1, string(expectedXML), tc.inputXML)
 		}
+	}
+}
+
+func TestBucketSSEConfigApply(t *testing.T) {
+	config := func(algorithm Algorithm, key string) *BucketSSEConfig {
+		return &BucketSSEConfig{Rules: []Rule{{DefaultEncryptionAction: EncryptionAction{Algorithm: algorithm, MasterKeyID: key}}}}
+	}
+	for _, tc := range []struct {
+		name                   string
+		cfg                    *BucketSSEConfig
+		auto                   bool
+		request, want, wantKey string
+	}{
+		{name: "no default", auto: true, want: xhttp.AmzEncryptionKMS},
+		{name: "zero value", cfg: &BucketSSEConfig{}, auto: true, want: xhttp.AmzEncryptionKMS},
+		{name: "incomplete", cfg: config("", "unused"), auto: true, want: xhttp.AmzEncryptionKMS},
+		{name: "auto disabled", cfg: config("", "unused")},
+		{name: "bucket AES", cfg: config(AES256, ""), auto: true, want: xhttp.AmzEncryptionAES},
+		{name: "bucket KMS", cfg: config(AWSKms, "key"), auto: true, want: xhttp.AmzEncryptionKMS, wantKey: "key"},
+		{name: "explicit request", cfg: config("", "unused"), auto: true, request: xhttp.AmzEncryptionAES, want: xhttp.AmzEncryptionAES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := make(http.Header)
+			if tc.request != "" {
+				h.Set(xhttp.AmzServerSideEncryption, tc.request)
+			}
+			tc.cfg.Apply(h, ApplyOptions{AutoEncrypt: tc.auto})
+			if got := h.Get(xhttp.AmzServerSideEncryption); got != tc.want {
+				t.Errorf("algorithm = %q, want %q", got, tc.want)
+			}
+			if got := h.Get(xhttp.AmzServerSideEncryptionKmsID); got != tc.wantKey {
+				t.Errorf("key ID = %q, want %q", got, tc.wantKey)
+			}
+		})
 	}
 }
