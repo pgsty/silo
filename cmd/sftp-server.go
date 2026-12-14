@@ -161,11 +161,13 @@ internalAuth:
 		return nil, errNoSuchUser
 	}
 
+	var certOptions map[string]string
 	if globalSFTPTrustedCAPubkey != nil && pass == nil {
-		err := validateClientKeyIsTrusted(c, key)
+		perms, err := validateClientKeyIsTrusted(c, key)
 		if err != nil {
 			return nil, errAuthentication
 		}
+		certOptions = perms.CriticalOptions
 	} else {
 		// Temporary credentials are not allowed.
 		if ui.Credentials.IsTemp() {
@@ -182,6 +184,10 @@ internalAuth:
 	}
 	if ui.Credentials.IsTemp() {
 		copts["SessionToken"] = ui.Credentials.SessionToken
+	}
+	// The SSH server checks source-address on the callback's returned permissions.
+	if addresses, ok := certOptions["source-address"]; ok {
+		copts["source-address"] = addresses
 	}
 
 	return &ssh.Permissions{
@@ -316,20 +322,18 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, dire
 	}, nil
 }
 
-func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (err error) {
+func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (*ssh.Permissions, error) {
 	if globalSFTPTrustedCAPubkey == nil {
-		return errors.New("public key authority validation requested but no ca public key specified.")
+		return nil, errors.New("public key authority validation requested but no ca public key specified.")
 	}
 
 	cert, ok := clientKey.(*ssh.Certificate)
 	if !ok {
-		return errSftpPublicKeyWithoutCert
+		return nil, errSftpPublicKeyWithoutCert
 	}
 
-	// ssh.CheckCert called by ssh.Authenticate accepts certificates
-	// with empty principles list so we block those in here.
 	if len(cert.ValidPrincipals) == 0 {
-		return errSftpCertWithoutPrincipals
+		return nil, errSftpCertWithoutPrincipals
 	}
 
 	// Verify that certificate provided by user is issued by trusted CA,
@@ -340,8 +344,7 @@ func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (er
 		return subtle.ConstantTimeCompare(globalSFTPTrustedCAPubkey.Marshal(), k.Marshal()) == 1
 	}
 
-	_, err = checker.Authenticate(c, clientKey)
-	return err
+	return checker.Authenticate(c, clientKey)
 }
 
 type sftpLogger struct{}

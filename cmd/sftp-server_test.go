@@ -19,8 +19,11 @@ package cmd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"syscall"
@@ -63,6 +66,77 @@ func (m *MockConnMeta) LocalAddr() net.Addr {
 
 func newSSHConnMock(username string) ssh.ConnMetadata {
 	return &MockConnMeta{username: username}
+}
+
+func TestSFTPCertificatePermissions(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	account, _, err := sys.NewServiceAccount(ctx, "sftp-parent", nil, newServiceAccountOpts{})
+	mustIAM(t, err)
+	conn := newSSHConnMock(account.AccessKey)
+
+	newSigner := func() ssh.Signer {
+		t.Helper()
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		mustIAM(t, err)
+		signer, err := ssh.NewSignerFromKey(key)
+		mustIAM(t, err)
+		return signer
+	}
+	ca := newSigner()
+	userKey := newSigner().PublicKey()
+	previousCA := globalSFTPTrustedCAPubkey
+	globalSFTPTrustedCAPubkey = ca.PublicKey()
+	t.Cleanup(func() { globalSFTPTrustedCAPubkey = previousCA })
+
+	credentials := map[string]string{"AccessKey": account.AccessKey, "SecretKey": account.SecretKey}
+	t.Run("password", func(t *testing.T) {
+		perms, err := sshPasswordAuth(conn, []byte(account.SecretKey))
+		mustIAM(t, err)
+		if !maps.Equal(perms.CriticalOptions, credentials) {
+			t.Fatal("password login should return only account credentials")
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		options map[string]string
+		wantErr bool
+	}{
+		{"unrestricted", nil, false},
+		{"address list", map[string]string{"source-address": "192.0.2.0/24,2001:db8::/32"}, false},
+		{"empty address list", map[string]string{"source-address": ""}, false},
+		{"unsupported option", map[string]string{"force-command": "example"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert := &ssh.Certificate{
+				Key:             userKey,
+				CertType:        ssh.UserCert,
+				ValidPrincipals: []string{conn.User()},
+				ValidBefore:     ssh.CertTimeInfinity,
+				Permissions: ssh.Permissions{
+					CriticalOptions: maps.Clone(tc.options),
+					Extensions:      map[string]string{"permit-pty": ""},
+				},
+			}
+			mustIAM(t, cert.SignCert(rand.Reader, ca))
+			perms, err := sshPubKeyAuth(conn, cert)
+			if tc.wantErr {
+				if !errors.Is(err, errAuthentication) || perms != nil {
+					t.Fatalf("expected authentication failure without permissions, got %v", err)
+				}
+				return
+			}
+			mustIAM(t, err)
+			want := maps.Clone(credentials)
+			maps.Copy(want, tc.options)
+			if !maps.Equal(perms.CriticalOptions, want) || len(perms.Extensions) != 0 {
+				t.Fatal("expected only account credentials and the certificate's source-address option")
+			}
+			if !maps.Equal(cert.CriticalOptions, tc.options) {
+				t.Fatal("authentication modified the certificate's critical options")
+			}
+		})
+	}
 }
 
 func TestSFTPAuthentication(t *testing.T) {
