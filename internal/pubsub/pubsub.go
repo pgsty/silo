@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -85,19 +86,7 @@ func (ps *PubSub[T, M]) Subscribe(mask M, subCh chan T, doneCh <-chan struct{}, 
 
 	go func() {
 		<-doneCh
-
-		ps.Lock()
-		defer ps.Unlock()
-		var remainTypes Mask
-		for i, s := range ps.subs {
-			if s == sub {
-				ps.subs = append(ps.subs[:i], ps.subs[i+1:]...)
-			} else {
-				remainTypes.Merge(s.types)
-			}
-		}
-		atomic.StoreUint64(&ps.types, uint64(remainTypes))
-		atomic.AddInt32(&ps.numSubscribers, -1)
+		ps.unsubscribe(sub)
 	}()
 
 	return nil
@@ -124,24 +113,10 @@ func (ps *PubSub[T, M]) SubscribeJSON(mask M, subCh chan<- []byte, doneCh <-chan
 		wg.Add(1)
 	}
 	go func() {
-		defer func() {
-			if wg != nil {
-				wg.Done()
-			}
-			// Clean up and de-register the subscriber
-			ps.Lock()
-			defer ps.Unlock()
-			var remainTypes Mask
-			for i, s := range ps.subs {
-				if s == sub {
-					ps.subs = append(ps.subs[:i], ps.subs[i+1:]...)
-				} else {
-					remainTypes.Merge(s.types)
-				}
-			}
-			atomic.StoreUint64(&ps.types, uint64(remainTypes))
-			atomic.AddInt32(&ps.numSubscribers, -1)
-		}()
+		defer ps.unsubscribe(sub)
+		if wg != nil {
+			defer wg.Done()
+		}
 
 		// Read from subChT and write to subCh
 		var buf bytes.Buffer
@@ -171,6 +146,25 @@ func (ps *PubSub[T, M]) SubscribeJSON(mask M, subCh chan<- []byte, doneCh <-chan
 	}()
 
 	return nil
+}
+
+func (ps *PubSub[T, M]) unsubscribe(sub *Sub[T]) {
+	ps.Lock()
+	defer ps.Unlock()
+
+	i := slices.Index(ps.subs, sub)
+	if i < 0 {
+		return
+	}
+	ps.subs = slices.Delete(ps.subs, i, i+1)
+
+	// Recompute the union after removal since subscribers can share types.
+	var combined Mask
+	for _, s := range ps.subs {
+		combined.Merge(s.types)
+	}
+	atomic.StoreUint64(&ps.types, uint64(combined))
+	atomic.AddInt32(&ps.numSubscribers, -1)
 }
 
 // NumSubscribers returns the number of current subscribers,

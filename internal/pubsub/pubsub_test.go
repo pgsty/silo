@@ -19,7 +19,7 @@ package pubsub
 
 import (
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 func TestSubscribe(t *testing.T) {
@@ -96,27 +96,48 @@ func TestSubscribeExceedingLimit(t *testing.T) {
 }
 
 func TestUnsubscribe(t *testing.T) {
-	ps := New[Maskable, Maskable](2)
-	ch1 := make(chan Maskable, 1)
-	ch2 := make(chan Maskable, 1)
-	doneCh1 := make(chan struct{})
-	doneCh2 := make(chan struct{})
-	if err := ps.Subscribe(MaskAll, ch1, doneCh1, nil); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if err := ps.Subscribe(MaskAll, ch2, doneCh2, nil); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ps := New[Mask, Mask](4)
+		done := make(chan struct{})
+		jsonDone := make(chan struct{})
+		remainingDone := make(chan struct{})
+		if err := ps.Subscribe(1, make(chan Mask, 1), done, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := ps.SubscribeJSON(2|4, make(chan []byte, 1), jsonDone, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, mask := range []Mask{4, 8} {
+			if err := ps.Subscribe(mask, make(chan Mask, 1), remainingDone, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
 
-	close(doneCh1)
-	// Allow for the above statement to take effect.
-	time.Sleep(100 * time.Millisecond)
-	ps.Lock()
-	if len(ps.subs) != 1 {
-		t.Fatal("expected 1 subscriber")
-	}
-	ps.Unlock()
-	close(doneCh2)
+		check := func(want int32, active Mask) {
+			t.Helper()
+			synctest.Wait()
+			if got := ps.Subscribers(); got != want || len(ps.subs) != int(want) {
+				t.Errorf("Subscribers() = %d with %d entries, want %d", got, len(ps.subs), want)
+			}
+			// A matching mask reports the total number of subscribers.
+			for _, mask := range []Mask{1, 2, 4, 8} {
+				var count int32
+				if active.Overlaps(mask) {
+					count = want
+				}
+				if got := ps.NumSubscribers(mask); got != count {
+					t.Errorf("NumSubscribers(%d) = %d, want %d", mask, got, count)
+				}
+			}
+		}
+
+		close(done)
+		check(3, 2|4|8)
+		close(jsonDone)
+		check(2, 4|8)
+		close(remainingDone)
+		check(0, 0)
+	})
 }
 
 type maskString string
