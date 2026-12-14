@@ -1539,6 +1539,65 @@ func targetIsLDAPAuthFailure(target error) bool {
 	return target != nil && target.Error() == "ldap authentication failed"
 }
 
+func TestSTSSessionPolicySizeLimits(t *testing.T) {
+	const doc = `{"ID":"read","Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::example/*"}]}`
+	padded := strings.Repeat(" ", maxBucketPolicySize-len(doc)) + doc
+	compact, formatted := stsClaims{}, stsClaims{}
+	if err := compact.populateSessionPolicy(url.Values{stsPolicy: {doc}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := formatted.populateSessionPolicy(url.Values{stsPolicy: {padded}}); err != nil {
+		t.Fatalf("policy at document limit: %v", err)
+	}
+	if got := formatted[policy.SessionPolicyName]; got == nil || got != compact[policy.SessionPolicyName] {
+		t.Fatal("formatting changed the session policy claim")
+	}
+
+	overLimit := padded + " "
+	if _, err := parseSessionPolicyStrictBytes([]byte(overLimit)); !errors.Is(err, errSessionPolicyTooLarge) {
+		t.Fatalf("document above input limit: got %v, want %v", err, errSessionPolicyTooLarge)
+	}
+	// The ID is retained when marshaling, unlike the padding above.
+	largeID := strings.Replace(doc, "read", strings.Repeat("x", maxSTSSessionPolicySize), 1)
+	for _, document := range []string{overLimit, largeID} {
+		claims := stsClaims{}
+		if err := claims.populateSessionPolicy(url.Values{stsPolicy: {document}}); !errors.Is(err, errSessionPolicyTooLarge) {
+			t.Fatalf("policy of %d bytes: got %v, want %v", len(document), err, errSessionPolicyTooLarge)
+		}
+		if _, ok := claims[policy.SessionPolicyName]; ok {
+			t.Fatal("rejected policy populated a claim")
+		}
+	}
+}
+
+func TestSTSLDAPBindErrorPrecedesSessionPolicy(t *testing.T) {
+	_, sys := iamAdminFixture(t)
+	// An out-of-range port makes the bind fail without contacting a server.
+	sys.LDAPConfig.LDAP.ServerAddr = "127.0.0.1:65536"
+	form := url.Values{
+		stsAction:       {ldapIdentity},
+		stsVersion:      {stsAPIVersion},
+		stsLDAPUsername: {"test-user"},
+		stsLDAPPassword: {"test-password"},
+		stsPolicy:       {"{}"}, // STS requires a policy version.
+	}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	withGlobalSTSLDAPLoginRateLimiterForTest(newSTSLDAPLoginRateLimiter(time.Minute, 1, stsLDAPLoginEntryTTL), func() {
+		(&stsAPIHandlers{}).AssumeRoleWithLDAPIdentity(rec, req)
+	})
+
+	var resp STSErrorResponse
+	if err := xml.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	want := stsErrCodes.ToSTSErr(ErrSTSUpstreamError)
+	if rec.Code != want.HTTPStatusCode || resp.Error.Code != want.Code || resp.Error.Message != want.Description {
+		t.Fatalf("expected LDAP upstream error, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestSTSLDAPLoginRateLimiter(t *testing.T) {
 	limiter := newSTSLDAPLoginRateLimiter(time.Hour, 2, time.Minute)
 

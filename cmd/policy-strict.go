@@ -66,6 +66,11 @@ func parsePolicyStrictBytes(data []byte) (*policy.Policy, error) {
 }
 
 func parseSessionPolicyStrictBytes(data []byte) (*policy.Policy, error) {
+	// Bound the input before decoding. STS and service accounts apply their
+	// smaller limits to the marshaled policy, which excludes formatting.
+	if len(data) > maxBucketPolicySize {
+		return nil, errSessionPolicyTooLarge
+	}
 	return policy.ParseConfigStrict(bytes.NewReader(data))
 }
 
