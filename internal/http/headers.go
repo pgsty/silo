@@ -17,6 +17,11 @@
 
 package http
 
+import (
+	"slices"
+	"strings"
+)
+
 // Standard S3 HTTP response constants
 const (
 	LastModified       = "Last-Modified"
@@ -273,3 +278,22 @@ const (
 	MinIOVersion             = "x-minio-version"
 	WebhookEventPayloadCount = "x-minio-webhook-payload-count"
 )
+
+// RedactAuthorization masks bearer tokens for tracing and auditing. It leaves
+// request signatures intact and never modifies the request's header values.
+func RedactAuthorization(values []string) []string {
+	cloned := false
+	for i, value := range values {
+		value = strings.TrimLeft(value, " \t")
+		end := strings.IndexAny(value, " \t")
+		if end < 0 || !strings.EqualFold(value[:end], "Bearer") {
+			continue
+		}
+		if !cloned {
+			values = slices.Clone(values)
+			cloned = true
+		}
+		values[i] = "Bearer **REDACTED**"
+	}
+	return values
+}

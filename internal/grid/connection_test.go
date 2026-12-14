@@ -19,6 +19,7 @@ package grid
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,46 @@ import (
 
 	"github.com/minio/minio/internal/logger/target/testlogger"
 )
+
+func TestHandlerAuthorizationLifetime(t *testing.T) {
+	defer testlogger.T.SetLogTB(t)()
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"accepted", nil},
+		{"denied", errors.New("denied")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, RoutePath, nil)
+			req.Header.Set("Authorization", "Bearer example")
+			req.Header.Set("X-Test", "unchanged")
+			called := false
+			handler := new(Manager).Handler(func(r *http.Request) error {
+				called = true
+				if got := r.Header.Get("Authorization"); got != "Bearer example" {
+					t.Errorf("authorization during validation = %q", got)
+				}
+				return tt.err
+			})
+			// The recorder does not support an upgrade, so no connection is needed.
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if !called {
+				t.Fatal("validation was skipped")
+			}
+			if tt.err != nil && w.Code != http.StatusForbidden {
+				t.Errorf("denied status = %d, want 403", w.Code)
+			}
+			if _, ok := req.Header["Authorization"]; ok {
+				t.Error("authorization retained after validation")
+			}
+			if req.Header.Get("X-Test") != "unchanged" {
+				t.Error("handler changed an unrelated header")
+			}
+		})
+	}
+}
 
 func TestDisconnect(t *testing.T) {
 	defer testlogger.T.SetLogTB(t)()

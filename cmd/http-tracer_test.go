@@ -18,10 +18,14 @@
 package cmd
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -81,6 +85,46 @@ func TestRedactLDAPPwd(t *testing.T) {
 		if gotQuery != test.expectedQuery {
 			t.Fatalf("test %d: expected %s got %s", i+1, test.expectedQuery, gotQuery)
 		}
+	}
+}
+
+func TestHTTPTracerRequestHeaders(t *testing.T) {
+	const path = "/trace-headers"
+	traces := make(chan madmin.TraceInfo, 1)
+	if err := globalTrace.Subscribe(madmin.TraceInternal, traces, t.Context().Done(), func(tr madmin.TraceInfo) bool {
+		return tr.Path == path
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const signature = "AWS4-HMAC-SHA256 example"
+	original := []string{"Bearer first", signature, "bEaReR second"}
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header[xhttp.Authorization] = slices.Clone(original)
+	req.Header.Set("X-Test", "unchanged")
+	handler := httpTracerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !slices.Equal(r.Header.Values(xhttp.Authorization), original) {
+			t.Error("handler did not receive the original authorization values")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	select {
+	case tr := <-traces:
+		headers := http.Header(tr.HTTP.ReqInfo.Headers)
+		want := []string{"Bearer **REDACTED**", signature, "Bearer **REDACTED**"}
+		if got := headers.Values(xhttp.Authorization); !slices.Equal(got, want) {
+			t.Errorf("traced authorization = %q, want %q", got, want)
+		}
+		if headers.Get("X-Test") != "unchanged" {
+			t.Error("trace changed an unrelated header")
+		}
+	default:
+		t.Fatal("request trace was not published")
+	}
+	if !slices.Equal(req.Header.Values(xhttp.Authorization), original) {
+		t.Error("tracing modified the request")
 	}
 }
 

@@ -110,6 +110,9 @@ func httpTracerMiddleware(h http.Handler) http.Handler {
 		inputBytes := reqRecorder.Size()
 		for k, v := range reqHeaders {
 			inputBytes += len(k) + len(v)
+			if strings.EqualFold(k, xhttp.Authorization) {
+				reqHeaders[k] = xhttp.RedactAuthorization(v)
+			}
 		}
 
 		// Calculate node name

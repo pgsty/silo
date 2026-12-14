@@ -59,6 +59,9 @@ func ToEntry(w http.ResponseWriter, r *http.Request, reqClaims map[string]any, d
 
 	reqHeader := make(map[string]string, len(r.Header))
 	for k, v := range r.Header {
+		if strings.EqualFold(k, xhttp.Authorization) {
+			v = xhttp.RedactAuthorization(v)
+		}
 		reqHeader[k] = strings.Join(v, ",")
 	}
 	entry.ReqHeader = reqHeader

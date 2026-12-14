@@ -168,7 +168,11 @@ func (m *Manager) Handler(authReq func(r *http.Request) error) http.HandlerFunc 
 			fmt.Printf("grid: Got a %s request for: %v\n", req.Method, req.URL)
 		}
 		ctx := req.Context()
-		if err := authReq(req); err != nil {
+		err := authReq(req)
+		// Authentication is complete. Drop the credential before the
+		// long-lived upgrade or the return to the outer middleware.
+		req.Header.Del("Authorization")
+		if err != nil {
 			gridLogOnceIf(ctx, fmt.Errorf("auth %s: %w", req.RemoteAddr, err), req.RemoteAddr)
 			w.WriteHeader(http.StatusForbidden)
 			return
