@@ -2667,6 +2667,13 @@ func (er erasureObjects) PutObjectTags(ctx context.Context, bucket, object strin
 
 	filterOnlineDisksInplace(fi, metaArr, onlineDisks)
 
+	if opts.EvalMetadataFn != nil {
+		current := fi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
+		if _, err := opts.EvalMetadataFn(&current, nil); err != nil {
+			return ObjectInfo{}, err
+		}
+	}
+
 	fi.Metadata[xhttp.AmzObjectTagging] = tags
 	fi.ReplicationState = opts.PutReplicationState()
 	stamp := monotonicMetadataTimestamp(opts.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp], fi.Metadata[ReservedMetadataPrefixLower+TaggingTimestamp])

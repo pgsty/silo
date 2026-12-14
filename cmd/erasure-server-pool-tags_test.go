@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -600,6 +601,109 @@ func TestPoolsMetadataDirectoryObject(t *testing.T) {
 			}
 			if after.UserTags != "" || after.UserDefined["custom-update"] != "applied" || after.VersionID != original.VersionID {
 				t.Errorf("after tag deletion: tags=%q metadata=%v version=%q", after.UserTags, after.UserDefined, after.VersionID)
+			}
+		})
+	}
+}
+
+// putTagWriteCopies stores one version with tag revisions ordered by pool index.
+func putTagWriteCopies(t *testing.T, z *erasureServerPools, bucket, object string, tags ...string) []ObjectInfo {
+	t.Helper()
+	vid := mustGetUUID()
+	mtime := time.Date(2026, 9, 9, 9, 0, 0, 0, time.UTC)
+	copies := make([]ObjectInfo, len(z.serverPools))
+	for i := range z.serverPools {
+		stamp := mtime.Add(time.Duration(i+1) * time.Hour).Format(time.RFC3339Nano)
+		copies[i] = putConsistencyObject(t, z, bucket, object, i, "data", ObjectOptions{
+			Versioned: true, VersionID: vid, MTime: mtime,
+			UserDefined: map[string]string{xhttp.AmzObjectTagging: tags[i], r5TagStamp: stamp},
+		})
+	}
+	return copies
+}
+
+func TestTagWriteMetadataCheck(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	for _, pools := range []*erasureServerPools{{serverPools: z.serverPools[:1]}, z} {
+		object := fmt.Sprintf("tags-%d", len(pools.serverPools))
+		t.Run(object, func(t *testing.T) {
+			ctx := t.Context()
+			copies := putTagWriteCopies(t, pools, bucket, object, "stage=draft", "stage=ready")
+			want := copies[len(copies)-1]
+			calls := 0
+			checkErr := errAuthentication
+			opts := ObjectOptions{
+				Versioned: true, UserDefined: map[string]string{r5TagStamp: "2026-09-09T12:00:00Z"},
+				EvalMetadataFn: func(current *ObjectInfo, err error) (ReplicateDecision, error) {
+					calls++
+					if err != nil || current.VersionID != want.VersionID || current.UserTags != want.UserTags ||
+						current.UserDefined[r5TagStamp] != want.UserDefined[r5TagStamp] {
+						t.Errorf("checked version=%q tags=%q timestamp=%q err=%v", current.VersionID, current.UserTags, current.UserDefined[r5TagStamp], err)
+					}
+					return ReplicateDecision{}, checkErr
+				},
+			}
+			if _, err := pools.DeleteObjectTags(ctx, bucket, object, opts); err != checkErr || calls != 1 {
+				t.Fatalf("delete: err=%v checks=%d", err, calls)
+			}
+			for i, pool := range pools.serverPools {
+				r5Stored(t, pool, bucket, object, want.VersionID, copies[i].UserTags, copies[i].UserDefined[r5TagStamp])
+			}
+
+			checkErr, calls = nil, 0
+			if _, err := pools.PutObjectTags(ctx, bucket, object, "stage=done", opts); err != nil || calls != 1 {
+				t.Fatalf("put: err=%v checks=%d", err, calls)
+			}
+			for _, pool := range pools.serverPools {
+				r5Stored(t, pool, bucket, object, want.VersionID, "stage=done", opts.UserDefined[r5TagStamp])
+			}
+		})
+	}
+}
+
+func TestAPIPoolsTaggingWritePolicy(t *testing.T) {
+	z, _ := consistencyPools(t)
+	defer r5Capacity(z)()
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, nil, MakeBucketOptions{VersioningEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/*",
+		 "Condition":{"Null":{"s3:versionid":"true"},"StringEquals":{"s3:ExistingObjectTag/stage":"draft","s3:RequestObjectTag/stage":"ready"}}},
+		{"Effect":"Allow","Action":"s3:DeleteObjectVersionTagging","Resource":"arn:aws:s3:::%[1]s/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"draft"}}}
+	]}`, bucket))
+	for _, tc := range []struct {
+		method, stage string
+		status        int
+	}{
+		{http.MethodPut, "draft", http.StatusOK},
+		{http.MethodPut, "final", http.StatusForbidden},
+		{http.MethodDelete, "draft", http.StatusNoContent},
+		{http.MethodDelete, "final", http.StatusForbidden},
+	} {
+		object := tc.method + "-" + tc.stage
+		t.Run(object, func(t *testing.T) {
+			copies := putTagWriteCopies(t, z, bucket, object, "stage=draft", "stage="+tc.stage)
+			vid := copies[0].VersionID
+			path := "/" + bucket + "/" + object + "?tagging"
+			body := ""
+			if tc.method == http.MethodPut {
+				body = "<Tagging><TagSet><Tag><Key>stage</Key><Value>ready</Value></Tag></TagSet></Tagging>"
+			} else {
+				path += "&versionId=" + vid
+			}
+			w := r5Request(t, router, user, tc.method, path, body, nil)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d want %d: %s", w.Code, tc.status, w.Body.String())
+			}
+			if tc.status == http.StatusForbidden {
+				for i, pool := range z.serverPools {
+					r5Stored(t, pool, bucket, object, vid, copies[i].UserTags, copies[i].UserDefined[r5TagStamp])
+				}
+			} else if got := headerValuesFold(w.Header(), xhttp.AmzVersionID); len(got) != 1 || got[0] != vid {
+				t.Errorf("version=%q want %q", got, vid)
 			}
 		})
 	}

@@ -3689,6 +3689,15 @@ func (z *erasureServerPools) PutObjectTags(ctx context.Context, bucket, object s
 	if err != nil {
 		return ObjectInfo{}, err
 	}
+	// Check the logical tag revision once, before updating any of its copies.
+	if opts.EvalMetadataFn != nil {
+		current := mergedPoolObjectInfo(copies)
+		if _, err := opts.EvalMetadataFn(&current, nil); err != nil {
+			return ObjectInfo{}, err
+		}
+		opts.EvalMetadataFn = nil
+	}
+
 	// Ordinary reads and replication can return any owning pool. Persist one
 	// revision beyond all copies, so the returned value and every pool agree.
 	if stamp := opts.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp]; stamp != "" {

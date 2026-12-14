@@ -2440,6 +2440,18 @@ func newTagProxyAuthorizer(ctx context.Context, r *http.Request, action policy.A
 	}
 }
 
+// newTagWriteAuthorizer checks the tags selected under the write lock. Keep
+// the requested version ID for policy evaluation, even when storage resolves
+// an unqualified request to a specific version.
+func newTagWriteAuthorizer(ctx context.Context, r *http.Request, action policy.Action, versionID string) EvalMetadataFn {
+	return func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+		if authorizeVersionedRequestWithExistingTags(ctx, r, action, versionID, current.UserTags) != ErrNone {
+			return ReplicateDecision{}, errAuthentication
+		}
+		return ReplicateDecision{}, nil
+	}
+}
+
 func parseUploadContentLength(r *http.Request, rAuthType authType) (int64, APIErrorCode, error) {
 	size := r.ContentLength
 	switch rAuthType {
@@ -4181,7 +4193,7 @@ func (api objectAPIHandlers) PutObjectTaggingHandler(w http.ResponseWriter, r *h
 		opts.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 	}
 
-	// Put object tags
+	opts.EvalMetadataFn = newTagWriteAuthorizer(ctx, r, policy.PutObjectTaggingAction, opts.VersionID)
 	objInfo, err = objAPI.PutObjectTags(ctx, bucket, object, tagsStr, opts)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -4309,6 +4321,7 @@ func (api objectAPIHandlers) DeleteObjectTaggingHandler(w http.ResponseWriter, r
 		opts.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 	}
 
+	opts.EvalMetadataFn = newTagWriteAuthorizer(ctx, r, policy.DeleteObjectTaggingAction, opts.VersionID)
 	oi, err = objAPI.DeleteObjectTags(ctx, bucket, object, opts)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
