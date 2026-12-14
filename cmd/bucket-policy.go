@@ -211,8 +211,51 @@ func getConditionValuesWithTags(r *http.Request, lc string, cred auth.Credential
 }
 
 func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, encryptionFields http.Header) map[string][]string {
-	currTime := UTCNow()
+	conditions := newRequestConditions(r, lc, cred, requestTags, encryptionFields)
+	return conditions.forEvaluation(existingTags)
+}
 
+// requestConditions holds the request fields common to successive policy checks.
+// The returned map is borrowed until the next check. Only use it serially.
+type requestConditions struct {
+	values       map[string][]string
+	signedAt     *time.Time
+	existingTags string
+	tagKeys      []string
+}
+
+func (c *requestConditions) forEvaluation(existingTags string) map[string][]string {
+	// Time conditions must still reflect the individual policy evaluation.
+	now := UTCNow()
+	c.values["CurrentTime"] = []string{now.Format(time.RFC3339)}
+	c.values["EpochTime"] = []string{strconv.FormatInt(now.Unix(), 10)}
+	if c.signedAt != nil {
+		c.values["signatureAge"] = []string{strconv.FormatInt(now.Sub(*c.signedAt).Milliseconds(), 10)}
+	}
+
+	if existingTags == c.existingTags {
+		return c.values
+	}
+	// Only visit keys from the previous object, even on a long listing.
+	for _, key := range c.tagKeys {
+		delete(c.values, key)
+	}
+	c.tagKeys = c.tagKeys[:0]
+	c.existingTags = existingTags
+	if existingTags != "" {
+		tag, _ := tags.ParseObjectTags(existingTags)
+		if tag != nil {
+			for k, v := range tag.ToMap() {
+				key := condition.NewKey(condition.ExistingObjectTag, k).Name()
+				c.values[key] = []string{v}
+				c.tagKeys = append(c.tagKeys, key)
+			}
+		}
+	}
+	return c.values
+}
+
+func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, requestTags *string, encryptionFields http.Header) requestConditions {
 	var (
 		username = cred.AccessKey
 		claims   = cred.Claims
@@ -276,8 +319,6 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 	}
 
 	args := map[string][]string{
-		"CurrentTime":      {currTime.Format(time.RFC3339)},
-		"EpochTime":        {strconv.FormatInt(currTime.Unix(), 10)},
 		"SecureTransport":  {strconv.FormatBool(r.TLS != nil)},
 		"SourceIp":         {handlers.GetSourceIPRaw(r)},
 		"UserAgent":        {r.UserAgent()},
@@ -312,9 +353,10 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 	// only changes the authorization outcome of a request that then fails
 	// verification. A date that does not parse leaves the key absent; the
 	// verifier rejects the request as ErrMalformedPresignedDate.
+	var signedAt *time.Time
 	if authType == authTypePresigned {
 		if signedDate, err := time.Parse(iso8601Format, r.Form.Get(xhttp.AmzDate)); err == nil {
-			args["signatureAge"] = []string{strconv.FormatInt(currTime.Sub(signedDate).Milliseconds(), 10)}
+			signedAt = &signedDate
 		}
 	}
 
@@ -346,14 +388,6 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 				keys = append(keys, k)
 			}
 			args["RequestObjectTagKeys"] = keys
-		}
-	}
-	if existingTags != "" {
-		tag, _ := tags.ParseObjectTags(existingTags)
-		if tag != nil {
-			for k, v := range tag.ToMap() {
-				args[condition.NewKey(condition.ExistingObjectTag, k).Name()] = []string{v}
-			}
 		}
 	}
 
@@ -442,7 +476,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		delete(args, condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name())
 		delete(args, xhttp.AmzServerSideEncryptionKmsID)
 	}
-	return args
+	return requestConditions{values: args, signedAt: signedAt}
 }
 
 // PolicyToBucketAccessPolicy converts a MinIO policy into a minio-go policy data structure.

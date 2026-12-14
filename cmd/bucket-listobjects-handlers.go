@@ -81,13 +81,14 @@ func (api objectAPIHandlers) listObjectVersionsHandler(w http.ResponseWriter, r 
 	}
 	var checkObjMeta metaCheckFn
 	if metadata {
+		authCtx := withObjectConditions(ctx, r)
 		checkObjMeta = func(obj ObjectInfo, action policy.Action) (s3Err APIErrorCode) {
 			vid := obj.VersionID
 			if vid == "" {
 				vid = nullVersionID
 			}
 			return withScopedReqObject(ctx, bucket, obj.Name, vid, func() APIErrorCode {
-				return authorizeVersionedRequestWithExistingTags(ctx, r, action, vid, obj.UserTags)
+				return authorizeVersionedRequestWithExistingTags(authCtx, r, action, vid, obj.UserTags)
 			})
 		}
 	}
@@ -173,9 +174,10 @@ func (api objectAPIHandlers) listObjectsV2Handler(ctx context.Context, w http.Re
 
 	var checkObjMeta metaCheckFn
 	if metadata {
+		authCtx := withObjectConditions(ctx, r)
 		checkObjMeta = func(obj ObjectInfo, action policy.Action) (s3Err APIErrorCode) {
 			return withScopedReqObject(ctx, bucket, obj.Name, "", func() APIErrorCode {
-				return authorizeVersionedRequestWithExistingTags(ctx, r, action, "", obj.UserTags)
+				return authorizeVersionedRequestWithExistingTags(authCtx, r, action, "", obj.UserTags)
 			})
 		}
 	}

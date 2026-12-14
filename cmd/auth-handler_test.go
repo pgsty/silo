@@ -21,12 +21,16 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
+	"strconv"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio/internal/auth"
@@ -701,4 +705,78 @@ func TestValidateAdminSignature(t *testing.T) {
 			t.Errorf("Test %d: Unexpected s3error returned wanted %d, got %d", i+1, testCase.ErrCode, s3Error)
 		}
 	}
+}
+
+func TestObjectConditionsPerEvaluation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, cred := range []auth.Credentials{auth.AnonymousCredentials, {AccessKey: "reader"}} {
+			query := url.Values{"prefix": {"docs/"}, xhttp.VersionID: {"requested"}}
+			if cred.AccessKey != "" {
+				query.Set(xhttp.AmzCredential, cred.AccessKey)
+				query.Set(xhttp.AmzDate, UTCNow().Format(iso8601Format))
+			}
+			r := httptest.NewRequest(http.MethodGet, "/bucket?"+query.Encode(), nil)
+			r.Form = r.URL.Query()
+			r.Header.Set(xhttp.AmzObjectTagging, "team=docs")
+			ctx := withObjectConditions(t.Context(), r)
+
+			var prefix *string
+			for i, tc := range []struct {
+				action        policy.Action
+				version, tags string
+			}{
+				{policy.DeleteObjectVersionAction, "v1", ""},
+				{policy.DeleteObjectAction, "", ""},
+				{policy.BypassGovernanceRetentionAction, nullVersionID, ""},
+				{policy.GetObjectVersionAction, "v2", "team=docs&stage=ready"},
+				{policy.GetObjectTaggingAction, "v2", "team=docs&stage=ready"},
+				{policy.GetObjectAction, "", "stage=draft"},
+				{policy.GetObjectTaggingAction, "", ""},
+			} {
+				got := buildAuthConditionValues(ctx, r, tc.action, tc.version, "", cred, tc.tags, nil)
+				want := buildAuthConditionValues(t.Context(), r.Clone(t.Context()), tc.action, tc.version, "", cred, tc.tags, nil)
+				if !maps.EqualFunc(got, want, slices.Equal[[]string]) {
+					t.Fatalf("%s version=%q tags=%q: got %v, want %v", tc.action, tc.version, tc.tags, got, want)
+				}
+				if cred.AccessKey != "" && !slices.Equal(got["signatureAge"], []string{strconv.Itoa(i * 1000)}) {
+					t.Fatalf("signatureAge = %v, want %d ms", got["signatureAge"], i*1000)
+				}
+				// A fresh parse would allocate a new slice for the query field.
+				if len(got["prefix"]) != 1 {
+					t.Fatalf("prefix = %v, want one value", got["prefix"])
+				}
+				if prefix != nil && prefix != &got["prefix"][0] {
+					t.Fatal("parsed the request again between object checks")
+				}
+				prefix = &got["prefix"][0]
+				time.Sleep(time.Second)
+			}
+		}
+	})
+}
+
+func TestObjectConditionsScope(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/bucket?versionId=requested", nil)
+	r.Form = r.URL.Query()
+	r.Header.Set(xhttp.AmzObjectTagging, "team=docs")
+	ctx := withObjectConditions(t.Context(), r)
+	cred := auth.Credentials{AccessKey: "reader"}
+	check := func(values map[string][]string, key, want string) {
+		t.Helper()
+		if !slices.Equal(values[key], []string{want}) {
+			t.Errorf("%s = %v, want %q", key, values[key], want)
+		}
+	}
+
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "v1", "west", auth.AnonymousCredentials, "", nil), "LocationConstraint", "west")
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "", "east", auth.AnonymousCredentials, "", nil), "LocationConstraint", "east")
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "", "east", cred, "", nil), "username", "reader")
+	check(buildAuthConditionValues(ctx, r, policy.ListBucketAction, "", "east", cred, "", nil), "versionid", "requested")
+
+	other := r.Clone(ctx)
+	other.Header.Set(xhttp.AmzObjectTagging, "team=ops")
+	check(buildAuthConditionValues(ctx, other, policy.GetObjectAction, "", "east", cred, "", nil), "RequestObjectTag/team", "ops")
+	override := "team=design"
+	check(buildAuthConditionValues(ctx, r, policy.PutObjectTaggingAction, "", "east", cred, "", &override), "RequestObjectTag/team", "design")
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "", "east", cred, "", nil), "RequestObjectTag/team", "docs")
 }

@@ -86,7 +86,7 @@ func isActionExplicitlyDenied(ctx context.Context, r *http.Request, action polic
 			Action:          action,
 			BucketName:      bucket,
 			ObjectName:      object,
-			ConditionValues: buildAuthConditionValues(r, action, versionID, reqInfo.Region, auth.AnonymousCredentials, existingTags, requestTags),
+			ConditionValues: buildAuthConditionValues(ctx, r, action, versionID, reqInfo.Region, auth.AnonymousCredentials, existingTags, requestTags),
 			IsOwner:         true,
 		})
 	}
@@ -97,7 +97,7 @@ func isActionExplicitlyDenied(ctx context.Context, r *http.Request, action polic
 		Action:          action,
 		BucketName:      bucket,
 		ObjectName:      object,
-		ConditionValues: buildAuthConditionValues(r, action, versionID, "", cred, existingTags, requestTags),
+		ConditionValues: buildAuthConditionValues(ctx, r, action, versionID, "", cred, existingTags, requestTags),
 		IsOwner:         false,
 		Claims:          cred.Claims,
 		DenyOnly:        true,

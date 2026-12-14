@@ -428,6 +428,7 @@ func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Form = url.Values{xhttp.VersionID: {"8cde5204-d3f4-4db5-80d8-ebe0f9be39e8"}}
+	ctx := withObjectConditions(t.Context(), r)
 	p := batchJobPrincipal{accessKey: "user"}
 
 	for _, tc := range []struct {
@@ -462,7 +463,8 @@ func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
 			check("copy source", condValuesForRequest(t, target, map[string]string{
 				xhttp.AmzCopySource: "/bkt/source?" + query,
 			}))
-			check("object", buildAuthConditionValues(r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
+			check("object", buildAuthConditionValues(t.Context(), r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
+			check("shared", buildAuthConditionValues(ctx, r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
 			check("batch", p.conditionValues(batchAuthzRequest{versionID: tc.input}))
 		})
 	}

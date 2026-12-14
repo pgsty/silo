@@ -453,14 +453,42 @@ func actionUsesObjectVersion(action policy.Action) bool {
 	}
 }
 
-func buildAuthConditionValues(r *http.Request, action policy.Action, versionID, locationConstraint string, credentials auth.Credentials, existingTags string, requestTags *string) map[string][]string {
-	values := getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
-	if actionUsesObjectVersion(action) {
-		if versionID == "" {
-			delete(values, "versionid")
-		} else {
-			values["versionid"] = []string{versionIDForPolicy(versionID)}
+type objectConditionsKey struct{}
+
+type objectConditions struct {
+	request             *http.Request
+	accessKey, location string
+	conditions          requestConditions
+}
+
+// withObjectConditions scopes reuse to a serial loop over one authenticated
+// request. Only pass this context to the policy checks in that loop.
+func withObjectConditions(ctx context.Context, r *http.Request) context.Context {
+	return context.WithValue(ctx, objectConditionsKey{}, &objectConditions{request: r})
+}
+
+func buildAuthConditionValues(ctx context.Context, r *http.Request, action policy.Action, versionID, locationConstraint string, credentials auth.Credentials, existingTags string, requestTags *string) map[string][]string {
+	if !actionUsesObjectVersion(action) {
+		return getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
+	}
+
+	var values map[string][]string
+	batch, _ := ctx.Value(objectConditionsKey{}).(*objectConditions)
+	if batch != nil && batch.request == r && requestTags == nil {
+		if batch.conditions.values == nil || batch.accessKey != credentials.AccessKey || batch.location != locationConstraint {
+			batch.conditions = newRequestConditions(r, locationConstraint, credentials, nil, r.Header)
+			batch.accessKey, batch.location = credentials.AccessKey, locationConstraint
 		}
+		values = batch.conditions.forEvaluation(existingTags)
+	} else {
+		values = getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
+	}
+
+	// Each object supplies its own version, including its absence.
+	if versionID == "" {
+		delete(values, "versionid")
+	} else {
+		values["versionid"] = []string{versionIDForPolicy(versionID)}
 	}
 	return values
 }
@@ -487,7 +515,7 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 	owner := reqInfo.Owner
 	region := reqInfo.Region
 	conditionValuesForAuth := func(locationConstraint string, credentials auth.Credentials) map[string][]string {
-		return buildAuthConditionValues(r, action, versionID, locationConstraint, credentials, existingTags, requestTags)
+		return buildAuthConditionValues(ctx, r, action, versionID, locationConstraint, credentials, existingTags, requestTags)
 	}
 
 	if action != policy.ListAllMyBucketsAction && cred.AccessKey == "" {
@@ -575,7 +603,7 @@ func authorizeReplicationDelete(ctx context.Context, r *http.Request) APIErrorCo
 		return ErrNone
 	}
 	cred := reqInfo.Cred
-	values := buildAuthConditionValues(r, policy.DeleteObjectVersionAction, reqInfo.VersionID, "", cred, "", nil)
+	values := buildAuthConditionValues(ctx, r, policy.DeleteObjectVersionAction, reqInfo.VersionID, "", cred, "", nil)
 	if !globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
