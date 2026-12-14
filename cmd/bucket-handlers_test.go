@@ -797,6 +797,31 @@ func testListBucketsHandler(obj ObjectLayer, instanceType, bucketName string, ap
 	ExecObjectLayerAPINilTest(t, "", "", instanceType, apiRouter, nilReq)
 }
 
+func TestDeleteObjectsRequestFields(t *testing.T) {
+	const body = `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+		<Object>
+			<Key>docs/a&amp;b</Key>
+			<DeleteMarkerReplicationStatus>ignored</DeleteMarkerReplicationStatus>
+			<VersionPurgeStatus>ignored</VersionPurgeStatus>
+			<VersionPurgeStatuses>ignored</VersionPurgeStatuses>
+			<ReplicateDecisionStr>ignored</ReplicateDecisionStr>
+			<VersionId>null</VersionId>
+		</Object>
+		<Quiet>true</Quiet>
+	</Delete>`
+	var req DeleteObjectsRequest
+	if err := xmlDecoder(strings.NewReader(body), &req, maxDeleteRequestSize); err != nil {
+		t.Fatal(err)
+	}
+	if !req.Quiet || len(req.Objects) != 1 {
+		t.Fatalf("quiet=%v, objects=%d", req.Quiet, len(req.Objects))
+	}
+	want := ObjectToDelete{ObjectV: ObjectV{ObjectName: "docs/a&b", VersionID: nullVersionID}}
+	if got := req.Objects[0]; got != want {
+		t.Fatalf("decoded object = %+v, want %+v", got, want)
+	}
+}
+
 func TestDeleteObjectsRequestLimit(t *testing.T) {
 	// A full batch of escaped, maximum-length keys and version IDs must fit.
 	const version = "384be953-12b9-4be0-88ab-1cbf272db48d"

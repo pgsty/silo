@@ -58,15 +58,16 @@ type ObjectV struct {
 	VersionID  string `xml:"VersionId"`
 }
 
-// ObjectToDelete carries key name for the object to delete.
+// ObjectToDelete identifies an object to delete by key and optional version ID.
 type ObjectToDelete struct {
 	ObjectV
-	// Replication status of DeleteMarker
-	DeleteMarkerReplicationStatus string `xml:"DeleteMarkerReplicationStatus"`
+
+	// Replication state is computed by the server and excluded from DeleteObjects XML.
+	DeleteMarkerReplicationStatus string `xml:"-"`
 	// Status of versioned delete (of object or DeleteMarker)
-	VersionPurgeStatus VersionPurgeStatusType `xml:"VersionPurgeStatus"`
-	// VersionPurgeStatuses holds the internal
-	VersionPurgeStatuses string `xml:"VersionPurgeStatuses"`
+	VersionPurgeStatus VersionPurgeStatusType `xml:"-"`
+	// VersionPurgeStatuses holds the per-target purge statuses.
+	VersionPurgeStatuses string `xml:"-"`
 	// ReplicateDecisionStr stringified representation of replication decision
 	ReplicateDecisionStr string `xml:"-"`
 }
