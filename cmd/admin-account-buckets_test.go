@@ -99,12 +99,15 @@ func TestAccountInfoBucketDetails(t *testing.T) {
 	globalBucketMetadataSys.Set(bucket, meta)
 
 	// Supply a known prefix without waiting for a background scan.
-	previous := prefixUsageCache
-	defer func() { prefixUsageCache = previous }()
-	prefixUsageCache = cachevalue.New[map[string]uint64]()
-	prefixUsageCache.InitOnce(time.Hour, cachevalue.Opts{}, func(context.Context) (map[string]uint64, error) {
+	usage := cachevalue.New[map[string]uint64]()
+	usage.InitOnce(time.Hour, cachevalue.Opts{}, func(context.Context) (map[string]uint64, error) {
 		return map[string]uint64{"daily": 42}, nil
 	})
+	if previous, loaded := prefixUsageCache.LoadAndStore(bucket, usage); loaded {
+		defer prefixUsageCache.Store(bucket, previous)
+	} else {
+		defer prefixUsageCache.Delete(bucket)
+	}
 
 	lookup := func(cred auth.Credentials, query string) madmin.BucketAccessInfo {
 		t.Helper()
