@@ -597,9 +597,8 @@ func (h *Target) SendFromStore(key store.Key) (err error) {
 	return h.store.Del(key)
 }
 
-// Send the log message 'entry' to the http target.
-// Messages are queued in the disk if the store is enabled
-// If Cancel has been called the message is ignored.
+// Send queues an entry without waiting for space, even if the request has
+// ended. A closed target forwards entries to its replacement, if any.
 func (h *Target) Send(ctx context.Context, entry any) error {
 	if h.status.Load() == statusClosed {
 		if h.migrateTarget != nil {
@@ -618,12 +617,6 @@ func (h *Target) Send(ctx context.Context, entry any) error {
 	select {
 	case h.logCh <- entry:
 		h.totalMessages.Add(1)
-	case <-ctx.Done():
-		// return error only for context timedout.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ctx.Err()
-		}
-		return nil
 	default:
 		h.totalMessages.Add(1)
 		h.failedMessages.Add(1)

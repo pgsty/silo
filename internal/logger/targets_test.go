@@ -24,6 +24,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/minio/minio/internal/logger/target/http"
+	"github.com/minio/minio/internal/logger/target/kafka"
 	types "github.com/minio/minio/internal/logger/target/loggertypes"
 )
 
@@ -147,5 +149,45 @@ func TestAddSystemTargetRetriesFailedInit(t *testing.T) {
 	}
 	if got := len(SystemTargets()); got != 1 || target.inits.Load() != 2 {
 		t.Fatalf("retry: targets=%d, initializations=%d", got, target.inits.Load())
+	}
+}
+
+func TestTargetSendAfterRequestEnds(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithTimeout(t.Context(), 0)
+	defer stop()
+	requests := []context.Context{t.Context(), canceled, expired}
+
+	// Leave the workers stopped so only Send changes the queues and counters.
+	webhook, err := http.New(http.Config{QueueSize: len(requests)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []Target{webhook, kafka.New(kafka.Config{QueueSize: len(requests)})} {
+		t.Run(target.Type().String(), func(t *testing.T) {
+			defer target.Cancel()
+			for i, ctx := range requests {
+				if err := target.Send(ctx, i); err != nil {
+					t.Fatalf("send with context error %v: %v", ctx.Err(), err)
+				}
+				if got := target.Stats(); got.QueueLength != i+1 || got.FailedMessages != 0 {
+					t.Fatalf("after send %d: %+v", i+1, got)
+				}
+			}
+
+			// HTTP counts accepted entries on enqueue, Kafka counts them in its worker.
+			want := target.Stats()
+			for _, ctx := range requests {
+				if err := target.Send(ctx, "overflow"); err == nil || errors.Is(err, ctx.Err()) {
+					t.Fatalf("expected a full queue error, got %v", err)
+				}
+				want.TotalMessages++
+				want.FailedMessages++
+				if got := target.Stats(); got != want {
+					t.Fatalf("full queue: got %+v, want %+v", got, want)
+				}
+			}
+		})
 	}
 }

@@ -312,8 +312,9 @@ func (h *Target) IsOnline(_ context.Context) bool {
 	return atomic.LoadInt32(&h.status) == statusOnline
 }
 
-// Send log message 'e' to kafka target.
-func (h *Target) Send(ctx context.Context, entry any) error {
+// Send stores or queues an entry even if the request has ended.
+// The in-memory queue never waits for space.
+func (h *Target) Send(_ context.Context, entry any) error {
 	if h.store != nil {
 		// save the entry to the queue store which will be replayed to the target.
 		_, err := h.store.Put(entry)
@@ -328,12 +329,6 @@ func (h *Target) Send(ctx context.Context, entry any) error {
 
 	select {
 	case h.logCh <- entry:
-	case <-ctx.Done():
-		// return error only for context timedout.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ctx.Err()
-		}
-		return nil
 	default:
 		// log channel is full, do not wait and return
 		// an error immediately to the caller
