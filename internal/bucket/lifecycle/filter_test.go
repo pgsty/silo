@@ -20,6 +20,7 @@ package lifecycle
 import (
 	"encoding/xml"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/dustin/go-humanize"
@@ -339,5 +340,40 @@ func TestTestTags(t *testing.T) {
 				t.Errorf("Expected %v but got %v", test.want, got)
 			}
 		})
+	}
+}
+
+func TestFilterTagLimit(t *testing.T) {
+	filter := Filter{set: true, andSet: true}
+	filter.And.Prefix = Prefix{string: "logs/", set: true}
+	var pairs [10]string
+	for i := range pairs {
+		tag := Tag{Key: fmt.Sprintf("key%d", i), Value: "value"}
+		filter.And.Tags = append(filter.And.Tags, tag)
+		pairs[i] = tag.String()
+	}
+
+	if err := filter.Validate(); err != nil {
+		t.Fatalf("prefix and ten tags should be valid: %v", err)
+	}
+	userTags := strings.Join(pairs[:], "&")
+	if !filter.TestTags(userTags) {
+		t.Fatal("expected all ten tags to match")
+	}
+	if filter.TestTags(strings.Join(pairs[:9], "&")) {
+		t.Fatal("expected a missing tag to prevent a match")
+	}
+
+	filter.And.Tags = append(filter.And.Tags, Tag{Key: "extra", Value: "value"})
+	if err := filter.Validate(); err != errTooManyFilterTags {
+		t.Fatalf("eleven tags: got %v, want %v", err, errTooManyFilterTags)
+	}
+
+	// Stored filters can be evaluated without validation.
+	if filter.TestTags(userTags) {
+		t.Fatal("a stored filter with eleven tags must never match")
+	}
+	if allocs := testing.AllocsPerRun(10, func() { filter.TestTags(userTags) }); allocs != 0 {
+		t.Fatalf("expected to skip the stored filter without allocations, got %v", allocs)
 	}
 }

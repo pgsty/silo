@@ -215,6 +215,11 @@ func (f Filter) Validate() error {
 // TestTags tests if the object tags satisfy the Filter tags requirement,
 // it returns true if there is no tags in the underlying Filter.
 func (f Filter) TestTags(userTags string) bool {
+	// Older configurations may require more tags than any object can match.
+	if len(f.And.Tags) > maxObjectTags {
+		return false
+	}
+
 	if f.cachedTags == nil {
 		cache := make(map[string]string)
 		for _, t := range append(f.And.Tags, f.Tag) {

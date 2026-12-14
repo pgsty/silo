@@ -21,7 +21,13 @@ import (
 	"encoding/xml"
 )
 
-var errDuplicateTagKey = Errorf("Duplicate Tag Keys are not allowed")
+// All tags in an And must fit on one object. Keep the limit in sync with tags.ParseObjectTags.
+const maxObjectTags = 10
+
+var (
+	errDuplicateTagKey   = Errorf("Duplicate Tag Keys are not allowed")
+	errTooManyFilterTags = Errorf("Lifecycle filter allows a maximum of %d tags", maxObjectTags)
+)
 
 // And - a tag to combine a prefix and multiple tags for lifecycle configuration rule.
 type And struct {
@@ -59,6 +65,9 @@ func (a And) Validate() error {
 		return errXMLNotWellFormed
 	}
 
+	if len(a.Tags) > maxObjectTags {
+		return errTooManyFilterTags
+	}
 	if a.ContainsDuplicateTag() {
 		return errDuplicateTagKey
 	}
