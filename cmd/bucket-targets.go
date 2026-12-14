@@ -532,18 +532,26 @@ func (sys *BucketTargetSys) GetRemoteTargetClient(bucket, arn string) *TargetCli
 	if tgt.Client != nil {
 		return tgt.Client
 	}
-	defer func() { // lazy refresh remote targets
-		if tgt.Client == nil && !sys.isReloadingTarget(bucket, arn) && (tgt.lastRefresh.Equal(timeSentinel) || tgt.lastRefresh.Before(UTCNow().Add(-5*time.Minute))) {
-			tgts, err := globalBucketMetadataSys.GetBucketTargetsConfig(bucket)
-			if err == nil {
-				sys.markRefreshInProgress(bucket, arn)
-				sys.UpdateAllTargets(bucket, tgts)
-				sys.markRefreshDone(bucket, arn)
-			}
-		}
-		sys.incTargetErr(bucket, arn)
-	}()
+	if !sys.isReloadingTarget(bucket, arn) && (tgt.lastRefresh.Equal(timeSentinel) || tgt.lastRefresh.Before(UTCNow().Add(-5*time.Minute))) {
+		sys.refreshTargets(bucket, arn)
+	}
+	sys.incTargetErr(bucket, arn)
 	return nil
+}
+
+func (sys *BucketTargetSys) refreshTargets(bucket, arn string) {
+	// GetBucketTargetsConfig also installs targets on a disk reload. Read
+	// the metadata without publishing it until we hold the target lock.
+	meta, _, err := globalBucketMetadataSys.GetConfig(GlobalContext, bucket)
+	if err != nil || meta.bucketTargetConfig == nil {
+		return
+	}
+	sys.markRefreshInProgress(bucket, arn)
+	defer sys.markRefreshDone(bucket, arn)
+
+	sys.Lock()
+	defer sys.Unlock()
+	sys.loadTargetsLocked(bucket, meta.bucketTargetConfig)
 }
 
 // GetRemoteBucketTargetByArn returns BucketTarget for a ARN
@@ -596,30 +604,38 @@ func (sys *BucketTargetSys) UpdateAllTargets(bucket string, tgts *madmin.BucketT
 	sys.Lock()
 	defer sys.Unlock()
 
-	// Remove existingtarget and arn association
-	if stgts, ok := sys.targetsMap[bucket]; ok {
-		for _, t := range stgts {
-			delete(sys.arnRemotesMap, t.Arn)
-		}
-		delete(sys.targetsMap, bucket)
+	for _, t := range sys.targetsMap[bucket] {
+		delete(sys.arnRemotesMap, t.Arn)
 	}
+	delete(sys.targetsMap, bucket)
+	sys.loadTargetsLocked(bucket, tgts)
+}
 
-	if tgts != nil {
-		for _, tgt := range tgts.Targets {
-			tgtClient, err := sys.getRemoteTargetClient(&tgt)
-			if err != nil {
-				continue
-			}
-			sys.arnRemotesMap[tgt.Arn] = arnTarget{
-				Client:      tgtClient,
-				lastRefresh: UTCNow(),
-			}
-			sys.updateBandwidthLimit(bucket, tgt.Arn, tgt.BandwidthLimit)
+// loadTargetsLocked fills in missing clients. SetTarget and RemoveTarget
+// publish changes before saving metadata, so an existing list, even an empty
+// one, takes precedence over the snapshot read by a lazy refresh.
+func (sys *BucketTargetSys) loadTargetsLocked(bucket string, tgts *madmin.BucketTargets) {
+	targets, loaded := sys.targetsMap[bucket]
+	if !loaded {
+		if tgts == nil || tgts.Empty() {
+			return
 		}
-
-		if !tgts.Empty() {
-			sys.targetsMap[bucket] = tgts.Targets
+		targets = tgts.Targets
+		sys.targetsMap[bucket] = targets
+	}
+	for _, tgt := range targets {
+		if loaded && sys.arnRemotesMap[tgt.Arn].Client != nil {
+			continue
 		}
+		tgtClient, err := sys.getRemoteTargetClient(&tgt)
+		if err != nil {
+			continue
+		}
+		sys.arnRemotesMap[tgt.Arn] = arnTarget{
+			Client:      tgtClient,
+			lastRefresh: UTCNow(),
+		}
+		sys.updateBandwidthLimit(bucket, tgt.Arn, tgt.BandwidthLimit)
 	}
 }
 
