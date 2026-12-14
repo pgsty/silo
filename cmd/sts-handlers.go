@@ -1040,26 +1040,18 @@ func (sts *stsAPIHandlers) AssumeRoleWithCertificate(w http.ResponseWriter, r *h
 		return
 	}
 
-	// We have to establish a TLS connection and the
-	// client must provide exactly one client certificate.
-	// Otherwise, we don't have a certificate to verify or
-	// the policy lookup would ambiguous.
 	if r.TLS == nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInsecureConnection, errors.New("No TLS connection attempt"))
 		return
 	}
 
-	// A client may send a certificate chain such that we end up
-	// with multiple peer certificates. However, we can only accept
-	// a single client certificate. Otherwise, the certificate to
-	// policy mapping would be ambiguous.
-	// However, we can filter all CA certificates and only check
-	// whether they client has sent exactly one (non-CA) leaf certificate.
+	// Count leaves and collect intermediate CAs without modifying the
+	// connection's peer chain, which is shared across requests.
 	const MaxIntermediateCAs = 10
 	var (
-		peerCertificates = make([]*x509.Certificate, 0, len(r.TLS.PeerCertificates))
 		intermediates    *x509.CertPool
 		numIntermediates int
+		numLeaves        int
 	)
 	for _, cert := range r.TLS.PeerCertificates {
 		if cert.IsCA {
@@ -1073,23 +1065,26 @@ func (sts *stsAPIHandlers) AssumeRoleWithCertificate(w http.ResponseWriter, r *h
 			}
 			intermediates.AddCert(cert)
 		} else {
-			peerCertificates = append(peerCertificates, cert)
+			numLeaves++
 		}
 	}
-	r.TLS.PeerCertificates = peerCertificates
 
-	// Now, we have to check that the client has provided exactly one leaf
-	// certificate that we can map to a policy.
-	if len(r.TLS.PeerCertificates) == 0 {
+	if numLeaves == 0 {
 		writeSTSErrorResponse(ctx, w, ErrSTSMissingParameter, errors.New("No client certificate provided"))
 		return
 	}
-	if len(r.TLS.PeerCertificates) > 1 {
+	if numLeaves > 1 {
 		writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, errors.New("More than one client certificate provided"))
 		return
 	}
 
+	// TLS proves possession of the key for the first certificate only.
+	// That certificate must be the single leaf we map to a policy.
 	certificate := r.TLS.PeerCertificates[0]
+	if certificate.IsCA {
+		writeSTSErrorResponse(ctx, w, ErrSTSInvalidClientCertificate, errors.New("client certificate must be first in the TLS chain"))
+		return
+	}
 	if !globalIAMSys.STSTLSConfig.InsecureSkipVerify { // Verify whether the client certificate has been issued by a trusted CA.
 		_, err := certificate.Verify(x509.VerifyOptions{
 			KeyUsages: []x509.ExtKeyUsage{

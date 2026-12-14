@@ -20,6 +20,11 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -1537,6 +1542,96 @@ func (matchingAuthError) Is(target error) bool {
 
 func targetIsLDAPAuthFailure(target error) bool {
 	return target != nil && target.Error() == "ldap authentication failed"
+}
+
+func TestAssumeRoleWithCertificateChain(t *testing.T) {
+	_, sys := iamAdminFixture(t)
+	sys.STSTLSConfig.Enabled = true
+
+	issue := func(name string, isCA bool, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		mustIAM(t, err)
+		cert := &x509.Certificate{
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			BasicConstraintsValid: true,
+			IsCA:                  isCA,
+		}
+		if isCA {
+			cert.KeyUsage = x509.KeyUsageCertSign
+		} else {
+			cert.KeyUsage = x509.KeyUsageDigitalSignature
+			cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+		if parent == nil {
+			parent, signer = cert, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, cert, parent, &key.PublicKey, signer)
+		mustIAM(t, err)
+		cert, err = x509.ParseCertificate(der)
+		mustIAM(t, err)
+		return cert, key
+	}
+	root, rootKey := issue("root", true, nil, nil)
+	intermediate, intermediateKey := issue("intermediate", true, root, rootKey)
+	leaf, _ := issue("readonly", false, intermediate, intermediateKey)
+	direct, _ := issue("readonly", false, root, rootKey)
+	longChain := append([]*x509.Certificate{leaf}, slices.Repeat([]*x509.Certificate{intermediate}, 11)...)
+
+	previousRoots := globalRootCAs
+	t.Cleanup(func() { globalRootCAs = previousRoots })
+	globalRootCAs = x509.NewCertPool()
+	globalRootCAs.AddCert(root)
+
+	for _, tc := range []struct {
+		name       string
+		chain      []*x509.Certificate
+		skipVerify bool
+		wantErr    STSErrorCode
+	}{
+		{"directly issued leaf", []*x509.Certificate{direct}, false, ErrSTSNone},
+		{"verified chain", []*x509.Certificate{leaf, intermediate}, false, ErrSTSNone},
+		{"missing intermediate", []*x509.Certificate{leaf}, false, ErrSTSInvalidClientCertificate},
+		{"single leaf without verification", []*x509.Certificate{leaf}, true, ErrSTSNone},
+		{"leaf out of order", []*x509.Certificate{intermediate, leaf}, false, ErrSTSInvalidClientCertificate},
+		{"leaf out of order without verification", []*x509.Certificate{intermediate, leaf}, true, ErrSTSInvalidClientCertificate},
+		{"no certificates", nil, false, ErrSTSMissingParameter},
+		{"only CA", []*x509.Certificate{intermediate}, false, ErrSTSMissingParameter},
+		{"multiple leaves", []*x509.Certificate{leaf, leaf}, false, ErrSTSInvalidParameterValue},
+		{"ten CAs", longChain[:11], false, ErrSTSNone},
+		{"too many CAs", longChain, false, ErrSTSTooManyIntermediateCAs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sys.STSTLSConfig.InsecureSkipVerify = tc.skipVerify
+			req := httptest.NewRequest(http.MethodPost, "https://example.org/", nil)
+			req.TLS.PeerCertificates = slices.Clone(tc.chain)
+			rec := httptest.NewRecorder()
+			(&stsAPIHandlers{}).AssumeRoleWithCertificate(rec, req)
+
+			if !slices.Equal(req.TLS.PeerCertificates, tc.chain) {
+				t.Error("handler modified the TLS peer chain")
+			}
+			if tc.wantErr == ErrSTSNone {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected success, got %d %s", rec.Code, rec.Body.String())
+				}
+				var resp AssumeRoleWithCertificateResponse
+				mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+				if cred := resp.Result.Credentials; cred.AccessKey == "" || !cred.IsTemp() {
+					t.Error("missing temporary credentials")
+				}
+				return
+			}
+			var resp STSErrorResponse
+			mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			want := stsErrCodes.ToSTSErr(tc.wantErr)
+			if rec.Code != want.HTTPStatusCode || resp.Error.Code != want.Code {
+				t.Errorf("got %d %s, want %d %s", rec.Code, resp.Error.Code, want.HTTPStatusCode, want.Code)
+			}
+		})
+	}
 }
 
 func TestSTSSessionPolicySizeLimits(t *testing.T) {
