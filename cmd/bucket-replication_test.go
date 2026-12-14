@@ -1197,26 +1197,47 @@ func TestReplicationActionForTargetTimestampOnlyRemoval(t *testing.T) {
 
 func TestReplicationMRFObjectVersions(t *testing.T) {
 	runMarkerReplicationTest(t, func(f markerReplicationFixture) {
-		const name = "history"
-		put := func(versionID string, modTime time.Time) {
+		failed := f.target.arn + "=FAILED;"
+		put := func(name, versionID string, modTime time.Time) {
 			t.Helper()
 			_, err := f.obj.PutObject(f.ctx, f.bucket, name, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{
 				Versioned: true,
 				VersionID: versionID,
 				MTime:     modTime,
 				UserDefined: map[string]string{
-					ReservedMetadataPrefixLower + ReplicationStatus: f.target.arn + "=FAILED;",
+					ReservedMetadataPrefixLower + ReplicationStatus: failed,
 				},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 		}
+		replay := func(name, key string) ReplicationWorkerOperation {
+			t.Helper()
+			f.pool.saveMRFEntries(f.ctx, map[string]MRFReplicateEntry{
+				key: {Bucket: f.bucket, Object: name, RetryCount: 2},
+			})
+			if err := f.pool.queueMRFHeal(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case op := <-f.pool.workers[0]:
+				if len(f.pool.workers[0]) != 0 {
+					t.Fatalf("extra MRF retry for %s version %q", name, key)
+				}
+				return op
+			case <-time.After(3 * time.Second):
+				t.Fatalf("no MRF retry for %s version %q", name, key)
+				return nil
+			}
+		}
+
+		const name = "history"
 		latestID := mustGetUUID()
 		now := UTCNow().Truncate(time.Second)
 		earlier := now.Add(-time.Hour)
-		put(nullVersionID, earlier)
-		put(latestID, now)
+		put(name, nullVersionID, earlier)
+		put(name, latestID, now)
 
 		// Replay each entry after both versions exist. Only an empty key selects the latest.
 		for _, tc := range []struct {
@@ -1227,25 +1248,43 @@ func TestReplicationMRFObjectVersions(t *testing.T) {
 			{latestID, latestID, now},
 			{"", latestID, now},
 		} {
-			f.pool.saveMRFEntries(f.ctx, map[string]MRFReplicateEntry{
-				tc.key: {Bucket: f.bucket, Object: name, RetryCount: 2},
-			})
-			if err := f.pool.queueMRFHeal(); err != nil {
-				t.Fatal(err)
+			op := replay(name, tc.key)
+			got, ok := op.(ReplicateObjectInfo)
+			if !ok {
+				t.Fatalf("queued %T, want ReplicateObjectInfo", op)
 			}
-			select {
-			case op := <-f.pool.workers[0]:
-				got, ok := op.(ReplicateObjectInfo)
-				if !ok {
-					t.Fatalf("queued %T, want ReplicateObjectInfo", op)
-				}
-				if got.VersionID != tc.wantID || !got.ModTime.Equal(tc.wantTime) || got.RetryCount != 2 {
-					t.Fatalf("MRF key %q queued version %q at %v, retry %d, want %q at %v, retry 2",
-						tc.key, got.VersionID, got.ModTime, got.RetryCount, tc.wantID, tc.wantTime)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatalf("no MRF retry for key %q", tc.key)
+			if got.VersionID != tc.wantID || !got.ModTime.Equal(tc.wantTime) || got.RetryCount != 2 {
+				t.Fatalf("MRF key %q queued version %q at %v, retry %d, want %q at %v, retry 2",
+					tc.key, got.VersionID, got.ModTime, got.RetryCount, tc.wantID, tc.wantTime)
 			}
+		}
+
+		// A null marker created during suspension remains eligible for its own
+		// creation retry after versioning resumes and a new object is written.
+		const marked = "marker-history"
+		put(marked, mustGetUUID(), earlier.Add(-time.Hour))
+		_, err := f.obj.DeleteObject(f.ctx, f.bucket, marked, ObjectOptions{
+			VersionSuspended: true,
+			MTime:            earlier,
+			DeleteReplication: ReplicationState{
+				Targets:                   map[string]replication.StatusType{f.target.arn: replication.Failed},
+				ReplicationStatusInternal: failed,
+				ReplicationTimeStamp:      earlier,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(marked, mustGetUUID(), now)
+		op := replay(marked, nullVersionID)
+		got, ok := op.(DeletedObjectReplicationInfo)
+		if !ok {
+			t.Fatalf("queued %T, want DeletedObjectReplicationInfo", op)
+		}
+		if got.ObjectName != marked || !got.DeleteMarker || got.DeleteMarkerVersionID != nullVersionID ||
+			got.isVersionPurge() || !got.DeleteMarkerMTime.Equal(earlier) || got.RetryCount != 2 ||
+			got.DeleteMarkerReplicationStatus() != replication.Failed {
+			t.Fatalf("expected a failed null marker creation retry at %v, got %+v", earlier, got)
 		}
 	})
 }
