@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/google/uuid"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
@@ -23,6 +25,58 @@ import (
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
+
+func TestValidateSpeedTestParams(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		size       int64
+		concurrent int
+		duration   time.Duration
+		valid      bool
+	}{
+		{"defaults", 64 * humanize.MiByte, 32, 10 * time.Second, true},
+		{"minimum", 1, 1, time.Second, true},
+		{"fractional seconds", 1024, 2, 1500 * time.Millisecond, true},
+		{"maximum concurrency", 1, speedTestMaxConcurrency, time.Minute, true},
+		{"maximum size", globalMaxObjectSize, 1, time.Minute, true},
+		{"oversized object", globalMaxObjectSize + 1, 1, time.Second, false},
+		{"empty object", 0, 1, time.Second, false},
+		{"negative size", -1, 1, time.Second, false},
+		{"negative concurrency", 1, -1, time.Second, false},
+		{"zero concurrency", 1, 0, time.Second, false},
+		{"excess concurrency", 1, speedTestMaxConcurrency + 1, time.Second, false},
+		{"negative duration", 1, 1, -time.Second, false},
+		{"zero duration", 1, 1, 0, false},
+		{"below one second", 1, 1, time.Second - time.Nanosecond, false},
+	} {
+		if tc.size > math.MaxInt {
+			continue // The request parser uses int on this platform.
+		}
+		err := validateSpeedTestParams(int(tc.size), tc.concurrent, tc.duration)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s: expected valid=%t, got %v", tc.name, tc.valid, err)
+		}
+	}
+}
+
+func TestValidateDriveSpeedTestOpts(t *testing.T) {
+	for _, tc := range []struct {
+		blockSize uint64
+		valid     bool
+	}{
+		{4 * humanize.MiByte, true},
+		{1, true},
+		{driveSpeedTestMaxBlockSize, true},
+		{0, false},
+		{driveSpeedTestMaxBlockSize + 1, false},
+		{math.MaxUint64, false},
+	} {
+		opts := madmin.DriveSpeedTestOpts{BlockSize: tc.blockSize, FileSize: humanize.GiByte}
+		if err := validateDriveSpeedTestOpts(opts); (err == nil) != tc.valid {
+			t.Errorf("block size %d: expected valid=%t, got %v", tc.blockSize, tc.valid, err)
+		}
+	}
+}
 
 type speedTestLayer struct {
 	ObjectLayer

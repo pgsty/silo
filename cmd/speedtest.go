@@ -25,13 +25,41 @@ import (
 	"sort"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/minio/dperf/pkg/dperf"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
 	xioutil "github.com/minio/minio/internal/ioutil"
 )
 
-const speedTest = "speedtest"
+const (
+	speedTest = "speedtest"
+
+	// Concurrency is per node. The drive test allocates a buffer per I/O.
+	speedTestMaxConcurrency    = 4096
+	driveSpeedTestMaxBlockSize = 64 * humanize.MiByte
+)
+
+// Object rates are computed per whole second and per object.
+func validateSpeedTestParams(size, concurrent int, duration time.Duration) error {
+	if size <= 0 || isMaxObjectSize(int64(size)) {
+		return fmt.Errorf("speedtest: object size must be between 1 byte and %s", humanize.IBytes(globalMaxObjectSize))
+	}
+	if concurrent <= 0 || concurrent > speedTestMaxConcurrency {
+		return fmt.Errorf("speedtest: concurrency must be between 1 and %d", speedTestMaxConcurrency)
+	}
+	if duration < time.Second {
+		return fmt.Errorf("speedtest: duration must be at least %s", time.Second)
+	}
+	return nil
+}
+
+func validateDriveSpeedTestOpts(opts madmin.DriveSpeedTestOpts) error {
+	if opts.BlockSize == 0 || opts.BlockSize > driveSpeedTestMaxBlockSize {
+		return fmt.Errorf("speedtest: block size must be between 1 byte and %s", humanize.IBytes(driveSpeedTestMaxBlockSize))
+	}
+	return nil
+}
 
 type speedTestOpts struct {
 	objectSize       int
@@ -166,7 +194,8 @@ func objectSpeedTest(ctx context.Context, opts speedTestOpts) chan madmin.SpeedT
 			}
 		}
 
-		for {
+		// Keep every autotuned round within the same limit as peer requests.
+		for concurrency <= speedTestMaxConcurrency {
 			select {
 			case <-ctx.Done():
 				// If the client got disconnected stop the speedtest.

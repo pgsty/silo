@@ -1171,6 +1171,11 @@ func (s *peerRESTServer) SpeedTestHandler(w http.ResponseWriter, r *http.Request
 		duration = time.Second * 10
 	}
 
+	if err := validateSpeedTestParams(size, concurrent, duration); err != nil {
+		s.writeErrorResponse(w, err)
+		return
+	}
+
 	done := keepHTTPResponseAlive(w)
 
 	result, err := selfSpeedTest(r.Context(), speedTestOpts{
@@ -1232,6 +1237,11 @@ func (s *peerRESTServer) DriveSpeedTestHandler(w http.ResponseWriter, r *http.Re
 		Serial:    serial,
 		BlockSize: blockSize,
 		FileSize:  fileSize,
+	}
+
+	if err := validateDriveSpeedTestOpts(opts); err != nil {
+		s.writeErrorResponse(w, err)
+		return
 	}
 
 	done := keepHTTPResponseAlive(w)
