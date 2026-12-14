@@ -788,13 +788,7 @@ func (s *peerRESTServer) SignalServiceHandler(vars *grid.MSS) (np grid.NoPayload
 
 func newPeerListenFilter(values url.Values, rules event.RulesMap) func(event.Event) bool {
 	// PubSub unsubscribes asynchronously, so the filter can outlive the pooled request values.
-	bucket := values.Get(peerRESTListenBucket)
-	return func(ev event.Event) bool {
-		if name := ev.S3.Bucket.Name; bucket != "" && name != "" && name != bucket {
-			return false
-		}
-		return rules.MatchSimple(ev.EventName, ev.S3.Object.Key)
-	}
+	return newListenFilter(values.Get(peerRESTListenBucket), rules)
 }
 
 // ListenHandler forwards matching events to the listening peer.

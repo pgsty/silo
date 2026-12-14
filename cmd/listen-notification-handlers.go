@@ -47,6 +47,15 @@ func newListenMergeChannel(hosts int) chan []byte {
 	return make(chan []byte, listenEventsPerHost*hosts)
 }
 
+func newListenFilter(bucket string, rules event.RulesMap) func(event.Event) bool {
+	return func(ev event.Event) bool {
+		if bucket != "" && ev.S3.Bucket.Name != bucket {
+			return false
+		}
+		return rules.MatchSimple(ev.EventName, ev.S3.Object.Key)
+	}
+}
+
 // The SDK starts its listener asynchronously. A mirror must know when the
 // source is subscribed before it inventories either side. Keep this opt-in:
 // ordinary watchers can still observe the available nodes during an outage.
@@ -215,14 +224,7 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 		}
 	}()
 	peers, _ := newPeerRestClients(globalEndpoints)
-	err := globalHTTPListen.Subscribe(mask, localCh, ctx.Done(), func(ev event.Event) bool {
-		if ev.S3.Bucket.Name != "" && bucketName != "" {
-			if ev.S3.Bucket.Name != bucketName {
-				return false
-			}
-		}
-		return rulesMap.MatchSimple(ev.EventName, ev.S3.Object.Key)
-	})
+	err := globalHTTPListen.Subscribe(mask, localCh, ctx.Done(), newListenFilter(bucketName, rulesMap))
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return

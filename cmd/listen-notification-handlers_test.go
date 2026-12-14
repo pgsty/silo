@@ -140,7 +140,7 @@ func TestPeerListenFilter(t *testing.T) {
 	}{
 		{"photos", "images/a.jpg", event.ObjectCreatedPut, true, true},
 		{"archive", "images/a.jpg", event.ObjectCreatedPut, false, true},
-		{"", "images/a.jpg", event.ObjectCreatedPut, true, true},
+		{"", "images/a.jpg", event.ObjectCreatedPut, false, true},
 		{"photos", "docs/a.jpg", event.ObjectCreatedPut, false, false},
 		{"photos", "images/a.png", event.ObjectCreatedPut, false, false},
 		{"photos", "images/a.jpg", event.ObjectRemovedDelete, false, false},

@@ -477,6 +477,69 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 			}
 
 			daily := makePolicy(prefix + "/")
+			t.Run("events for successful entries", func(t *testing.T) {
+				entries := []minio.PutObjectFanOutEntry{
+					{Key: prefix + "/start.txt"},
+					{Key: prefix + "/unsupported.txt", UserMetadata: map[string]string{xhttp.AmzObjectLockLegalHold: "OFF"}},
+					{Key: prefix + "/end.txt"},
+				}
+				var list strings.Builder
+				enc := json.NewEncoder(&list)
+				for _, entry := range entries {
+					if err := enc.Encode(entry); err != nil {
+						t.Fatal(err)
+					}
+				}
+				req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"),
+					user.AccessKey, user.SecretKey, region, now, daily,
+					map[string]string{postPolicyFanOutList: list.String()}, false, false, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Observe every POST event before any bucket filtering.
+				events := make(chan event.Event, len(entries))
+				if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectCreatedPost), events, t.Context().Done(), nil); err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+				}
+
+				dec := json.NewDecoder(rec.Body)
+				for i, entry := range entries {
+					var resp minio.PutObjectFanOutResponse
+					if err := dec.Decode(&resp); err != nil {
+						t.Fatal(err)
+					}
+					if resp.Key != entry.Key {
+						t.Fatalf("response %d key = %q, want %q", i, resp.Key, entry.Key)
+					}
+					if i == 1 {
+						if resp.Error != errInvalidArgument.Error() || resp.ETag != "" {
+							t.Fatalf("expected metadata error for %q, got %+v", entry.Key, resp)
+						}
+						continue
+					}
+					if resp.Error != "" || resp.ETag == "" {
+						t.Fatalf("expected successful response for %q, got %+v", entry.Key, resp)
+					}
+					select {
+					case ev := <-events:
+						if ev.S3.Bucket.Name != bucket || ev.S3.Object.Key != entry.Key {
+							t.Errorf("POST event for %q/%q, want %q/%q", ev.S3.Bucket.Name, ev.S3.Object.Key, bucket, entry.Key)
+						}
+					default:
+						t.Errorf("missing POST event for %q", entry.Key)
+					}
+				}
+				if len(events) != 0 {
+					t.Errorf("got %d extra POST events", len(events))
+				}
+			})
+
 			const first = `{"key":"reports/daily/first.txt"}`
 			const second = `{"key":"reports/daily/second.txt"}`
 			padded := first + strings.Repeat(" ", int(maxFormFieldSize)-len(first)-len(second))

@@ -1670,15 +1670,8 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 						Key:   objInfo.Name,
 						Error: errs[i].Error(),
 					})
-					eventArgsList = append(eventArgsList, eventArgs{
-						EventName:    event.ObjectCreatedPost,
-						BucketName:   objInfo.Bucket,
-						Object:       ObjectInfo{Name: objInfo.Name},
-						ReqParams:    extractReqParamsWithCred(r, region, cred),
-						RespElements: extractRespElements(w),
-						UserAgent:    fmt.Sprintf("%s Silo-Fan-Out (failed: %v)", r.UserAgent(), errs[i]),
-						Host:         handlers.GetSourceIP(r),
-					})
+					// Keep responses and events aligned. Failed writes have no event.
+					eventArgsList = append(eventArgsList, eventArgs{})
 					continue
 				}
 
@@ -1712,7 +1705,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				return
 			}
 
-			// Notify object created events.
+			if eventArgsList[i].EventName != event.ObjectCreatedPost {
+				continue
+			}
 			sendEvent(eventArgsList[i])
 
 			if eventArgsList[i].Object.NumVersions > int(scannerExcessObjectVersions.Load()) {
