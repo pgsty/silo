@@ -616,10 +616,26 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 		return errSRSelfNotFound
 	}
 
-	prevPeers := c.cloneState().Peers
+	previous, enabled := c.stateSnapshot()
 	reserved := arg.SvcAcctAccessKey == siteReplicatorSvcAcc
-	if reserved && !auth.IsSecretKeyValid(arg.SvcAcctSecretKey) {
-		return errSRServiceAccount(auth.ErrInvalidSecretKeyLength)
+	if reserved {
+		if !auth.IsSecretKeyValid(arg.SvcAcctSecretKey) {
+			return errSRServiceAccount(auth.ErrInvalidSecretKeyLength)
+		}
+		if arg.SvcAcctParent == "" || arg.SvcAcctParent == siteReplicatorSvcAcc {
+			return errSRInvalidRequest(errInvalidArgument)
+		}
+		// A disabled site joins under the new local parent. An existing
+		// member may have missed a sibling's account update or deletion.
+		var err error
+		if enabled {
+			err = reloadReplicatorAccount(ctx)
+		} else {
+			err = removeReplicatorAccount(ctx, siteReplicatorSvcAcc)
+		}
+		if err != nil {
+			return errSRServiceAccount(err)
+		}
 	}
 	account, _, err := globalIAMSys.getServiceAccount(ctx, arg.SvcAcctAccessKey)
 	creating := err == errNoSuchServiceAccount
@@ -630,8 +646,12 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 			secretKey:                  arg.SvcAcctSecretKey,
 			allowSiteReplicatorAccount: reserved,
 		})
+		if err == nil && reserved {
+			// Incomplete cleanup may also have left targets for these peers.
+			err = updateReplicatorTargets(ctx, newObjectLayerFn(), arg.Peers, arg.SvcAcctSecretKey)
+		}
 	case err == nil && reserved && account.Credentials.SecretKey != arg.SvcAcctSecretKey:
-		// A new group or a retry after a partial join may supply a new key.
+		// A retry after a partial join may supply a new key.
 		err = replaceReplicatorSecret(ctx, arg.Peers, account.Credentials.SecretKey, arg.SvcAcctSecretKey)
 		account.Credentials.SecretKey = arg.SvcAcctSecretKey
 	}
@@ -641,7 +661,7 @@ func (c *SiteReplicationSys) PeerJoinReq(ctx context.Context, arg madmin.SRPeerJ
 
 	peers := make(map[string]madmin.PeerInfo, len(arg.Peers))
 	for dID, pi := range arg.Peers {
-		if existingPeer, ok := prevPeers[dID]; ok {
+		if existingPeer, ok := previous.Peers[dID]; ok {
 			// retain existing ReplicateILMExpiry of peer if its already set
 			// and incoming arg has it false. it could be default false
 			if !pi.ReplicateILMExpiry && existingPeer.ReplicateILMExpiry {

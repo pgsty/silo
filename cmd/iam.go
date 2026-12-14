@@ -1262,6 +1262,17 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 		cred.Expiration = expirationInUTC
 	}
 
+	if opts.allowSiteReplicatorAccount && accessKey == siteReplicatorSvcAcc {
+		// When recovering a missing account on an enabled site, the normal
+		// pre-commit claim loader would try to read this very key from disk.
+		// Verify the token we just created without publishing the key early.
+		claims, err := auth.ExtractClaims(cred.SessionToken, cred.SecretKey)
+		if err != nil {
+			return auth.Credentials{}, time.Time{}, err
+		}
+		cred.Claims = claims.Map()
+	}
+
 	updatedAt, err := sys.store.AddServiceAccount(ctx, cred)
 	if err != nil {
 		return auth.Credentials{}, time.Time{}, err
@@ -1518,6 +1529,12 @@ func (sys *IAMSys) DeleteServiceAccount(ctx context.Context, accessKey string, n
 		return nil
 	}
 
+	return sys.deleteStoredServiceAccount(ctx, accessKey, notifyPeers)
+}
+
+// deleteStoredServiceAccount commits the deletion and notifies sibling nodes.
+// Callers must first establish ownership of the service account.
+func (sys *IAMSys) deleteStoredServiceAccount(ctx context.Context, accessKey string, notifyPeers bool) error {
 	if err := sys.store.DeleteUser(ctx, accessKey, svcUser); err != nil {
 		return err
 	}

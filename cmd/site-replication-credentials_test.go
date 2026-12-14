@@ -477,3 +477,83 @@ func TestSiteReplicationRotateSkipsDeletedBucket(t *testing.T) {
 	mustIAM(t, replaceReplicatorSecret(f.ctx, peers, next, f.key))
 	f.checkKeys(t, f.key, map[string]string{"b": f.key, "c": f.key})
 }
+
+func TestSiteReplicationReplicatorJoinReloadsAccount(t *testing.T) {
+	for _, event := range []string{"missed-deletion", "missed-update", "missing-entry"} {
+		t.Run(event, func(t *testing.T) {
+			f := newRemovalFixture(t, "b")
+			sys := globalIAMSys
+			stale, ok := sys.store.GetUser(siteReplicatorSvcAcc)
+			if !ok {
+				t.Fatal("missing initial account")
+			}
+			switch event {
+			case "missed-deletion":
+				mustIAM(t, sys.DeleteServiceAccount(f.ctx, siteReplicatorSvcAcc, false))
+			case "missed-update":
+				_, err := sys.UpdateServiceAccount(f.ctx, siteReplicatorSvcAcc, updateServiceAccountOpts{secretKey: "sibling-update-test-key"})
+				mustIAM(t, err)
+			}
+			cache := sys.store.lock()
+			if event == "missing-entry" {
+				delete(cache.iamUsersMap, siteReplicatorSvcAcc)
+			} else {
+				cache.iamUsersMap[siteReplicatorSvcAcc] = stale
+			}
+			sys.store.unlock()
+
+			req := madmin.SRPeerJoinReq{
+				SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctSecretKey: "retry-join-test-key",
+				SvcAcctParent: globalActiveCred.AccessKey, Peers: f.state.Peers, UpdatedAt: UTCNow(),
+			}
+			mustIAM(t, globalSiteReplicationSys.PeerJoinReq(f.ctx, req))
+			f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
+		})
+	}
+}
+
+func TestSiteReplicationReplicatorFreshPeer(t *testing.T) {
+	for _, event := range []string{"disabled-account", "deleted-parent", "missed-deletion"} {
+		t.Run(event, func(t *testing.T) {
+			f := newRemovalFixture(t, "b")
+			c := &globalSiteReplicationSys
+			// The previous group was disabled before account cleanup finished.
+			mustIAM(t, c.saveToDisk(f.ctx, srState{}))
+			sys := globalIAMSys
+			oldParent := iamAdminUser(f.ctx, t, sys, "previous-site-owner", "")
+			_, err := replicatorAccount(f.ctx, oldParent.AccessKey, true)
+			mustIAM(t, err)
+			switch event {
+			case "disabled-account":
+				_, err = sys.UpdateServiceAccount(f.ctx, siteReplicatorSvcAcc, updateServiceAccountOpts{status: auth.AccountOff})
+				mustIAM(t, err)
+			case "deleted-parent":
+				// Leave an orphan on disk by deleting the parent on a node
+				// without the child in its cache.
+				cache := sys.store.lock()
+				delete(cache.iamUsersMap, siteReplicatorSvcAcc)
+				sys.store.unlock()
+				mustIAM(t, sys.DeleteUser(f.ctx, oldParent.AccessKey, false))
+				_, err = sys.store.loadSecretKey(f.ctx, siteReplicatorSvcAcc, svcUser)
+				mustIAM(t, err)
+			case "missed-deletion":
+				stale, _ := sys.store.GetUser(siteReplicatorSvcAcc)
+				mustIAM(t, sys.DeleteServiceAccount(f.ctx, siteReplicatorSvcAcc, false))
+				cache := sys.store.lock()
+				cache.iamUsersMap[siteReplicatorSvcAcc] = stale
+				sys.store.unlock()
+			}
+			req := madmin.SRPeerJoinReq{
+				SvcAcctAccessKey: siteReplicatorSvcAcc, SvcAcctSecretKey: "fresh-join-test-key",
+				SvcAcctParent: globalActiveCred.AccessKey, Peers: f.state.Peers, UpdatedAt: UTCNow(),
+			}
+			mustIAM(t, c.PeerJoinReq(f.ctx, req))
+			mustIAM(t, sys.LoadServiceAccount(f.ctx, siteReplicatorSvcAcc))
+			account, ok := sys.store.GetUser(siteReplicatorSvcAcc)
+			if !ok || account.Credentials.ParentUser != req.SvcAcctParent || account.Credentials.Status != auth.AccountOn {
+				t.Fatal("fresh join must use the new owner and an enabled account")
+			}
+			f.checkKeys(t, req.SvcAcctSecretKey, map[string]string{"b": req.SvcAcctSecretKey})
+		})
+	}
+}

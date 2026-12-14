@@ -42,6 +42,9 @@ func replicatorAccount(ctx context.Context, parent string, fresh bool) (auth.Cre
 // Service accounts share the IAM cache with users. A service account reload
 // for an absent key must not evict a different kind of identity.
 func reloadReplicatorAccount(ctx context.Context) error {
+	if !globalIAMSys.Initialized() {
+		return errServerNotInitialized
+	}
 	if account, ok := globalIAMSys.store.GetUser(siteReplicatorSvcAcc); ok && !account.Credentials.IsServiceAccount() {
 		return errIAMServiceAccountNotAllowed
 	}
@@ -53,17 +56,26 @@ func removeReplicatorAccount(ctx context.Context, accessKey string) error {
 	if accessKey != siteReplicatorSvcAcc {
 		return nil
 	}
-	// DeleteServiceAccount uses the local IAM cache to check for existence.
-	// A node that missed an earlier notification must still retire the account.
 	if err := reloadReplicatorAccount(ctx); err != nil {
 		return err
 	}
-	return globalIAMSys.DeleteServiceAccount(ctx, siteReplicatorSvcAcc, true)
+	// Revoking a parent can hide its child from the cache before the
+	// reserved record is removed. Check the service-account store itself.
+	if _, err := globalIAMSys.store.loadSecretKey(ctx, accessKey, svcUser); err != nil {
+		if errors.Is(err, errNoSuchUser) {
+			return nil
+		}
+		return err
+	}
+	return globalIAMSys.deleteStoredServiceAccount(ctx, accessKey, true)
 }
 
 // Update the stored target under the same metadata lock as other bucket
 // edits. Do not contact the destination here: it may still be rotating.
 func updateReplicatorTargets(ctx context.Context, obj ObjectLayer, peers map[string]madmin.PeerInfo, key string) error {
+	if obj == nil {
+		return errSRObjectLayerNotReady
+	}
 	endpoints := make(map[string]string, len(peers))
 	for id, peer := range peers {
 		if id == globalDeploymentID() {
