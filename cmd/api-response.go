@@ -322,7 +322,22 @@ type xmlKeyEntry struct {
 	Value   string `xml:",chardata"`
 }
 
-// MarshalXML - StringMap marshals into XML.
+// validMetadataXMLName accepts HTTP field names that can also serve as
+// unprefixed XML element names.
+func validMetadataXMLName(key string) bool {
+	for i, c := range key {
+		if c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' {
+			continue
+		}
+		if i > 0 && (c == '-' || c == '.' || '0' <= c && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return key != ""
+}
+
+// MarshalXML encodes each representable metadata field as a child element.
 func (s *Metadata) MarshalXML(e *xxml.Encoder, start xxml.StartElement) error {
 	if s == nil {
 		return nil
@@ -337,6 +352,10 @@ func (s *Metadata) MarshalXML(e *xxml.Encoder, start xxml.StartElement) error {
 	}
 
 	for _, item := range s.Items {
+		// The encoder escapes character data but writes element names verbatim.
+		if !validMetadataXMLName(item.Key) {
+			continue
+		}
 		if err := e.Encode(xmlKeyEntry{
 			XMLName: xxml.Name{Local: item.Key},
 			Value:   item.Value,

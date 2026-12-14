@@ -19,16 +19,45 @@ package cmd
 
 import (
 	"compress/gzip"
+	"encoding/xml"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/klauspost/compress/gzhttp"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
+
+func TestMetadataMarshalXML(t *testing.T) {
+	var meta Metadata
+	meta.Set("X-Amz-Meta-Project.2", "R&D")
+	for _, key := range []string{"", "2nd", "-name", ".name", "team name", "team:name", "team+name", "café"} {
+		meta.Set(key, "omitted")
+	}
+	meta.Set("_team", "archive")
+	before := slices.Clone(meta.Items)
+
+	data := encodeResponseList(ListObjectsV2Response{Contents: []Object{{UserMetadata: &meta}}})
+	var list struct {
+		Metadata struct {
+			XML string `xml:",innerxml"`
+		} `xml:"Contents>UserMetadata"`
+	}
+	if err := xml.Unmarshal(data, &list); err != nil {
+		t.Fatal(err)
+	}
+	const want = `<X-Amz-Meta-Project.2>R&amp;D</X-Amz-Meta-Project.2><_team>archive</_team>`
+	if got := list.Metadata.XML; got != want {
+		t.Errorf("metadata XML = %q, want %q", got, want)
+	}
+	if !slices.Equal(meta.Items, before) {
+		t.Error("encoding changed the original metadata")
+	}
+}
 
 func TestListedObjectLockMetadata(t *testing.T) {
 	const mode = "x-amz-object-lock-mode"
