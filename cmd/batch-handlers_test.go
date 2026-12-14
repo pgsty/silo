@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -71,5 +72,33 @@ prefix:
 				t.Errorf("UnmarshalYAML() = %v, want %v", tt.b.Prefix.F(), tt.want)
 			}
 		})
+	}
+}
+
+func TestBatchJobDefinitionSize(t *testing.T) {
+	var job BatchJobRequest
+	if err := yaml.Unmarshal([]byte(`
+expire:
+  apiVersion: v1
+  bucket: logs
+  prefix: [daily/, weekly/]
+  rules:
+    - type: object
+      olderThan: 7d
+`), &job); err != nil {
+		t.Fatal(err)
+	}
+	if err := job.validateDefinition(maxBatchJobEncodedSize); err != nil {
+		t.Fatalf("ordinary job rejected: %v", err)
+	}
+
+	// Use the size of this small definition to exercise the inclusive limit.
+	limit := job.Msgsize()
+	if err := job.validateDefinition(limit); err != nil {
+		t.Fatalf("job at the limit rejected: %v", err)
+	}
+	job.Expire.Prefix[1] += "a"
+	if err := job.validateDefinition(limit); !errors.Is(err, errBatchJobTooLarge) {
+		t.Fatalf("one byte over the limit: got %v, want %v", err, errBatchJobTooLarge)
 	}
 }

@@ -65,6 +65,10 @@ const (
 	// Keep the completed/failed job stats 3 days before removing it
 	oldJobsExpiration = 3 * 24 * time.Hour
 
+	maxBatchJobBodySize = 4 * humanize.MiByte
+	// Allow extra space for MessagePack field names and encoding overhead.
+	maxBatchJobEncodedSize = 4 * maxBatchJobBodySize
+
 	redactedText = "**REDACTED**"
 )
 
@@ -2215,6 +2219,21 @@ func (a adminAPIHandlers) DescribeBatchJob(w http.ResponseWriter, r *http.Reques
 	w.Write(buf)
 }
 
+var errBatchJobTooLarge = errors.New("batch job definition is too large")
+
+// validateDefinition checks the submitted job before adding defaults and server metadata.
+func (j *BatchJobRequest) validateDefinition(maxSize int) error {
+	if j.jobSections() != 1 {
+		return errBatchJobSections
+	}
+	// MessagePack writes shared YAML values once per occurrence. Check the
+	// same size estimate MarshalMsg uses to reserve space for the job.
+	if j.Msgsize() > maxSize {
+		return errBatchJobTooLarge
+	}
+	return nil
+}
+
 // StartBatchJob queue a new job for execution
 func (a adminAPIHandlers) StartBatchJob(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -2224,7 +2243,7 @@ func (a adminAPIHandlers) StartBatchJob(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	buf, err := io.ReadAll(xioutil.HardLimitReader(r.Body, humanize.MiByte*4))
+	buf, err := io.ReadAll(xioutil.HardLimitReader(r.Body, maxBatchJobBodySize))
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
 		return
@@ -2238,6 +2257,10 @@ func (a adminAPIHandlers) StartBatchJob(w http.ResponseWriter, r *http.Request) 
 	job := &BatchJobRequest{}
 	if err = yaml.Unmarshal(buf, job); err != nil {
 		writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	if err := job.validateDefinition(maxBatchJobEncodedSize); err != nil {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrInvalidRequest, err), r.URL)
 		return
 	}
 
@@ -2261,11 +2284,6 @@ func (a adminAPIHandlers) StartBatchJob(w http.ResponseWriter, r *http.Request) 
 		if job.Replicate.Source.Snowball.SkipErrs == nil {
 			job.Replicate.Source.Snowball.SkipErrs = ptr(true)
 		}
-	}
-
-	if job.jobSections() != 1 {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrInvalidRequest, errBatchJobSections), r.URL)
-		return
 	}
 
 	// The job acts as the credential that submits it, and only as far as
