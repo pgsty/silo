@@ -113,6 +113,38 @@ func TestMirrorListenPeerBarrier(t *testing.T) {
 	})
 }
 
+func TestPeerListenFilter(t *testing.T) {
+	rules := event.NewRulesMap([]event.Name{event.ObjectCreatedAll}, event.NewPattern("images/", ".jpg"), event.TargetID{ID: "listener"})
+	req := grid.NewURLValues()
+	all := newPeerListenFilter(req.Values(), rules)
+	req.Values().Set(peerRESTListenBucket, "photos")
+	photos := newPeerListenFilter(req.Values(), rules)
+	req.Recycle()
+
+	for _, tc := range []struct {
+		bucket, key         string
+		name                event.Name
+		wantPhotos, wantAll bool
+	}{
+		{"photos", "images/a.jpg", event.ObjectCreatedPut, true, true},
+		{"archive", "images/a.jpg", event.ObjectCreatedPut, false, true},
+		{"", "images/a.jpg", event.ObjectCreatedPut, true, true},
+		{"photos", "docs/a.jpg", event.ObjectCreatedPut, false, false},
+		{"photos", "images/a.png", event.ObjectCreatedPut, false, false},
+		{"photos", "images/a.jpg", event.ObjectRemovedDelete, false, false},
+	} {
+		ev := event.Event{EventName: tc.name}
+		ev.S3.Bucket.Name = tc.bucket
+		ev.S3.Object.Key = tc.key
+		if got := photos(ev); got != tc.wantPhotos {
+			t.Errorf("photos filter for %v %q/%q = %t, want %t", tc.name, tc.bucket, tc.key, got, tc.wantPhotos)
+		}
+		if got := all(ev); got != tc.wantAll {
+			t.Errorf("all buckets filter for %v %q/%q = %t, want %t", tc.name, tc.bucket, tc.key, got, tc.wantAll)
+		}
+	}
+}
+
 func TestMirrorListenPeerAck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

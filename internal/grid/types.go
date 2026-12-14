@@ -296,9 +296,8 @@ func NewURLValuesWith(values map[string][]string) *URLValues {
 	return &u
 }
 
-// Values returns the url.Values.
+// Values returns a view of the underlying map that is valid until Recycle.
 // If u is nil, an empty url.Values is returned.
-// The values are a shallow copy of the underlying map.
 func (u *URLValues) Values() url.Values {
 	if u == nil {
 		return url.Values{}

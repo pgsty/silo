@@ -785,6 +785,17 @@ func (s *peerRESTServer) SignalServiceHandler(vars *grid.MSS) (np grid.NoPayload
 	return np, nil
 }
 
+func newPeerListenFilter(values url.Values, rules event.RulesMap) func(event.Event) bool {
+	// PubSub unsubscribes asynchronously, so the filter can outlive the pooled request values.
+	bucket := values.Get(peerRESTListenBucket)
+	return func(ev event.Event) bool {
+		if name := ev.S3.Bucket.Name; bucket != "" && name != "" && name != bucket {
+			return false
+		}
+		return rules.MatchSimple(ev.EventName, ev.S3.Object.Key)
+	}
+}
+
 // ListenHandler forwards matching events to the listening peer.
 func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, out chan<- *grid.Bytes) *grid.RemoteErr {
 	values := v.Values()
@@ -833,14 +844,7 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 	// Listen Publisher uses nonblocking publish and hence does not wait for slow subscribers.
 	// Use buffered channel to take care of burst sends or slow w.Write()
 	ch := make(chan event.Event, globalAPIConfig.getRequestsPoolCapacity())
-	err := globalHTTPListen.Subscribe(mask, ch, ctx.Done(), func(ev event.Event) bool {
-		if ev.S3.Bucket.Name != "" && values.Get(peerRESTListenBucket) != "" {
-			if ev.S3.Bucket.Name != values.Get(peerRESTListenBucket) {
-				return false
-			}
-		}
-		return rulesMap.MatchSimple(ev.EventName, ev.S3.Object.Key)
-	})
+	err := globalHTTPListen.Subscribe(mask, ch, ctx.Done(), newPeerListenFilter(values, rulesMap))
 	if err != nil {
 		return grid.NewRemoteErr(err)
 	}
