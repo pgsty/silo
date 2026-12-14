@@ -1,5 +1,85 @@
 # Changelog
 
+## 2026-12-14 (unreleased)
+
+Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
+Check [server releases](https://github.com/pgsty/silo/releases) and
+[mcli releases](https://github.com/pgsty/mc/releases) for available builds.
+
+### Before upgrading
+
+- A stored object such as `reports` can have independent children such as
+  `reports/2025.csv`. Listings, usage scans and lifecycle rules can now see
+  previously omitted children. Check expiration rules and quota headroom
+  before starting the server. Pause mirrors in both directions, upgrade
+  both sites and clients, then rebuild inventories from page one. Compare
+  destination-only keys with independent records before resuming jobs.
+  ([#396](https://github.com/pgsty/silo/pull/396))
+- The read quorum policy is unchanged. When different drives go offline
+  in succession, an older version can appear current. Restore availability
+  and verify the intended versions before copying disputed objects.
+
+### Storage, listings and replication
+
+- Rewriting `xl.meta` and pruning abandoned inline data now sync a staged
+  replacement before renaming it. A failed staging write preserves the
+  published metadata, including records needed for restore.
+- A suspended DELETE replaces a historical `null` marker. Removing that
+  marker explicitly after re-enabling versioning preserves newer live
+  data. Bulk deletes of missing keys and versions no longer propagate
+  false removals to live mirrors or return unpublished marker IDs.
+- Version purges wait for every recorded replication target. Retried
+  deletes preserve pending work. Stale bucket events cannot delete a
+  recreated bucket based on its name alone. Reconcile ambiguous histories
+  across sites. ([#404](https://github.com/pgsty/silo/pull/404),
+  [#405](https://github.com/pgsty/silo/pull/405),
+  [#419](https://github.com/pgsty/silo/pull/419))
+- Compare listing bounds in byte order, keep long prefixes visible,
+  avoid duplicate directory entries on macOS and retire idle listing
+  caches.
+- Preserve literal keys and version tags in batch replication. Push and
+  pull agree on matching versions. Missing filter data triggers an error
+  or retry. Job discovery after restart starts within 15–45 seconds.
+- Clean up unselected parts and failed overwrite shards without removing
+  independent children. A missing staging directory after part validation
+  remains retryable. Check quota against the selected multipart size or
+  requested copy range. SFTP propagates write and close errors.
+- Persist bucket protection before exposing a new bucket. Decommission
+  skips rebuildable caches and can resume verified single-version
+  retirements with inline destination data on matching two-pool layouts.
+  ([#409](https://github.com/pgsty/silo/pull/409),
+  [#408](https://github.com/pgsty/silo/pull/408))
+
+### Coordinated mcli behavior
+
+- Check `CopyObject` destination conditions under lock and honor source
+  ETag precedence on COPY and part copy. A missing current-key HEAD
+  advertises `X-Silo-Copy-If-None-Match: *` so mcli can select a conditional
+  COPY or fall back to a conditional PUT.
+- Identify signed replays of writes, deletes and bucket changes on live
+  mirrors. In addition to ordinary permissions, reciprocal jobs require
+  `s3:ReplicateObject` and `s3:ReplicateDelete` on destination keys. For
+  whole-site bucket operations these grants must cover all keys in the
+  bucket. ([#417](https://github.com/pgsty/silo/pull/417),
+  [#420](https://github.com/pgsty/silo/pull/420),
+  [#426](https://github.com/pgsty/silo/pull/426))
+- Confirm peer subscriptions before the first inventory. A one-way
+  S3-to-S3 `mirror --watch --overwrite --remove` that negotiates
+  `X-Silo-Mirror-Rescan: peer-v1` restarts its inventory on peer loss.
+  Other modes still need separate reconciliation after a gap.
+  ([#425](https://github.com/pgsty/silo/pull/425),
+  [mc #195](https://github.com/pgsty/mc/pull/195))
+
+### Configuration and compatibility
+
+- Keep explicit `identity_ldap sts_trusted_proxies` readable on rollback
+  to SILO 20261207. Preserve stored IAM policy overrides in replication.
+  Redact Azure tier secrets in listings and keep rejected tier edits out
+  of the active configuration.
+- Return `<Days>0</Days>` for immediate lifecycle transitions and keep
+  date schedules unchanged. Update to Go 1.27.5, x/crypto v0.60.0 and
+  x/net v0.64.0.
+
 ## RELEASE.2026-12-07T07-00-00Z
 
 Package version: `20261207070000.0.0`. This release follows the 20261112
