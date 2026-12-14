@@ -203,6 +203,38 @@ func (z *erasureServerPools) checkExpiryAllPools(ctx context.Context, bucket, ob
 	return all.protection(opts.VersionID), nil
 }
 
+// filterQueuedExpiries rechecks a single pool's queued version expiries
+// under the write lock for this batch. A set deletes the versions it gets
+// without evaluating lifecycle rules. Use one current history per name,
+// including for explicit null versions, and keep the original result slots.
+// With per-set locks, members maps the set's batch to the full request.
+func (z *erasureServerPools) filterQueuedExpiries(ctx context.Context, bucket string, objects []ObjectToDelete, members []int, dobjects []DeletedObject, derrs []error) ([]ObjectToDelete, []int) {
+	ilm := make(map[string]lifecycleAllPools)
+	batch := make([]ObjectToDelete, 0, len(objects))
+	indices := make([]int, 0, len(objects))
+	for j, obj := range objects {
+		i := j
+		if members != nil {
+			i = members[j]
+		}
+		if obj.VersionID != "" {
+			all, ok := ilm[obj.ObjectName]
+			if !ok {
+				all.versions, all.events, all.err = z.lifecycleEventsAllPools(ctx, bucket, obj.ObjectName)
+				ilm[obj.ObjectName] = all
+			}
+			if err := all.expiryApplies(bucket, obj.ObjectName, ObjectOptions{VersionID: obj.VersionID}); err != nil {
+				dobjects[i] = DeletedObject{ObjectName: obj.ObjectName, VersionID: obj.VersionID}
+				derrs[i] = err
+				continue
+			}
+		}
+		batch = append(batch, obj)
+		indices = append(indices, i)
+	}
+	return batch, indices
+}
+
 // version returns the index of the version versionID, or -1.
 func (all lifecycleAllPools) version(versionID string) int {
 	for i, oi := range all.versions {

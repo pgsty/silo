@@ -1602,10 +1602,7 @@ func TestPoolsLifecycleBatchSideEffects(t *testing.T) {
 				{ObjectV: ObjectV{ObjectName: key, VersionID: success}},
 				{ObjectV: ObjectV{ObjectName: failing, VersionID: s.ids[failing+" old"]}},
 				{ObjectV: ObjectV{ObjectName: key, VersionID: absent}},
-			}
-			if path != "single-pool" {
-				// A single pool has no all-pools check to refuse a bulk entry.
-				entries = append(entries, ObjectToDelete{ObjectV: ObjectV{ObjectName: key, VersionID: s.ids[key+" new"]}})
+				{ObjectV: ObjectV{ObjectName: key, VersionID: s.ids[key+" new"]}},
 			}
 			evts := make([]lifecycle.Event, len(entries))
 			for i := range evts {
@@ -1618,12 +1615,12 @@ func TestPoolsLifecycleBatchSideEffects(t *testing.T) {
 			if incomplete[entries[1].VersionID] != "failed" {
 				t.Errorf("failed entry: %v", incomplete)
 			}
-			if len(entries) > 3 && incomplete[entries[3].VersionID] != "refused" {
+			if incomplete[entries[3].VersionID] != "refused" {
 				t.Errorf("refused entry: %v", incomplete)
 			}
 			if result.errs[0] != nil || !isErrWriteQuorum(result.errs[1]) ||
 				result.errs[2] != nil && !isErrVersionNotFound(result.errs[2]) ||
-				len(entries) > 3 && !errors.Is(result.errs[3], errLifecycleNotApplicable) {
+				!errors.Is(result.errs[3], errLifecycleNotApplicable) {
 				t.Fatalf("fixture results: %v", result.errs)
 			}
 			want := []string{success, absent}
@@ -1635,6 +1632,85 @@ func TestPoolsLifecycleBatchSideEffects(t *testing.T) {
 				t.Errorf("ILM expiry audit for %v, want %v", traced, want)
 			}
 		})
+	}
+}
+
+// ILM may queue several versions of a key together. Each entry must still
+// qualify when the worker runs, with either one lock table or one per set.
+func TestSinglePoolLifecycleBatchProtection(t *testing.T) {
+	for _, mode := range []string{ldShared, ldLocal} {
+		t.Run(mode, func(t *testing.T) {
+			s := newLockedSplitILM(t, authorityNoncurrentRule)
+			prior := s.z.serverPools
+			t.Cleanup(func() { s.z.serverPools = prior })
+			s.z.serverPools = prior[:1]
+			ldSplit(t, s.z, mode)
+			held := ldKey(t, s.z, "ncv-hold", 0)
+			retained := ldKey(t, s.z, "ncv-retention", 1)
+			for _, key := range []string{held, retained} {
+				s.write(key, splitAt("old", 7, 0))
+				s.write(key, splitAt("middle", 5, 0))
+				s.write(key, splitAt("current", 3, 0))
+			}
+			entries := []ObjectToDelete{
+				{ObjectV: ObjectV{ObjectName: held, VersionID: s.ids[held+" old"]}},
+				{ObjectV: ObjectV{ObjectName: retained, VersionID: s.ids[retained+" middle"]}},
+				{ObjectV: ObjectV{ObjectName: held, VersionID: s.ids[held+" middle"]}},
+				{ObjectV: ObjectV{ObjectName: retained, VersionID: s.ids[retained+" old"]}},
+			}
+			authorityPoolLock(t, s, held, entries[0].VersionID, 0, map[string]string{authorityHoldKey: "ON"})
+			authorityPoolLock(t, s, retained, entries[3].VersionID, 0, poolLockMetadata("COMPLIANCE", "OFF", "", ""))
+
+			deleted, errs := s.z.DeleteObjects(t.Context(), s.bucket, entries, ObjectOptions{Versioned: true, Expiration: ExpirationOptions{Expire: true}})
+			for i, entry := range entries {
+				if deleted[i].ObjectName != entry.ObjectName || deleted[i].VersionID != entry.VersionID {
+					t.Errorf("entry %d returned %s/%s, want %s/%s", i, deleted[i].ObjectName, deleted[i].VersionID, entry.ObjectName, entry.VersionID)
+				}
+				if i == 0 || i == 3 {
+					if !errors.Is(errs[i], errLifecycleNotApplicable) || deleted[i].found {
+						t.Errorf("protected entry %d: found=%t err=%v", i, deleted[i].found, errs[i])
+					}
+					authorityPresent(t, s, 0, entry.ObjectName, entry.VersionID)
+					continue
+				}
+				_, err := s.z.GetObjectInfo(t.Context(), s.bucket, entry.ObjectName, ObjectOptions{VersionID: entry.VersionID})
+				if errs[i] != nil || !deleted[i].found || !isErrVersionNotFound(err) {
+					t.Errorf("eligible entry %d: found=%t expiry=%v read=%v", i, deleted[i].found, errs[i], err)
+				}
+			}
+		})
+	}
+}
+
+func TestSinglePoolLifecycleBatchNullVersion(t *testing.T) {
+	s := newSplitILM(t, versioning.Suspended, authorityNoncurrentRule)
+	prior := s.z.serverPools
+	t.Cleanup(func() { s.z.serverPools = prior })
+	s.z.serverPools = prior[:1]
+	ldSplit(t, s.z, ldLocal)
+	replaced := ldKey(t, s.z, "ncv-replaced", 0)
+	eligible := ldKey(t, s.z, "ncv-eligible", 1)
+	var entries []ObjectToDelete
+	var events []lifecycle.Event
+	for _, key := range []string{replaced, eligible} {
+		s.write(key, splitNull("original", 5, 0))
+		s.write(key, splitAt("newer", 3, 0))
+		entries = append(entries, ObjectToDelete{ObjectV: ObjectV{ObjectName: key, VersionID: nullVersionID}})
+		events = append(events, lifecycle.Event{Action: lifecycle.DeleteVersionAction})
+	}
+	// A suspended write replaces one null version. The other still expires.
+	s.write(replaced, splitNull("current", 0, 0))
+	result := &lifecycleBatchResult{ObjectLayer: s.z}
+	deleteObjectVersions(t.Context(), result, s.bucket, entries, events)
+	if !errors.Is(result.errs[0], errLifecycleNotApplicable) {
+		t.Fatalf("current null version expiry: %v", result.errs[0])
+	}
+	if got := bulkDeleteBody(t, s.z, s.bucket, replaced, ""); got != replaced+" current" {
+		t.Errorf("current body = %q, want %q", got, replaced+" current")
+	}
+	_, err := s.z.GetObjectInfo(t.Context(), s.bucket, eligible, ObjectOptions{VersionID: nullVersionID})
+	if result.errs[1] != nil || !isErrVersionNotFound(err) {
+		t.Errorf("noncurrent null version: expiry=%v read=%v", result.errs[1], err)
 	}
 }
 

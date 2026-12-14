@@ -1941,7 +1941,11 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	// Keep marker creation after data removal, including when the same request
 	// explicitly removes a null version and creates its replacement marker.
 	batch, batchIdx := objects, []int(nil)
-	if !z.SinglePool() {
+	if z.SinglePool() {
+		if opts.Expiration.Expire {
+			batch, batchIdx = z.filterQueuedExpiries(ctx, bucket, objects, nil, dobjects, derrs)
+		}
+	} else {
 		batch = make([]ObjectToDelete, 0, len(objects))
 		batchIdx = make([]int, 0, len(objects))
 		data, dataIdx := make([]ObjectToDelete, 0, len(objects)), make([]int, 0, len(objects))

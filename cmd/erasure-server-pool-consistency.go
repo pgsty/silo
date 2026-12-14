@@ -764,6 +764,7 @@ func deleteSetGroupsLimitValue() int {
 }
 
 type setDeleteBatch struct {
+	z        *erasureServerPools
 	bucket   string
 	objects  []ObjectToDelete
 	opts     ObjectOptions
@@ -783,7 +784,7 @@ func (z *erasureServerPools) deleteObjectsInSets(ctx context.Context, bucket str
 	}
 	order := slices.Sorted(maps.Keys(groups))
 	b := setDeleteBatch{
-		bucket: bucket, objects: objects, opts: opts,
+		z: z, bucket: bucket, objects: objects, opts: opts,
 		dobjects: dobjects, derrs: derrs, timeout: timeout,
 	}
 	sem := make(chan struct{}, min(len(order), deleteSetGroupsLimitValue()))
@@ -827,8 +828,14 @@ func (b setDeleteBatch) runOnSet(ctx context.Context, er *erasureObjects, member
 		fail(err)
 		return
 	}
+	defer unlock()
+	if b.opts.Expiration.Expire {
+		batch, members = b.z.filterQueuedExpiries(lkctx.Context(), b.bucket, batch, members, b.dobjects, b.derrs)
+		if len(batch) == 0 {
+			return
+		}
+	}
 	deleted, errs := er.DeleteObjects(lkctx.Context(), b.bucket, batch, b.opts)
-	unlock()
 	for j, i := range members {
 		if errs[j] == nil && deleted[j].found {
 			b.dobjects[i], b.derrs[i] = deleted[j], nil
