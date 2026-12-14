@@ -112,7 +112,7 @@ func TestHTTPTracerRequestHeaders(t *testing.T) {
 
 	select {
 	case tr := <-traces:
-		headers := http.Header(tr.HTTP.ReqInfo.Headers)
+		headers := tr.HTTP.ReqInfo.Headers
 		want := []string{"Bearer **REDACTED**", signature, "Bearer **REDACTED**"}
 		if got := headers.Values(xhttp.Authorization); !slices.Equal(got, want) {
 			t.Errorf("traced authorization = %q, want %q", got, want)
