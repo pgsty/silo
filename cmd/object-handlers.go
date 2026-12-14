@@ -1238,6 +1238,7 @@ func getCpObjMetadataFromHeader(ctx context.Context, r *http.Request, userMeta m
 
 	// remove SSE Headers from source info
 	crypto.RemoveSSEHeaders(defaultMeta)
+	dropOversizedArchiveIndex(defaultMeta)
 
 	// Storage class is special, it can be replaced regardless of the
 	// metadata directive, if set should be preserved and replaced
@@ -1941,6 +1942,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 				encMetadata[k] = v
 			}
 		}
+
+		// This snapshot is merged back after the copy metadata is filtered.
+		dropOversizedArchiveIndex(encMetadata)
 
 		if err = rotateKey(lockCtx, oldKey, newKeyID, newKey, srcBucket, srcObject, encMetadata, kmsCtx); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)

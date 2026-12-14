@@ -45,6 +45,10 @@ const (
 	archiveTypeMetadataKey = ReservedMetadataPrefixLower + "archive-type" // "x-minio-internal-archive-type"
 	archiveInfoMetadataKey = ReservedMetadataPrefixLower + "archive-info" // "x-minio-internal-archive-info"
 
+	// The optional index lives in version metadata, which is read even for
+	// requests that do not access the archive. Rebuild larger indexes on demand.
+	maxArchiveInfoSize = 1 << 20
+
 	// Peek into a zip archive
 	xMinIOExtract = "x-minio-extract"
 )
@@ -488,25 +492,36 @@ func readObjectZIPInfo(ctx context.Context, objectAPI ObjectLayer, bucket, objec
 	return zipInfo, srcInfo, err
 }
 
-// updateObjectMetadataWithZipInfo persists an index only for upload operations
-// that explicitly request extraction. The returned index is decrypted.
+// dropOversizedArchiveIndex omits both fields when copying an index stored
+// by an older release. The archive remains readable without the index.
+func dropOversizedArchiveIndex(metadata map[string]string) {
+	if len(metadata[archiveInfoMetadataKey]) > maxArchiveInfoSize {
+		delete(metadata, archiveInfoMetadataKey)
+		delete(metadata, archiveTypeMetadataKey)
+	}
+}
+
+// updateObjectMetadataWithZipInfo caches a bounded index on explicit upload
+// extraction. It returns the plaintext index even when it is too large to cache.
 func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) ([]byte, error) {
 	zipInfo, srcInfo, err := readObjectZIPInfo(ctx, objectAPI, bucket, object, opts)
 	if err != nil {
 		return nil, err
 	}
-	at := archiveType
-	zipInfoStr := string(zipInfo)
+	at, stored := archiveType, zipInfo
 	if opts.EncryptFn != nil {
 		at = archiveTypeEnc
-		zipInfoStr = string(opts.EncryptFn(archiveTypeEnc, zipInfo))
+		stored = opts.EncryptFn(at, zipInfo)
+	}
+	if len(stored) > maxArchiveInfoSize {
+		return zipInfo, nil
 	}
 	popts := ObjectOptions{
 		MTime:     srcInfo.ModTime,
 		VersionID: srcInfo.VersionID,
 		EvalMetadataFn: func(oi *ObjectInfo, gerr error) (dsc ReplicateDecision, err error) {
 			oi.UserDefined[archiveTypeMetadataKey] = at
-			oi.UserDefined[archiveInfoMetadataKey] = zipInfoStr
+			oi.UserDefined[archiveInfoMetadataKey] = string(stored)
 			return dsc, nil
 		},
 	}

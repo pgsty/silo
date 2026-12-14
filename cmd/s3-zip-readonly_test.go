@@ -25,6 +25,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
@@ -32,26 +33,32 @@ import (
 	"github.com/minio/zipindex"
 )
 
+func testZIPArchive(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	file, err := zw.Create("entry.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.Write([]byte("archive content")); err != nil {
+		t.Fatal(err)
+	}
+	if err = zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &archive
+}
+
 func TestAPIArchiveReadsDoNotPersistMetadata(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, makeBucketOptions: MakeBucketOptions{LockEnabled: true},
 		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
-			var archive bytes.Buffer
-			zw := zip.NewWriter(&archive)
-			file, err := zw.Create("entry.txt")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = file.Write([]byte("archive content")); err != nil {
-				t.Fatal(err)
-			}
-			if err = zw.Close(); err != nil {
-				t.Fatal(err)
-			}
+			archive := testZIPArchive(t)
 			reader := newObjectAttributesAuthzUser(t, backend, bucket, `"s3:GetObject","s3:ListBucket"`)
 			policy := fmt.Appendf(nil, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::%s","arn:aws:s3:::%s/*"]}]}`, bucket, bucket)
-			if _, err = globalBucketMetadataSys.Update(t.Context(), bucket, bucketPolicyConfig, policy); err != nil {
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketPolicyConfig, policy); err != nil {
 				t.Fatal(err)
 			}
 			for _, anonymous := range []bool{false, true} {
@@ -109,6 +116,83 @@ func TestAPIArchiveReadsDoNotPersistMetadata(t *testing.T) {
 			}
 		},
 	})
+}
+
+type archiveIndexLayer struct {
+	ObjectLayer
+	archive *bytes.Buffer
+	stored  map[string]string
+}
+
+func (l *archiveIndexLayer) GetObjectNInfo(_ context.Context, _, _ string, _ *HTTPRangeSpec, _ http.Header, opts ObjectOptions) (*GetObjectReader, error) {
+	oi := ObjectInfo{Size: int64(l.archive.Len())}
+	return NewGetObjectReaderFromReader(bytes.NewReader(l.archive.Bytes()), oi, opts)
+}
+
+func (l *archiveIndexLayer) PutObjectMetadata(_ context.Context, _, _ string, opts ObjectOptions) (ObjectInfo, error) {
+	l.stored = make(map[string]string)
+	oi := ObjectInfo{UserDefined: l.stored}
+	_, err := opts.EvalMetadataFn(&oi, nil)
+	return oi, err
+}
+
+func TestArchiveIndexStoredSize(t *testing.T) {
+	archive := testZIPArchive(t)
+	for _, size := range []int{maxArchiveInfoSize, maxArchiveInfoSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			layer := &archiveIndexLayer{archive: archive}
+			// Control the encoded size independently of ZIP compression.
+			encoded := bytes.Repeat([]byte{'z'}, size)
+			opts := ObjectOptions{EncryptFn: func(key string, data []byte) []byte {
+				if key != archiveTypeEnc || len(data) == 0 {
+					t.Fatal("expected a plaintext ZIP index to encrypt")
+				}
+				return encoded
+			}}
+			index, err := updateObjectMetadataWithZipInfo(t.Context(), layer, "bucket", "archive.zip", opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := zipindex.FindSerialized(index, "entry.txt"); err != nil {
+				t.Fatalf("returned index is unusable: %v", err)
+			}
+			if size > maxArchiveInfoSize {
+				if layer.stored != nil {
+					t.Fatal("unexpected metadata write above the limit")
+				}
+			} else if layer.stored[archiveTypeMetadataKey] != archiveTypeEnc || layer.stored[archiveInfoMetadataKey] != string(encoded) {
+				t.Fatal("expected the encoded index and its type at the limit")
+			}
+		})
+	}
+}
+
+func TestCopyArchiveIndexMetadata(t *testing.T) {
+	for _, size := range []int{maxArchiveInfoSize, maxArchiveInfoSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			src := map[string]string{
+				archiveTypeMetadataKey: archiveType,
+				archiveInfoMetadataKey: strings.Repeat("i", size),
+				"content-type":         "application/zip",
+			}
+			before := maps.Clone(src)
+			req := httptest.NewRequest(http.MethodPut, "/bucket/copy.zip", nil)
+			got, err := getCpObjMetadataFromHeader(t.Context(), req, src, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(src, before) {
+				t.Fatal("copy changed the source metadata")
+			}
+			want := before
+			if size > maxArchiveInfoSize {
+				want = map[string]string{"content-type": "application/zip"}
+			}
+			if !maps.Equal(got, want) {
+				t.Fatal("unexpected copy metadata for archive index size", size)
+			}
+		})
+	}
 }
 
 type archiveListingLayer struct {
