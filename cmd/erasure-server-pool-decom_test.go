@@ -260,11 +260,12 @@ func TestStartDecommissionKeepsActivePool(t *testing.T) {
 		t.Fatalf("retry after failure: %v", err)
 	}
 
-	z.poolMetaMutex.Lock()
-	canceled := z.poolMeta.DecommissionCancel(0)
-	z.poolMetaMutex.Unlock()
-	if !canceled {
-		t.Fatal("expected to cancel the restarted decommission")
+	// Persist the cancellation as a worker would before the next start.
+	_, cancel := context.WithCancel(ctx)
+	defer cancel()
+	z.decommissionCancelers[0] = cancel
+	if err := z.DecommissionCancel(ctx, 0); err != nil {
+		t.Fatal(err)
 	}
 	wantRefused(1)
 	wantRefused(0, 1)
@@ -275,4 +276,101 @@ func TestStartDecommissionKeepsActivePool(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRefused(1)
+}
+
+func TestStartDecommissionUsesPersistedState(t *testing.T) {
+	z, _ := migrationTestThreePools(t)
+	defer r5Capacity(z)()
+	ctx := t.Context()
+
+	// Another node started a drain before this node received its reload.
+	// There would still be a destination even if both starts were accepted.
+	peer := newPoolMeta(z, poolMeta{})
+	if err := peer.Decommission(1, poolSpaceInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	peer.CountItem(1, 42, false)
+	if err := peer.save(ctx, z.serverPools); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := z.StartDecommission(ctx, 0); !errors.Is(err, errDecommissionAlreadyRunning) {
+		t.Fatalf("start with active peer: %v", err)
+	}
+	if z.IsSuspended(0) || !z.IsSuspended(1) || !z.IsDecommissionRunning() {
+		t.Fatal("local state does not reflect the active peer")
+	}
+	for i, pool := range z.serverPools {
+		var saved poolMeta
+		if err := saved.load(ctx, pool, z.serverPools); err != nil {
+			t.Fatal(err)
+		}
+		if len(saved.Pools) != 3 || saved.IsSuspended(0) || saved.IsSuspended(2) {
+			t.Fatalf("pool %d: unexpected snapshot %+v", i, saved.Pools)
+		}
+		if pd := saved.Pools[1].Decommission; !pd.isRunning() || pd.BytesDone != 42 {
+			t.Fatalf("pool %d: changed peer progress %+v", i, pd)
+		}
+	}
+}
+
+func TestStartDecommissionBatch(t *testing.T) {
+	z, _ := migrationTestThreePools(t)
+	defer r5Capacity(z)()
+	ctx := t.Context()
+
+	if err := z.StartDecommission(ctx, 0, 0); !errors.Is(err, errDecommissionAlreadyRunning) {
+		t.Fatalf("duplicate source: %v", err)
+	}
+	if z.IsSuspended(0) {
+		t.Fatal("rejected batch suspended a pool")
+	}
+	if err := z.StartDecommission(ctx, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !z.IsSuspended(0) || !z.IsSuspended(1) || z.IsSuspended(2) {
+		t.Fatal("expected two sources and one active destination")
+	}
+
+	// An extra start must not replace progress since the last checkpoint.
+	z.poolMetaMutex.Lock()
+	z.poolMeta.CountItem(0, 17, false)
+	z.poolMetaMutex.Unlock()
+	if err := z.StartDecommission(ctx, 2); !errors.Is(err, errDecommissionAlreadyRunning) {
+		t.Fatalf("start during local batch: %v", err)
+	}
+	status, err := z.Status(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Decommission.BytesDone != 17 || z.IsSuspended(2) {
+		t.Fatal("refused start changed the running batch")
+	}
+}
+
+func TestDecommissionWithoutRecord(t *testing.T) {
+	z, bucket := migrationTestPools(t)
+	if z.poolMeta.isBucketDecommissioned(0, bucket) {
+		t.Fatal("unexpected bucket progress without a record")
+	}
+	z.doDecommissionInRoutine(t.Context(), 0)
+	if z.IsSuspended(0) {
+		t.Fatal("worker created a record during finalization")
+	}
+}
+
+func TestDecommissionReloadChecksPoolOrder(t *testing.T) {
+	z, _ := migrationTestPools(t)
+	ctx := t.Context()
+	peer := newPoolMeta(z, poolMeta{})
+	peer.Pools[0], peer.Pools[1] = peer.Pools[1], peer.Pools[0]
+	if err := peer.save(ctx, z.serverPools); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.StartDecommission(ctx, 0); err == nil {
+		t.Fatal("accepted pool indices from a different configuration")
+	}
+	if z.IsSuspended(0) || z.poolMeta.Pools[0].CmdLine != z.serverPools[0].endpoints.CmdLine {
+		t.Fatal("mismatched snapshot changed local pool state")
+	}
 }
