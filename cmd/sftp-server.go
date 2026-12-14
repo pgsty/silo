@@ -130,6 +130,19 @@ func sshPubKeyAuth(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, err
 	return authenticateSSHConnection(c, key, nil)
 }
 
+// sshVerifiedPubKeyAuth completes LDAP logins after SSH verifies the signature.
+// Internal certificate logins already have their final permissions.
+func sshVerifiedPubKeyAuth(_ ssh.ConnMetadata, _ ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+	if perms == nil {
+		return nil, nil
+	}
+	login, ok := perms.ExtraData[sftpLDAPLoginKey{}].(sftpLDAPLogin)
+	if !ok {
+		return perms, nil
+	}
+	return login.issueCredentials()
+}
+
 func sshPasswordAuth(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 	return authenticateSSHConnection(c, nil, pass)
 }
@@ -194,6 +207,16 @@ internalAuth:
 		CriticalOptions: copts,
 		Extensions:      make(map[string]string),
 	}, nil
+}
+
+// sftpLDAPLoginKey identifies a pending LDAP login in ssh.Permissions.ExtraData.
+type sftpLDAPLoginKey struct{}
+
+type sftpLDAPLogin struct {
+	dn     string
+	groups []string
+	claims map[string]any
+	expiry time.Duration
 }
 
 func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, directory ftpDirectory) (perms *ssh.Permissions, err error) {
@@ -276,22 +299,36 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, dire
 		return nil, err
 	}
 
-	claims[expClaim] = UTCNow().Add(expiryDur).Unix()
 	claims[ldapUserN] = lookupResult.Username
 	claims[ldapUser] = lookupResult.NormDN
+	login := sftpLDAPLogin{
+		dn:     lookupResult.NormDN,
+		groups: targetGroups,
+		claims: claims,
+		expiry: expiryDur,
+	}
+	if key != nil {
+		// A public key can be accepted without being used. Keep the checked
+		// identity with this key until sshVerifiedPubKeyAuth runs.
+		return &ssh.Permissions{ExtraData: map[any]any{sftpLDAPLoginKey{}: login}}, nil
+	}
+	return login.issueCredentials()
+}
 
-	cred, err := auth.GetNewCredentialsWithMetadata(claims, globalActiveCred.SecretKey)
+func (login sftpLDAPLogin) issueCredentials() (*ssh.Permissions, error) {
+	login.claims[expClaim] = UTCNow().Add(login.expiry).Unix()
+	cred, err := auth.GetNewCredentialsWithMetadata(login.claims, globalActiveCred.SecretKey)
 	if err != nil {
 		return nil, err
 	}
 
 	// Set the parent of the temporary access key, this is useful
 	// in obtaining service accounts by this cred.
-	cred.ParentUser = lookupResult.NormDN
+	cred.ParentUser = login.dn
 
 	// Set this value to LDAP groups, LDAP user can be part
 	// of large number of groups
-	cred.Groups = targetGroups
+	cred.Groups = login.groups
 
 	// Set the newly generated credentials, policyName is empty on purpose
 	// LDAP policies are applied automatically using their ldapUser, ldapGroups
@@ -499,8 +536,9 @@ func startSFTPServer(args []string) {
 			Ciphers:      allowCiphers,
 			MACs:         allowMACs,
 		},
-		PublicKeyAuthAlgorithms: allowPubKeys,
-		PublicKeyCallback:       sshPubKeyAuth,
+		PublicKeyAuthAlgorithms:   allowPubKeys,
+		PublicKeyCallback:         sshPubKeyAuth,
+		VerifiedPublicKeyCallback: sshVerifiedPubKeyAuth,
 	}
 
 	if !disablePassAuth {

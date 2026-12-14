@@ -135,9 +135,11 @@ func TestFTPRemovalCancellation(t *testing.T) {
 }
 
 type ftpTestDirectory struct {
-	username string
-	dn       string
-	binds    int
+	username   string
+	dn         string
+	attributes map[string][]string
+	groups     []string
+	binds      int
 }
 
 func (d *ftpTestDirectory) Enabled() bool { return true }
@@ -155,9 +157,9 @@ func (d *ftpTestDirectory) LookupUserDN(username string) (*idldap.User, []string
 		return nil, nil, errNoSuchUser
 	}
 	return &idldap.User{
-		DNSearchResult: xldap.DNSearchResult{NormDN: d.dn, ActualDN: d.dn},
+		DNSearchResult: xldap.DNSearchResult{NormDN: d.dn, ActualDN: d.dn, Attributes: d.attributes},
 		Username:       d.username,
-	}, nil, nil
+	}, d.groups, nil
 }
 
 func (d *ftpTestDirectory) GetExpiryDuration(string) (time.Duration, error) {

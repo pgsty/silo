@@ -26,6 +26,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"slices"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -127,6 +128,11 @@ func TestSFTPCertificatePermissions(t *testing.T) {
 				return
 			}
 			mustIAM(t, err)
+			verified, err := sshVerifiedPubKeyAuth(conn, cert, perms, userKey.Type())
+			mustIAM(t, err)
+			if verified != perms {
+				t.Fatal("verification replaced the certificate permissions")
+			}
 			want := maps.Clone(credentials)
 			maps.Copy(want, tc.options)
 			if !maps.Equal(perms.CriticalOptions, want) || len(perms.Extensions) != 0 {
@@ -136,6 +142,58 @@ func TestSFTPCertificatePermissions(t *testing.T) {
 				t.Fatal("authentication modified the certificate's critical options")
 			}
 		})
+	}
+}
+
+func TestSFTPLDAPKeyLogin(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	mustIAM(t, err)
+	key, err := ssh.NewPublicKey(pub)
+	mustIAM(t, err)
+	dir := &ftpTestDirectory{
+		username: "reader",
+		dn:       "uid=reader,dc=example,dc=org",
+		groups:   []string{"cn=readers,dc=example,dc=org"},
+		attributes: map[string][]string{
+			"sshPublicKey": {string(ssh.MarshalAuthorizedKey(key))},
+			"cn":           {"Reader"},
+		},
+	}
+	conn := newSSHConnMock("READER")
+	if perms, err := processLDAPAuthentication(key, nil, conn.User(), dir); !errors.Is(err, errSFTPUserHasNoPolicies) || perms != nil {
+		t.Fatal("a directory key login requires a policy")
+	}
+	_, err = sys.PolicyDBSet(ctx, dir.dn, "readonly", stsUser, false)
+	mustIAM(t, err)
+
+	pending, err := processLDAPAuthentication(key, nil, conn.User(), dir)
+	mustIAM(t, err)
+	accounts, err := sys.ListSTSAccounts(ctx, dir.dn)
+	mustIAM(t, err)
+	if pending == nil || len(pending.CriticalOptions) != 0 || len(pending.Extensions) != 0 || len(accounts) != 0 {
+		t.Fatal("key acceptance must not return or store credentials")
+	}
+
+	perms, err := sshVerifiedPubKeyAuth(conn, key, pending, key.Type())
+	mustIAM(t, err)
+	if perms == nil || len(perms.ExtraData) != 0 {
+		t.Fatal("expected final permissions without pending login data")
+	}
+	opts := perms.CriticalOptions
+	accounts, err = sys.ListSTSAccounts(ctx, dir.dn)
+	mustIAM(t, err)
+	if len(accounts) != 1 || accounts[0].AccessKey != opts["AccessKey"] {
+		t.Fatal("verification should create one temporary account for the directory user")
+	}
+	ui, ok := sys.store.GetUser(opts["AccessKey"])
+	cred := ui.Credentials
+	if !ok || !cred.IsTemp() || cred.SecretKey != opts["SecretKey"] || cred.SessionToken != opts["SessionToken"] {
+		t.Fatal("permissions must match the stored temporary credentials")
+	}
+	if cred.Claims[ldapUserN] != dir.username || cred.Claims[ldapUser] != dir.dn ||
+		cred.Claims[ldapAttribPrefix+"cn"] != "Reader" || !slices.Equal(cred.Groups, dir.groups) {
+		t.Fatal("verification must preserve the directory identity, attributes and groups")
 	}
 }
 
@@ -212,16 +270,16 @@ func (s *TestSuiteIAM) SFTPPublicKeyAuthentication(c *check) {
 		c.Fatalf("could not parse test key file: %s", err)
 	}
 
-	newSSHCon := newSSHConnMock("dillon=ldap")
-	_, err = sshPubKeyAuth(newSSHCon, testKey)
-	if err != nil {
-		c.Fatalf("expected no error but got(%s)", err)
-	}
-
-	newSSHCon = newSSHConnMock("dillon")
-	_, err = sshPubKeyAuth(newSSHCon, testKey)
-	if err != nil {
-		c.Fatalf("expected no error but got(%s)", err)
+	for _, username := range []string{"dillon=ldap", "dillon"} {
+		conn := newSSHConnMock(username)
+		pending, err := sshPubKeyAuth(conn, testKey)
+		if err != nil || pending == nil || len(pending.CriticalOptions) != 0 {
+			c.Fatalf("expected a pending directory login for %s, got error %v", username, err)
+		}
+		perms, err := sshVerifiedPubKeyAuth(conn, testKey, pending, testKey.Type())
+		if err != nil || perms == nil || perms.CriticalOptions["SessionToken"] == "" {
+			c.Fatalf("expected temporary credentials for %s, got error %v", username, err)
+		}
 	}
 }
 
