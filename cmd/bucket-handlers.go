@@ -362,7 +362,7 @@ func (api objectAPIHandlers) ListBucketsHandler(w http.ResponseWriter, r *http.R
 		// Set delimiter value for "s3:delimiter" policy conditionals.
 		r.Header.Set("delimiter", SlashSeparator)
 
-		conditions := newRequestConditions(r, "", cred, nil, r.Header)
+		conditions := newRequestConditions(r, "", cred, nil, nil)
 		n := 0
 		// Use the following trick to filter in place
 		// https://github.com/golang/go/wiki/SliceTricks#filter-in-place
@@ -1354,8 +1354,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		metadata[xhttp.AmzObjectTagging] = objTags.String()
 	}
 
-	// Start with no request tags. Each upload supplies its own below.
-	conditions := newRequestConditions(r, "", cred, new(string), formValues)
+	conditions := newPostUploadConditions(r, cred, formValues)
 	authArgs := policy.Args{
 		AccountName: cred.AccessKey,
 		Groups:      cred.Groups,

@@ -515,7 +515,7 @@ func buildAuthConditionValues(ctx context.Context, r *http.Request, action polic
 	batch, _ := ctx.Value(objectConditionsKey{}).(*objectConditions)
 	if batch != nil && batch.request == r && requestTags == nil {
 		if batch.conditions.values == nil || batch.accessKey != credentials.AccessKey || batch.location != locationConstraint {
-			batch.conditions = newRequestConditions(r, locationConstraint, credentials, nil, r.Header)
+			batch.conditions = newRequestConditions(r, locationConstraint, credentials, nil, nil)
 			batch.accessKey, batch.location = credentials.AccessKey, locationConstraint
 		}
 		values = batch.conditions.forEvaluation(existingTags)

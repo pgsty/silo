@@ -212,11 +212,11 @@ func getConditionValuesWithExistingTags(r *http.Request, lc string, cred auth.Cr
 }
 
 func getConditionValuesWithTags(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string) map[string][]string {
-	return getRequestConditionValues(r, lc, cred, existingTags, requestTags, r.Header)
+	return getRequestConditionValues(r, lc, cred, existingTags, requestTags, nil)
 }
 
-func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, uploadFields http.Header) map[string][]string {
-	conditions := newRequestConditions(r, lc, cred, requestTags, uploadFields)
+func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, postForm http.Header) map[string][]string {
+	conditions := newRequestConditions(r, lc, cred, requestTags, postForm)
 	return conditions.forEvaluation(existingTags)
 }
 
@@ -322,7 +322,14 @@ func setGroupConditionValues(values map[string][]string, username string, claims
 	}
 }
 
-func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, requestTags *string, uploadFields http.Header) requestConditions {
+// newPostUploadConditions uses the verified form for authentication and upload
+// fields. Start without tags since each destination supplies its own.
+func newPostUploadConditions(r *http.Request, cred auth.Credentials, form http.Header) requestConditions {
+	return newRequestConditions(r, "", cred, new(string), form)
+}
+
+// Pass a non-nil postForm only for an upload authenticated by its form.
+func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, requestTags *string, postForm http.Header) requestConditions {
 	var (
 		username = cred.AccessKey
 		claims   = cred.Claims
@@ -350,7 +357,15 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 		vid, _ = r.Context().Value(copySourceVersionKey{}).(string)
 	}
 
+	// getRequestAuthType also parses the query for other conditions. A verified
+	// POST form determines the authentication method regardless of HTTP fields.
 	authType := getRequestAuthType(r)
+	uploadFields := r.Header
+	if postForm != nil {
+		authType = authTypePostPolicy
+		uploadFields = postForm
+	}
+
 	var signatureVersion string
 	switch authType {
 	case authTypeSignedV2, authTypePresignedV2:
@@ -377,11 +392,10 @@ func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, req
 			authtype = "REST-HEADER"
 		}
 	case authTypePostPolicy:
-		// Multipart POSTs can be anonymous. The upload handler supplies
-		// the signer and form fields after verifying the policy signature.
-		if cred.AccessKey != "" {
+		// The multipart content type alone does not identify a signed form.
+		if postForm != nil && cred.AccessKey != "" {
 			authtype = "POST"
-			signatureVersion = postPolicySignatureVersion(uploadFields)
+			signatureVersion = postPolicySignatureVersion(postForm)
 		}
 	}
 

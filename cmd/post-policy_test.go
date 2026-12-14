@@ -655,16 +655,25 @@ func TestPostPolicyUploadSignatureConditions(t *testing.T) {
 			]}`, bucket))
 
 			for _, tc := range []struct {
-				prefix  string
-				version string
-				want    int
+				prefix    string
+				version   string
+				extraAuth bool
+				want      int
 			}{
-				{"archive", "V2", http.StatusNoContent},
-				{"reports", "V4", http.StatusNoContent},
-				{"archive", "V4", http.StatusForbidden},
-				{"reports", "V2", http.StatusForbidden},
+				{"archive", "V2", false, http.StatusNoContent},
+				{"reports", "V4", false, http.StatusNoContent},
+				{"archive", "V4", false, http.StatusForbidden},
+				{"reports", "V2", false, http.StatusForbidden},
+				// The router still rejects multiple authentication methods
+				// before handing a form to the upload handler.
+				{"archive", "V2", true, http.StatusBadRequest},
+				{"reports", "V4", true, http.StatusBadRequest},
 			} {
-				t.Run(backend+"/"+tc.prefix+"/"+tc.version, func(t *testing.T) {
+				name := backend + "/" + tc.prefix + "/" + tc.version
+				if tc.extraAuth {
+					name += "/multiple-auth"
+				}
+				t.Run(name, func(t *testing.T) {
 					var req *http.Request
 					var err error
 					if tc.version == "V2" {
@@ -674,6 +683,9 @@ func TestPostPolicyUploadSignatureConditions(t *testing.T) {
 					}
 					if err != nil {
 						t.Fatal(err)
+					}
+					if tc.extraAuth {
+						req.Header.Set(xhttp.Authorization, jwtAlgorithm+" test")
 					}
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)

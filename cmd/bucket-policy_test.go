@@ -741,33 +741,70 @@ func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
 	}
 }
 
+func TestMultipartPostAuthConditions(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/bucket", nil)
+	r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
+	r.Header.Set(xhttp.AmzSignatureV2, "signature")
+	form := http.Header{xhttp.AmzSignatureV2: {"signature"}}
+	unsigned := newPostUploadConditions(r, auth.Credentials{}, form)
+	for name, values := range map[string]map[string][]string{
+		"anonymous": getConditionValues(r, "", auth.Credentials{}),
+		"no form":   getConditionValues(r, "", auth.Credentials{AccessKey: "user"}),
+		"no signer": unsigned.forPostUpload(nil),
+	} {
+		for _, key := range []string{"authType", "signatureversion"} {
+			if got := values[key]; !slices.Equal(got, []string{""}) {
+				t.Errorf("%s: %s = %q, want a single empty value", name, key, got)
+			}
+		}
+	}
+}
+
 func TestPostUploadAuthConditions(t *testing.T) {
 	signer := auth.Credentials{AccessKey: "uploader"}
+	query := url.Values{xhttp.AmzCredential: {"test"}, xhttp.AmzDate: {UTCNow().Format(iso8601Format)}}
 	for _, tc := range []struct {
-		name                      string
-		cred                      auth.Credentials
-		form                      http.Header
-		wantAuthType, wantVersion string
+		name    string
+		form    http.Header
+		version string
 	}{
-		{"anonymous", auth.Credentials{}, nil, "", ""},
-		{"V2", signer, http.Header{xhttp.AmzSignatureV2: {"signature"}}, "POST", signV2Algorithm},
-		{"V4", signer, http.Header{xhttp.AmzSignature: {"signature"}}, "POST", signV4Algorithm},
+		{"V2", http.Header{xhttp.AmzSignatureV2: {"signature"}}, signV2Algorithm},
+		{"V4", http.Header{xhttp.AmzSignature: {"signature"}}, signV4Algorithm},
+		{"V2 precedence", http.Header{xhttp.AmzSignatureV2: {"signature"}, xhttp.AmzSignature: {"signature"}}, signV2Algorithm},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodPost, "/bucket", nil)
-			r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
-			fields := tc.form
-			if fields == nil {
-				fields = r.Header
-			}
-			values := getRequestConditionValues(r, "", tc.cred, "", nil, fields)
-			if got := values["authType"]; !slices.Equal(got, []string{tc.wantAuthType}) {
-				t.Errorf("authType = %q, want [%q]", got, tc.wantAuthType)
-			}
-			if got := values["signatureversion"]; !slices.Equal(got, []string{tc.wantVersion}) {
-				t.Errorf("signatureversion = %q, want [%q]", got, tc.wantVersion)
-			}
-		})
+		for _, transport := range []struct {
+			name, authorization, query, payload string
+		}{
+			{"plain", "", "", ""},
+			{"header", signV4Algorithm + " test", "", unsignedPayload},
+			{"query", "", query.Encode(), unsignedPayload},
+			{"streaming header", "", "", streamingContentSHA256},
+		} {
+			t.Run(tc.name+"/"+transport.name, func(t *testing.T) {
+				r := httptest.NewRequest(http.MethodPost, "/bucket", nil)
+				r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
+				if transport.authorization != "" {
+					r.Header.Set(xhttp.Authorization, transport.authorization)
+				}
+				if transport.payload != "" {
+					r.Header.Set(xhttp.AmzContentSha256, transport.payload)
+				}
+				r.URL.RawQuery = transport.query
+
+				conditions := newPostUploadConditions(r, signer, tc.form)
+				values := conditions.forPostUpload(nil)
+				for key, want := range map[string][]string{
+					"authType":                              {"POST"},
+					"signatureversion":                      {tc.version},
+					"signatureAge":                          nil,
+					strings.ToLower(xhttp.AmzContentSha256): nil,
+				} {
+					if got := resolvedConditionValues(values, key); !slices.Equal(got, want) {
+						t.Errorf("%s = %q, want %q", key, got, want)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -778,7 +815,7 @@ func TestPostUploadConditionValues(t *testing.T) {
 	r.Form = url.Values{xhttp.AmzStorageClass: {"REDUCED_REDUNDANCY"}}
 	form := make(http.Header)
 	form.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
-	conditions := newRequestConditions(r, "", auth.Credentials{}, new(string), form)
+	conditions := newPostUploadConditions(r, auth.Credentials{}, form)
 
 	// Reuse one request across destinations, as the handler does.
 	for _, tc := range []struct {
