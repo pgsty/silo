@@ -74,6 +74,18 @@ func setFederatedWriteTime(w http.ResponseWriter, r *http.Request, modified time
 	}
 }
 
+// checkCopySource validates the decoded source for CopyObject and UploadPartCopy.
+// The request URL only identifies the destination bucket.
+func checkCopySource(bucket, object string) APIErrorCode {
+	if bucket == "" || object == "" {
+		return ErrInvalidCopySource
+	}
+	if isMinioMetaBucketName(bucket) || isMinioReservedBucket(bucket) {
+		return ErrAllAccessDisabled
+	}
+	return ErrNone
+}
+
 // Validates the preconditions for CopyObjectPart, returns true if CopyObjectPart
 // operation should not proceed. Preconditions supported are:
 //

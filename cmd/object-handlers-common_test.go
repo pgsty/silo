@@ -180,6 +180,27 @@ func TestCheckPreconditions(t *testing.T) {
 	}
 }
 
+func TestCheckCopySource(t *testing.T) {
+	for _, tc := range []struct {
+		bucket, object string
+		want           APIErrorCode
+	}{
+		{"photos", "album/image.jpg", ErrNone},
+		{minioReservedBucket + "-archive", "file", ErrNone},
+		{"photos", minioMetaBucket, ErrNone},
+		{"", "file", ErrInvalidCopySource},
+		{"photos", "", ErrInvalidCopySource},
+		{minioMetaBucket, "", ErrInvalidCopySource},
+		{minioMetaBucket, "file", ErrAllAccessDisabled},
+		{minioMetaBucket + "-tmp", "file", ErrAllAccessDisabled},
+		{minioReservedBucket, "file", ErrAllAccessDisabled},
+	} {
+		if got := checkCopySource(tc.bucket, tc.object); got != tc.want {
+			t.Errorf("checkCopySource(%q, %q) = %v, want %v", tc.bucket, tc.object, got, tc.want)
+		}
+	}
+}
+
 // CopyObject and UploadPartCopy share the same source conditions.
 func TestCheckCopyObjectPreconditions(t *testing.T) {
 	objInfo := ObjectInfo{ETag: "aa", ModTime: time.Date(2024, time.August, 26, 2, 1, 1, 999999999, time.UTC)}

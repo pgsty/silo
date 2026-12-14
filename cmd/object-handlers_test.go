@@ -2175,6 +2175,15 @@ func testAPICopyObjectPartHandler(obj ObjectLayer, instanceType, bucketName stri
 
 			expectedRespStatus: http.StatusBadRequest,
 		},
+		// Test case - 17, reserved source bucket.
+		{
+			bucketName:         bucketName,
+			uploadID:           uploadID,
+			copySourceHeader:   url.QueryEscape(minioReservedBucket + SlashSeparator + objectName),
+			accessKey:          credentials.AccessKey,
+			secretKey:          credentials.SecretKey,
+			expectedRespStatus: http.StatusForbidden,
+		},
 	}
 
 	for i, testCase := range testCases {
@@ -2584,6 +2593,15 @@ func testAPICopyObjectHandler(obj ObjectLayer, instanceType, bucketName string, 
 			accessKey:          credentials.AccessKey,
 			secretKey:          credentials.SecretKey,
 			expectedRespStatus: http.StatusNotFound,
+		},
+		// Test case - 20, reserved source bucket.
+		20: {
+			bucketName:         bucketName,
+			newObjectName:      "newObject1",
+			copySourceHeader:   url.QueryEscape(SlashSeparator + minioMetaBucket + SlashSeparator + objectName),
+			accessKey:          credentials.AccessKey,
+			secretKey:          credentials.SecretKey,
+			expectedRespStatus: http.StatusForbidden,
 		},
 	}
 
