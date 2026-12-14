@@ -19,8 +19,10 @@ package cmd
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"maps"
+	"net"
 	"net/url"
 	"sync"
 	"time"
@@ -106,7 +108,27 @@ func (sys *BucketTargetSys) isOffline(ep *url.URL) bool {
 	return false
 }
 
-// markOffline sets endpoint to offline if network i/o timeout seen.
+// isReplicationTransportError keeps the typed network checks from
+// minio.IsNetworkOrHostDown without its message matching. Health is shared
+// by host, so request-specific text and service replies must not take a
+// target offline. The heartbeat checks service availability separately.
+func isReplicationTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	var reqErr *url.Error
+	if errors.As(err, &reqErr) {
+		switch reqErr.Err.(type) {
+		case *net.OpError, *net.DNSError, net.UnknownNetworkError, *tls.CertificateVerificationError:
+			return true
+		}
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// markOffline records a transport failure until the next health check.
 func (sys *BucketTargetSys) markOffline(ep *url.URL) {
 	sys.hMutex.Lock()
 	defer sys.hMutex.Unlock()

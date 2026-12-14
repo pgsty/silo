@@ -18,14 +18,96 @@
 package cmd
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/bucket/bandwidth"
 	"github.com/minio/minio/internal/bucket/replication"
 )
+
+func TestReplicationTransportError(t *testing.T) {
+	request := func(err error) error {
+		return &url.Error{Op: "Head", URL: "https://target.example.org", Err: err}
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"success", nil, false},
+		{"canceled", request(&net.OpError{Op: "dial", Err: context.Canceled}), false},
+		{"request deadline", request(context.DeadlineExceeded), false},
+		{"service reply", minio.ErrorResponse{Code: "ServiceUnavailable", StatusCode: http.StatusServiceUnavailable, Message: "503 Service Unavailable"}, false},
+		{"request error", request(errors.New("invalid request")), false},
+		{"wrapped peer dial", fmt.Errorf("peer: %w", request(&net.OpError{Op: "dial", Err: errors.New("unreachable")})), true},
+		{"DNS", request(&net.DNSError{IsNotFound: true}), true},
+		{"unknown network", request(net.UnknownNetworkError("unknown")), true},
+		{"certificate", request(&tls.CertificateVerificationError{Err: errors.New("untrusted")}), true},
+		{"network timeout", os.ErrDeadlineExceeded, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isReplicationTransportError(tc.err); got != tc.want {
+				t.Errorf("isReplicationTransportError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUploadReplicaObjectTargetHealth(t *testing.T) {
+	oldSys, oldMonitor := globalBucketTargetSys, globalBucketMonitor
+	defer func() { globalBucketTargetSys, globalBucketMonitor = oldSys, oldMonitor }()
+	globalBucketMonitor = bandwidth.NewMonitor(t.Context(), 1)
+
+	// Both errors have the same message. Only the typed timeout should
+	// affect other requests to this host.
+	for _, tc := range []struct {
+		name    string
+		err     error
+		offline bool
+	}{
+		{"message only", errors.New(os.ErrDeadlineExceeded.Error()), false},
+		{"transport timeout", os.ErrDeadlineExceeded, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, err := minio.NewCore("target.example.org", &minio.Options{
+				Region: "us-east-1", MaxRetries: 1,
+				Transport: batchLockTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Body != nil {
+						r.Body.Close()
+					}
+					return nil, tc.err
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ep := core.EndpointURL()
+			globalBucketTargetSys = &BucketTargetSys{hc: map[string]epHealth{ep.Host: {Online: true}}}
+			tgt := &TargetClient{Client: core.Client, Bucket: "archive", ARN: "arn1"}
+			obj := ObjectInfo{Bucket: "source", Name: "object", Size: 1}
+			result := replicatedTargetInfo{ReplicationStatus: replication.Completed}
+			uploadReplicaObject(t.Context(), core, tgt, obj.Bucket, obj.Name, strings.NewReader("x"), obj, obj.Size, &result)
+			if result.ReplicationStatus != replication.Failed || !errors.Is(result.Err, tc.err) {
+				t.Fatalf("upload status = %s, error = %v, want failed with %v", result.ReplicationStatus, result.Err, tc.err)
+			}
+			if got := globalBucketTargetSys.isOffline(ep); got != tc.offline {
+				t.Errorf("offline = %v, want %v", got, tc.offline)
+			}
+		})
+	}
+}
 
 func TestRemoteTargetClientBucketScope(t *testing.T) {
 	target := madmin.BucketTarget{SourceBucket: "source", TargetBucket: "archive", Type: madmin.ReplicationService}

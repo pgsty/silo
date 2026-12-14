@@ -2368,7 +2368,7 @@ func (s srState) concDo(selfActionFn func() error, peerActionFn func(deploymentI
 	errMap := make(map[string]error, len(s.Peers))
 	for i, depID := range depIDs {
 		errMap[depID] = errs[i]
-		if errs[i] != nil && minio.IsNetworkOrHostDown(errs[i], true) {
+		if isReplicationTransportError(errs[i]) {
 			ep := s.Peers[depID].Endpoint
 			epURL, _ := url.Parse(ep)
 			if !globalBucketTargetSys.isOffline(epURL) {
