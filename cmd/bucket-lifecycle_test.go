@@ -33,6 +33,45 @@ import (
 	xhttp "github.com/minio/minio/internal/http"
 )
 
+func TestRestoreRequestDays(t *testing.T) {
+	for _, tc := range []struct {
+		days  int
+		valid bool
+	}{
+		{-1, false},
+		{0, false},
+		{1, true},
+		{7, true},
+		{36500, true},
+		{36501, false},
+	} {
+		req := RestoreObjectRequest{Days: tc.days}
+		if err := req.validate(t.Context(), nil); (err == nil) != tc.valid {
+			t.Errorf("Days=%d: valid=%v, got error %v", tc.days, tc.valid, err)
+		}
+	}
+}
+
+func TestSelectRestoreRequestDays(t *testing.T) {
+	r := newRestoreSafetyTest(t, 1, "")
+	req := RestoreObjectRequest{
+		Type:             SelectRestoreRequest,
+		SelectParameters: &SelectParameters{},
+		OutputLocation: OutputLocation{S3: S3Location{
+			BucketName: r.bucket,
+			Prefix:     "results/",
+			Encryption: Encryption{EncryptionType: xhttp.AmzEncryptionAES},
+		}},
+	}
+	if err := req.validate(t.Context(), r.z); err != nil {
+		t.Fatalf("SELECT without Days: %v", err)
+	}
+	req.Days = 1
+	if err := req.validate(t.Context(), r.z); err == nil {
+		t.Error("SELECT accepted Days")
+	}
+}
+
 // TestParseRestoreObjStatus tests parseRestoreObjStatus
 func TestParseRestoreObjStatus(t *testing.T) {
 	testCases := []struct {

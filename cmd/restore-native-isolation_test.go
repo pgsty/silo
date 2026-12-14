@@ -857,6 +857,31 @@ func TestRestorePOSTControls(t *testing.T) {
 			t.Errorf("completed restore left its upload: %v", uploads)
 		}
 	})
+	t.Run("expired", func(t *testing.T) {
+		r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+		initConfigSubsystem(t.Context(), r.z)
+		oi := r.put("expired", false, true)
+		r.restore(oi) // The deadline has passed but cleanup has not run.
+		before := r.fileInfo(oi.VersionID).ToObjectInfo(r.bucket, r.object, true)
+		if before.RestoreExpires.IsZero() || !before.IsRemote() {
+			t.Fatal("expected a recorded, elapsed restore deadline")
+		}
+		tier := globalTierConfigMgr.drivercache["WARM"].(*restoreTestTier)
+		gets := tier.gets.Load()
+		layer := newRestoreIsolationLayer(r)
+		if rec := restoreIsolationPOST(t, r, layer, oi.VersionID); rec.Code != http.StatusOK {
+			t.Fatalf("POST: %d %s", rec.Code, rec.Body.String())
+		}
+		if err := layer.wait(t); err != nil {
+			t.Fatal(err)
+		}
+		if tier.gets.Load() == gets || r.fileInfo(oi.VersionID).IsRemote() {
+			t.Fatal("expected a fresh local copy from the tier")
+		}
+		if _, got, err := r.read(oi.VersionID); err != nil || !bytes.Equal(got, r.bodies["expired"]) {
+			t.Errorf("restored contents: %v", err)
+		}
+	})
 	t.Run("renewal", func(t *testing.T) {
 		r := newRestoreSafetyTest(t, 1, versioning.Enabled)
 		initConfigSubsystem(t.Context(), r.z)

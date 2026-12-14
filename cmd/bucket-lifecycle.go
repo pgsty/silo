@@ -907,6 +907,10 @@ type RestoreObjectRequest struct {
 // Maximum 2MiB size per restore object request.
 const maxRestoreObjectRequestSize = 2 << 20
 
+// Limit restored copies to 100 years so the extra day used for rounding
+// in lifecycle.ExpectedExpiryTime also fits in a time.Duration.
+const maxRestoreDays = 36500
+
 // parseRestoreRequest parses RestoreObjectRequest from xml
 func parseRestoreRequest(reader io.Reader) (*RestoreObjectRequest, error) {
 	req := RestoreObjectRequest{}
@@ -935,8 +939,11 @@ func (r *RestoreObjectRequest) validate(ctx context.Context, objAPI ObjectLayer)
 	if r.Days != 0 && r.Type == SelectRestoreRequest {
 		return fmt.Errorf("Days cannot be specified with SELECT restore request")
 	}
-	if r.Days == 0 && r.Type != SelectRestoreRequest {
+	if r.Days < 1 && r.Type != SelectRestoreRequest {
 		return fmt.Errorf("restoration days should be at least 1")
+	}
+	if r.Days > maxRestoreDays {
+		return fmt.Errorf("restoration days should be at most %d", maxRestoreDays)
 	}
 	// Check if bucket exists.
 	if !r.OutputLocation.IsEmpty() {

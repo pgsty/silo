@@ -473,7 +473,9 @@ func (z *erasureServerPools) restoreRequest(ctx context.Context, bucket, object 
 		attempt = nil
 		meta[xhttp.AmzRestoreExpiryDays] = strconv.Itoa(rreq.Days)
 		meta[xhttp.AmzRestoreRequestDate] = date
-		if !oi.RestoreOngoing && !oi.RestoreExpires.IsZero() {
+		// An expired copy is remote even while its old deadline is still
+		// recorded. Only renew a copy that reads would serve locally.
+		if !oi.RestoreOngoing && !oi.IsRemote() {
 			meta[xhttp.AmzRestore] = completedRestoreObj(opts.Transition.RestoreExpiry).String()
 			delete(meta, restoreAttemptKey)
 			return nil
