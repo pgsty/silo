@@ -100,16 +100,12 @@ func kmsKeyIDFromMetadata(metadata map[string]string) string {
 	return ARNPrefix + kmsID
 }
 
-// DecryptETags decryptes the ETag of all ObjectInfos using the KMS.
+// DecryptETags adjusts object sizes and ETags for listings. It decrypts
+// single-part SSE-S3 ETags in batches and formats SSE-C and SSE-KMS ETags.
 //
-// It adjusts the size of all encrypted objects since encrypted
-// objects are slightly larger due to encryption overhead.
-// Further, it decrypts all single-part SSE-S3 encrypted objects
-// and formats ETags of SSE-C / SSE-KMS encrypted objects to
-// be AWS S3 compliant.
-//
-// DecryptETags uses a KMS bulk decryption API, if available, which
-// is more efficient than decrypting ETags sequentially.
+// If an individual size or ETag cannot be converted, the listing keeps
+// the stored value for that field. Errors unsealing object keys still
+// fail the batch.
 func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 	const BatchSize = 250 // We process the objects in batches - 250 is a reasonable default.
 	var (
@@ -121,14 +117,12 @@ func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 		N := min(len(objects), BatchSize)
 		batch := objects[:N]
 
-		// We have to decrypt only ETags of SSE-S3 single-part
-		// objects.
-		// Therefore, we remember which objects (there index)
-		// in the current batch are single-part SSE-S3 objects.
+		// Record each single-part SSE-S3 object's position in the key
+		// request so that a skipped ETag cannot shift subsequent keys.
 		metadata = metadata[:0:N]
 		buckets = buckets[:0:N]
 		names = names[:0:N]
-		SSES3SinglePartObjects := make(map[int]bool)
+		keyIndex := make(map[int]int)
 		for i, object := range batch {
 			if kind, ok := crypto.IsEncrypted(object.UserDefined); ok && kind == crypto.S3 && !crypto.IsMultiPart(object.UserDefined) {
 				ETag, err := etag.Parse(object.ETag)
@@ -136,7 +130,7 @@ func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 					continue
 				}
 				if ETag.IsEncrypted() {
-					SSES3SinglePartObjects[i] = true
+					keyIndex[i] = len(metadata)
 					metadata = append(metadata, object.UserDefined)
 					buckets = append(buckets, object.Bucket)
 					names = append(names, object.Name)
@@ -144,63 +138,35 @@ func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 			}
 		}
 
-		// If there are no SSE-S3 single-part objects
-		// we can skip the decryption process. However,
-		// we still have to adjust the size and ETag
-		// of SSE-C and SSE-KMS objects.
-		if len(SSES3SinglePartObjects) == 0 {
-			for i := range batch {
-				size, err := batch[i].GetActualSize()
-				if err != nil {
-					return err
-				}
-				batch[i].Size = size
-
-				if _, ok := crypto.IsEncrypted(batch[i].UserDefined); ok {
-					ETag, err := etag.Parse(batch[i].ETag)
-					if err != nil {
-						return err
-					}
-					batch[i].ETag = ETag.Format().String()
-				}
-			}
-			objects = objects[N:]
-			continue
-		}
-
-		// There is at least one SSE-S3 single-part object.
-		// For all SSE-S3 single-part objects we have to
-		// fetch their decryption keys. We do this using
-		// a Bulk-Decryption API call, if available.
-		keys, err := crypto.S3.UnsealObjectKeys(ctx, k, metadata, buckets, names)
-		if err != nil {
-			return err
-		}
-
-		// Now, we have to decrypt the ETags of SSE-S3 single-part
-		// objects and adjust the size and ETags of all encrypted
-		// objects.
-		for i := range batch {
-			size, err := batch[i].GetActualSize()
+		var keys []crypto.ObjectKey
+		if len(metadata) > 0 {
+			var err error
+			keys, err = crypto.S3.UnsealObjectKeys(ctx, k, metadata, buckets, names)
 			if err != nil {
 				return err
 			}
-			batch[i].Size = size
+		}
 
-			if _, ok := crypto.IsEncrypted(batch[i].UserDefined); ok {
-				ETag, err := etag.Parse(batch[i].ETag)
-				if err != nil {
-					return err
-				}
-				if SSES3SinglePartObjects[i] {
-					ETag, err = etag.Decrypt(keys[0][:], ETag)
-					if err != nil {
-						return err
-					}
-					keys = keys[1:]
-				}
-				batch[i].ETag = ETag.Format().String()
+		for i := range batch {
+			obj := &batch[i]
+			if size, err := obj.GetActualSize(); err == nil {
+				obj.Size = size
 			}
+
+			if _, ok := crypto.IsEncrypted(obj.UserDefined); !ok {
+				continue
+			}
+			tag, err := etag.Parse(obj.ETag)
+			if err != nil {
+				continue
+			}
+			if j, ok := keyIndex[i]; ok {
+				tag, err = etag.Decrypt(keys[j][:], tag)
+				if err != nil {
+					continue
+				}
+			}
+			obj.ETag = tag.Format().String()
 		}
 		objects = objects[N:]
 	}

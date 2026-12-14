@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/kms"
 	"github.com/minio/sio"
 )
 
@@ -205,6 +207,83 @@ func TestDecryptETag(t *testing.T) {
 				t.Fatalf("Test %d: ETag mismatch: got %s - want %s", i, etag, test.ETag)
 			}
 		}
+	}
+}
+
+func TestDecryptETagsWithoutKeys(t *testing.T) {
+	const digest = "916516b396f0f4d4f2a0e7177557bec4"
+	sealed := strings.Repeat("ab", 32) + digest
+	ssec := map[string]string{crypto.MetaSealedKeySSEC: ""}
+	s3 := map[string]string{crypto.MetaSealedKeyS3: ""}
+	objects := []ObjectInfo{
+		{Name: "unknown-size", Size: 31, ETag: sealed, UserDefined: ssec},
+		{Name: "opaque-tag", Size: 40, ETag: "unavailable", UserDefined: s3},
+		{Name: "customer-key", Size: 42, ETag: sealed, UserDefined: ssec},
+		{Name: "legacy", Size: 43, ETag: digest + "-1", UserDefined: s3},
+		{Name: "plain", Size: 44, ETag: digest},
+	}
+
+	if err := DecryptETags(t.Context(), nil, objects); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []struct {
+		size int64
+		tag  string
+	}{
+		{31, digest},
+		{8, "unavailable"},
+		{10, digest},
+		{11, digest + "-1"},
+		{44, digest},
+	} {
+		if got := objects[i]; got.Size != want.size || got.ETag != want.tag {
+			t.Errorf("%s: got (%d, %q), want (%d, %q)", got.Name, got.Size, got.ETag, want.size, want.tag)
+		}
+	}
+}
+
+func TestDecryptETagsSSES3(t *testing.T) {
+	k, err := kms.NewBuiltin("list-key", bytes.Repeat([]byte{42}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := []byte("0123456789abcdef")
+	newObject := func(name string) ObjectInfo {
+		t.Helper()
+		dek, err := k.GenerateKey(t.Context(), &kms.GenerateKeyRequest{AssociatedData: kms.Context{"bucket": "bucket/" + name}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := crypto.GenerateKey(dek.Plaintext, nil)
+		sealed := key.Seal(dek.Plaintext, crypto.GenerateIV(nil), crypto.S3.String(), "bucket", name)
+		return ObjectInfo{
+			Bucket: "bucket", Name: name, Size: 42,
+			UserDefined: crypto.S3.CreateMetadata(nil, dek.KeyID, dek.Ciphertext, sealed),
+			ETag:        hex.EncodeToString(key.SealETag(digest)),
+		}
+	}
+
+	first, middle, last := newObject("first"), newObject("middle"), newObject("last")
+	if err := DecryptETags(t.Context(), nil, []ObjectInfo{last}); err == nil {
+		t.Fatal("expected an error when the required KMS is unavailable")
+	}
+
+	// The first tag needs a key but cannot be decrypted with it.
+	// The middle tag needs no key. The last must still use its own.
+	first.ETag = last.ETag
+	middle.ETag = "unavailable"
+	objects := []ObjectInfo{first, middle, last}
+	if err := DecryptETags(t.Context(), k, objects); err != nil {
+		t.Fatal(err)
+	}
+	if got := objects[0]; got.Size != 10 || got.ETag != first.ETag {
+		t.Errorf("first: got (%d, %q), want (10, %q)", got.Size, got.ETag, first.ETag)
+	}
+	if got := objects[1]; got.Size != 10 || got.ETag != middle.ETag {
+		t.Errorf("middle: got (%d, %q), want (10, %q)", got.Size, got.ETag, middle.ETag)
+	}
+	if got, want := objects[2], hex.EncodeToString(digest); got.Size != 10 || got.ETag != want {
+		t.Errorf("last: got (%d, %q), want (10, %q)", got.Size, got.ETag, want)
 	}
 }
 
