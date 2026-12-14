@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
@@ -111,34 +112,73 @@ func parseBucketQuota(bucket string, data []byte) (quotaCfg *madmin.BucketQuota,
 	return quotaCfg, err
 }
 
-func (sys *BucketQuotaSys) enforceQuotaHard(ctx context.Context, bucket string, size int64) error {
-	if size < 0 {
-		return nil
+// checkBucketQuotaHard checks size and returns the exclusive limit for this
+// request, before charging any bytes. Zero means no hard quota is configured.
+func checkBucketQuotaHard(ctx context.Context, bucket string, size int64) (uint64, error) {
+	sys := globalBucketQuotaSys
+	if sys == nil || size < 0 {
+		return 0, nil
 	}
-
 	q, err := sys.Get(ctx, bucket)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	quota := getBucketQuotaSize(q)
+	if quota == 0 {
+		return 0, nil
+	}
+	if uint64(size) >= quota {
+		return 0, BucketQuotaExceeded{Bucket: bucket}
 	}
 
-	quotaSize := getBucketQuotaSize(q)
-	if quotaSize > 0 {
-		if uint64(size) >= quotaSize { // check if file size already exceeds the quota
-			return BucketQuotaExceeded{Bucket: bucket}
-		}
-
-		bui := sys.GetBucketUsageInfo(ctx, bucket)
-		if bui.Size > 0 && ((bui.Size + uint64(size)) >= quotaSize) {
-			return BucketQuotaExceeded{Bucket: bucket}
-		}
+	used := sys.GetBucketUsageInfo(ctx, bucket).Size
+	if used >= quota-uint64(size) {
+		return 0, BucketQuotaExceeded{Bucket: bucket}
 	}
-
-	return nil
+	return quota - used, nil
 }
 
 func enforceBucketQuotaHard(ctx context.Context, bucket string, size int64) error {
-	if globalBucketQuotaSys == nil {
+	_, err := checkBucketQuotaHard(ctx, bucket, size)
+	return err
+}
+
+// A bucketQuotaBudget counts logical bytes against one usage snapshot. The
+// scanner may already include earlier writes when later archive entries arrive.
+type bucketQuotaBudget struct {
+	bucket string
+	limit  uint64
+
+	mu       sync.Mutex
+	reserved uint64
+}
+
+func (b *bucketQuotaBudget) reserve(size int64) error {
+	if b.limit == 0 {
 		return nil
 	}
-	return globalBucketQuotaSys.enforceQuotaHard(ctx, bucket, size)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if uint64(size) >= b.limit-b.reserved {
+		return BucketQuotaExceeded{Bucket: b.bucket}
+	}
+	b.reserved += uint64(size)
+	return nil
+}
+
+func (b *bucketQuotaBudget) release(size int64) {
+	if b.limit == 0 {
+		return
+	}
+	b.mu.Lock()
+	b.reserved -= uint64(size)
+	b.mu.Unlock()
+}
+
+// Write charges the file part of a streaming POST via io.TeeReader.
+func (b *bucketQuotaBudget) Write(p []byte) (int, error) {
+	if err := b.reserve(int64(len(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }

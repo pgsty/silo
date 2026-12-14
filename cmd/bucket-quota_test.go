@@ -19,8 +19,11 @@
 package cmd
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -286,6 +289,150 @@ func TestCopyObjectVersionQuota(t *testing.T) {
 			copySelf(replace, ErrNone)
 			if got := current().VersionID; got != added.VersionID {
 				t.Fatalf("metadata update changed version from %q to %q", added.VersionID, got)
+			}
+		},
+	})
+}
+
+func TestBucketQuotaBudget(t *testing.T) {
+	b := bucketQuotaBudget{bucket: "reports", limit: 9}
+	if err := b.reserve(4); err != nil {
+		t.Fatal(err)
+	}
+	want := BucketQuotaExceeded{Bucket: b.bucket}
+	results := make(chan error, 16)
+	for range cap(results) {
+		go func() { results <- b.reserve(1) }()
+	}
+	var accepted int
+	for range cap(results) {
+		err := <-results
+		if err == nil {
+			accepted++
+		} else if !errors.Is(err, want) {
+			t.Errorf("unexpected reservation error: %v", err)
+		}
+	}
+	if accepted != 4 {
+		t.Fatalf("accepted %d concurrent bytes, want 4", accepted)
+	}
+	// A failed write frees its reservation for subsequent entries.
+	b.release(4)
+	if err := b.reserve(4); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.reserve(1); !errors.Is(err, want) {
+		t.Fatalf("at quota: got %v, want %v", err, want)
+	}
+}
+
+func TestPostPolicyBucketQuota(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				size int
+			}{
+				{"inline", 64},
+				{"stream", 1<<20 + 1},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					data := bytes.Repeat([]byte("a"), tc.size)
+					key := tc.name + "/upload.txt"
+					post := func(quota int) *httptest.ResponseRecorder {
+						t.Helper()
+						setTestBucketQuota(t, bucket, quota)
+						req, err := newPostRequestV4("", bucket, tc.name, data, creds.AccessKey, creds.SecretKey)
+						if err != nil {
+							t.Fatal(err)
+						}
+						rec := httptest.NewRecorder()
+						router.ServeHTTP(rec, req)
+						return rec
+					}
+					want := errorCodes.ToAPIErr(ErrAdminBucketQuotaExceeded)
+					if rec := post(len(data)); rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+						t.Fatalf("at quota: %d %s", rec.Code, rec.Body.String())
+					}
+					if _, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{}); !isErrObjectNotFound(err) {
+						t.Fatalf("expected %q to be absent, got %v", key, err)
+					}
+					// The file fits by one byte, even though the form is larger.
+					if rec := post(len(data) + 1); rec.Code != http.StatusNoContent {
+						t.Fatalf("below quota: %d %s", rec.Code, rec.Body.String())
+					}
+					if got := readCopyChecksumObject(t, obj, bucket, key, ObjectOptions{}); !bytes.Equal(got, data) {
+						t.Fatalf("unexpected contents of %q (%d bytes)", key, len(got))
+					}
+				})
+			}
+		},
+	})
+}
+
+func TestSnowballBucketQuota(t *testing.T) {
+	defer DetectTestLeak(t)()
+	// Use two entries large enough for untar to write them in order.
+	data := bytes.Repeat([]byte("report "), 32<<10)
+	var body bytes.Buffer
+	gz := gzip.NewWriter(&body)
+	tw := tar.NewWriter(gz)
+	for _, key := range []string{"first.txt", "second.txt"} {
+		if err := tw.WriteHeader(&tar.Header{Name: key, Size: int64(len(data)), Mode: 0o600}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:        t,
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			extract := func(quota int) *httptest.ResponseRecorder {
+				t.Helper()
+				setTestBucketQuota(t, bucket, quota)
+				req, err := newTestSignedRequestV4(http.MethodPut, getPutObjectURL("", bucket, "reports.tar.gz"),
+					int64(body.Len()), bytes.NewReader(body.Bytes()), creds.AccessKey, creds.SecretKey,
+					map[string]string{xhttp.AmzSnowballExtract: "true"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				return rec
+			}
+			want := errorCodes.ToAPIErr(ErrAdminBucketQuotaExceeded)
+			if rec := extract(body.Len()); rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+				t.Fatalf("archive at quota: %d %s", rec.Code, rec.Body.String())
+			}
+			if _, err := obj.GetObjectInfo(t.Context(), bucket, "first.txt", ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("expected no entries after archive rejection, got %v", err)
+			}
+			if rec := extract(2 * len(data)); rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+				t.Fatalf("entries at quota: %d %s", rec.Code, rec.Body.String())
+			}
+			if _, err := obj.GetObjectInfo(t.Context(), bucket, "first.txt", ObjectOptions{}); err != nil {
+				t.Fatalf("missing first entry: %v", err)
+			}
+			if _, err := obj.GetObjectInfo(t.Context(), bucket, "second.txt", ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("expected second entry to be absent, got %v", err)
+			}
+			if rec := extract(2*len(data) + 1); rec.Code != http.StatusOK {
+				t.Fatalf("entries below quota: %d %s", rec.Code, rec.Body.String())
+			}
+			if got := readCopyChecksumObject(t, obj, bucket, "second.txt", ObjectOptions{}); !bytes.Equal(got, data) {
+				t.Fatalf("unexpected contents of second entry (%d bytes)", len(got))
 			}
 		},
 	})

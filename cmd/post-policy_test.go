@@ -433,18 +433,25 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 				})
 			}
 
+			const payload = "report"
 			for _, tc := range []struct {
 				name       string
 				policy     []byte
 				secondKey  string
 				wantStatus int
+				quota      int
 			}{
-				{"policy required", nil, "reports/daily/empty.txt", http.StatusForbidden},
-				{"IAM requires reports", makePolicy(""), "summary.txt", http.StatusForbidden},
-				{"policy requires daily", daily, "reports/weekly.txt", http.StatusForbidden},
-				{"both permitted", daily, "reports/daily/two.txt", http.StatusOK},
+				{"policy required", nil, "reports/daily/empty.txt", http.StatusForbidden, 0},
+				{"IAM requires reports", makePolicy(""), "summary.txt", http.StatusForbidden, 0},
+				{"policy requires daily", daily, "reports/weekly.txt", http.StatusForbidden, 0},
+				{"both permitted", daily, "reports/daily/two.txt", http.StatusOK, 0},
+				{"copies at quota", daily, "reports/daily/quota.txt", http.StatusBadRequest, 2 * len(payload)},
+				{"copies below quota", daily, "reports/daily/fit.txt", http.StatusOK, 2*len(payload) + 1},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
+					if tc.quota > 0 {
+						setTestBucketQuota(t, bucket, tc.quota)
+					}
 					keys := []string{prefix + "/" + mustGetUUID(), tc.secondKey}
 					var list strings.Builder
 					enc := json.NewEncoder(&list)
@@ -453,7 +460,7 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"),
+					req, err := newPostRequestV4Generic("", bucket, prefix, []byte(payload),
 						user.AccessKey, user.SecretKey, region, now, tc.policy,
 						map[string]string{postPolicyFanOutList: list.String()}, false, false, false)
 					if err != nil {
@@ -464,6 +471,9 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					router.ServeHTTP(rec, req)
 					if rec.Code != tc.wantStatus {
 						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
+					}
+					if tc.wantStatus == http.StatusBadRequest && apiErrorCode(t, rec) != errorCodes.ToAPIErr(ErrAdminBucketQuotaExceeded).Code {
+						t.Fatalf("expected quota error: %s", rec.Body.String())
 					}
 					for _, key := range keys {
 						_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})

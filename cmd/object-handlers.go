@@ -3021,10 +3021,14 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	if err := enforceBucketQuotaHard(ctx, bucket, size); err != nil {
+	// Keep the archive size check, then budget the extracted objects against
+	// the same available space. The archive itself is never stored.
+	limit, err := checkBucketQuotaHard(ctx, bucket, size)
+	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
+	quota := bucketQuotaBudget{bucket: bucket, limit: limit}
 
 	// Snapshot the client's original request headers for per-entry authorization
 	// before applying bucket default encryption to the storage template.
@@ -3263,9 +3267,12 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			}
 		}
 
-		// Create the object..
+		if err := quota.reserve(actualSize); err != nil {
+			return err
+		}
 		objInfo, err := putObject(ctx, bucket, object, pReader, opts)
 		if err != nil {
+			quota.release(actualSize)
 			return err
 		}
 

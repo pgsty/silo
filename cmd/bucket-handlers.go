@@ -1347,6 +1347,52 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
+	var lengthRange contentLengthRange
+	// Handle policy if it is set.
+	if len(policyBytes) > 0 {
+		postPolicyForm, err := parsePostPolicyForm(bytes.NewReader(policyBytes))
+		if err != nil {
+			errAPI := errorCodes.ToAPIErr(ErrPostPolicyConditionInvalidFormat)
+			errAPI.Description = fmt.Sprintf("%s '(%s)'", errAPI.Description, err)
+			writeErrorResponse(ctx, w, errAPI, r.URL)
+			return
+		}
+
+		// Make sure formValues adhere to policy restrictions.
+		if err = checkPostPolicy(formValues, postPolicyForm, fanOutEntries); err != nil {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), r.URL)
+			return
+		}
+
+		lengthRange = postPolicyForm.Conditions.ContentLengthRange
+	} else if len(fanOutEntries) > 0 {
+		// Fan-out requires an explicit grant in a signed POST policy.
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+
+	// Authorize all destinations before starting the first batch of writes.
+	for i := range fanOutEntries {
+		authArgs.ObjectName = fanOutEntries[i].Key
+		if !globalIAMSys.IsAllowed(authArgs) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
+	}
+
+	if len(fanOutEntries) == 0 {
+		// Count the file before encryption. A streamed form's Content-Length
+		// includes MIME framing, so charge only bytes read from the file part.
+		limit, err := checkBucketQuotaHard(ctx, bucket, max(actualSize, 0))
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		if actualSize < 0 && limit > 0 {
+			reader = io.TeeReader(reader, &bucketQuotaBudget{bucket: bucket, limit: limit})
+		}
+	}
+
 	var forceMD5 []byte
 	// Optimization: If SSE-KMS and SSE-C did not request Content-Md5. Use uuid as etag. Optionally enable this also
 	// for server that is started with `--no-compat`.
@@ -1375,42 +1421,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 	}
 
-	// Handle policy if it is set.
-	if len(policyBytes) > 0 {
-		postPolicyForm, err := parsePostPolicyForm(bytes.NewReader(policyBytes))
-		if err != nil {
-			errAPI := errorCodes.ToAPIErr(ErrPostPolicyConditionInvalidFormat)
-			errAPI.Description = fmt.Sprintf("%s '(%s)'", errAPI.Description, err)
-			writeErrorResponse(ctx, w, errAPI, r.URL)
-			return
-		}
-
-		// Make sure formValues adhere to policy restrictions.
-		if err = checkPostPolicy(formValues, postPolicyForm, fanOutEntries); err != nil {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), r.URL)
-			return
-		}
-
-		// Ensure that the object size is within expected range, also the file size
-		// should not exceed the maximum single Put size (5 GiB)
-		lengthRange := postPolicyForm.Conditions.ContentLengthRange
-		if lengthRange.Valid {
-			hashReader.SetExpectedMin(lengthRange.Min)
-			hashReader.SetExpectedMax(lengthRange.Max)
-		}
-	} else if len(fanOutEntries) > 0 {
-		// Fan-out requires an explicit grant in a signed POST policy.
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-		return
-	}
-
-	// Authorize all destinations before starting the first batch of writes.
-	for i := range fanOutEntries {
-		authArgs.ObjectName = fanOutEntries[i].Key
-		if !globalIAMSys.IsAllowed(authArgs) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-			return
-		}
+	if lengthRange.Valid {
+		hashReader.SetExpectedMin(lengthRange.Min)
+		hashReader.SetExpectedMax(lengthRange.Max)
 	}
 
 	// Extract metadata to be saved from received Form.
@@ -1554,6 +1567,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 		n, err := io.Copy(io.MultiWriter(buf, md5w), ioutil.HardLimitReader(pReader, maxFanOutSize))
 		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+
+		// Check all copies together before starting the first batch.
+		if err := enforceBucketQuotaHard(ctx, bucket, n*int64(len(fanOutEntries))); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}
