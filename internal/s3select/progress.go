@@ -18,15 +18,13 @@
 package s3select
 
 import (
-	"context"
+	"compress/bzip2"
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 	"sync"
 	"sync/atomic"
 
-	"github.com/cosnicolaou/pbzip2"
 	"github.com/klauspost/compress/s2"
 	"github.com/klauspost/compress/zstd"
 	gzip "github.com/klauspost/pgzip"
@@ -37,9 +35,6 @@ type countUpReader struct {
 	reader    io.Reader
 	bytesRead int64
 }
-
-// Max bzip2 concurrency across calls. 50% of GOMAXPROCS.
-var bz2Limiter = pbzip2.CreateConcurrencyPool((runtime.GOMAXPROCS(0) + 1) / 2)
 
 func (r *countUpReader) Read(p []byte) (n int, err error) {
 	n, err = r.reader.Read(p)
@@ -126,12 +121,8 @@ func newProgressReader(rc io.ReadCloser, compType CompressionType) (*progressRea
 		r = gzr
 		pr.closer = gzr
 	case bzip2Type:
-		ctx, cancel := context.WithCancel(context.Background())
-		r = pbzip2.NewReader(ctx, scannedReader, pbzip2.DecompressionOptions(
-			pbzip2.BZConcurrency((runtime.GOMAXPROCS(0)+1)/2),
-			pbzip2.BZConcurrencyPool(bz2Limiter),
-		))
-		pr.closer = &nopReadCloser{fn: cancel}
+		// Decode on demand so no expanded blocks queue up ahead of the record reader.
+		r = bzip2.NewReader(scannedReader)
 	case zstdType:
 		// Set a max window of 64MB. More than reasonable.
 		zr, err := zstd.NewReader(scannedReader, zstd.WithDecoderConcurrency(2), zstd.WithDecoderMaxWindow(64<<20))
@@ -152,20 +143,4 @@ func newProgressReader(rc io.ReadCloser, compType CompressionType) (*progressRea
 	pr.processedReader = newCountUpReader(r)
 
 	return &pr, nil
-}
-
-type nopReadCloser struct {
-	fn func()
-}
-
-func (n2 *nopReadCloser) Read(p []byte) (n int, err error) {
-	panic("should not be called")
-}
-
-func (n2 *nopReadCloser) Close() error {
-	if n2.fn != nil {
-		n2.fn()
-	}
-	n2.fn = nil
-	return nil
 }

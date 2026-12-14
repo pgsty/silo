@@ -21,6 +21,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/bzip2"
 	"context"
 	"errors"
 	"fmt"
@@ -28,20 +29,15 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"runtime"
 	"sync"
 	"time"
 
-	"github.com/cosnicolaou/pbzip2"
 	"github.com/klauspost/compress/s2"
 	"github.com/klauspost/compress/zstd"
 	gzip "github.com/klauspost/pgzip"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/pierrec/lz4/v4"
 )
-
-// Max bzip2 concurrency across calls. 50% of GOMAXPROCS.
-var bz2Limiter = pbzip2.CreateConcurrencyPool((runtime.GOMAXPROCS(0) + 1) / 2)
 
 func detect(r *bufio.Reader) format {
 	z, err := r.Peek(4)
@@ -131,6 +127,19 @@ func (d *disconnectReader) Close() error {
 	return nil
 }
 
+// Keep request cancellation effective between reads of buffered bzip2 data.
+type tarBzip2Reader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r tarBzip2Reader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
 func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, info os.FileInfo, name string) error, o untarOptions) error {
 	bf := bufio.NewReader(r)
 	switch f := detect(bf); f {
@@ -152,11 +161,8 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 		defer dec.Close()
 		r = dec
 	case formatBZ2:
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		r = pbzip2.NewReader(ctx, bf, pbzip2.DecompressionOptions(
-			pbzip2.BZConcurrency((runtime.GOMAXPROCS(0)+1)/2),
-			pbzip2.BZConcurrencyPool(bz2Limiter)))
+		// Decode on demand so no expanded blocks queue up ahead of the tar reader.
+		r = tarBzip2Reader{ctx: ctx, r: bzip2.NewReader(bf)}
 	case formatLZ4:
 		r = lz4.NewReader(bf)
 	case formatUnknown:
