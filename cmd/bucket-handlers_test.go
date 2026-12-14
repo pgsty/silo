@@ -36,6 +36,12 @@ import (
 	xhttp "github.com/minio/minio/internal/http"
 )
 
+type failedBucketRegistration struct{ federationTestDNS }
+
+func (failedBucketRegistration) Put(bucket string) error {
+	return InsufficientWriteQuorum{Bucket: bucket}
+}
+
 func TestCreateBucketObjectLockRetry(t *testing.T) {
 	ctx := t.Context()
 	z, ordinary := bulkDeletePools(t, 1)
@@ -44,6 +50,7 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	withLock := map[string]string{xhttp.AmzObjectLockEnabled: "true"}
+	forceLock := map[string]string{xhttp.AmzObjectLockEnabled: "true", xhttp.MinIOForceCreate: "true"}
 	checkRetry := func(t *testing.T, bucket string, headers map[string]string, status int, code string) {
 		t.Helper()
 		req, err := newTestSignedRequestV4(http.MethodPut, "/"+bucket, 0, nil, globalActiveCred.AccessKey, globalActiveCred.SecretKey, headers)
@@ -52,12 +59,51 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-		if got := apiErrorCode(t, rec); rec.Code != status || got != code {
-			t.Fatalf("duplicate create for %s: got %d %s, want %d %s", bucket, rec.Code, got, status, code)
+		if rec.Code != status {
+			t.Fatalf("create %s: got %d %s, want %d", bucket, rec.Code, rec.Body.String(), status)
+		}
+		if status == http.StatusOK {
+			if got := rec.Header().Get(xhttp.Location); got != "/"+bucket {
+				t.Fatalf("create %s: unexpected location %q", bucket, got)
+			}
+		} else if got := apiErrorCode(t, rec); got != code {
+			t.Fatalf("create %s: got %s, want %s", bucket, got, code)
 		}
 	}
 	checkRetry(t, locked, withLock, http.StatusConflict, "BucketAlreadyOwnedByYou")
 	checkRetry(t, ordinary, nil, http.StatusConflict, "BucketAlreadyOwnedByYou")
+	t.Run("forced create", func(t *testing.T) {
+		key := pathJoin(bucketMetaPrefix, ordinary, bucketMetadataFile)
+		before, err := readConfig(ctx, z, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRetry(t, ordinary, forceLock, http.StatusConflict, "InvalidBucketState")
+		if after, err := readConfig(ctx, z, key); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("ordinary bucket metadata changed: %v", err)
+		}
+		checkRetry(t, ordinary, map[string]string{xhttp.MinIOForceCreate: "true"}, http.StatusOK, "")
+		for _, bucket := range []string{locked, getRandomBucketName()} {
+			checkRetry(t, bucket, forceLock, http.StatusOK, "")
+			meta, err := readBucketMetadata(ctx, z, bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := meta.hasFullObjectLock(); err != nil || !ok {
+				t.Fatalf("expected full object lock on %s: %v", bucket, err)
+			}
+		}
+	})
+	t.Run("registration failure preserves a verified retry", func(t *testing.T) {
+		previous := globalDNSConfig
+		globalDNSConfig = failedBucketRegistration{}
+		t.Cleanup(func() { globalDNSConfig = previous })
+		checkRetry(t, ordinary, forceLock, http.StatusConflict, "InvalidBucketState")
+		checkRetry(t, locked, forceLock, http.StatusServiceUnavailable, "SlowDownWrite")
+		if _, err := z.GetBucketInfo(ctx, locked, BucketOptions{NoMetadata: true}); err != nil {
+			t.Fatalf("existing bucket lost after registration failure: %v", err)
+		}
+	})
 	t.Run("ordinary bucket with site replication", func(t *testing.T) {
 		peerEvents := recordBucketConfigPeer(t, globalActiveCred)
 		key := pathJoin(bucketMetaPrefix, ordinary, bucketMetadataFile)
@@ -66,6 +112,12 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkRetry(t, ordinary, withLock, http.StatusConflict, "InvalidBucketState")
+		// The peer fixture starts without a confirmed replication group.
+		checkRetry(t, locked, forceLock, http.StatusInternalServerError, "InternalError")
+		globalSiteReplicationSys.Lock()
+		globalSiteReplicationSys.state.bucketScope = "group"
+		globalSiteReplicationSys.Unlock()
+		checkRetry(t, ordinary, forceLock, http.StatusConflict, "InvalidBucketState")
 		if len(peerEvents()) != 0 {
 			t.Fatal("duplicate create sent a configuration update to the peer")
 		}
@@ -85,6 +137,7 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 			return OfflineDisk
 		}))
 		checkRetry(t, locked, withLock, http.StatusServiceUnavailable, "SlowDownRead")
+		checkRetry(t, locked, forceLock, http.StatusServiceUnavailable, "SlowDownRead")
 	})
 	t.Run("bare volume and standalone legacy config", func(t *testing.T) {
 		bucket := getRandomBucketName()
@@ -92,11 +145,13 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkRetry(t, bucket, withLock, http.StatusConflict, "InvalidBucketState")
+		checkRetry(t, bucket, forceLock, http.StatusConflict, "InvalidBucketState")
 		key := pathJoin(bucketMetaPrefix, bucket, legacyBucketObjectLockEnabledConfigFile)
 		if err := saveConfig(ctx, z, key, []byte(legacyBucketObjectLockEnabledConfig)); err != nil {
 			t.Fatal(err)
 		}
 		checkRetry(t, bucket, withLock, http.StatusConflict, "BucketAlreadyOwnedByYou")
+		checkRetry(t, bucket, forceLock, http.StatusOK, "")
 		if _, err := readBucketMetadata(ctx, z, bucket); !errors.Is(err, errConfigNotFound) {
 			t.Fatalf("expected no consolidated metadata after retry, got %v", err)
 		}
@@ -136,6 +191,11 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkRetry(t, locked, withLock, http.StatusConflict, tc.code)
+			if tc.code == "BucketAlreadyOwnedByYou" {
+				checkRetry(t, locked, forceLock, http.StatusOK, "")
+			} else {
+				checkRetry(t, locked, forceLock, http.StatusConflict, tc.code)
+			}
 			if after, err := readConfig(ctx, z, key); err != nil || !bytes.Equal(after, raw) {
 				t.Fatalf("persisted metadata changed: %v", err)
 			}

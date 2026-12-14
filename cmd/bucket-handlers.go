@@ -939,25 +939,39 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 		internalLogIf(ctx, fmt.Errorf("Please avoid creating more buckets %d beyond recommended %d", currBuckets+1, maxBuckets), logger.WarningKind)
 	}
 
+	// A protected S3 create must use the ordinary volume checks under the
+	// bucket name lock. Force can accept a verified duplicate, but must
+	// never adopt its metadata as an import or replication request would.
 	opts := MakeBucketOptions{
 		LockEnabled: objectLockEnabled,
-		ForceCreate: forceCreate,
+		ForceCreate: forceCreate && !objectLockEnabled,
 	}
 
-	writeCreateError := func(err error) {
-		if _, exists := err.(BucketExists); exists {
-			if opts.LockEnabled {
-				if apiErr := checkExistingBucketLock(ctx, objectAPI, bucket); apiErr.Code != "" {
-					writeErrorResponse(ctx, w, apiErr, r.URL)
-					return
-				}
+	checkCreate := func(err error, allowLockedRetry bool) bool {
+		if err == nil {
+			return true
+		}
+		_, exists := err.(BucketExists)
+		if exists && opts.LockEnabled {
+			if apiErr := checkExistingBucketLock(ctx, objectAPI, bucket); apiErr.Code != "" {
+				writeErrorResponse(ctx, w, apiErr, r.URL)
+				return false
 			}
-			if globalDNSConfig == nil {
-				// Reconcile the existing bucket only after checking the requested protection.
-				globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts)
+			if allowLockedRetry {
+				// Replication also requires makeLocalBucket to confirm the creation time.
+				if opts.CreatedAt.IsZero() && globalSiteReplicationSys.isEnabled() {
+					writeErrorResponse(ctx, w, toAPIError(ctx, errSRBucketConflict), r.URL)
+					return false
+				}
+				return true
 			}
 		}
+		if exists && globalDNSConfig == nil {
+			// Reconcile the existing bucket only after checking the requested protection.
+			globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts)
+		}
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return false
 	}
 
 	if globalDNSConfig != nil {
@@ -967,14 +981,14 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 			// exists elsewhere
 			if err == dns.ErrNoEntriesFound || err == dns.ErrNotImplemented {
 				// Proceed to creating a bucket.
-				if err = globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts); err != nil {
-					writeCreateError(err)
+				createErr := globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts)
+				if !checkCreate(createErr, forceCreate) {
 					return
 				}
 
 				if err = globalDNSConfig.Put(bucket); err != nil {
-					// A replicated bucket is already visible to writers.
-					if !globalSiteReplicationSys.isEnabled() {
+					// Never roll back a verified retry or a replicated bucket.
+					if createErr == nil && !globalSiteReplicationSys.isEnabled() {
 						objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{Force: true})
 					}
 					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -1002,7 +1016,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if !globalDomainIPs.Intersection(set.CreateStringSet(getHostsSlice(sr)...)).IsEmpty() {
-			writeCreateError(BucketExists{Bucket: bucket})
+			checkCreate(BucketExists{Bucket: bucket}, false)
 			return
 		}
 		// No IPs seem to intersect, this means that bucket exists but has
@@ -1014,8 +1028,8 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// Proceed to creating a bucket.
-	if err := globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts); err != nil {
-		writeCreateError(err)
+	err := globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts)
+	if !checkCreate(err, forceCreate) {
 		return
 	}
 
