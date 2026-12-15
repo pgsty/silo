@@ -131,6 +131,23 @@ func (r *RingBuffer) readErr(locked bool) error {
 	return nil
 }
 
+// wait tracks operations that release r.mu while blocked. Reset sets r.err
+// under the same lock and waits for them to reacquire it before reuse.
+func (r *RingBuffer) wait(cond *sync.Cond) {
+	r.wg.Add(1)
+	cond.Wait()
+	r.wg.Done()
+}
+
+// writeErrLocked reports a terminal write error without replacing the EOF
+// that readers need after draining the buffer.
+func (r *RingBuffer) writeErrLocked() error {
+	if r.err == io.EOF {
+		return ErrWriteOnClosed
+	}
+	return r.err
+}
+
 // Read reads up to len(p) bytes into p. It returns the number of bytes read (0 <= n <= len(p)) and any error encountered.
 // Even if Read returns n < len(p), it may use all of p as scratch space during the call.
 // If some data is available but not len(p) bytes, Read conventionally returns what is available instead of waiting for more.
@@ -149,11 +166,9 @@ func (r *RingBuffer) Read(p []byte) (n int, err error) {
 		return 0, err
 	}
 
-	r.wg.Add(1)
-	defer r.wg.Done()
 	n, err = r.read(p)
 	for err == ErrIsEmpty && r.block {
-		r.writeCond.Wait()
+		r.wait(r.writeCond)
 		if err = r.readErr(true); err != nil {
 			break
 		}
@@ -225,7 +240,7 @@ func (r *RingBuffer) ReadByte() (b byte, err error) {
 	}
 	for r.w == r.r && !r.isFull {
 		if r.block {
-			r.writeCond.Wait()
+			r.wait(r.writeCond)
 			err = r.readErr(true)
 			if err != nil {
 				return 0, err
@@ -241,7 +256,10 @@ func (r *RingBuffer) ReadByte() (b byte, err error) {
 	}
 
 	r.isFull = false
-	return b, r.readErr(true)
+	if r.block {
+		r.readCond.Broadcast()
+	}
+	return b, nil
 }
 
 // Write writes len(p) bytes from p to the underlying buf.
@@ -256,14 +274,11 @@ func (r *RingBuffer) Write(p []byte) (n int, err error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.err; err != nil {
-		if err == io.EOF {
-			err = ErrWriteOnClosed
-		}
-		return 0, err
-	}
 	wrote := 0
 	for len(p) > 0 {
+		if err := r.writeErrLocked(); err != nil {
+			return wrote, err
+		}
 		n, err = r.write(p)
 		wrote += n
 		if !r.block || err == nil {
@@ -272,7 +287,7 @@ func (r *RingBuffer) Write(p []byte) (n int, err error) {
 		err = r.setErr(err, true)
 		if r.block && (err == ErrIsFull || err == ErrTooMuchDataToWrite) {
 			r.writeCond.Broadcast()
-			r.readCond.Wait()
+			r.wait(r.readCond)
 			p = p[n:]
 			err = nil
 			continue
@@ -297,10 +312,7 @@ func (r *RingBuffer) TryWrite(p []byte) (n int, err error) {
 		return 0, ErrAcquireLock
 	}
 	defer r.mu.Unlock()
-	if err := r.err; err != nil {
-		if err == io.EOF {
-			err = ErrWriteOnClosed
-		}
+	if err := r.writeErrLocked(); err != nil {
 		return 0, err
 	}
 
@@ -359,17 +371,13 @@ func (r *RingBuffer) write(p []byte) (n int, err error) {
 func (r *RingBuffer) WriteByte(c byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.err; err != nil {
-		if err == io.EOF {
-			err = ErrWriteOnClosed
-		}
+	for r.block && r.isFull && r.err == nil {
+		r.wait(r.readCond)
+	}
+	if err := r.writeErrLocked(); err != nil {
 		return err
 	}
 	err := r.writeByte(c)
-	for err == ErrIsFull && r.block {
-		r.readCond.Wait()
-		err = r.setErr(r.writeByte(c), true)
-	}
 	if r.block && err == nil {
 		r.writeCond.Broadcast()
 	}
@@ -384,10 +392,7 @@ func (r *RingBuffer) TryWriteByte(c byte) error {
 		return ErrAcquireLock
 	}
 	defer r.mu.Unlock()
-	if err := r.err; err != nil {
-		if err == io.EOF {
-			err = ErrWriteOnClosed
-		}
+	if err := r.writeErrLocked(); err != nil {
 		return err
 	}
 
@@ -561,7 +566,7 @@ func (r *RingBuffer) Flush() error {
 		if !r.block {
 			return ErrIsNotEmpty
 		}
-		r.readCond.Wait()
+		r.wait(r.readCond)
 	}
 
 	err := r.readErr(true)
