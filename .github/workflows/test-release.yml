@@ -32,6 +32,7 @@ on:
       - "buildscripts/check-release-state_test.sh"
       - "buildscripts/verify-rebrand.sh"
       - "buildscripts/verify-helm-migration.sh"
+      - "buildscripts/verify-helm-versions.sh"
       - "buildscripts/helm-migration-guard/**"
       - "helm/silo/**"
       - "buildscripts/rebrand-guard/**"
@@ -258,15 +259,15 @@ jobs:
             | grep -Fx 'l /usr/share/doc/silo/LICENSE'
           rpm -qp --queryformat '[%{FILEFLAGS:fflags} %{FILENAMES}\n]' "${rpm_file}" \
             | grep -Fx 'l /usr/share/doc/silo/NOTICE'
-          if rpm -qp --conflicts "${rpm_file}" | grep -qi minio; then
+          if rpm -qp --conflicts "${rpm_file}" | grep -i minio >/dev/null; then
             echo "RPM must not declare a cross-name conflict with MinIO" >&2
             exit 1
           fi
-          if rpm -qp --obsoletes "${rpm_file}" | grep -qi minio; then
+          if rpm -qp --obsoletes "${rpm_file}" | grep -i minio >/dev/null; then
             echo "RPM must not obsolete a MinIO package" >&2
             exit 1
           fi
-          if rpm -qp --provides "${rpm_file}" | grep -qi minio; then
+          if rpm -qp --provides "${rpm_file}" | grep -i minio >/dev/null; then
             echo "RPM must not provide a MinIO package alias" >&2
             exit 1
           fi
@@ -419,7 +420,7 @@ jobs:
               "$@" silo-runtime-test:snapshot silo server /data --address :9000 >/dev/null
             up=""
             for _ in $(seq 1 60); do
-              if docker logs "${name}" 2>&1 | grep -q "API:"; then up=1; break; fi
+              if docker logs "${name}" 2>&1 | grep "API:" >/dev/null; then up=1; break; fi
               if [ "$(docker inspect -f '{{.State.Running}}' "${name}")" != "true" ]; then break; fi
               sleep 1
             done
@@ -429,7 +430,7 @@ jobs:
             code="$(docker inspect -f '{{.State.ExitCode}}' "${name}")"
             elapsed=$((end - start))
             echo "${name}: pid1=${pid1} stop=${elapsed}s exit=${code}"
-            graceful=0; docker logs "${name}" 2>&1 | grep -q "Exiting on signal" && graceful=1
+            graceful=0; docker logs "${name}" 2>&1 | grep "Exiting on signal" >/dev/null && graceful=1
             docker rm -f "${name}" >/dev/null 2>&1 || true
             [ "${graceful}" = "1" ] || { echo "no graceful-shutdown log (${name}) - signal not forwarded"; exit 1; }
             [ "${code}" = "0" ] || { echo "non-zero exit (${name}): ${code}"; exit 1; }
@@ -528,7 +529,7 @@ jobs:
             start="$(date +%s)"; docker stop -t 15 "${name}" >/dev/null; end="$(date +%s)"
             code="$(docker inspect -f '{{.State.ExitCode}}' "${name}")"
             elapsed=$((end - start))
-            graceful=0; docker logs "${name}" 2>&1 | grep -q "Exiting on signal" && graceful=1
+            graceful=0; docker logs "${name}" 2>&1 | grep "Exiting on signal" >/dev/null && graceful=1
             echo "${name}: health=${status} stop=${elapsed}s exit=${code}"
             docker rm -f "${name}" >/dev/null 2>&1 || true
             [ "${graceful}" = "1" ] || { echo "no graceful-shutdown log (${name}) - signal not forwarded"; exit 1; }
@@ -551,6 +552,7 @@ jobs:
           bash -n buildscripts/check-release-state_test.sh
           bash -n buildscripts/verify-rebrand.sh
           bash -n buildscripts/verify-helm-migration.sh
+          bash -n buildscripts/verify-helm-versions.sh
           sh -n buildscripts/package/postinstall.sh
           sh -n buildscripts/package/preremove.sh
           bash -n buildscripts/package/lifecycle_test.sh
@@ -569,6 +571,7 @@ jobs:
           test -x buildscripts/check-release-state_test.sh
           test -x buildscripts/verify-rebrand.sh
           test -x buildscripts/verify-helm-migration.sh
+          test -x buildscripts/verify-helm-versions.sh
           test -x buildscripts/package/postinstall.sh
           test -x buildscripts/package/preremove.sh
           test -x buildscripts/package/lifecycle_test.sh

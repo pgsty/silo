@@ -29,6 +29,7 @@ jobs:
             echo "Expected chart-$version for helm/silo, got $GITHUB_REF_NAME" >&2
             exit 1
           fi
+          buildscripts/verify-helm-versions.sh
           helm lint helm/silo
           helm package helm/silo --destination "$RUNNER_TEMP"
 
