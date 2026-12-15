@@ -3,8 +3,8 @@ set -eu
 
 # Build both release architectures from the same verified upstream source.
 # The previous binary supplier stopped publishing current ARM64 builds.
-CURL_VERSION=8.23.0
-CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
+CURL_VERSION=8.24.0
+CURL_SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 
 case ${TARGETARCH:?TARGETARCH is required} in
 amd64) expected_arch=x86_64 ;;
