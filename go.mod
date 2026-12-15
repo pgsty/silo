@@ -4,9 +4,9 @@ go 1.27.5
 
 // Console and MC retain their historical module paths for best-effort upstream
 // compatibility. Pin the maintained PGSTY implementations used by SILO.
-replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215154051-c649106861be
+replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215195525-d85679195cb5
 
-replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215114937-0ae7c5d15b34
+replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215195441-7b509c194670
 
 // v22.7.0 does not compile on NetBSD because its unix implementation uses
 // CLOCK_MONOTONIC, which is unavailable there. Keep the last portable release
@@ -81,7 +81,7 @@ require (
 	github.com/nats-io/stan.go v0.10.4
 	github.com/ncw/directio v1.0.5
 	github.com/nsqio/go-nsq v1.1.0
-	github.com/pgsty/silo-pkg/v3 v3.17.4
+	github.com/pgsty/silo-pkg/v3 v3.17.5
 	github.com/philhofer/fwd v1.2.1
 	github.com/pierrec/lz4/v4 v4.1.34
 	github.com/pkg/errors v0.9.1
@@ -107,7 +107,7 @@ require (
 	go.uber.org/zap v1.28.0
 	go.yaml.in/yaml/v3 v3.0.6
 	goftp.io/server/v2 v2.0.3
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
