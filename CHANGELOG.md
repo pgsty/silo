@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-14 (unreleased)
+## RELEASE.2026-12-15T07-00-00Z
 
 Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
 Check [server releases](https://github.com/pgsty/silo/releases) and
@@ -24,6 +24,15 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   For S3 and MinIO, each SILO deployment reuses a small set of probe keys.
   If bucket versioning is suspended, deleting a probe by key can leave a
   delete marker with version ID `null`.
+- S3 requests with bodies and no header or query signature, including
+  form-signed POST uploads, share a per-node concurrency limit. Reduce
+  concurrency and retry with backoff if the server returns HTTP 429.
+- Snowball imports use the import time for versioned, versioning-suspended
+  and object-locked buckets. Check version order before resuming jobs that
+  compare object timestamps. Unversioned imports can retain archive times.
+- Fan-out uploads inherit retention from the signed form or bucket default.
+  Check each result before retrying. Entries that specify `retention` or
+  `retainUntil` individually fail without invalidating successful entries.
 
 ### Storage, listings and replication
 
@@ -87,8 +96,24 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   Redact Azure tier secrets in listings and save tier additions, edits
   and removals before applying them.
 - Return `<Days>0</Days>` for immediate lifecycle transitions and keep
-  date schedules unchanged. Update to Go 1.27.5, x/crypto v0.60.0 and
-  x/net v0.64.0.
+  date schedules unchanged.
+- Set FTP's public passive address with `public-ip` when operating behind
+  NAT. The control listener uses the configured local address.
+- When `claim_userinfo` is enabled, the UserInfo and ID token subjects must
+  both be present and match.
+- Embedded Console associates LDAP sign-ins with the browser address.
+  Standalone Console keeps its existing login flow.
+
+### Build and deployment
+
+- Use Go 1.27.5, silo-pkg v3.17.4, x/crypto v0.61.0 and x/net v0.65.0.
+  Keep the upstream minio-go SDK at `e5ff8843d678`. Align the standalone
+  debugging modules with the server where they share dependencies.
+- Embed Console v2.8.3 (`5b8108d1409c`) and select mcli 20261215070000
+  (`3334c2893a50`) in the module graph. Pin the matching Linux mcli
+  archives for container builds.
+- Helm chart 7.3.1 selects SILO and mcli `RELEASE.2026-12-15T07-00-00Z`
+  by default.
 
 ## RELEASE.2026-12-07T07-00-00Z
 
