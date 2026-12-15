@@ -109,8 +109,11 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - Use Go 1.27.5, silo-pkg v3.17.4, x/crypto v0.61.0 and x/net v0.65.0.
   Keep the upstream minio-go SDK at `e5ff8843d678`. Align the standalone
   debugging modules with the server where they share dependencies.
-- Embed Console v2.8.3 (`5b8108d1409c`) and select mcli 20261215070000
-  (`3334c2893a50`) in the module graph. Pin the matching Linux mcli
+- Use klauspost/compress v1.21.0 for consistent S2 short-write errors.
+  Build static curl 8.24.0 and refresh the Go, UBI 9 and BusyBox image
+  digests. Update release tooling and validate charts with Helm v4.3.3.
+- Embed Console v2.8.3 (`59cc1fe7a956`) and select mcli 20261215070000
+  (`5e02855c44f8`) in the module graph. Pin the matching Linux mcli
   archives for container builds.
 - Helm chart 7.3.1 selects SILO and mcli `RELEASE.2026-12-15T07-00-00Z`
   by default.

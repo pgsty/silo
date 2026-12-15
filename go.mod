@@ -4,9 +4,9 @@ go 1.27.5
 
 // Console and MC retain their historical module paths for best-effort upstream
 // compatibility. Pin the maintained PGSTY implementations used by SILO.
-replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215042402-5b8108d1409c
+replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215074001-59cc1fe7a956
 
-replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215041443-3334c2893a50
+replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215073737-5e02855c44f8
 
 // v22.7.0 does not compile on NetBSD because its unix implementation uses
 // CLOCK_MONOTONIC, which is unavailable there. Keep the last portable release
@@ -50,7 +50,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/inconshreveable/mousetrap v1.1.0
 	github.com/json-iterator/go v1.1.12
-	github.com/klauspost/compress v1.20.6-0.20261126150947-fd36c55f3dcc
+	github.com/klauspost/compress v1.21.0
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/klauspost/filepathx v1.1.1
 	github.com/klauspost/pgzip v1.3.0
