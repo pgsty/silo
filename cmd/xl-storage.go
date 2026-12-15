@@ -1814,6 +1814,9 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		return errFileNotFound
 	}
 
+	if opts.IfMatch != "" && (legacyJSON || opts.IfMatch != manifestMatch(buf)) {
+		return errErasureWriteQuorum
+	}
 	if legacyJSON {
 		if fi.ExpireRestored {
 			return nil // Legacy objects cannot contain a completed transition.

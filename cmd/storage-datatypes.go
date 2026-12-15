@@ -35,6 +35,8 @@ type DeleteOptions struct {
 	Recursive bool `msg:"r"`
 	Immediate bool `msg:"i"`
 	UndoWrite bool `msg:"u"`
+	// Conditional cleanup of a verified interrupted migration.
+	IfMatch string `msg:"im,omitempty"`
 	// OldDataDir identifies the previous generation for DeleteVersion
 	// rollback or Delete's post-commit retirement of its parts.
 	OldDataDir string `msg:"o,omitempty"`

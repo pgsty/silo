@@ -122,6 +122,25 @@ func (z *PoolDecommissionInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "Object")
 				return
 			}
+		case "pending":
+			var zb0004 uint32
+			zb0004, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "Pending")
+				return
+			}
+			if cap(z.Pending) >= int(zb0004) {
+				z.Pending = (z.Pending)[:zb0004]
+			} else {
+				z.Pending = make([]decomCheckpoint, zb0004)
+			}
+			for za0003 := range z.Pending {
+				err = z.Pending[za0003].DecodeMsg(dc)
+				if err != nil {
+					err = msgp.WrapError(err, "Pending", za0003)
+					return
+				}
+			}
 		case "id":
 			z.ItemsDecommissioned, err = dc.ReadInt64()
 			if err != nil {
@@ -159,180 +178,215 @@ func (z *PoolDecommissionInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *PoolDecommissionInfo) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 16
-	// write "st"
-	err = en.Append(0xde, 0x0, 0x10, 0xa2, 0x73, 0x74)
+	// check for omitted fields
+	zb0001Len := uint32(17)
+	var zb0001Mask uint32 /* 17 bits */
+	_ = zb0001Mask
+	if z.Pending == nil {
+		zb0001Len--
+		zb0001Mask |= 0x1000
+	}
+	// variable map header, size zb0001Len
+	err = en.WriteMapHeader(zb0001Len)
 	if err != nil {
 		return
 	}
-	err = en.WriteTime(z.StartTime)
-	if err != nil {
-		err = msgp.WrapError(err, "StartTime")
-		return
-	}
-	// write "ss"
-	err = en.Append(0xa2, 0x73, 0x73)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.StartSize)
-	if err != nil {
-		err = msgp.WrapError(err, "StartSize")
-		return
-	}
-	// write "ts"
-	err = en.Append(0xa2, 0x74, 0x73)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.TotalSize)
-	if err != nil {
-		err = msgp.WrapError(err, "TotalSize")
-		return
-	}
-	// write "cs"
-	err = en.Append(0xa2, 0x63, 0x73)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.CurrentSize)
-	if err != nil {
-		err = msgp.WrapError(err, "CurrentSize")
-		return
-	}
-	// write "cmp"
-	err = en.Append(0xa3, 0x63, 0x6d, 0x70)
-	if err != nil {
-		return
-	}
-	err = en.WriteBool(z.Complete)
-	if err != nil {
-		err = msgp.WrapError(err, "Complete")
-		return
-	}
-	// write "fl"
-	err = en.Append(0xa2, 0x66, 0x6c)
-	if err != nil {
-		return
-	}
-	err = en.WriteBool(z.Failed)
-	if err != nil {
-		err = msgp.WrapError(err, "Failed")
-		return
-	}
-	// write "cnl"
-	err = en.Append(0xa3, 0x63, 0x6e, 0x6c)
-	if err != nil {
-		return
-	}
-	err = en.WriteBool(z.Canceled)
-	if err != nil {
-		err = msgp.WrapError(err, "Canceled")
-		return
-	}
-	// write "bkts"
-	err = en.Append(0xa4, 0x62, 0x6b, 0x74, 0x73)
-	if err != nil {
-		return
-	}
-	err = en.WriteArrayHeader(uint32(len(z.QueuedBuckets)))
-	if err != nil {
-		err = msgp.WrapError(err, "QueuedBuckets")
-		return
-	}
-	for za0001 := range z.QueuedBuckets {
-		err = en.WriteString(z.QueuedBuckets[za0001])
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// write "st"
+		err = en.Append(0xa2, 0x73, 0x74)
 		if err != nil {
-			err = msgp.WrapError(err, "QueuedBuckets", za0001)
 			return
 		}
-	}
-	// write "dbkts"
-	err = en.Append(0xa5, 0x64, 0x62, 0x6b, 0x74, 0x73)
-	if err != nil {
-		return
-	}
-	err = en.WriteArrayHeader(uint32(len(z.DecommissionedBuckets)))
-	if err != nil {
-		err = msgp.WrapError(err, "DecommissionedBuckets")
-		return
-	}
-	for za0002 := range z.DecommissionedBuckets {
-		err = en.WriteString(z.DecommissionedBuckets[za0002])
+		err = en.WriteTime(z.StartTime)
 		if err != nil {
-			err = msgp.WrapError(err, "DecommissionedBuckets", za0002)
+			err = msgp.WrapError(err, "StartTime")
 			return
 		}
-	}
-	// write "bkt"
-	err = en.Append(0xa3, 0x62, 0x6b, 0x74)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.Bucket)
-	if err != nil {
-		err = msgp.WrapError(err, "Bucket")
-		return
-	}
-	// write "pfx"
-	err = en.Append(0xa3, 0x70, 0x66, 0x78)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.Prefix)
-	if err != nil {
-		err = msgp.WrapError(err, "Prefix")
-		return
-	}
-	// write "obj"
-	err = en.Append(0xa3, 0x6f, 0x62, 0x6a)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.Object)
-	if err != nil {
-		err = msgp.WrapError(err, "Object")
-		return
-	}
-	// write "id"
-	err = en.Append(0xa2, 0x69, 0x64)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.ItemsDecommissioned)
-	if err != nil {
-		err = msgp.WrapError(err, "ItemsDecommissioned")
-		return
-	}
-	// write "idf"
-	err = en.Append(0xa3, 0x69, 0x64, 0x66)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.ItemsDecommissionFailed)
-	if err != nil {
-		err = msgp.WrapError(err, "ItemsDecommissionFailed")
-		return
-	}
-	// write "bd"
-	err = en.Append(0xa2, 0x62, 0x64)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.BytesDone)
-	if err != nil {
-		err = msgp.WrapError(err, "BytesDone")
-		return
-	}
-	// write "bf"
-	err = en.Append(0xa2, 0x62, 0x66)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.BytesFailed)
-	if err != nil {
-		err = msgp.WrapError(err, "BytesFailed")
-		return
+		// write "ss"
+		err = en.Append(0xa2, 0x73, 0x73)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt64(z.StartSize)
+		if err != nil {
+			err = msgp.WrapError(err, "StartSize")
+			return
+		}
+		// write "ts"
+		err = en.Append(0xa2, 0x74, 0x73)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt64(z.TotalSize)
+		if err != nil {
+			err = msgp.WrapError(err, "TotalSize")
+			return
+		}
+		// write "cs"
+		err = en.Append(0xa2, 0x63, 0x73)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt64(z.CurrentSize)
+		if err != nil {
+			err = msgp.WrapError(err, "CurrentSize")
+			return
+		}
+		// write "cmp"
+		err = en.Append(0xa3, 0x63, 0x6d, 0x70)
+		if err != nil {
+			return
+		}
+		err = en.WriteBool(z.Complete)
+		if err != nil {
+			err = msgp.WrapError(err, "Complete")
+			return
+		}
+		// write "fl"
+		err = en.Append(0xa2, 0x66, 0x6c)
+		if err != nil {
+			return
+		}
+		err = en.WriteBool(z.Failed)
+		if err != nil {
+			err = msgp.WrapError(err, "Failed")
+			return
+		}
+		// write "cnl"
+		err = en.Append(0xa3, 0x63, 0x6e, 0x6c)
+		if err != nil {
+			return
+		}
+		err = en.WriteBool(z.Canceled)
+		if err != nil {
+			err = msgp.WrapError(err, "Canceled")
+			return
+		}
+		// write "bkts"
+		err = en.Append(0xa4, 0x62, 0x6b, 0x74, 0x73)
+		if err != nil {
+			return
+		}
+		err = en.WriteArrayHeader(uint32(len(z.QueuedBuckets)))
+		if err != nil {
+			err = msgp.WrapError(err, "QueuedBuckets")
+			return
+		}
+		for za0001 := range z.QueuedBuckets {
+			err = en.WriteString(z.QueuedBuckets[za0001])
+			if err != nil {
+				err = msgp.WrapError(err, "QueuedBuckets", za0001)
+				return
+			}
+		}
+		// write "dbkts"
+		err = en.Append(0xa5, 0x64, 0x62, 0x6b, 0x74, 0x73)
+		if err != nil {
+			return
+		}
+		err = en.WriteArrayHeader(uint32(len(z.DecommissionedBuckets)))
+		if err != nil {
+			err = msgp.WrapError(err, "DecommissionedBuckets")
+			return
+		}
+		for za0002 := range z.DecommissionedBuckets {
+			err = en.WriteString(z.DecommissionedBuckets[za0002])
+			if err != nil {
+				err = msgp.WrapError(err, "DecommissionedBuckets", za0002)
+				return
+			}
+		}
+		// write "bkt"
+		err = en.Append(0xa3, 0x62, 0x6b, 0x74)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.Bucket)
+		if err != nil {
+			err = msgp.WrapError(err, "Bucket")
+			return
+		}
+		// write "pfx"
+		err = en.Append(0xa3, 0x70, 0x66, 0x78)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.Prefix)
+		if err != nil {
+			err = msgp.WrapError(err, "Prefix")
+			return
+		}
+		// write "obj"
+		err = en.Append(0xa3, 0x6f, 0x62, 0x6a)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(z.Object)
+		if err != nil {
+			err = msgp.WrapError(err, "Object")
+			return
+		}
+		if (zb0001Mask & 0x1000) == 0 { // if not omitted
+			// write "pending"
+			err = en.Append(0xa7, 0x70, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67)
+			if err != nil {
+				return
+			}
+			err = en.WriteArrayHeader(uint32(len(z.Pending)))
+			if err != nil {
+				err = msgp.WrapError(err, "Pending")
+				return
+			}
+			for za0003 := range z.Pending {
+				err = z.Pending[za0003].EncodeMsg(en)
+				if err != nil {
+					err = msgp.WrapError(err, "Pending", za0003)
+					return
+				}
+			}
+		}
+		// write "id"
+		err = en.Append(0xa2, 0x69, 0x64)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt64(z.ItemsDecommissioned)
+		if err != nil {
+			err = msgp.WrapError(err, "ItemsDecommissioned")
+			return
+		}
+		// write "idf"
+		err = en.Append(0xa3, 0x69, 0x64, 0x66)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt64(z.ItemsDecommissionFailed)
+		if err != nil {
+			err = msgp.WrapError(err, "ItemsDecommissionFailed")
+			return
+		}
+		// write "bd"
+		err = en.Append(0xa2, 0x62, 0x64)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt64(z.BytesDone)
+		if err != nil {
+			err = msgp.WrapError(err, "BytesDone")
+			return
+		}
+		// write "bf"
+		err = en.Append(0xa2, 0x62, 0x66)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt64(z.BytesFailed)
+		if err != nil {
+			err = msgp.WrapError(err, "BytesFailed")
+			return
+		}
 	}
 	return
 }
@@ -340,61 +394,86 @@ func (z *PoolDecommissionInfo) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *PoolDecommissionInfo) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 16
-	// string "st"
-	o = append(o, 0xde, 0x0, 0x10, 0xa2, 0x73, 0x74)
-	o = msgp.AppendTime(o, z.StartTime)
-	// string "ss"
-	o = append(o, 0xa2, 0x73, 0x73)
-	o = msgp.AppendInt64(o, z.StartSize)
-	// string "ts"
-	o = append(o, 0xa2, 0x74, 0x73)
-	o = msgp.AppendInt64(o, z.TotalSize)
-	// string "cs"
-	o = append(o, 0xa2, 0x63, 0x73)
-	o = msgp.AppendInt64(o, z.CurrentSize)
-	// string "cmp"
-	o = append(o, 0xa3, 0x63, 0x6d, 0x70)
-	o = msgp.AppendBool(o, z.Complete)
-	// string "fl"
-	o = append(o, 0xa2, 0x66, 0x6c)
-	o = msgp.AppendBool(o, z.Failed)
-	// string "cnl"
-	o = append(o, 0xa3, 0x63, 0x6e, 0x6c)
-	o = msgp.AppendBool(o, z.Canceled)
-	// string "bkts"
-	o = append(o, 0xa4, 0x62, 0x6b, 0x74, 0x73)
-	o = msgp.AppendArrayHeader(o, uint32(len(z.QueuedBuckets)))
-	for za0001 := range z.QueuedBuckets {
-		o = msgp.AppendString(o, z.QueuedBuckets[za0001])
+	// check for omitted fields
+	zb0001Len := uint32(17)
+	var zb0001Mask uint32 /* 17 bits */
+	_ = zb0001Mask
+	if z.Pending == nil {
+		zb0001Len--
+		zb0001Mask |= 0x1000
 	}
-	// string "dbkts"
-	o = append(o, 0xa5, 0x64, 0x62, 0x6b, 0x74, 0x73)
-	o = msgp.AppendArrayHeader(o, uint32(len(z.DecommissionedBuckets)))
-	for za0002 := range z.DecommissionedBuckets {
-		o = msgp.AppendString(o, z.DecommissionedBuckets[za0002])
+	// variable map header, size zb0001Len
+	o = msgp.AppendMapHeader(o, zb0001Len)
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "st"
+		o = append(o, 0xa2, 0x73, 0x74)
+		o = msgp.AppendTime(o, z.StartTime)
+		// string "ss"
+		o = append(o, 0xa2, 0x73, 0x73)
+		o = msgp.AppendInt64(o, z.StartSize)
+		// string "ts"
+		o = append(o, 0xa2, 0x74, 0x73)
+		o = msgp.AppendInt64(o, z.TotalSize)
+		// string "cs"
+		o = append(o, 0xa2, 0x63, 0x73)
+		o = msgp.AppendInt64(o, z.CurrentSize)
+		// string "cmp"
+		o = append(o, 0xa3, 0x63, 0x6d, 0x70)
+		o = msgp.AppendBool(o, z.Complete)
+		// string "fl"
+		o = append(o, 0xa2, 0x66, 0x6c)
+		o = msgp.AppendBool(o, z.Failed)
+		// string "cnl"
+		o = append(o, 0xa3, 0x63, 0x6e, 0x6c)
+		o = msgp.AppendBool(o, z.Canceled)
+		// string "bkts"
+		o = append(o, 0xa4, 0x62, 0x6b, 0x74, 0x73)
+		o = msgp.AppendArrayHeader(o, uint32(len(z.QueuedBuckets)))
+		for za0001 := range z.QueuedBuckets {
+			o = msgp.AppendString(o, z.QueuedBuckets[za0001])
+		}
+		// string "dbkts"
+		o = append(o, 0xa5, 0x64, 0x62, 0x6b, 0x74, 0x73)
+		o = msgp.AppendArrayHeader(o, uint32(len(z.DecommissionedBuckets)))
+		for za0002 := range z.DecommissionedBuckets {
+			o = msgp.AppendString(o, z.DecommissionedBuckets[za0002])
+		}
+		// string "bkt"
+		o = append(o, 0xa3, 0x62, 0x6b, 0x74)
+		o = msgp.AppendString(o, z.Bucket)
+		// string "pfx"
+		o = append(o, 0xa3, 0x70, 0x66, 0x78)
+		o = msgp.AppendString(o, z.Prefix)
+		// string "obj"
+		o = append(o, 0xa3, 0x6f, 0x62, 0x6a)
+		o = msgp.AppendString(o, z.Object)
+		if (zb0001Mask & 0x1000) == 0 { // if not omitted
+			// string "pending"
+			o = append(o, 0xa7, 0x70, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67)
+			o = msgp.AppendArrayHeader(o, uint32(len(z.Pending)))
+			for za0003 := range z.Pending {
+				o, err = z.Pending[za0003].MarshalMsg(o)
+				if err != nil {
+					err = msgp.WrapError(err, "Pending", za0003)
+					return
+				}
+			}
+		}
+		// string "id"
+		o = append(o, 0xa2, 0x69, 0x64)
+		o = msgp.AppendInt64(o, z.ItemsDecommissioned)
+		// string "idf"
+		o = append(o, 0xa3, 0x69, 0x64, 0x66)
+		o = msgp.AppendInt64(o, z.ItemsDecommissionFailed)
+		// string "bd"
+		o = append(o, 0xa2, 0x62, 0x64)
+		o = msgp.AppendInt64(o, z.BytesDone)
+		// string "bf"
+		o = append(o, 0xa2, 0x62, 0x66)
+		o = msgp.AppendInt64(o, z.BytesFailed)
 	}
-	// string "bkt"
-	o = append(o, 0xa3, 0x62, 0x6b, 0x74)
-	o = msgp.AppendString(o, z.Bucket)
-	// string "pfx"
-	o = append(o, 0xa3, 0x70, 0x66, 0x78)
-	o = msgp.AppendString(o, z.Prefix)
-	// string "obj"
-	o = append(o, 0xa3, 0x6f, 0x62, 0x6a)
-	o = msgp.AppendString(o, z.Object)
-	// string "id"
-	o = append(o, 0xa2, 0x69, 0x64)
-	o = msgp.AppendInt64(o, z.ItemsDecommissioned)
-	// string "idf"
-	o = append(o, 0xa3, 0x69, 0x64, 0x66)
-	o = msgp.AppendInt64(o, z.ItemsDecommissionFailed)
-	// string "bd"
-	o = append(o, 0xa2, 0x62, 0x64)
-	o = msgp.AppendInt64(o, z.BytesDone)
-	// string "bf"
-	o = append(o, 0xa2, 0x62, 0x66)
-	o = msgp.AppendInt64(o, z.BytesFailed)
 	return
 }
 
@@ -514,6 +593,25 @@ func (z *PoolDecommissionInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Object")
 				return
 			}
+		case "pending":
+			var zb0004 uint32
+			zb0004, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Pending")
+				return
+			}
+			if cap(z.Pending) >= int(zb0004) {
+				z.Pending = (z.Pending)[:zb0004]
+			} else {
+				z.Pending = make([]decomCheckpoint, zb0004)
+			}
+			for za0003 := range z.Pending {
+				bts, err = z.Pending[za0003].UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "Pending", za0003)
+					return
+				}
+			}
 		case "id":
 			z.ItemsDecommissioned, bts, err = msgp.ReadInt64Bytes(bts)
 			if err != nil {
@@ -560,7 +658,11 @@ func (z *PoolDecommissionInfo) Msgsize() (s int) {
 	for za0002 := range z.DecommissionedBuckets {
 		s += msgp.StringPrefixSize + len(z.DecommissionedBuckets[za0002])
 	}
-	s += 4 + msgp.StringPrefixSize + len(z.Bucket) + 4 + msgp.StringPrefixSize + len(z.Prefix) + 4 + msgp.StringPrefixSize + len(z.Object) + 3 + msgp.Int64Size + 4 + msgp.Int64Size + 3 + msgp.Int64Size + 3 + msgp.Int64Size
+	s += 4 + msgp.StringPrefixSize + len(z.Bucket) + 4 + msgp.StringPrefixSize + len(z.Prefix) + 4 + msgp.StringPrefixSize + len(z.Object) + 8 + msgp.ArrayHeaderSize
+	for za0003 := range z.Pending {
+		s += z.Pending[za0003].Msgsize()
+	}
+	s += 3 + msgp.Int64Size + 4 + msgp.Int64Size + 3 + msgp.Int64Size + 3 + msgp.Int64Size
 	return
 }
 
@@ -781,6 +883,200 @@ func (z *PoolStatus) Msgsize() (s int) {
 		s += msgp.NilSize
 	} else {
 		s += z.Decommission.Msgsize()
+	}
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *decomCheckpoint) DecodeMsg(dc *msgp.Reader) (err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, err = dc.ReadMapHeader()
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, err = dc.ReadMapKeyPtr()
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "o":
+			z.Object, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "Object")
+				return
+			}
+		case "v":
+			var zb0002 uint32
+			zb0002, err = dc.ReadMapHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "Versions")
+				return
+			}
+			if z.Versions == nil {
+				z.Versions = make(map[string]int64, zb0002)
+			} else if len(z.Versions) > 0 {
+				clear(z.Versions)
+			}
+			for zb0002 > 0 {
+				zb0002--
+				var za0001 string
+				za0001, err = dc.ReadString()
+				if err != nil {
+					err = msgp.WrapError(err, "Versions")
+					return
+				}
+				var za0002 int64
+				za0002, err = dc.ReadInt64()
+				if err != nil {
+					err = msgp.WrapError(err, "Versions", za0001)
+					return
+				}
+				z.Versions[za0001] = za0002
+			}
+		default:
+			err = dc.Skip()
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z *decomCheckpoint) EncodeMsg(en *msgp.Writer) (err error) {
+	// map header, size 2
+	// write "o"
+	err = en.Append(0x82, 0xa1, 0x6f)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.Object)
+	if err != nil {
+		err = msgp.WrapError(err, "Object")
+		return
+	}
+	// write "v"
+	err = en.Append(0xa1, 0x76)
+	if err != nil {
+		return
+	}
+	err = en.WriteMapHeader(uint32(len(z.Versions)))
+	if err != nil {
+		err = msgp.WrapError(err, "Versions")
+		return
+	}
+	for za0001, za0002 := range z.Versions {
+		err = en.WriteString(za0001)
+		if err != nil {
+			err = msgp.WrapError(err, "Versions")
+			return
+		}
+		err = en.WriteInt64(za0002)
+		if err != nil {
+			err = msgp.WrapError(err, "Versions", za0001)
+			return
+		}
+	}
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *decomCheckpoint) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// map header, size 2
+	// string "o"
+	o = append(o, 0x82, 0xa1, 0x6f)
+	o = msgp.AppendString(o, z.Object)
+	// string "v"
+	o = append(o, 0xa1, 0x76)
+	o = msgp.AppendMapHeader(o, uint32(len(z.Versions)))
+	for za0001, za0002 := range z.Versions {
+		o = msgp.AppendString(o, za0001)
+		o = msgp.AppendInt64(o, za0002)
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *decomCheckpoint) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "o":
+			z.Object, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Object")
+				return
+			}
+		case "v":
+			var zb0002 uint32
+			zb0002, bts, err = msgp.ReadMapHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Versions")
+				return
+			}
+			if z.Versions == nil {
+				z.Versions = make(map[string]int64, zb0002)
+			} else if len(z.Versions) > 0 {
+				clear(z.Versions)
+			}
+			for zb0002 > 0 {
+				var za0002 int64
+				zb0002--
+				var za0001 string
+				za0001, bts, err = msgp.ReadStringBytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "Versions")
+					return
+				}
+				za0002, bts, err = msgp.ReadInt64Bytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "Versions", za0001)
+					return
+				}
+				z.Versions[za0001] = za0002
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *decomCheckpoint) Msgsize() (s int) {
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Object) + 2 + msgp.MapHeaderSize
+	if z.Versions != nil {
+		for za0001, za0002 := range z.Versions {
+			_ = za0002
+			s += msgp.StringPrefixSize + len(za0001) + msgp.Int64Size
+		}
 	}
 	return
 }

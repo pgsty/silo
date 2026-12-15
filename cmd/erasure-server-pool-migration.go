@@ -48,15 +48,25 @@ func (er erasureObjects) migrationReadQuorum(diskCount int) int {
 // physical absence) proves progress for another walk. The caller holds the
 // object's writer lock while checking the source.
 func (er erasureObjects) countAbsentMigrationVersions(ctx context.Context, bucket, object string, versions []FileInfo) (int, error) {
+	return er.checkMigrationAbsence(ctx, bucket, object, migrationVersionIDs(versions), false)
+}
+
+func migrationVersionIDs(versions []FileInfo) map[string]struct{} {
+	ids := make(map[string]struct{}, len(versions))
+	for _, version := range versions {
+		ids[normalizeVersionID(version.VersionID)] = struct{}{}
+	}
+	return ids
+}
+
+// On success only IDs absent from all participating source drives remain.
+// Never use this set if a drive read failed or fewer than a quorum replied.
+func (er erasureObjects) checkMigrationAbsence(ctx context.Context, bucket, object string, absent map[string]struct{}, requireAll bool) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if len(versions) == 0 {
+	if len(absent) == 0 {
 		return 0, nil
-	}
-	absent := make(map[string]struct{}, len(versions))
-	for _, version := range versions {
-		absent[normalizeVersionID(version.VersionID)] = struct{}{}
 	}
 	disks := er.getDisks()
 	if len(disks) == 0 {
@@ -124,7 +134,7 @@ func (er erasureObjects) countAbsentMigrationVersions(ctx context.Context, bucke
 			offlineCount++
 		}
 	}
-	if len(disks)-offlineCount < readQuorum {
+	if len(disks)-offlineCount < readQuorum || (requireAll && offlineCount != 0) {
 		return 0, toObjectErr(errErasureReadQuorum, bucket, object)
 	}
 	if err := ctx.Err(); err != nil {
@@ -136,10 +146,14 @@ func (er erasureObjects) countAbsentMigrationVersions(ctx context.Context, bucke
 // countAbsentMigrationVersions checks ignored walk entries without authorizing
 // their deletion. A concurrent client delete may have uncovered child keys.
 func (z *erasureServerPools) countAbsentMigrationVersions(ctx context.Context, bucket, object string, source int, versions []FileInfo) (int, error) {
+	return z.checkMigrationAbsence(ctx, bucket, object, source, migrationVersionIDs(versions), false)
+}
+
+func (z *erasureServerPools) checkMigrationAbsence(ctx context.Context, bucket, object string, source int, absent map[string]struct{}, requireAll bool) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if len(versions) == 0 {
+	if len(absent) == 0 {
 		return 0, nil
 	}
 	object = encodeDirObject(object)
@@ -152,7 +166,7 @@ func (z *erasureServerPools) countAbsentMigrationVersions(ctx context.Context, b
 		return 0, err
 	}
 	defer lk.Unlock(lkctx)
-	return z.serverPools[source].getHashedSet(object).countAbsentMigrationVersions(lkctx.Context(), bucket, object, versions)
+	return z.serverPools[source].getHashedSet(object).checkMigrationAbsence(lkctx.Context(), bucket, object, absent, requireAll)
 }
 
 // migrationObjectMetadata restores tags removed from the read representation

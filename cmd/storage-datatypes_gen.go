@@ -746,7 +746,7 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err)
 		return
 	}
-	var zb0001Mask uint8 /* 3 bits */
+	var zb0001Mask uint8 /* 4 bits */
 	_ = zb0001Mask
 	for zb0001 > 0 {
 		zb0001--
@@ -797,27 +797,34 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "UndoWrite")
 				return
 			}
+		case "im":
+			z.IfMatch, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "IfMatch")
+				return
+			}
+			zb0001Mask |= 0x1
 		case "o":
 			z.OldDataDir, err = dc.ReadString()
 			if err != nil {
 				err = msgp.WrapError(err, "OldDataDir")
 				return
 			}
-			zb0001Mask |= 0x1
+			zb0001Mask |= 0x2
 		case "ri":
 			z.RetireID, err = dc.ReadString()
 			if err != nil {
 				err = msgp.WrapError(err, "RetireID")
 				return
 			}
-			zb0001Mask |= 0x2
+			zb0001Mask |= 0x4
 		case "to":
 			z.Timeout, err = dc.ReadDuration()
 			if err != nil {
 				err = msgp.WrapError(err, "Timeout")
 				return
 			}
-			zb0001Mask |= 0x4
+			zb0001Mask |= 0x8
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -827,14 +834,17 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 		}
 	}
 	// Clear omitted fields.
-	if zb0001Mask != 0x7 {
+	if zb0001Mask != 0xf {
 		if (zb0001Mask & 0x1) == 0 {
-			z.OldDataDir = ""
+			z.IfMatch = ""
 		}
 		if (zb0001Mask & 0x2) == 0 {
-			z.RetireID = ""
+			z.OldDataDir = ""
 		}
 		if (zb0001Mask & 0x4) == 0 {
+			z.RetireID = ""
+		}
+		if (zb0001Mask & 0x8) == 0 {
 			z.Timeout = 0
 		}
 	}
@@ -844,20 +854,24 @@ func (z *DeleteOptions) DecodeMsg(dc *msgp.Reader) (err error) {
 // EncodeMsg implements msgp.Encodable
 func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 	// check for omitted fields
-	zb0001Len := uint32(7)
-	var zb0001Mask uint8 /* 7 bits */
+	zb0001Len := uint32(8)
+	var zb0001Mask uint8 /* 8 bits */
 	_ = zb0001Mask
-	if z.OldDataDir == "" {
+	if z.IfMatch == "" {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.RetireID == "" {
+	if z.OldDataDir == "" {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.Timeout == 0 {
+	if z.RetireID == "" {
 		zb0001Len--
 		zb0001Mask |= 0x40
+	}
+	if z.Timeout == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x80
 	}
 	// variable map header, size zb0001Len
 	err = en.Append(0x80 | uint8(zb0001Len))
@@ -909,6 +923,18 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 			return
 		}
 		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// write "im"
+			err = en.Append(0xa2, 0x69, 0x6d)
+			if err != nil {
+				return
+			}
+			err = en.WriteString(z.IfMatch)
+			if err != nil {
+				err = msgp.WrapError(err, "IfMatch")
+				return
+			}
+		}
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// write "o"
 			err = en.Append(0xa1, 0x6f)
 			if err != nil {
@@ -920,7 +946,7 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 				return
 			}
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// write "ri"
 			err = en.Append(0xa2, 0x72, 0x69)
 			if err != nil {
@@ -932,7 +958,7 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 				return
 			}
 		}
-		if (zb0001Mask & 0x40) == 0 { // if not omitted
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
 			// write "to"
 			err = en.Append(0xa2, 0x74, 0x6f)
 			if err != nil {
@@ -952,20 +978,24 @@ func (z *DeleteOptions) EncodeMsg(en *msgp.Writer) (err error) {
 func (z *DeleteOptions) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(7)
-	var zb0001Mask uint8 /* 7 bits */
+	zb0001Len := uint32(8)
+	var zb0001Mask uint8 /* 8 bits */
 	_ = zb0001Mask
-	if z.OldDataDir == "" {
+	if z.IfMatch == "" {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.RetireID == "" {
+	if z.OldDataDir == "" {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.Timeout == 0 {
+	if z.RetireID == "" {
 		zb0001Len--
 		zb0001Mask |= 0x40
+	}
+	if z.Timeout == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x80
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -987,16 +1017,21 @@ func (z *DeleteOptions) MarshalMsg(b []byte) (o []byte, err error) {
 		o = append(o, 0xa1, 0x75)
 		o = msgp.AppendBool(o, z.UndoWrite)
 		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// string "im"
+			o = append(o, 0xa2, 0x69, 0x6d)
+			o = msgp.AppendString(o, z.IfMatch)
+		}
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "o"
 			o = append(o, 0xa1, 0x6f)
 			o = msgp.AppendString(o, z.OldDataDir)
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// string "ri"
 			o = append(o, 0xa2, 0x72, 0x69)
 			o = msgp.AppendString(o, z.RetireID)
 		}
-		if (zb0001Mask & 0x40) == 0 { // if not omitted
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
 			// string "to"
 			o = append(o, 0xa2, 0x74, 0x6f)
 			o = msgp.AppendDuration(o, z.Timeout)
@@ -1015,7 +1050,7 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err)
 		return
 	}
-	var zb0001Mask uint8 /* 3 bits */
+	var zb0001Mask uint8 /* 4 bits */
 	_ = zb0001Mask
 	for zb0001 > 0 {
 		zb0001--
@@ -1066,27 +1101,34 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "UndoWrite")
 				return
 			}
+		case "im":
+			z.IfMatch, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "IfMatch")
+				return
+			}
+			zb0001Mask |= 0x1
 		case "o":
 			z.OldDataDir, bts, err = msgp.ReadStringBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "OldDataDir")
 				return
 			}
-			zb0001Mask |= 0x1
+			zb0001Mask |= 0x2
 		case "ri":
 			z.RetireID, bts, err = msgp.ReadStringBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "RetireID")
 				return
 			}
-			zb0001Mask |= 0x2
+			zb0001Mask |= 0x4
 		case "to":
 			z.Timeout, bts, err = msgp.ReadDurationBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "Timeout")
 				return
 			}
-			zb0001Mask |= 0x4
+			zb0001Mask |= 0x8
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1096,14 +1138,17 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		}
 	}
 	// Clear omitted fields.
-	if zb0001Mask != 0x7 {
+	if zb0001Mask != 0xf {
 		if (zb0001Mask & 0x1) == 0 {
-			z.OldDataDir = ""
+			z.IfMatch = ""
 		}
 		if (zb0001Mask & 0x2) == 0 {
-			z.RetireID = ""
+			z.OldDataDir = ""
 		}
 		if (zb0001Mask & 0x4) == 0 {
+			z.RetireID = ""
+		}
+		if (zb0001Mask & 0x8) == 0 {
 			z.Timeout = 0
 		}
 	}
@@ -1113,7 +1158,7 @@ func (z *DeleteOptions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *DeleteOptions) Msgsize() (s int) {
-	s = 1 + 12 + 1 + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.StringPrefixSize + len(z.OldDataDir) + 3 + msgp.StringPrefixSize + len(z.RetireID) + 3 + msgp.DurationSize
+	s = 1 + 12 + 1 + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 3 + msgp.StringPrefixSize + len(z.IfMatch) + 2 + msgp.StringPrefixSize + len(z.OldDataDir) + 3 + msgp.StringPrefixSize + len(z.RetireID) + 3 + msgp.DurationSize
 	return
 }
 

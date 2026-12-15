@@ -6,6 +6,7 @@ package cmd
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"time"
 
@@ -70,6 +71,10 @@ func manifestDigest(buf []byte) []byte {
 	}
 	sum := sha256.Sum256(buf)
 	return sum[:]
+}
+
+func manifestMatch(buf []byte) string {
+	return hex.EncodeToString(manifestDigest(buf))
 }
 
 // Wait for an earlier publication before using a manifest as a precondition.
