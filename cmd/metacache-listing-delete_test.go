@@ -83,10 +83,17 @@ func TestListFallbackPreservesPoolDeleteMarker(t *testing.T) {
 	}
 }
 
-// The regular metadata reader can translate a persistent generation split to
-// ObjectNotFound even though every drive still has valid metadata. LIST must
-// preserve that uncertainty instead of treating the key as deleted.
+// A persistent split must stay retryable in both GET and LIST.
 func TestListFallbackRejectsSplitGenerations(t *testing.T) {
+	testListFallbackSplit(t, ObjectOptions{})
+}
+
+func TestStrictListFallbackRejectsSplitGenerations(t *testing.T) {
+	testListFallbackSplit(t, ObjectOptions{VersionID: nullVersionID})
+}
+
+func testListFallbackSplit(t *testing.T, opts ObjectOptions) {
+	t.Helper()
 	z, bucket, _ := nullQuorumBackend(t)
 	set := z.serverPools[0].sets[0]
 	disks := set.getDisks()
@@ -115,8 +122,8 @@ func TestListFallbackRejectsSplitGenerations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, _, err := set.getObjectFileInfo(t.Context(), bucket, object, ObjectOptions{}, false); !isErrObjectNotFound(err) {
-		t.Fatalf("split metadata did not exercise ambiguous not-found: %v", err)
+	if _, _, _, err := set.getObjectFileInfo(t.Context(), bucket, object, opts, false); !isErrReadQuorum(err) {
+		t.Fatalf("split metadata must be retryable: %v", err)
 	}
 	entries := make(metaCacheEntries, len(disks))
 	for i, disk := range disks {

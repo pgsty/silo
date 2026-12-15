@@ -400,8 +400,8 @@ func TestMultiPoolLegacySplitBucketObjectLockHTTP(t *testing.T) {
 		t.Fatalf("PutObject with no cached configuration: HTTP %d %s, want 503 XMinioBucketMetadataNotInitialized", coldPut.Code, coldPut.Body.String())
 	}
 
-	// A node that loaded the configuration keeps serving it, and objects in
-	// the healthy pool, while pool 1 is below read quorum.
+	// The cached configuration and a named version remain available.
+	// Without the other pool, the latest version cannot be established.
 	if resp := signedReq(http.MethodGet, getMakeBucketURL("", bucket)+"?object-lock", nil, nil); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "<Days>30</Days>") {
 		t.Fatalf("GetObjectLockConfiguration after recovery: HTTP %d %s", resp.Code, resp.Body.String())
 	}
@@ -414,9 +414,14 @@ func TestMultiPoolLegacySplitBucketObjectLockHTTP(t *testing.T) {
 		t.Fatalf("PutObject existing-backup: HTTP %d version=%q %s", existingPut.Code, existingVID, existingPut.Body.String())
 	}
 	restore = offlineDrives(z, 1, 0, 1, 2)
-	warmGet := signedReq(http.MethodGet, getPutObjectURL("", bucket, "existing-backup"), nil, nil)
+	warmURL := getPutObjectURL("", bucket, "existing-backup")
+	warmLatest := signedReq(http.MethodGet, warmURL, nil, nil)
+	warmGet := signedReq(http.MethodGet, warmURL+"?versionId="+existingVID, nil, nil)
 	warmLock := signedReq(http.MethodGet, getMakeBucketURL("", bucket)+"?object-lock", nil, nil)
 	restore()
+	if warmLatest.Code != http.StatusServiceUnavailable {
+		t.Fatalf("latest GET while a pool cannot answer: HTTP %d, want 503", warmLatest.Code)
+	}
 	if warmGet.Code != http.StatusOK || warmGet.Body.String() != "backup-existing" {
 		t.Fatalf("GetObject from the healthy pool during the outage: HTTP %d %q", warmGet.Code, warmGet.Body.String())
 	}

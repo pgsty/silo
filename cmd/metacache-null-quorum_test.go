@@ -763,10 +763,10 @@ func TestSingleNullQuorumReadAndConsumers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put(newBody, oldTime.Add(time.Minute))
-	newMinorityMeta := mustReadNullQuorumMeta(t, disks[14], bucket, object)
-	// Model an incomplete overwrite using real inline shards: fifteen old
-	// copies retain a read quorum; the final disk contains the newer minority.
+	put(newBody, oldTime.Add(-time.Minute))
+	staleMeta := mustReadNullQuorumMeta(t, disks[14], bucket, object)
+	// A stale minority cannot displace the current quorum. The reverse
+	// direction is checked separately with GET, HEAD and heal below.
 	for i := range 15 {
 		if err := disks[i].WriteAll(t.Context(), bucket, object+"/"+xlStorageFormatFile, oldMeta[i]); err != nil {
 			t.Fatal(err)
@@ -787,7 +787,7 @@ func TestSingleNullQuorumReadAndConsumers(t *testing.T) {
 	checkRead(oldBody, oldTime)
 	// Reading must not reinterpret the minority as absent or delete it.
 	minority, err := disks[15].ReadVersion(t.Context(), "", bucket, object, "", ReadOptions{})
-	if err != nil || !minority.ModTime.Equal(oldTime.Add(time.Minute)) {
+	if err != nil || !minority.ModTime.Equal(oldTime.Add(-time.Minute)) {
 		t.Fatalf("read mutated the minority: %+v, %v", minority, err)
 	}
 	for _, kind := range []string{"rebalance", "decommission"} {
@@ -842,9 +842,9 @@ func TestSingleNullQuorumReadAndConsumers(t *testing.T) {
 	}
 
 	// Exercise the scanner's actual abandoned-child path. Make the scan drive
-	// miss the object, while keeping an older quorum and a newer minority on
+	// miss the object, while keeping a current quorum and an older minority on
 	// the remaining disks. Its queued heal must read all disks and repair both.
-	if err := disks[14].WriteAll(t.Context(), bucket, object+"/"+xlStorageFormatFile, newMinorityMeta); err != nil {
+	if err := disks[14].WriteAll(t.Context(), bucket, object+"/"+xlStorageFormatFile, staleMeta); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(filepath.Join(disks[15].Endpoint().Path, bucket, object)); err != nil {

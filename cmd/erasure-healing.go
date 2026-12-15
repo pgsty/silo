@@ -388,6 +388,11 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 		return er.failHealResult(FileInfo{}, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
 	}
+	if quorumETag == "" {
+		if err := checkObjectGenerationQuorum(latestMeta, partsMetadata, errs); err != nil {
+			return er.failHealResult(latestMeta, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
+		}
+	}
 	var digests []healDigest
 	if quorumETag != "" {
 		refMeta := latestMeta

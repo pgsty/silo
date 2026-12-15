@@ -1,8 +1,3 @@
-//go:build consistency_strict
-
-// Preserved diagnostic for the deferred strict-read policy. This is not a
-// maintenance release gate; failures record intentionally unresolved risks.
-
 // Copyright (c) 2026 Feng Ruohang
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -181,21 +176,6 @@ func TestMutationCrossDiskOrderHasStableRead(t *testing.T) {
 			}
 		}
 	}
-}
-
-func uniformLatestVersion(meta []FileInfo, errs []error) bool {
-	if len(meta) == 0 {
-		return false
-	}
-	first := meta[0]
-	for i, fi := range meta {
-		if errs[i] != nil || !fi.IsValid() || fi.XLV1 || fi.Deleted || !fi.IsLatest || fi.NumVersions < 1 ||
-			!fi.ModTime.Equal(first.ModTime) || !sameFileInfoVersion(first, fi) ||
-			fi.NumVersions != first.NumVersions || !fi.SuccessorModTime.Equal(first.SuccessorModTime) {
-			return false
-		}
-	}
-	return true
 }
 
 type orderedRenameDisk struct {

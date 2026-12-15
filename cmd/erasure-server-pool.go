@@ -520,6 +520,26 @@ func (z *erasureServerPools) getPoolInfoExistingWithOpts(ctx context.Context, bu
 	}
 	wg.Wait()
 
+	if opts.putLookup && !z.SinglePool() && !isMinioMetaBucketName(bucket) {
+		// Overwriting a healthy duplicate cannot resolve an unreadable
+		// pool. A single inconsistent set can be replaced in place. Never
+		// relocate an unresolved object or guess between recovery targets.
+		recoverIdx := -1
+		for i, info := range poolObjInfos {
+			if poolCopy(info.ObjInfo, info.Err) || isErrObjectNotFound(info.Err) || isErrVersionNotFound(info.Err) {
+				continue
+			}
+			var q InsufficientReadQuorum
+			if !errors.As(info.Err, &q) || q.Type != RQInconsistentMeta || recoverIdx >= 0 || z.IsSuspended(i) || z.IsPoolRebalancing(i) {
+				return info, nil, info.Err
+			}
+			recoverIdx = i
+		}
+		if recoverIdx >= 0 {
+			return poolObjInfos[recoverIdx], nil, nil
+		}
+	}
+
 	// Sort the objInfos such that we always serve latest
 	// this is a defensive change to handle any duplicate
 	// content that may have been created, we always serve
@@ -635,21 +655,22 @@ func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, objec
 // getWritePoolIdx keeps the write-allocation policy when the caller already
 // holds the pools-layer object lock and must not reacquire a set read lock.
 func (z *erasureServerPools) getWritePoolIdx(ctx context.Context, bucket, object string, size int64, noLock bool) (idx int, err error) {
-	return z.getWritePoolIdxWithOpts(ctx, bucket, object, size, ObjectOptions{NoLock: noLock})
+	idx, _, err = z.getWritePoolIdxWithOpts(ctx, bucket, object, size, ObjectOptions{NoLock: noLock})
+	return idx, err
 }
 
-func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket, object string, size int64, opts ObjectOptions) (idx int, err error) {
+func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket, object string, size int64, opts ObjectOptions) (idx int, recovery bool, err error) {
 	opts.SkipDecommissioned = true
 	opts.SkipRebalancing = true
 	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, opts)
 
 	if err != nil && !isErrObjectNotFound(err) {
-		return -1, err
+		return -1, false, err
 	}
 	// The request can expire while releasing the lookup lock. A canceled
 	// capacity check can otherwise make a healthy pool look full.
 	if err := ctx.Err(); err != nil {
-		return -1, err
+		return -1, false, err
 	}
 
 	idx = pinfo.Index
@@ -657,14 +678,14 @@ func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket
 		// will generate a temp object
 		idx = z.getAvailablePoolIdx(ctx, bucket, object, size)
 		if err := ctx.Err(); err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		if idx < 0 {
-			return -1, toObjectErr(errDiskFull)
+			return -1, false, toObjectErr(errDiskFull)
 		}
 	}
 
-	return idx, nil
+	return idx, isErrReadQuorum(pinfo.Err), nil
 }
 
 func (z *erasureServerPools) Shutdown(ctx context.Context) error {
@@ -1219,10 +1240,10 @@ func (z *erasureServerPools) getLatestObjectInfoWithIdx(ctx context.Context, buc
 	}
 	wg.Wait()
 
-	// Earlier releases can leave a metadata-bucket object in two pools, and its
-	// update reads it before writing it back. Do not return an older copy
-	// while a pool that may hold a newer one cannot answer.
-	if isMeta {
+	// An unavailable pool may hold a newer generation of a mutable
+	// version. Explicit, immutable user versions can still be fetched
+	// from a healthy copy. Internal metadata always needs every pool.
+	if isMeta || opts.VersionID == "" || opts.VersionID == nullVersionID {
 		for _, res := range results {
 			if res.err != nil && !isErrObjectNotFound(res.err) && !isErrVersionNotFound(res.err) &&
 				(!res.oi.DeleteMarker || !isErrMethodNotAllowed(res.err)) {
@@ -1381,11 +1402,15 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 
 	object = encodeDirObject(object)
 	if z.SinglePool() {
-		_, err := z.getWritePoolIdxWithOpts(ctx, bucket, object, data.Size(), ObjectOptions{putLookup: true})
+		_, recovery, err := z.getWritePoolIdxWithOpts(ctx, bucket, object, data.Size(), ObjectOptions{putLookup: true})
 		if err != nil {
 			return ObjectInfo{}, err
 		}
-		return z.serverPools[0].PutObject(ctx, bucket, object, data, opts)
+		oi, err := z.serverPools[0].PutObject(ctx, bucket, object, data, opts)
+		if err == nil && recovery && !isMinioMetaBucketName(bucket) {
+			err = z.verifyRecovery(ctx, bucket, object, opts, 0, oi)
+		}
+		return oi, err
 	}
 
 	// Data movement and metadata rewrites choose and retire copies under
@@ -1413,7 +1438,7 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		opts.CheckPrecondFn = nil
 	}
 
-	idx, err := z.preparePutObject(ctx, bucket, object, data.Size(), &opts, checkCurrent)
+	idx, recovery, err := z.preparePutObject(ctx, bucket, object, data.Size(), &opts, checkCurrent)
 	if err != nil {
 		return ObjectInfo{}, err
 	}
@@ -1436,6 +1461,17 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 			if z.IsSuspended(idx) || z.IsPoolRebalancing(idx) {
 				return lkctx.Context(), SlowDown{}
 			}
+			if recovery {
+				// The upload body was staged outside the lock. Recheck the
+				// recovery target before publishing any part of the repair.
+				target, stillNeeded, lookupErr := z.getWritePoolIdxWithOpts(lkctx.Context(), bucket, object, data.Size(), ObjectOptions{NoLock: true, putLookup: true})
+				if lookupErr != nil {
+					return lkctx.Context(), lookupErr
+				}
+				if !stillNeeded || target != idx {
+					return lkctx.Context(), SlowDown{}
+				}
+			}
 			if checkCurrent != nil {
 				err = checkCurrent(lkctx.Context())
 			}
@@ -1444,55 +1480,73 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 	}
 
 	oi, err := z.serverPools[idx].PutObject(ctx, bucket, object, data, opts)
+	if held != nil {
+		ctx = held.Context()
+	}
+	if err == nil && recovery {
+		locked := opts
+		locked.NoLock = true
+		err = z.verifyRecovery(ctx, bucket, object, locked, idx, oi)
+	}
 	if err == nil && opts.ReplicaLockReconcile && !opts.DataMovement {
-		if held != nil {
-			ctx = held.Context()
-		}
 		err = z.retireReplicaCopies(ctx, bucket, object, idx, oi)
 	}
 	return oi, err
 }
 
+// A recovery PUT is complete only if the ordinary read path now selects
+// the version just written. A failed verification must never undo the write.
+func (z *erasureServerPools) verifyRecovery(ctx context.Context, bucket, object string, opts ObjectOptions, idx int, written ObjectInfo) error {
+	latest, current, err := z.getLatestObjectInfoWithIdx(ctx, bucket, object, ObjectOptions{
+		NoLock: opts.NoLock, NoAuditLog: true, Versioned: opts.Versioned, VersionSuspended: opts.VersionSuspended,
+	})
+	if err != nil || current != idx || latest.VersionID != written.VersionID || latest.ETag != written.ETag || !latest.ModTime.Equal(written.ModTime) {
+		return InsufficientReadQuorum{Bucket: bucket, Object: decodeDirObject(object), Err: errErasureReadQuorum, Type: RQInconsistentMeta}
+	}
+	return nil
+}
+
 // preparePutObject selects the destination and rejects a failed condition
 // before reading the body. Unless the caller already holds the write lock,
 // this read lock covers only the lookup. Commit must check the condition again.
-func (z *erasureServerPools) preparePutObject(ctx context.Context, bucket, object string, size int64, opts *ObjectOptions, checkCurrent func(context.Context) error) (int, error) {
+func (z *erasureServerPools) preparePutObject(ctx context.Context, bucket, object string, size int64, opts *ObjectOptions, checkCurrent func(context.Context) error) (int, bool, error) {
 	if !opts.NoLock {
 		lk := z.NewNSLock(bucket, object)
 		held, err := lk.GetRLock(ctx, globalOperationTimeout)
 		if err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		defer unlockPutLookup(ctx, lk, held)
 		ctx = held.Context()
 	}
 	if checkCurrent != nil {
 		if err := checkCurrent(ctx); err != nil {
-			return -1, err
+			return -1, false, err
 		}
 	}
 	if opts.DataMovement {
 		resolve, err := z.checkDataMovementCopies(ctx, bucket, object, *opts)
 		if err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		opts.replicaObjectInfo = resolve
 		opts.ReplicaLockReconcile = true
 	}
 
 	var idx int
+	var recovery bool
 	var err error
 	if isMinioMetaBucketName(bucket) {
 		idx, err = z.metaWritePool(ctx, bucket, object, size, opts)
 	} else {
-		idx, err = z.getWritePoolIdx(ctx, bucket, object, size, true)
+		idx, recovery, err = z.getWritePoolIdxWithOpts(ctx, bucket, object, size, ObjectOptions{NoLock: true, putLookup: !opts.DataMovement})
 	}
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 
 	if opts.DataMovement && idx == opts.SrcPoolIdx {
-		return -1, DataMovementOverwriteErr{
+		return -1, false, DataMovementOverwriteErr{
 			Bucket:    bucket,
 			Object:    object,
 			VersionID: opts.VersionID,
@@ -1509,7 +1563,7 @@ func (z *erasureServerPools) preparePutObject(ctx context.Context, bucket, objec
 	if !opts.NoLock && opts.CheckPrecondFn != nil {
 		err = z.serverPools[idx].getHashedSet(object).checkPutObject(ctx, bucket, object, *opts, nil)
 	}
-	return idx, err
+	return idx, recovery, err
 }
 
 func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, objectPrefix bool) error {

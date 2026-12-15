@@ -138,8 +138,8 @@ jobs:
       - name: Run logger target lifecycle tests under race detector
         run: go test -race ./cmd -run '^TestDynamicWebhookOutlivesConfigContext' -count=1 -timeout=5m
 
-      - name: Compile deferred consistency diagnostics
-        run: go test -tags kqueue,dev,consistency_strict ./cmd -run '^$'
+      - name: Run storage consistency regressions under race detector
+        run: go test -race -tags kqueue,dev ./cmd -run '^Test(Mutation|Strict|Pools(Minority|Read|Recovery)|ReadGeneration|RenameCancellation|ReviewFastRead|PutObjectGeneration|LatestReadWithOfflineVersionHistory|NewerVersionQuorum)' -count=1 -timeout=10m
 
   crosscompile:
     name: Cross Compile

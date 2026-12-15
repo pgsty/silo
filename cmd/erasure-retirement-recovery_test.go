@@ -662,7 +662,9 @@ func TestInterruptedMultipartDeletionPreservesNewVersion(t *testing.T) {
 			if mode != "disconnected-peer" {
 				cancel()
 			}
-			err = d.WriteMetadata(ctx, "", bucket, key, newVersion)
+			// Inject the on-disk change below the per-key guard. A regular
+			// writer now waits for the paused delete to leave this path.
+			err = d.storage.writeMetadata(ctx, "", bucket, key, newVersion)
 			close(pause.release)
 			if err != nil {
 				t.Fatal(err)

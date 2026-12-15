@@ -1,8 +1,3 @@
-//go:build consistency_strict
-
-// Preserved diagnostic for the deferred strict-read policy. This is not a
-// maintenance release gate; failures record intentionally unresolved risks.
-
 // Copyright (c) 2026 Feng Ruohang
 //
 // This file is part of Silo Object Storage.
@@ -63,6 +58,8 @@ func TestReadGenerationConflictIsNotAbsence(t *testing.T) {
 
 func TestPoolsReadGenerationConflictDoesNotExposeOldValue(t *testing.T) {
 	z, bucket := consistencyPools(t)
+	// The newest generation in the positive control tolerates three stale disks.
+	setTestStandardParity(t, 4)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	router := initTestAPIEndPoints(z, []string{"GetObject", "HeadObject"})

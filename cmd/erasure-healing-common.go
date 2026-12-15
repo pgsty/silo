@@ -308,7 +308,7 @@ func listObjectModtimes(partsMetadata []FileInfo, errs []error) (modTimes []time
 
 func filterOnlineDisksInplace(fi FileInfo, partsMetadata []FileInfo, onlineDisks []StorageAPI) {
 	for i, meta := range partsMetadata {
-		if fi.XLV1 == meta.XLV1 {
+		if sameVersionData(fi, meta) {
 			continue
 		}
 		onlineDisks[i] = nil

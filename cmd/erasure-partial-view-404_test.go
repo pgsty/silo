@@ -85,6 +85,7 @@ func newPartialView(t *testing.T, state versioning.State) *partialView {
 	if er.setDriveCount != 8 || er.defaultParityCount != 4 {
 		t.Fatalf("want EC 4+4 on 8 drives, got %d drives parity %d", er.setDriveCount, er.defaultParityCount)
 	}
+	setTestStandardParity(t, er.defaultParityCount)
 	p := &partialView{restoreTest: r, er: er, original: er.getDisks, all: er.getDisks()}
 	t.Cleanup(func() { er.getDisks = p.original })
 	return p
@@ -274,9 +275,9 @@ func TestPartialViewControls(t *testing.T) {
 	}
 }
 
-// Upstream behavior that must stay: when every drive answered and no
-// metadata reaches read quorum, the object is reported missing (#20522).
-func TestAllDrivesAnsweredInconsistentStays404(t *testing.T) {
+// A complete view can still be contradictory. Returning 404 here lets
+// clients or mirrors mistake an unresolved object for a deletion.
+func TestAllDrivesAnsweredInconsistentIsRetryable(t *testing.T) {
 	wipe := func(p *partialView, positions ...int) {
 		for _, i := range positions {
 			if err := p.all[i].Delete(t.Context(), p.bucket, p.object, DeleteOptions{Recursive: true, Immediate: true}); err != nil {
@@ -296,9 +297,8 @@ func TestAllDrivesAnsweredInconsistentStays404(t *testing.T) {
 			t.Fatalf("drive states %s, want %s", got, want)
 		}
 		_, getErr, headErr := p.getAndHead()
-		if !isErrObjectNotFound(getErr) || !isErrObjectNotFound(headErr) {
-			t.Errorf("GET err=%v HEAD err=%v, want ObjectNotFound", getErr, headErr)
-		}
+		wantRetryable(t, "GET", getErr)
+		wantRetryable(t, "HEAD", headErr)
 	})
 	t.Run("unversioned-overwrite", func(t *testing.T) {
 		p := newPartialView(t, "")
@@ -308,8 +308,7 @@ func TestAllDrivesAnsweredInconsistentStays404(t *testing.T) {
 		p.seeAll()
 		wipe(p, 0, 1)
 		_, getErr, headErr := p.getAndHead()
-		if !isErrObjectNotFound(getErr) || !isErrObjectNotFound(headErr) {
-			t.Errorf("GET err=%v HEAD err=%v, want ObjectNotFound", getErr, headErr)
-		}
+		wantRetryable(t, "GET", getErr)
+		wantRetryable(t, "HEAD", headErr)
 	})
 }

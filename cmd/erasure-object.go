@@ -125,6 +125,11 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 	if err != nil {
 		return oi, toObjectErr(err, srcBucket, srcObject)
 	}
+	if etag == "" {
+		if err := checkObjectGenerationQuorum(fi, metaArr, errs); err != nil {
+			return oi, toObjectErr(err, srcBucket, srcObject)
+		}
+	}
 	if fi.Deleted {
 		if srcOpts.VersionID == "" {
 			return oi, toObjectErr(errFileNotFound, srcBucket, srcObject)
@@ -696,10 +701,13 @@ func pickLatestQuorumFilesInfo(ctx context.Context, rawFileInfos []RawFileInfo, 
 	readQuorum := (len(rawFileInfos) + 1) / 2
 	meta := &xlMetaV2{versions: mergeXLV2Versions(readQuorum, false, 1, metadataShallowVersions...)}
 	lfi, err := meta.ToFileInfo(bucket, object, "", inclFreeVers, true)
+	if err == nil && newerVersionMayReachQuorum(meta.versions, metadataShallowVersions, readQuorum, unansweredDrives(errs)) {
+		err = errErasureReadQuorum
+	}
 	if err != nil {
-		// No version in quorum proves absence only when every drive answered.
-		// Otherwise a drive holding a version keeps the read retryable.
-		partial := errors.Is(err, errFileNotFound) && !allDrivesAnswered(errs)
+		// A set of mutually conflicting live manifests is not evidence
+		// of absence, even if all the drives answered.
+		partial := errors.Is(err, errFileNotFound)
 		for i := range errs {
 			if errs[i] == nil {
 				errs[i] = err
@@ -754,12 +762,60 @@ func pickLatestQuorumFilesInfo(ctx context.Context, rawFileInfos []RawFileInfo, 
 // in getObjectFileInfo; unreachable ones return errDiskNotFound or a
 // transport error.
 func allDrivesAnswered(errs []error) bool {
+	return unansweredDrives(errs) == 0
+}
+
+func unansweredDrives(errs []error) (n int) {
 	for _, err := range errs {
 		if err != nil && !IsErr(err, errFileNotFound, errFileVersionNotFound, errFileCorrupt, errVolumeNotFound) {
-			return false
+			n++
 		}
 	}
-	return true
+	return n
+}
+
+// A quorum of historical copies proves that a version is readable, not
+// that it is current. If missing drives could still put a newer version
+// or delete marker in quorum, a latest read must retry. Leave explicit
+// version reads and competing copies of the same version unchanged.
+func newerVersionMayReachQuorum(merged []xlMetaV2ShallowVersion, streams [][]xlMetaV2ShallowVersion, quorum, missing int) bool {
+	if missing == 0 {
+		return false
+	}
+	i := slices.IndexFunc(merged, func(v xlMetaV2ShallowVersion) bool { return !v.header.FreeVersion() })
+	if i < 0 {
+		return false
+	}
+	selected := merged[i].header
+	type generation struct {
+		id       [16]byte
+		kind     VersionType
+		nullTime int64
+	}
+	var counts map[generation]int
+	for _, stream := range streams {
+		for _, v := range stream {
+			h := v.header
+			if h.ModTime < selected.ModTime {
+				break
+			}
+			if h.FreeVersion() || h.VersionID == selected.VersionID || !h.sortsBefore(selected) {
+				continue
+			}
+			key := generation{id: h.VersionID, kind: h.Type}
+			if h.VersionID == [16]byte{} {
+				key.nullTime = h.ModTime
+			}
+			if counts == nil {
+				counts = make(map[generation]int)
+			}
+			counts[key]++
+			if counts[key]+missing >= quorum {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasVersion reports whether a drive's xl.meta holds a version a read can
@@ -844,7 +900,7 @@ func (er erasureObjects) readListingFileInfo(ctx context.Context, bucket, object
 	}
 	_, modTime, etag := listOnlineDisks(disks, meta, errs, quorum)
 	fi, err := pickValidFileInfo(ctx, meta, modTime, etag, quorum)
-	if err != nil || (!fi.Deleted && len(fi.Erasure.Distribution) != len(disks)) {
+	if err != nil || (etag == "" && checkObjectGenerationQuorum(fi, meta, errs) != nil) || (!fi.Deleted && len(fi.Erasure.Distribution) != len(disks)) {
 		return FileInfo{}, false, listingReadQuorumError(bucket, object)
 	}
 	return fi, false, nil
@@ -862,7 +918,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		errs[i] = errDiskOngoingReq
 	}
 
-	done := make(chan bool, er.setDriveCount)
+	done := make(chan struct{}, er.setDriveCount)
 	disks := er.getDisks()
 
 	ropts := ReadOptions{
@@ -884,11 +940,11 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		wg := sync.WaitGroup{}
 		for i, disk := range disks {
 			if disk == nil {
-				done <- false
+				done <- struct{}{}
 				continue
 			}
 			if !disk.IsOnline() {
-				done <- false
+				done <- struct{}{}
 				continue
 			}
 			wg.Add(1)
@@ -917,7 +973,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 				metaArr[i], errs[i] = fi, err
 				rw.Unlock()
 
-				done <- err == nil
+				done <- struct{}{}
 			}(i, disk)
 		}
 
@@ -965,7 +1021,6 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		}
 	}()
 
-	validResp := 0
 	totalResp := 0
 
 	// minDisks value is only to reduce the number of calls
@@ -1002,6 +1057,11 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 			return FileInfo{}, nil, nil, time.Time{}, "", err
 		}
 
+		if etag == "" {
+			if err := checkObjectGenerationQuorum(fi, metaArr, errs); err != nil {
+				return FileInfo{}, nil, nil, time.Time{}, "", err
+			}
+		}
 		onlineMeta := make([]FileInfo, len(metaArr))
 		for i, disk := range onlineDisks {
 			if disk != nil {
@@ -1021,11 +1081,8 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		err         error
 	)
 
-	for success := range done {
+	for range done {
 		totalResp++
-		if success {
-			validResp++
-		}
 
 		if totalResp >= minDisks && opts.FastGetObjInfo {
 			rw.Lock()
@@ -1040,32 +1097,29 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 			}
 		}
 
+		// A fast positive answer could miss a newer copy or a tag update.
 		if totalResp < er.setDriveCount {
-			if !opts.FastGetObjInfo {
-				continue
-			}
-			if validResp < minDisks {
-				continue
-			}
+			continue
 		}
 
 		rw.Lock()
-		if opts.metaEvidence != nil && totalResp == er.setDriveCount {
+		if opts.metaEvidence != nil {
 			opts.metaEvidence.record(errs)
 		}
-		if opts.VersionID == "" && totalResp == er.setDriveCount {
+		if opts.VersionID == "" && !uniformLatestVersion(metaArr, errs) {
 			// Keep the selected version's metadata and errors together so quorum
 			// checks and dangling cleanup use the same version.
 			metaArr, errs = pickLatestQuorumFilesInfo(ctx, rawArr, errs, bucket, object, readData, opts.InclFreeVersions)
 		}
 		fi, onlineMeta, onlineDisks, modTime, etag, err = calcQuorum(metaArr, errs)
 		rw.Unlock()
-		if err == nil && (fi.InlineData() || len(fi.Data) > 0) {
-			break
-		}
+		break
 	}
 
 	if err != nil {
+		if q, ok := err.(InsufficientReadQuorum); ok && q.Type == RQInconsistentMeta {
+			return fi, nil, nil, toObjectErr(err, bucket, object)
+		}
 		// We can only look for dangling if we received all the responses, if we did
 		// not we simply ignore it, since we can't tell for sure if its dangling object.
 		if totalResp == er.setDriveCount && shouldCheckForDangling(err, errs, bucket) {
@@ -1076,18 +1130,6 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 				} else {
 					err = errFileNotFound
 				}
-			}
-		}
-		// when we have insufficient read quorum and inconsistent metadata return
-		// file not found, since we can't possibly have a way to recover this object
-		// anyway. That holds only when every drive answered: a drive that is
-		// offline or not yet reconnected may hold the copies that make quorum,
-		// and a 404 for an existing object is final to clients.
-		if v, ok := err.(InsufficientReadQuorum); ok && v.Type == RQInconsistentMeta && allDrivesAnswered(errs) {
-			if opts.VersionID != "" {
-				err = errFileVersionNotFound
-			} else {
-				err = errFileNotFound
 			}
 		}
 		return fi, nil, nil, toObjectErr(err, bucket, object)
