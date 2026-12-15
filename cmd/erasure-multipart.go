@@ -1198,6 +1198,11 @@ func (er erasureObjects) ListObjectParts(ctx context.Context, bucket, object, up
 
 	count := maxParts
 	for _, objPart := range objParts {
+		// Cleanup can race the directory listing. A missing part's error
+		// record must never reach the client as an empty, zero-byte part.
+		if objPart.Error != "" {
+			return ListPartsInfo{}, toObjectErr(errErasureReadQuorum, bucket, object)
+		}
 		result.Parts = append(result.Parts, PartInfo{
 			PartNumber:        objPart.Number,
 			LastModified:      objPart.ModTime,
@@ -1246,53 +1251,30 @@ func readParts(ctx context.Context, disks []StorageAPI, bucket string, partMetaP
 
 	partInfosInQuorum := make([]ObjectPartInfo, len(partMetaPaths))
 	for pidx := range partMetaPaths {
-		// Each disk contributes one vote per part, keyed by ETag on
-		// success or by the part's metadata path on failure.
-		partMetaQuorumMap := make(map[string]int, len(disks))
-		var pinfos []*ObjectPartInfo
-		for idx := range disks {
-			if len(objectPartInfos[idx]) != len(partMetaPaths) {
-				partMetaQuorumMap[partMetaPaths[pidx]]++
+		// Only an actual part can vote. Missing records must not beat a
+		// readable half-set. Two different ETags tied at quorum are ambiguous.
+		counts := make(map[string]int, len(disks))
+		var winner *ObjectPartInfo
+		var best int
+		var tied bool
+		for _, parts := range objectPartInfos {
+			if len(parts) != len(partMetaPaths) {
 				continue
 			}
-
-			pinfo := objectPartInfos[idx][pidx]
-			if pinfo != nil && pinfo.ETag != "" {
-				pinfos = append(pinfos, pinfo)
-				partMetaQuorumMap[pinfo.ETag]++
+			part := parts[pidx]
+			if part == nil || part.Error != "" || part.ETag == "" || part.Number != partNumbers[pidx] {
 				continue
 			}
-			partMetaQuorumMap[partMetaPaths[pidx]]++
-		}
-
-		var maxQuorum int
-		var maxETag string
-		var maxPartMeta string
-		for etag, quorum := range partMetaQuorumMap {
-			if maxQuorum < quorum {
-				maxQuorum = quorum
-				maxETag = etag
-				maxPartMeta = etag
-			}
-		}
-		// found is a representative ObjectPartInfo which either has the maximally occurring ETag or an error.
-		var found *ObjectPartInfo
-		for _, pinfo := range pinfos {
-			if pinfo == nil {
-				continue
-			}
-			if maxETag != "" && pinfo.ETag == maxETag {
-				found = pinfo
-				break
-			}
-			if pinfo.ETag == "" && maxPartMeta != "" && path.Base(maxPartMeta) == fmt.Sprintf("part.%d.meta", pinfo.Number) {
-				found = pinfo
-				break
+			counts[part.ETag]++
+			if n := counts[part.ETag]; n > best {
+				winner, best, tied = part, n, false
+			} else if n == best {
+				tied = true
 			}
 		}
 
-		if found != nil && found.ETag != "" && partMetaQuorumMap[maxETag] >= readQuorum {
-			partInfosInQuorum[pidx] = *found
+		if winner != nil && !tied && best >= readQuorum {
+			partInfosInQuorum[pidx] = *winner
 			continue
 		}
 		partInfosInQuorum[pidx] = ObjectPartInfo{
