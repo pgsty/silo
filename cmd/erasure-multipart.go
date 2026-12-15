@@ -1153,16 +1153,16 @@ func (er erasureObjects) ListObjectParts(ctx context.Context, bucket, object, up
 
 	// List parts in quorum
 	partNums, err := er.listParts(ctx, onlineDisks, partPath, readQuorum)
-	if err != nil {
-		// This means that fi.DataDir, is not yet populated so we
-		// return an empty response.
-		if errors.Is(err, errFileNotFound) {
-			return result, nil
-		}
+	if err != nil && !errors.Is(err, errFileNotFound) {
 		return result, toObjectErr(err, bucket, object, uploadID)
 	}
 
 	if len(partNums) == 0 {
+		// Both a new upload and an upload retired during the directory
+		// scan can lack a part directory. Only the former is an empty page.
+		if _, _, err = er.checkUploadIDExists(ctx, bucket, object, uploadID, false); err != nil {
+			return ListPartsInfo{}, toObjectErr(err, bucket, object, uploadID)
+		}
 		return result, nil
 	}
 

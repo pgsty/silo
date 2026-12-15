@@ -93,3 +93,50 @@ func TestListPartsMetadataQuorum(t *testing.T) {
 		})
 	}
 }
+
+// Expire the fixture after the first upload lookup, before listing its parts.
+type expiredListingDisk struct {
+	StorageAPI
+	upload string
+}
+
+func (d expiredListingDisk) ListDir(ctx context.Context, orig, volume, dir string, count int) ([]string, error) {
+	if volume == minioMetaMultipartBucket && d.upload != "" {
+		if err := d.Delete(ctx, volume, d.upload, DeleteOptions{Recursive: true}); err != nil {
+			return nil, err
+		}
+	}
+	return d.StorageAPI.ListDir(ctx, orig, volume, dir, count)
+}
+func TestListPartsExpiryDuringLookup(t *testing.T) {
+	z, set, bucket := multipartListingFixture(t)
+	ctx := t.Context()
+	mp, err := z.NewMultipartUpload(ctx, bucket, "a", ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func() (ListPartsInfo, error) {
+		return z.ListObjectParts(ctx, bucket, "a", mp.UploadID, 0, 10, ObjectOptions{})
+	}
+	if page, err := list(); err != nil || len(page.Parts) != 0 {
+		t.Fatalf("new upload: %v, %v", page.Parts, err)
+	}
+	reader := mustGetPutObjReader(t, bytes.NewReader([]byte("x")), 1, "", "")
+	if _, err = z.PutObjectPart(ctx, bucket, "a", mp.UploadID, 1, reader, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	original := set.getDisks
+	dir := set.getUploadIDDir(bucket, "a", mp.UploadID)
+	set.getDisks = func() []StorageAPI {
+		disks := append([]StorageAPI(nil), original()...)
+		for i, d := range disks {
+			disks[i] = expiredListingDisk{StorageAPI: d, upload: dir}
+		}
+		return disks
+	}
+	defer func() { set.getDisks = original }()
+	_, err = list()
+	if _, ok := err.(InvalidUploadID); !ok {
+		t.Fatalf("expired upload returned %v, want NoSuchUpload", err)
+	}
+}
