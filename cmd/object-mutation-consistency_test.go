@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/minio/minio/internal/cachevalue"
-	"github.com/minio/minio/internal/config/drive"
 	"github.com/minio/minio/internal/config/storageclass"
 	xhttp "github.com/minio/minio/internal/http"
 )
@@ -467,12 +466,13 @@ func TestMutationDeleteJoinsNestedWorker(t *testing.T) {
 		return DiskInfo{Used: 100, Free: 100, UsedInodes: 100, FreeInodes: 100}, nil
 	})
 	defer func() { disk.storage.diskInfoCache = oldCache }()
-	oldTimeout := globalDriveConfig.GetMaxTimeout()
-	globalDriveConfig.Update(drive.Config{MaxTimeout: 1200 * time.Millisecond})
-	defer globalDriveConfig.Update(drive.Config{MaxTimeout: oldTimeout})
+	// Limit only the stalled deletion. The independent writer and readback
+	// must retain their normal disk timeouts, including under -race.
+	deleteCtx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- disk.Delete(t.Context(), bucket, object, DeleteOptions{Recursive: true})
+		done <- disk.Delete(deleteCtx, bucket, object, DeleteOptions{Recursive: true})
 	}()
 	select {
 	case <-entered:
