@@ -37,7 +37,7 @@ func checkHealth(w http.ResponseWriter) ObjectLayer {
 		return nil
 	}
 
-	if !globalBucketMetadataSys.Initialized() {
+	if globalBucketMetadataSys == nil || !globalBucketMetadataSys.Initialized() {
 		w.Header().Set(xhttp.MinIOServerStatus, "bucket-metadata-offline")
 		writeResponse(w, http.StatusServiceUnavailable, nil, mimeNone)
 		return nil
@@ -130,11 +130,33 @@ func ClusterReadCheckHandler(w http.ResponseWriter, r *http.Request) {
 // It also checks whether the KMS is available and whether etcd is reachable,
 // if configured.
 func ReadinessCheckHandler(w http.ResponseWriter, r *http.Request) {
-	if objLayer := newObjectLayerFn(); objLayer == nil {
-		w.Header().Set(xhttp.MinIOServerStatus, unavailable) // Service not initialized yet
-	}
+	// Peer probes establish the connections needed for startup itself.
 	if r.Header.Get(xhttp.MinIOPeerCall) != "" {
+		if newObjectLayerFn() == nil {
+			w.Header().Set(xhttp.MinIOServerStatus, unavailable)
+		}
 		writeResponse(w, http.StatusOK, nil, mimeNone)
+		return
+	}
+
+	obj := checkHealth(w)
+	if obj == nil {
+		return
+	}
+	frozen, _ := globalServiceFreeze.Load().(chan struct{})
+	pools, _ := obj.(*erasureServerPools)
+	var reason string
+	switch {
+	case frozen != nil:
+		reason = "frozen"
+	case !globalIAMSys.Ready():
+		reason = "iam-loading"
+	case pools != nil && !pools.localQuorumReady():
+		reason = "storage-offline"
+	}
+	if reason != "" {
+		w.Header().Set(xhttp.MinIOServerStatus, reason)
+		writeResponse(w, http.StatusServiceUnavailable, nil, mimeNone)
 		return
 	}
 
