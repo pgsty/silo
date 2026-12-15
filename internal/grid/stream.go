@@ -86,6 +86,12 @@ func (s *Stream) Results(next func(b []byte) error) (err error) {
 		case resp, ok := <-s.responses:
 			if !ok {
 				done = true
+				// The mux may have canceled the stream and closed the
+				// channel before this select ran. Preserve the cause
+				// whichever case won, including a remote handler error.
+				if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, errStreamEOF) {
+					return cause
+				}
 				return nil
 			}
 			if resp.Err != nil {
