@@ -127,6 +127,8 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - Use Go 1.27.5, silo-pkg v3.17.4, x/crypto v0.61.0 and x/net v0.65.0.
   Keep the upstream minio-go SDK at `e5ff8843d678`. Align the standalone
   debugging modules with the server where they share dependencies.
+- Update NKeys to v0.5.1 for NATS notifications. Test against NATS Server
+  v2.15.4 with jwt/v2 v2.9.1.
 - Use klauspost/compress v1.21.0 for consistent S2 short-write errors.
   Update pgzip to v1.3.1 so S3 Select and Snowball accept gzip streams
   with a header checksum covering optional fields.
