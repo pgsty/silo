@@ -166,7 +166,7 @@ func TestCleanupStaleUploadsOnDisk(t *testing.T) {
 			if err := os.Chtimes(filepath.Dir(uploadDir), modTime, modTime); err != nil {
 				t.Fatal(err)
 			}
-			erasureObjects{}.cleanupStaleUploadsOnDisk(t.Context(), disk)
+			erasureObjects{}.cleanupStaleUploadsOnDisk(t.Context(), disk, nil)
 			if disk.reads != tc.wantReads {
 				t.Errorf("ReadVersion calls = %d, want %d", disk.reads, tc.wantReads)
 			}
@@ -199,7 +199,7 @@ func TestCleanupStaleUploadsEmptyHashDirectory(t *testing.T) {
 			if err := os.Chtimes(shaDir, modTime, modTime); err != nil {
 				t.Fatal(err)
 			}
-			erasureObjects{}.cleanupStaleUploadsOnDisk(t.Context(), disk)
+			erasureObjects{}.cleanupStaleUploadsOnDisk(t.Context(), disk, nil)
 			if _, err := os.Stat(shaDir); !os.IsNotExist(err) {
 				t.Fatalf("empty hash directory must be removed regardless of age: %v", err)
 			}
@@ -224,7 +224,7 @@ func TestCleanupStaleUploadsSharedHashDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	erasureObjects{}.cleanupStaleUploadsOnDisk(t.Context(), disk)
+	erasureObjects{}.cleanupStaleUploadsOnDisk(t.Context(), disk, nil)
 	if _, err := os.Stat(filepath.Join(shaDir, expiredID)); !os.IsNotExist(err) {
 		t.Errorf("expired upload must be removed: %v", err)
 	}

@@ -533,6 +533,14 @@ func (s *erasureSets) cleanupStaleUploads(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			policies := globalBucketMetadataSys
+			if policies == nil || !policies.Initialized() {
+				break
+			}
+			// One cache check per pool and sweep, never per disk or upload.
+			if !policies.needsUploadIdentity() {
+				policies = nil
+			}
 			var wg sync.WaitGroup
 			for _, set := range s.sets {
 				wg.Add(1)
@@ -541,7 +549,7 @@ func (s *erasureSets) cleanupStaleUploads(ctx context.Context) {
 					if set == nil {
 						return
 					}
-					set.cleanupStaleUploads(ctx)
+					set.cleanupStaleUploads(ctx, policies)
 				}(set)
 			}
 			wg.Wait()

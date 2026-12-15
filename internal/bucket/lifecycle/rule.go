@@ -33,17 +33,17 @@ const (
 
 // Rule - a rule for lifecycle configuration.
 type Rule struct {
-	XMLName             xml.Name            `xml:"Rule"`
-	ID                  string              `xml:"ID,omitempty"`
-	Status              Status              `xml:"Status"`
-	Filter              Filter              `xml:"Filter,omitempty"`
-	Prefix              Prefix              `xml:"Prefix,omitempty"`
-	Expiration          Expiration          `xml:"Expiration,omitempty"`
-	Transition          Transition          `xml:"Transition,omitempty"`
-	DelMarkerExpiration DelMarkerExpiration `xml:"DelMarkerExpiration,omitempty"`
-	// FIXME: add a type to catch unsupported AbortIncompleteMultipartUpload AbortIncompleteMultipartUpload `xml:"AbortIncompleteMultipartUpload,omitempty"`
-	NoncurrentVersionExpiration NoncurrentVersionExpiration `xml:"NoncurrentVersionExpiration,omitempty"`
-	NoncurrentVersionTransition NoncurrentVersionTransition `xml:"NoncurrentVersionTransition,omitempty"`
+	XMLName                        xml.Name                        `xml:"Rule"`
+	ID                             string                          `xml:"ID,omitempty"`
+	Status                         Status                          `xml:"Status"`
+	Filter                         Filter                          `xml:"Filter,omitempty"`
+	Prefix                         Prefix                          `xml:"Prefix,omitempty"`
+	Expiration                     Expiration                      `xml:"Expiration,omitempty"`
+	Transition                     Transition                      `xml:"Transition,omitempty"`
+	DelMarkerExpiration            DelMarkerExpiration             `xml:"DelMarkerExpiration,omitempty"`
+	AbortIncompleteMultipartUpload *AbortIncompleteMultipartUpload `xml:"AbortIncompleteMultipartUpload,omitempty"`
+	NoncurrentVersionExpiration    NoncurrentVersionExpiration     `xml:"NoncurrentVersionExpiration,omitempty"`
+	NoncurrentVersionTransition    NoncurrentVersionTransition     `xml:"NoncurrentVersionTransition,omitempty"`
 }
 
 var (
@@ -174,7 +174,14 @@ func (r Rule) Validate() error {
 	if (!r.Filter.Tag.IsEmpty() || len(r.Filter.And.Tags) != 0) && !r.DelMarkerExpiration.Empty() {
 		return errInvalidRuleDelMarkerExpiration
 	}
-	if !r.Expiration.set && !r.Transition.set && !r.NoncurrentVersionExpiration.set && !r.NoncurrentVersionTransition.set && r.DelMarkerExpiration.Empty() {
+	if a := r.AbortIncompleteMultipartUpload; a != nil {
+		// Uploads do not yet have a final object size or object tags.
+		if a.DaysAfterInitiation <= 0 || !r.Filter.Tag.IsEmpty() || r.Filter.tagSet || !r.Filter.And.isEmpty() || r.Filter.andSet ||
+			r.Filter.ObjectSizeGreaterThan != 0 || r.Filter.ObjectSizeLessThan != 0 {
+			return errXMLNotWellFormed
+		}
+	}
+	if r.AbortIncompleteMultipartUpload == nil && !r.Expiration.set && !r.Transition.set && !r.NoncurrentVersionExpiration.set && !r.NoncurrentVersionTransition.set && r.DelMarkerExpiration.Empty() {
 		return errXMLNotWellFormed
 	}
 	return nil
@@ -183,12 +190,13 @@ func (r Rule) Validate() error {
 // CloneNonTransition - returns a clone of the object containing non transition rules
 func (r Rule) CloneNonTransition() Rule {
 	return Rule{
-		XMLName:                     r.XMLName,
-		ID:                          r.ID,
-		Status:                      r.Status,
-		Filter:                      r.Filter,
-		Prefix:                      r.Prefix,
-		Expiration:                  r.Expiration,
-		NoncurrentVersionExpiration: r.NoncurrentVersionExpiration,
+		XMLName:                        r.XMLName,
+		ID:                             r.ID,
+		Status:                         r.Status,
+		Filter:                         r.Filter,
+		Prefix:                         r.Prefix,
+		Expiration:                     r.Expiration,
+		AbortIncompleteMultipartUpload: r.AbortIncompleteMultipartUpload,
+		NoncurrentVersionExpiration:    r.NoncurrentVersionExpiration,
 	}
 }

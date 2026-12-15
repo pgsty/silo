@@ -110,8 +110,7 @@ func (api objectAPIHandlers) PutBucketLifecycleHandler(w http.ResponseWriter, r 
 			updRule, ok := updatedRules[rl.ID]
 			// original rule had expiry that is no longer in the new config,
 			// or rule is present but missing expiration flags
-			if (!rl.Expiration.IsNull() || !rl.NoncurrentVersionExpiration.IsNull()) &&
-				(!ok || (updRule.Expiration.IsNull() && updRule.NoncurrentVersionExpiration.IsNull())) {
+			if rl.HasExpiry() && (!ok || !updRule.HasExpiry()) {
 				expiryRuleRemoved = true
 			}
 		}

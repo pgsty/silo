@@ -2123,7 +2123,7 @@ bucketsLoop:
 			var expLclCfg lifecycle.Lifecycle
 			expLclCfg.XMLName = meta.lifecycleConfig.XMLName
 			for _, rule := range meta.lifecycleConfig.Rules {
-				if !rule.Expiration.IsNull() || !rule.NoncurrentVersionExpiration.IsNull() {
+				if rule.HasExpiry() {
 					// copy the non transition details of the rule
 					expLclCfg.Rules = append(expLclCfg.Rules, rule.CloneNonTransition())
 				}
@@ -3970,7 +3970,7 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 				var expLclCfg lifecycle.Lifecycle
 				expLclCfg.XMLName = meta.lifecycleConfig.XMLName
 				for _, rule := range meta.lifecycleConfig.Rules {
-					if !rule.Expiration.IsNull() || !rule.NoncurrentVersionExpiration.IsNull() {
+					if rule.HasExpiry() {
 						// copy the non transition details of the rule
 						expLclCfg.Rules = append(expLclCfg.Rules, rule.CloneNonTransition())
 					}
@@ -4052,7 +4052,7 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 					updatedAt = *meta.lifecycleConfig.ExpiryUpdatedAt
 				}
 				for _, rule := range meta.lifecycleConfig.Rules {
-					if !rule.Expiration.IsNull() || !rule.NoncurrentVersionExpiration.IsNull() {
+					if rule.HasExpiry() {
 						// copy the non transition details of the rule
 						ruleData, err := xml.Marshal(rule.CloneNonTransition())
 						if err != nil {
@@ -5782,7 +5782,7 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 	// check if current expiry rules are there in new one. if not remove the expiration
 	// part of rule as they may have been removed from latest updated one
 	for id, rl := range rMap {
-		if !rl.Expiration.IsNull() || !rl.NoncurrentVersionExpiration.IsNull() {
+		if rl.HasExpiry() {
 			if _, ok := newRMap[id]; !ok {
 				// if rule getting removed was pure expiry rule (may be got to this site
 				// as part of replication of expiry rules), remove it. Otherwise remove
@@ -5791,6 +5791,7 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 					delete(rMap, id)
 				} else {
 					rl.Expiration = lifecycle.Expiration{}
+					rl.AbortIncompleteMultipartUpload = nil
 					rl.NoncurrentVersionExpiration = lifecycle.NoncurrentVersionExpiration{}
 					rMap[id] = rl
 				}

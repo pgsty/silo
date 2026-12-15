@@ -248,7 +248,7 @@ func pruneMultipartUpload(ctx context.Context, disks []StorageAPI, dir string, p
 }
 
 // Clean-up the old multipart uploads. Should be run in a Go routine.
-func (er erasureObjects) cleanupStaleUploads(ctx context.Context) {
+func (er erasureObjects) cleanupStaleUploads(ctx context.Context, policies *BucketMetadataSys) {
 	// run multiple cleanup's local to this server.
 	var wg sync.WaitGroup
 	for _, disk := range er.getLocalDisks() {
@@ -256,7 +256,7 @@ func (er erasureObjects) cleanupStaleUploads(ctx context.Context) {
 			wg.Add(1)
 			go func(disk StorageAPI) {
 				defer wg.Done()
-				er.cleanupStaleUploadsOnDisk(ctx, disk)
+				er.cleanupStaleUploadsOnDisk(ctx, disk, policies)
 			}(disk)
 		}
 	}
@@ -359,28 +359,17 @@ func extractModTimeFromUploadIDDir(uploadIDDir string) time.Time {
 }
 
 // Remove the old multipart uploads on the given disk.
-func (er erasureObjects) cleanupStaleUploadsOnDisk(ctx context.Context, disk StorageAPI) {
+func (er erasureObjects) cleanupStaleUploadsOnDisk(ctx context.Context, disk StorageAPI, policies *BucketMetadataSys) {
+	now, fallback := UTCNow(), globalAPIConfig.getStaleUploadsExpiry()
 	drivePath := disk.Endpoint().Path
 
 	readDirFn(pathJoin(drivePath, minioMetaMultipartBucket), func(shaDir string, typ os.FileMode) error {
 		hasSkippedUploads := false
 		readDirFn(pathJoin(drivePath, minioMetaMultipartBucket, shaDir), func(uploadIDDir string, typ os.FileMode) error {
 			uploadIDPath := pathJoin(shaDir, uploadIDDir)
-			modTime := extractModTimeFromUploadIDDir(uploadIDDir)
-			// Fallback for older uploads without time in the ID.
-			if modTime.IsZero() {
-				wait := deleteMultipartCleanupSleeper.Timer(ctx)
-				fi, err := disk.ReadVersion(ctx, "", minioMetaMultipartBucket, uploadIDPath, "", ReadOptions{})
-				if err != nil {
-					hasSkippedUploads = true
-					return nil
-				}
-				modTime = fi.ModTime
-				wait()
-			}
-			if time.Since(modTime) < globalAPIConfig.getStaleUploadsExpiry() {
+			if ctx.Err() != nil || !er.staleUpload(ctx, disk, policies, shaDir, uploadIDDir, now, fallback) {
 				hasSkippedUploads = true
-				return nil
+				return ctx.Err()
 			}
 			w := xioutil.NewDeadlineWorker(globalDriveConfig.GetMaxTimeout())
 			return w.Run(func() error {
