@@ -46,7 +46,12 @@ type Record struct {
 	KVS jstream.KVS
 
 	SelectFormat sql.SelectObjectFormat
+	fromArray    bool
 }
+
+// RootArrayElement marks an actual array row. A JSON object with a field
+// named "_1" must not be mistaken for the wrapper around an array.
+func (r *Record) RootArrayElement() bool { return r.fromArray }
 
 // Get - gets the value for a column name.
 func (r *Record) Get(name string) (*sql.Value, error) {
@@ -56,6 +61,7 @@ func (r *Record) Get(name string) (*sql.Value, error) {
 
 // Reset the record.
 func (r *Record) Reset() {
+	r.fromArray = false
 	if len(r.KVS) > 0 {
 		r.KVS = r.KVS[:0]
 	}
@@ -71,6 +77,7 @@ func (r *Record) Clone(dst sql.Record) sql.Record {
 		other.KVS = other.KVS[:0]
 	}
 	other.KVS = append(other.KVS, r.KVS...)
+	other.fromArray = r.fromArray
 	return other
 }
 
