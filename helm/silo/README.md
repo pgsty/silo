@@ -40,7 +40,9 @@ helm install silo ./helm/silo \
 The default server image is `docker.io/pgsty/silo` (which contains the `silo`
 server, `mcli`, and an `mc` client compatibility symlink, without a `minio`
 server binary). Post-install resource jobs use `mcImage` (`docker.io/pgsty/mc`)
-by default.
+by default. The job image follows the bundled mcli version, which can
+have a different tag from the server. Use the two tags in the target
+chart's values when updating a saved configuration.
 
 ## Compatibility contract
 
@@ -168,11 +170,13 @@ readinessProbe:
 Enable startup alongside liveness when a cold start may exceed the liveness
 failure window. Built-in probes use `minioAPIPort` and switch to HTTPS with
 `tls.enabled`.
-Kubelet skips certificate verification for HTTPS probes. Readiness includes
-configured KMS and etcd checks. Both endpoints can succeed while storage or IAM
-is loading. The distributed headless Service publishes peer addresses during
-bootstrap. Use cluster quorum checks for monitoring and a signed S3 write and
-readback when an application needs to verify object access.
+Kubelet skips certificate verification for HTTPS probes. Liveness can succeed
+during startup. Readiness waits for initial bucket and IAM loading, a thawed
+service and the local connections required for storage and lock quorums. It
+also checks the queue and configured KMS and etcd services. The distributed
+headless Service publishes peer addresses during bootstrap. Enable readiness
+for traffic routing. Verify signed S3 writes and reads through the application
+endpoint before switching production traffic.
 [Health check guide](https://silo.pgsty.com/operations/monitoring/healthcheck-probe/)
 
 All three probes default to disabled, including on upgrades with `--reuse-values`

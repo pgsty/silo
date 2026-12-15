@@ -1,6 +1,6 @@
 # Changelog
 
-## RELEASE.2026-12-15T07-00-00Z
+## RELEASE.2026-12-15T15-00-00Z
 
 Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
 Check [server releases](https://github.com/pgsty/silo/releases) and
@@ -15,9 +15,13 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   both sites and clients, then rebuild inventories from page one. Compare
   destination-only keys with independent records before resuming jobs.
   ([#396](https://github.com/pgsty/silo/pull/396))
-- The read quorum policy is unchanged. When different drives go offline
-  in succession, an older version can appear current. Restore availability
-  and verify the intended versions before copying disputed objects.
+- If the latest object or a mutable version is ambiguous, reads can return
+  HTTP 503. Restore the unavailable drives or pools and retry. A known,
+  immutable version can still be read when its history is verifiable.
+- Upgrade all storage peers before relying on the write preconditions.
+  Avoid concurrent writes during a mixed-version cutover. After a timeout,
+  check the current version before retrying. Run a fresh mirror dry run in
+  each direction before enabling automatic removal.
 - If the backend policy restricts probes to the exact key `probeobject`,
   allow writes, reads and deletes on `probeobject-*` under the configured
   tier prefix. Unversioned buckets need no additional API permissions.
@@ -35,6 +39,18 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   `retainUntil` individually fail without invalidating successful entries.
 
 ### Storage, listings and replication
+
+- Serialize publication and cleanup of the same key on each drive. Match
+  the observed manifest on distributed commits and verify rollback ownership.
+  Reconcile lost acknowledgements before undoing a minority write.
+- Wait for local write and lock quorums, bucket and IAM startup and service
+  availability before advertising readiness. Liveness remains independent.
+- Checkpoint decommission progress before source retirement. After a
+  restart, count only verified moves. Keep the source attached until the
+  administrative status is complete and destination data has been verified.
+- Honor prefix-based `AbortIncompleteMultipartUpload` rules in the existing
+  cleanup sweep. A matching rule overrides the global stale upload timeout.
+  Query JSON document arrays with explicit S3 Select wildcards.
 
 - Rewriting `xl.meta` and pruning abandoned inline data now sync a staged
   replacement before renaming it. A failed staging write preserves the
@@ -116,11 +132,12 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   with a header checksum covering optional fields.
   Build static curl 8.24.0 and refresh the Go, UBI 9 and BusyBox image
   digests. Update release tooling and validate charts with Helm v4.3.3.
-- Embed Console v2.8.3 (`1969d10dc094`) and select mcli 20261215070000
+- Embed Console v2.8.4 (`c649106861be`) and select mcli 20261215070000
   (`0ae7c5d15b34`) in the module graph. Pin the matching Linux mcli
   archives for container builds.
-- Helm chart 7.3.1 selects SILO and mcli `RELEASE.2026-12-15T07-00-00Z`
-  by default.
+- Helm chart 7.3.2 selects Server `RELEASE.2026-12-15T15-00-00Z`
+  and mcli `RELEASE.2026-12-15T07-00-00Z`. The Console worker can process a late
+  usage listing page without extending the total scan timeout.
 
 ## RELEASE.2026-12-07T07-00-00Z
 
