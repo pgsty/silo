@@ -18,7 +18,13 @@
 package cmd
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	etcd "go.etcd.io/etcd/client/v3"
 )
 
 func TestExtractPrefixAndSuffix(t *testing.T) {
@@ -37,4 +43,65 @@ func TestExtractPrefixAndSuffix(t *testing.T) {
 			t.Errorf("unexpected result on test[%v]: expected[%s] but had [%s]", i, test.expected, result)
 		}
 	}
+}
+
+type iamTestWatcher struct {
+	etcd.Watcher
+	responses chan etcd.WatchResponse
+}
+
+func (w iamTestWatcher) Watch(context.Context, string, ...etcd.OpOption) etcd.WatchChan {
+	return w.responses
+}
+
+func TestIAMEtcdWatchShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		responses := make(chan etcd.WatchResponse)
+		store := newIAMEtcdStore(&etcd.Client{Watcher: iamTestWatcher{responses: responses}}, MinIOUsersSysType)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		events := store.watch(ctx, iamConfigPrefix)
+		key := iamConfigPrefix + "test"
+		kv := &mvccpb.KeyValue{Key: []byte(key)}
+		responses <- etcd.WatchResponse{Events: []*etcd.Event{
+			{Type: etcd.EventTypePut, Kv: kv},
+			{Type: etcd.EventTypeDelete, Kv: kv},
+			{Type: etcd.EventTypePut, Kv: kv},
+		}}
+		for _, created := range []bool{true, false} {
+			if got, ok := <-events; !ok || got.keyPath != key || got.isCreated != created {
+				t.Fatalf("event = %+v, open = %v, want key %q, created = %v", got, ok, key, created)
+			}
+		}
+
+		// The last send has no consumer. Shutdown must still close the stream.
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case _, ok := <-events:
+			if ok {
+				t.Fatal("watch delivered a pending event after shutdown")
+			}
+		default:
+			t.Fatal("watch remained open after cancellation")
+		}
+	})
+}
+
+func TestIAMEtcdWatchCancelDuringReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		responses := make(chan etcd.WatchResponse)
+		store := newIAMEtcdStore(&etcd.Client{Watcher: iamTestWatcher{responses: responses}}, MinIOUsersSysType)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		events := store.watch(ctx, iamConfigPrefix)
+		close(responses)
+		synctest.Wait()
+		start := time.Now()
+		cancel()
+		if _, ok := <-events; ok || !time.Now().Equal(start) {
+			t.Fatal("cancellation must interrupt the watch retry delay")
+		}
+	})
 }

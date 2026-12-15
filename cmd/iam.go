@@ -97,7 +97,7 @@ type IAMSys struct {
 
 	sync.Mutex
 
-	iamRefreshInterval time.Duration
+	workers sync.WaitGroup
 
 	LDAPConfig   xldap.Config  // only valid if usersSysType is LDAPUsers
 	OpenIDConfig openid.Config // only valid if OpenID is configured
@@ -283,14 +283,18 @@ func lookupAuthZPluginConfig(ctx context.Context, s config.Config) (polplugin.Ar
 
 // Init - initializes config system by reading entries from config/iam
 func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etcd.Client, iamRefreshInterval time.Duration) {
+	if sys.loadInitialConfig(ctx, objAPI, etcdClient) {
+		sys.workers.Go(func() { sys.periodicRoutines(ctx, iamRefreshInterval) })
+	}
+}
+
+// loadInitialConfig initializes the store and cache without starting workers.
+// Only the owner of the backing store should start the periodic refresh.
+func (sys *IAMSys) loadInitialConfig(ctx context.Context, objAPI ObjectLayer, etcdClient *etcd.Client) bool {
 	bootstrapTraceMsg("IAM initialization started")
 	globalServerConfigMu.RLock()
 	s := globalServerConfig
 	globalServerConfigMu.RUnlock()
-
-	sys.Lock()
-	sys.iamRefreshInterval = iamRefreshInterval
-	sys.Unlock()
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
@@ -416,7 +420,7 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 				continue
 			}
 			iamLogIf(ctx, fmt.Errorf("IAM sub-system is partially initialized, unable to write the IAM format: %w", err), logger.WarningKind)
-			return
+			return false
 		}
 
 		break
@@ -442,10 +446,8 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 		break
 	}
 
-	refreshInterval := sys.iamRefreshInterval
-	go sys.periodicRoutines(ctx, refreshInterval)
-
 	bootstrapTraceMsg("finishing IAM loading")
+	return true
 }
 
 const maxDurationSecondsForLog = 5
@@ -454,7 +456,7 @@ func (sys *IAMSys) periodicRoutines(ctx context.Context, baseInterval time.Durat
 	// Watch for IAM config changes for iamStorageWatcher.
 	watcher, isWatcher := sys.store.IAMStorageAPI.(iamStorageWatcher)
 	if isWatcher {
-		go func() {
+		sys.workers.Go(func() {
 			ch := watcher.watch(ctx, iamConfigPrefix)
 			for event := range ch {
 				if err := sys.loadWatchedEvent(ctx, event); err != nil {
@@ -462,7 +464,7 @@ func (sys *IAMSys) periodicRoutines(ctx context.Context, baseInterval time.Durat
 					iamLogIf(ctx, fmt.Errorf("Failure in loading watch event: %v", err), logger.WarningKind)
 				}
 			}
-		}()
+		})
 	}
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))

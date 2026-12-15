@@ -68,6 +68,7 @@ import (
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	etcd "go.etcd.io/etcd/client/v3"
 )
 
 // TestMain to set up global env.
@@ -188,6 +189,19 @@ func calculateStreamContentLength(dataLen, chunkSize int64) int64 {
 	return streamLen
 }
 
+// startTestIAM keeps background refresh active for the lifetime of a test
+// server. Join both refresh and watch workers before replacing the globals
+// or shutting down the backing store.
+func startTestIAM(ctx context.Context, obj ObjectLayer, client *etcd.Client) context.CancelFunc {
+	ctx, cancel := context.WithCancel(ctx)
+	sys := globalIAMSys
+	sys.Init(ctx, obj, client, 2*time.Second)
+	return func() {
+		cancel()
+		sys.workers.Wait()
+	}
+}
+
 func prepareFS(ctx context.Context) (ObjectLayer, string, error) {
 	return prepareFSWithDisks(ctx, nil)
 }
@@ -206,7 +220,8 @@ func prepareFSWithDisks(ctx context.Context, wrapDisk func(StorageAPI) StorageAP
 	wrapTestDisks(obj, wrapDisk)
 	initAllSubsystems(ctx)
 
-	globalIAMSys.Init(ctx, obj, globalEtcdClient, 2*time.Second)
+	// Callers may immediately reinitialize the subsystems with a new config.
+	globalIAMSys.loadInitialConfig(ctx, obj, globalEtcdClient)
 	return obj, fsDirs[0], nil
 }
 
@@ -409,7 +424,14 @@ func initTestServerWithBackend(ctx context.Context, t TestErrHandler, testServer
 
 	initConfigSubsystem(ctx, objLayer)
 
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
+	stopIAM := startTestIAM(ctx, objLayer, globalEtcdClient)
+	cancel := testServer.cancel
+	testServer.cancel = func() {
+		cancel()
+		stopIAM()
+	}
+	// Also drain workers if a setup assertion aborts before Stop can run.
+	t.Cleanup(testServer.cancel)
 
 	globalEventNotifier.InitBucketTargets(ctx, objLayer)
 
@@ -1571,7 +1593,8 @@ func initAPIHandlerTest(ctx context.Context, obj ObjectLayer, endpoints []string
 
 	initConfigSubsystem(ctx, obj)
 
-	globalIAMSys.Init(ctx, obj, globalEtcdClient, 2*time.Second)
+	// The handler borrows the object layer and has no worker lifetime of its own.
+	globalIAMSys.loadInitialConfig(ctx, obj, globalEtcdClient)
 
 	// get random bucket name.
 	bucketName := getRandomBucketName()
@@ -1886,12 +1909,10 @@ func ExecObjectLayerTest(t TestErrHandler, objTest objTestType) {
 			t.Fatal("Unexpected error", err)
 		}
 		initConfigSubsystem(ctx, objLayer)
-		globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
-
-		// Executing the object layer tests for single node setup.
-		objTest(objLayer, ErasureSDStr, t)
-
-		// Call clean up functions
+		func() {
+			defer startTestIAM(ctx, objLayer, globalEtcdClient)()
+			objTest(objLayer, ErasureSDStr, t)
+		}()
 		cancel()
 		setObjectLayer(newObjectLayerFn())
 		removeRoots([]string{fsDir})
@@ -1911,10 +1932,10 @@ func ExecObjectLayerTest(t TestErrHandler, objTest objTestType) {
 		}
 		setObjectLayer(objLayer)
 		initConfigSubsystem(ctx, objLayer)
-		globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
-
-		// Executing the object layer tests for Erasure.
-		objTest(objLayer, ErasureTestStr, t)
+		func() {
+			defer startTestIAM(ctx, objLayer, globalEtcdClient)()
+			objTest(objLayer, ErasureTestStr, t)
+		}()
 
 		objLayer.Shutdown(context.Background())
 		if localMetacacheMgr != nil {
@@ -1943,10 +1964,10 @@ func ExecObjectLayerTestWithDirs(t TestErrHandler, objTest objTestTypeWithDirs) 
 	}
 	setObjectLayer(objLayer)
 	initConfigSubsystem(ctx, objLayer)
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
-
-	// Executing the object layer tests for Erasure.
-	objTest(objLayer, ErasureTestStr, fsDirs, t)
+	func() {
+		defer startTestIAM(ctx, objLayer, globalEtcdClient)()
+		objTest(objLayer, ErasureTestStr, fsDirs, t)
+	}()
 
 	objLayer.Shutdown(context.Background())
 	if localMetacacheMgr != nil {

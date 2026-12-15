@@ -497,10 +497,10 @@ func TestIAMRevocationRetainedReloadsSibling(t *testing.T) {
 		t.Fatal(err)
 	}
 	initAllSubsystems(ctx)
-	globalIAMSys.Init(ctx, obj, nil, 2*time.Second)
 	defer os.RemoveAll(disks[0])
 	defer obj.Shutdown(ctx)
 	defer resetTestGlobals()
+	defer startTestIAM(ctx, obj, nil)()
 
 	sys, peer := globalIAMSys, &globalSiteReplicationSys
 	must := func(err error) {

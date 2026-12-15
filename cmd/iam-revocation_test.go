@@ -173,16 +173,14 @@ func testIAMRevocationLifecycle(t *testing.T, client *etcd.Client) {
 	}
 	disk := disks[0]
 	obj, _, err := initObjectLayer(ctx, mustGetPoolEndpoints(0, disks...))
-	if err == nil {
-		initAllSubsystems(ctx)
-		globalIAMSys.Init(ctx, obj, client, 2*time.Second)
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
+	initAllSubsystems(ctx)
 	defer os.RemoveAll(disk)
 	defer obj.Shutdown(ctx)
 	defer resetTestGlobals()
+	defer startTestIAM(ctx, obj, client)()
 	sys, peer := globalIAMSys, &globalSiteReplicationSys
 	must := func(t *testing.T, err error) {
 		t.Helper()

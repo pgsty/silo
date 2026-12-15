@@ -230,7 +230,7 @@ func TestPoolsLifecycleReadHTTP(t *testing.T) {
 func TestPoolsLifecycleReadAuthorizationAndClose(t *testing.T) {
 	s := newSplitILM(t, versioning.Enabled, splitILMRules)
 	initConfigSubsystem(t.Context(), s.z)
-	globalIAMSys.Init(t.Context(), s.z, globalEtcdClient, 2*time.Second)
+	defer startTestIAM(t.Context(), s.z, globalEtcdClient)()
 	denied := newObjectAttributesAuthzUser(t, "lifecycle-read", s.bucket, `"s3:PutObject"`)
 	router := initTestAPIEndPoints(s.z, nil)
 	for _, expire := range []bool{false, true} {

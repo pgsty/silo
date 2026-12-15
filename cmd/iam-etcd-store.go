@@ -466,48 +466,31 @@ func (ies *IAMEtcdStore) watch(ctx context.Context, keyPath string) <-chan iamWa
 	// go routine to read events from the etcd watch channel and send them
 	// down `ch`
 	go func() {
-		for {
-		outerLoop:
-			watchCh := ies.client.Watch(ctx,
-				keyPath, etcd.WithPrefix(), etcd.WithKeysOnly())
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case watchResp, ok := <-watchCh:
-					if !ok {
-						time.Sleep(1 * time.Second)
-						// Upon an error on watch channel
-						// re-init the watch channel.
-						goto outerLoop
+		defer close(ch)
+		for ctx.Err() == nil {
+			watchCh := ies.client.Watch(ctx, keyPath, etcd.WithPrefix(), etcd.WithKeysOnly())
+			for watchResp := range watchCh {
+				if err := watchResp.Err(); err != nil {
+					iamLogIf(ctx, err)
+					break
+				}
+				for _, event := range watchResp.Events {
+					created := event.IsModify() || event.IsCreate()
+					if !created && event.Type != etcd.EventTypeDelete {
+						continue
 					}
-					if err := watchResp.Err(); err != nil {
-						iamLogIf(ctx, err)
-						// log and retry.
-						time.Sleep(1 * time.Second)
-						// Upon an error on watch channel
-						// re-init the watch channel.
-						goto outerLoop
-					}
-					for _, event := range watchResp.Events {
-						isCreateEvent := event.IsModify() || event.IsCreate()
-						isDeleteEvent := event.Type == etcd.EventTypeDelete
-
-						switch {
-						case isCreateEvent:
-							ch <- iamWatchEvent{
-								isCreated: true,
-								keyPath:   string(event.Kv.Key),
-							}
-						case isDeleteEvent:
-							ch <- iamWatchEvent{
-								isCreated: false,
-								keyPath:   string(event.Kv.Key),
-							}
-						}
+					select {
+					case ch <- iamWatchEvent{isCreated: created, keyPath: string(event.Kv.Key)}:
+					case <-ctx.Done():
+						return
 					}
 				}
+			}
+			// Reconnect after a watch failure unless the store is shutting down.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
 			}
 		}
 	}()
