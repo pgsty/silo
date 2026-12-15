@@ -108,6 +108,7 @@ func (d expiredListingDisk) ListDir(ctx context.Context, orig, volume, dir strin
 	}
 	return d.StorageAPI.ListDir(ctx, orig, volume, dir, count)
 }
+
 func TestListPartsExpiryDuringLookup(t *testing.T) {
 	z, set, bucket := multipartListingFixture(t)
 	ctx := t.Context()

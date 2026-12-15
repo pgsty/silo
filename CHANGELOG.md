@@ -50,7 +50,7 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   administrative status is complete and destination data has been verified.
 - Honor prefix-based `AbortIncompleteMultipartUpload` rules in the existing
   cleanup sweep. A matching rule overrides the global stale upload timeout.
-- Return a retryable error when the drives disagree about a listed part.
+- Return a retryable error when no unique quorum confirms a listed part.
   An upload retired during a scan can return `NoSuchUpload`. An active
   upload with no parts still returns an empty listing.
 - Query JSON document arrays with explicit S3 Select wildcards.
