@@ -1116,6 +1116,7 @@ func TestIAMWithLDAPServerSuite(t *testing.T) {
 				}
 
 				suite.SetUpSuite(c)
+				defer suite.TearDownSuite(c)
 				suite.SetUpLDAP(c, ldapServer)
 				suite.TestLDAPSTS(c)
 				suite.TestLDAPPolicyEntitiesLookup(c)
@@ -1127,7 +1128,6 @@ func TestIAMWithLDAPServerSuite(t *testing.T) {
 				suite.TestLDAPCyrillicUser(c)
 				suite.TestLDAPLongNonASCIIDN(c)
 				suite.TestLDAPSlashDN(c)
-				suite.TearDownSuite(c)
 			},
 		)
 	}
@@ -1489,6 +1489,7 @@ func TestIAMWithLDAPNonNormalizedBaseDNConfigServerSuite(t *testing.T) {
 				}
 
 				suite.SetUpSuite(c)
+				defer suite.TearDownSuite(c)
 				suite.SetUpLDAPWithNonNormalizedBaseDN(c, ldapServer)
 				suite.TestLDAPSTS(c)
 				suite.TestLDAPPolicyEntitiesLookup(c)
@@ -1497,7 +1498,6 @@ func TestIAMWithLDAPNonNormalizedBaseDNConfigServerSuite(t *testing.T) {
 				suite.TestLDAPSTSServiceAccountsWithUsername(c)
 				suite.TestLDAPSTSServiceAccountsWithGroups(c)
 				suite.TestLDAPSlashDN(c)
-				suite.TearDownSuite(c)
 			},
 		)
 	}
@@ -3064,7 +3064,7 @@ func (s *TestSuiteIAM) TestLDAPSTS(c *check) {
 		c.Fatalf("Error initializing client: %v", err)
 	}
 
-	// Validate that user listing does not return any entries
+	// The only listed user has a direct policy.
 	usersList, err := s.adm.ListUsers(ctx)
 	if err != nil {
 		c.Fatalf("list users should not fail: %v", err)
@@ -3130,6 +3130,32 @@ func (s *TestSuiteIAM) TestLDAPSTS(c *check) {
 	if _, err = s.adm.DetachPolicyLDAP(ctx, groupReq); err != nil {
 		c.Fatalf("Unable to detach group policy: %v", err)
 	}
+	// Detaching the last binding leaves an active LDAP session. ListUsers
+	// must still include its parent, with no direct policy.
+	usersList, err = s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
+	parent, ok := usersList[userDN]
+	if len(usersList) != 1 || !ok || parent.PolicyName != "" || parent.Status != madmin.AccountEnabled {
+		c.Fatalf("expected only the active LDAP parent without a direct policy, got %d users, policy %q, status %q", len(usersList), parent.PolicyName, parent.Status)
+	}
+}
+
+func (s *TestSuiteIAM) checkNewLDAPUser(ctx context.Context, c *check, previous map[string]madmin.UserInfo, dn, policy string) {
+	c.Helper()
+	users, err := s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
+	user, ok := users[dn]
+	if !ok || user.PolicyName != policy || user.Status != madmin.AccountEnabled {
+		c.Fatalf("expected the normalized user with policy %q, got policy %q and status %q", policy, user.PolicyName, user.Status)
+	}
+	delete(users, dn)
+	if !reflect.DeepEqual(users, previous) {
+		c.Fatal("expected exactly one new LDAP user under the normalized DN")
+	}
 }
 
 func (s *TestSuiteIAM) TestLDAPUnicodeVariationsLegacyAPI(c *check) {
@@ -3186,6 +3212,11 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariationsLegacyAPI(c *check) {
 	}
 
 	actualUserDN := mustNormalizeDN("uid=svc.algorithm,OU=swengg,DC=min,DC=io")
+	// Other tests in this suite may already have active LDAP sessions.
+	previous, err := s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
 
 	// \uFE52 is the unicode dot SMALL FULL STOP used below:
 	userDNWithUnicodeDot := "uid=svc﹒algorithm,OU=swengg,DC=min,DC=io"
@@ -3199,17 +3230,7 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariationsLegacyAPI(c *check) {
 		c.Fatalf("Expected to generate STS creds, got err: %#v", err)
 	}
 
-	usersList, err := s.adm.ListUsers(ctx)
-	if err != nil {
-		c.Fatalf("list users should not fail: %v", err)
-	}
-	if len(usersList) != 1 {
-		c.Fatalf("expected user listing output: %#v", usersList)
-	}
-	uinfo := usersList[actualUserDN]
-	if uinfo.PolicyName != policy || uinfo.Status != madmin.AccountEnabled {
-		c.Fatalf("expected user listing content: %v", uinfo)
-	}
+	s.checkNewLDAPUser(ctx, c, previous, actualUserDN, policy)
 
 	minioClient, err := minio.New(s.endpoint, &minio.Options{
 		Creds:     cr.NewStaticV4(value.AccessKeyID, value.SecretAccessKey, value.SessionToken),
@@ -3338,6 +3359,11 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariations(c *check) {
 	}
 
 	actualUserDN := mustNormalizeDN("uid=svc.algorithm,OU=swengg,DC=min,DC=io")
+	// Other tests in this suite may already have active LDAP sessions.
+	previous, err := s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
 
 	// \uFE52 is the unicode dot SMALL FULL STOP used below:
 	userDNWithUnicodeDot := "uid=svc﹒algorithm,OU=swengg,DC=min,DC=io"
@@ -3356,17 +3382,7 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariations(c *check) {
 		c.Fatalf("Expected to generate STS creds, got err: %#v", err)
 	}
 
-	usersList, err := s.adm.ListUsers(ctx)
-	if err != nil {
-		c.Fatalf("list users should not fail: %v", err)
-	}
-	if len(usersList) != 1 {
-		c.Fatalf("expected user listing output: %#v", usersList)
-	}
-	uinfo := usersList[actualUserDN]
-	if uinfo.PolicyName != policy || uinfo.Status != madmin.AccountEnabled {
-		c.Fatalf("expected user listing content: %v", uinfo)
-	}
+	s.checkNewLDAPUser(ctx, c, previous, actualUserDN, policy)
 
 	minioClient, err := minio.New(s.endpoint, &minio.Options{
 		Creds:     cr.NewStaticV4(value.AccessKeyID, value.SecretAccessKey, value.SessionToken),
