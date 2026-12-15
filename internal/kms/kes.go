@@ -166,6 +166,23 @@ func (c *kesConn) DeleteKey(ctx context.Context, req *DeleteKeyRequest) error {
 	return nil
 }
 
+// During consecutive KES restarts the SDK can still be backing off a
+// recovered peer when the last active peer goes down. A new call lets
+// the SDK reconsider those peers. Only replay stateless operations on
+// connection failures, never key creation, deletion or import.
+func kesCrypto[T any](ctx context.Context, c *kesConn, op func(context.Context) (T, error)) (T, error) {
+	result, err := op(ctx)
+	if err == nil || len(c.client.Endpoints) < 2 || ctx.Err() != nil {
+		return result, err
+	}
+	if _, ok := kes.IsConnError(err); !ok {
+		return result, err
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return op(retryCtx)
+}
+
 // GenerateKey generates a new data encryption key using
 // the key at the KES server referenced by the key ID.
 //
@@ -185,7 +202,9 @@ func (c *kesConn) GenerateKey(ctx context.Context, req *GenerateKeyRequest) (DEK
 		name = c.defaultKeyID
 	}
 
-	dek, err := c.client.GenerateKey(ctx, name, aad)
+	dek, err := kesCrypto(ctx, c, func(ctx context.Context) (kes.DEK, error) {
+		return c.client.GenerateKey(ctx, name, aad)
+	})
 	if err != nil {
 		if errors.Is(err, kes.ErrKeyNotFound) {
 			return DEK{}, ErrKeyNotFound
@@ -216,7 +235,9 @@ func (c *kesConn) EncryptKey(keyID string, plaintext []byte, ctx Context) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	return c.client.Encrypt(context.Background(), keyID, plaintext, ctxBytes)
+	return kesCrypto(context.Background(), c, func(ctx context.Context) ([]byte, error) {
+		return c.client.Encrypt(ctx, keyID, plaintext, ctxBytes)
+	})
 }
 
 // DecryptKey decrypts the ciphertext with the key at the KES
@@ -228,7 +249,9 @@ func (c *kesConn) Decrypt(ctx context.Context, req *DecryptRequest) ([]byte, err
 		return nil, err
 	}
 
-	plaintext, err := c.client.Decrypt(ctx, req.Name, req.Ciphertext, aad)
+	plaintext, err := kesCrypto(ctx, c, func(ctx context.Context) ([]byte, error) {
+		return c.client.Decrypt(ctx, req.Name, req.Ciphertext, aad)
+	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -250,7 +273,9 @@ func (c *kesConn) Decrypt(ctx context.Context, req *DecryptRequest) ([]byte, err
 // MAC generates the checksum of the given req.Message using the key
 // with the req.Name at the KMS.
 func (c *kesConn) MAC(ctx context.Context, req *MACRequest) ([]byte, error) {
-	mac, err := c.client.HMAC(context.Background(), req.Name, req.Message)
+	mac, err := kesCrypto(ctx, c, func(ctx context.Context) ([]byte, error) {
+		return c.client.HMAC(ctx, req.Name, req.Message)
+	})
 	if err != nil {
 		if errors.Is(err, kes.ErrKeyNotFound) {
 			return nil, ErrKeyNotFound
@@ -261,6 +286,7 @@ func (c *kesConn) MAC(ctx context.Context, req *MACRequest) ([]byte, error) {
 		if kErr, ok := err.(kes.Error); ok && kErr.Status() == http.StatusNotImplemented {
 			return nil, ErrNotSupported
 		}
+		return nil, err
 	}
 	return mac, nil
 }

@@ -123,6 +123,9 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 
 - Report a KES endpoint as offline when its key store is unreachable or
   unavailable. This applies to both single and multiple endpoints.
+- Recheck KES peers once on connection failure during consecutive node
+  restarts for data key generation, encryption, decryption and HMAC.
+  Return HMAC failures to the caller and honor cancellation.
 - Reload the TLS certificate and key after atomic file replacements,
   including in a certificate directory reached through a symlink.
 - Keep explicit `identity_ldap sts_trusted_proxies` readable on rollback
