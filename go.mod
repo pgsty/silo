@@ -53,7 +53,7 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/klauspost/filepathx v1.1.1
-	github.com/klauspost/pgzip v1.3.0
+	github.com/klauspost/pgzip v1.3.1
 	github.com/klauspost/readahead v1.4.0
 	github.com/klauspost/reedsolomon v1.14.2
 	github.com/lib/pq v1.12.3

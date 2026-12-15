@@ -110,6 +110,8 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   Keep the upstream minio-go SDK at `e5ff8843d678`. Align the standalone
   debugging modules with the server where they share dependencies.
 - Use klauspost/compress v1.21.0 for consistent S2 short-write errors.
+  Update pgzip to v1.3.1 so S3 Select and Snowball accept gzip streams
+  with a header checksum covering optional fields.
   Build static curl 8.24.0 and refresh the Go, UBI 9 and BusyBox image
   digests. Update release tooling and validate charts with Helm v4.3.3.
 - Embed Console v2.8.3 (`59cc1fe7a956`) and select mcli 20261215070000
