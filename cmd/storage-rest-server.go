@@ -588,7 +588,12 @@ func (s *storageRESTServer) ReadXLHandlerWS(params *grid.MSS) (*RawFileInfo, *gr
 	if err != nil {
 		return nil, grid.NewRemoteErr(err)
 	}
-
+	// Older peers ignore this optional request and return the whole manifest.
+	// Mark the reply so the caller can tell it apart from XL2 and legacy JSON.
+	if params.Get(storageRESTManifestDigest) == "sha256" {
+		defer metaDataPoolPut(rf.Buf)
+		rf.Buf = append([]byte(manifestDigestPrefix), manifestDigest(rf.Buf)...)
+	}
 	return &rf, nil
 }
 

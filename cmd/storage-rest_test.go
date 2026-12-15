@@ -374,6 +374,85 @@ func newStorageRESTHTTPServerClient(t testing.TB) *storageRESTClient {
 	return restClient
 }
 
+func TestMutationStorageRESTWriteManifest(t *testing.T) {
+	client := newStorageRESTHTTPServerClient(t)
+	ctx := t.Context()
+	const bucket, object = "foo", "history"
+	local := globalLocalSetDrives[0][0][0]
+	disks := []StorageAPI{local, client, nil}
+	check := func(want []byte) {
+		t.Helper()
+		got, errs := readWritePreconditions(ctx, disks, bucket, object)
+		for i := range 2 {
+			if errs[i] != nil || !bytes.Equal(got[i], want) {
+				t.Fatalf("disk %d: got %x, %v, want %x", i, got[i], errs[i], want)
+			}
+		}
+		if errs[2] != errDiskNotFound || got[2] != nil {
+			t.Fatal("an unavailable drive must not vote for absence")
+		}
+	}
+	check(manifestDigest(nil))
+	matches, errs := readWritePreconditions(ctx, disks, "missing-volume", object)
+	for i := range 2 {
+		if matches[i] != nil || !errors.Is(errs[i], errVolumeNotFound) {
+			t.Fatalf("disk %d: missing volume returned %x, %v", i, matches[i], errs[i])
+		}
+	}
+
+	var xl xlMetaV2
+	for i := range 4 {
+		fi := newFileInfo(object, 2, 2)
+		fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
+		fi.VersionID, fi.Data, fi.Size = mustGetUUID(), bytes.Repeat([]byte{byte(i)}, 1024), 1024
+		fi.SetInlineData()
+		fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+		if err := xl.AddVersion(fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full, err := xl.AppendTo(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = local.WriteAll(ctx, bucket, pathJoin(object, xlStorageFormatFile), full); err != nil {
+		t.Fatal(err)
+	}
+	want := manifestDigest(full)
+	check(want)
+	reply, err := client.readXLMeta(ctx, bucket, object, true)
+	if err != nil || !bytes.Equal(reply.Buf, append([]byte(manifestDigestPrefix), want...)) {
+		t.Fatalf("compact metadata read: got %d bytes, err %v", len(reply.Buf), err)
+	}
+	// An ordinary caller and a peer ignoring the option both use raw XL.
+	raw, err := client.ReadXL(ctx, bucket, object, false)
+	if err != nil || !isXL2V1Format(raw.Buf) || len(raw.Buf) >= len(full) {
+		t.Fatalf("metadata read: got %d of %d bytes, err %v", len(raw.Buf), len(full), err)
+	}
+	if digest, err := manifestFromReply(raw.Buf); err != nil || !bytes.Equal(digest, want) {
+		t.Fatalf("old peer: got %x, %v, want %x", digest, err, want)
+	}
+}
+
+func TestMutationManifestFromReply(t *testing.T) {
+	legacy := []byte(`{"version":"1.0.0","format":"xl"}`)
+	if got, err := manifestFromReply(legacy); err != nil || !bytes.Equal(got, manifestDigest(legacy)) {
+		t.Fatalf("legacy metadata: %x, %v", got, err)
+	}
+	for _, reply := range [][]byte{
+		nil,
+		[]byte("{"),
+		[]byte("sha256"),
+		[]byte(manifestDigestPrefix),
+		append([]byte(manifestDigestPrefix), make([]byte, 31)...),
+		append([]byte(manifestDigestPrefix), make([]byte, 33)...),
+	} {
+		if got, err := manifestFromReply(reply); got != nil || !errors.Is(err, errFileCorrupt) {
+			t.Fatalf("malformed reply of %d bytes returned %x, %v", len(reply), got, err)
+		}
+	}
+}
+
 func TestStorageRESTClientDiskInfo(t *testing.T) {
 	restClient := newStorageRESTHTTPServerClient(t)
 

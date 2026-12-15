@@ -1214,18 +1214,54 @@ func (er erasureObjects) getObjectInfoAndQuorum(ctx context.Context, bucket, obj
 	return objInfo, wquorum, nil
 }
 
+// Collect all match values before dispatching any rename. Only remote
+// drives need the compact reply. Keep the full manifest on its own node.
+func readWritePreconditions(ctx context.Context, disks []StorageAPI, bucket, object string) ([][]byte, []error) {
+	matches := make([][]byte, len(disks))
+	g := errgroup.WithNErrs(len(disks))
+	for i, disk := range disks {
+		g.Go(func() error {
+			if disk == nil {
+				return errDiskNotFound
+			}
+			var raw RawFileInfo
+			var err error
+			remote, isRemote := disk.(*storageRESTClient)
+			if isRemote {
+				raw, err = remote.readXLMeta(ctx, bucket, object, true)
+			} else {
+				raw, err = disk.ReadXL(ctx, bucket, object, false)
+			}
+			if errors.Is(err, errFileNotFound) {
+				matches[i] = manifestDigest(nil)
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if isRemote {
+				matches[i], err = manifestFromReply(raw.Buf)
+				return err
+			}
+			matches[i] = manifestDigest(raw.Buf)
+			metaDataPoolPut(raw.Buf)
+			return nil
+		}, i)
+	}
+	return matches, g.Wait()
+}
+
 // Similar to rename but renames data from srcEntry to dstEntry at dataDir
 func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry string, metadata []FileInfo, dstBucket, dstEntry string, writeQuorum int) ([]StorageAPI, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	var previous []RawFileInfo
+	var previous [][]byte
 	var readErrs []error
 	if distributed, _ := ctx.Value(distributedWriteKey{}).(bool); distributed {
 		// Capture every precondition before dispatching any part of the
 		// commit. A delayed writer cannot adopt a successor's manifest.
-		previous, readErrs = readAllRawFileInfo(ctx, disks, dstBucket, dstEntry, false)
-		defer releaseRawMetadata(previous)
+		previous, readErrs = readWritePreconditions(ctx, disks, dstBucket, dstEntry)
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
@@ -1259,10 +1295,10 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 			}
 			opts := RenameOptions{RetireID: fvID}
 			if previous != nil {
-				if e := readErrs[index]; e != nil && !errors.Is(e, errFileNotFound) {
+				if e := readErrs[index]; e != nil {
 					return e
 				}
-				opts.IfMatch = manifestDigest(previous[index].Buf)
+				opts.IfMatch = previous[index]
 			}
 			resp, err := disks[index].RenameData(ctx, srcBucket, srcEntry, fi, dstBucket, dstEntry, opts)
 			if err != nil {

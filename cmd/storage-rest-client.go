@@ -20,7 +20,9 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -619,23 +621,47 @@ func (client *storageRESTClient) ReadVersion(ctx context.Context, origvolume, vo
 	return fi, err
 }
 
-// ReadXL - reads all contents of xl.meta of a file.
-func (client *storageRESTClient) ReadXL(ctx context.Context, volume string, path string, readData bool) (rf RawFileInfo, err error) {
+func (client *storageRESTClient) readXLMeta(ctx context.Context, volume, path string, digest bool) (rf RawFileInfo, err error) {
 	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
 	defer cancel()
-
-	// Use websocket when not reading data.
-	if !readData {
-		resp, err := storageReadXLRPC.Call(ctx, client.gridConn, grid.NewMSSWith(map[string]string{
-			storageRESTDiskID:   *client.diskID.Load(),
-			storageRESTVolume:   volume,
-			storageRESTFilePath: path,
-		}))
-		if err != nil {
-			return rf, toStorageErr(err)
-		}
-		return *resp, nil
+	args := map[string]string{
+		storageRESTDiskID:   *client.diskID.Load(),
+		storageRESTVolume:   volume,
+		storageRESTFilePath: path,
 	}
+	if digest {
+		args[storageRESTManifestDigest] = "sha256"
+	}
+	resp, err := storageReadXLRPC.Call(ctx, client.gridConn, grid.NewMSSWith(args))
+	if err != nil {
+		return rf, toStorageErr(err)
+	}
+	return *resp, nil
+}
+
+// The optional compact reply is used only for write preconditions. An older
+// peer returns the same raw metadata as a normal ReadXL(false) request.
+func manifestFromReply(buf []byte) ([]byte, error) {
+	if digest, ok := bytes.CutPrefix(buf, []byte(manifestDigestPrefix)); ok {
+		if len(digest) != sha256.Size {
+			return nil, errFileCorrupt
+		}
+		return digest, nil
+	}
+	defer metaDataPoolPut(buf)
+	if isXL2V1Format(buf) || (bytes.HasPrefix(bytes.TrimSpace(buf), []byte("{")) && json.Valid(buf)) {
+		return manifestDigest(buf), nil
+	}
+	return nil, errFileCorrupt
+}
+
+// ReadXL - reads all contents of xl.meta of a file.
+func (client *storageRESTClient) ReadXL(ctx context.Context, volume string, path string, readData bool) (rf RawFileInfo, err error) {
+	if !readData {
+		return client.readXLMeta(ctx, volume, path, false)
+	}
+	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	defer cancel()
 
 	values := make(url.Values)
 	values.Set(storageRESTVolume, volume)

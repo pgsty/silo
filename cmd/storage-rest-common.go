@@ -51,6 +51,8 @@ const (
 	storageRESTVolumes          = "vols"
 	storageRESTDirPath          = "dpath"
 	storageRESTFilePath         = "fp"
+	storageRESTManifestDigest   = "manifest-digest"
+	manifestDigestPrefix        = "sha256:"
 	storageRESTVersionID        = "vid"
 	storageRESTHealing          = "heal"
 	storageRESTTotalVersions    = "tvers"
