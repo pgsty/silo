@@ -45,5 +45,4 @@ spec:
     {{- end }}
   {{- end }}
   selector:
-    app: {{ template "silo.name" . }}
-    release: {{ .Release.Name }}
+    {{- include "silo.selectorLabels" . | nindent 4 }}

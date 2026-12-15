@@ -1,0 +1,24 @@
+# Values that adopt a distributed StatefulSet from another chart, with its own
+# selector, headless Service and claim templates.
+fullnameOverride: objects
+selectorLabels:
+  app.kubernetes.io/instance: objects
+  app.kubernetes.io/name: minio
+headlessServiceName: objects-headless
+enableServiceLinks: false
+replicas: 4
+drivesPerNode: 2
+mountPath: /bitnami/minio/data
+persistence:
+  claimTemplateName: data
+  claimTemplateLabels:
+    app.kubernetes.io/instance: objects
+service:
+  internalTrafficPolicy: Local
+podDisruptionBudget:
+  enabled: true
+networkPolicy:
+  enabled: true
+  allowExternal: false
+rootUser: silo-admin
+rootPassword: test-password-123456

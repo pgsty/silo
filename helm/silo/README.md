@@ -82,7 +82,8 @@ helm template my-release ./helm/silo \
 
 Compare the old and new manifests. Stop if the candidate changes immutable
 selectors, StatefulSet or Service identity, PVC names, Secrets, or storage
-mounts. After review, upgrade the chart and image together:
+mounts. A release from another chart can keep these with the values in
+[Adopt a workload from another chart](#adopt-a-workload-from-another-chart). After review, upgrade the chart and image together:
 
 ```bash
 SILO_TAG='<published-silo-release-tag>'
@@ -122,6 +123,32 @@ When upgrading an existing Silo release to `RELEASE.2026-11-12T00-00-00Z` (chart
   restart, and `POST ?restore` returns `503` while mixed versions are serving.
   See the [20261109 release notes](https://silo.pgsty.com/blog/release/silo-20261109/#upgrade)
   and [server compatibility notes](https://silo.pgsty.com/compatibility/server/).
+
+
+## Adopt a workload from another chart
+
+A Deployment or StatefulSet from another MinIO chart keeps its pods, PVCs and
+data when the Silo chart renders the same immutable fields. Set these values to
+the fields of the existing objects:
+
+| Value | Existing field |
+|-------|----------------|
+| `fullnameOverride` | Name of the Deployment, StatefulSet and Service |
+| `selectorLabels` | `spec.selector.matchLabels` of the workload |
+| `headlessServiceName` | `spec.serviceName` of the StatefulSet |
+| `persistence.claimTemplateName` | `volumeClaimTemplates[].metadata.name`, without the `-<index>` suffix |
+| `persistence.claimTemplateLabels` | `volumeClaimTemplates[].metadata.labels` |
+| `mountPath` | Drive mount path, without the `-<index>` suffix |
+| `persistence.existingClaim` | PVC of a standalone Deployment |
+
+Also set `securityContext` to the user and group that own the data, and
+`service.internalTrafficPolicy` if the existing Service sets one. Set
+`enableServiceLinks: false` when a Service named `minio*` is in the namespace.
+
+The server endpoints change with the headless Service name. All servers of a
+distributed release must restart together. Set
+`statefulSetUpdate.updateStrategy: OnDelete` and delete all pods after the
+upgrade.
 
 ## Persistence and TLS
 
