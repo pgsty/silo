@@ -203,7 +203,7 @@ jobs:
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
-          syft-version: v1.50.0
+          syft-version: v1.57.2
 
       - name: Build and push amd64 image
         id: build-amd64
