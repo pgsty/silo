@@ -399,7 +399,8 @@ func getCompleteMultipartMD5(parts []CompletePart) string {
 	return s3MD5
 }
 
-// Keep metadata written by pre-release builds out of public object metadata.
+// Only the writer that published this physical version can undo it.
+// This capability is private and must never become public metadata.
 const rollbackIDKey = ReservedMetadataPrefixLower + "rollback-id"
 
 // Clean unwanted fields from metadata.

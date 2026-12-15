@@ -22,6 +22,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -35,7 +36,6 @@ import (
 	"github.com/minio/minio/internal/config/drive"
 	"github.com/minio/minio/internal/config/storageclass"
 	xhttp "github.com/minio/minio/internal/http"
-	xioutil "github.com/minio/minio/internal/ioutil"
 )
 
 func mutationPools(t testing.TB) (*erasureServerPools, string) {
@@ -446,21 +446,21 @@ func TestReviewFastReadAlreadyWaitsForSlowDisk(t *testing.T) {
 	}
 }
 
-// Pause the real trash worker at its disk-space callback, after moving the
-// external shards but before DeleteVersion can replace xl.meta. An outer join
-// must also contain this nested worker, and later mutations must remain excluded.
+// DeleteVersion now removes individual parts and no longer invokes the trash
+// worker. Exercise the recursive stage deletion that still moves a directory to
+// trash. The outer deadline must return, but the worker must retain its guard.
 func TestMutationDeleteJoinsNestedWorker(t *testing.T) {
-	z, bucket := mutationPools(t)
-	const object = "nested-timeout"
-	mutationPut(t, z, bucket, object, 0, strings.Repeat("x", 2<<20), time.Now())
-	disk := z.serverPools[0].getHashedSet(object).getDisks()[0].(*xlStorageDiskIDCheck)
-	fi, err := disk.ReadVersion(t.Context(), "", bucket, object, "", ReadOptions{})
+	disk, _, err := newXLStorageTestSetup(t)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer disk.Close()
+	const bucket, object = minioMetaTmpBucket, "nested-timeout"
+	if err := disk.WriteAll(t.Context(), bucket, pathJoin(object, "part.1"), []byte("old")); err != nil {
+		t.Fatal(err)
+	}
 	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	oldCache := disk.storage.diskInfoCache
 	disk.storage.diskInfoCache = cachevalue.NewFromFunc(time.Hour, cachevalue.Opts{}, func(context.Context) (DiskInfo, error) {
@@ -474,48 +474,46 @@ func TestMutationDeleteJoinsNestedWorker(t *testing.T) {
 	defer globalDriveConfig.Update(drive.Config{MaxTimeout: oldTimeout})
 	done := make(chan error, 1)
 	go func() {
-		_, e := xioutil.WithDeadline(context.Background(), globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) (struct{}, error) {
-			return struct{}{}, disk.storage.DeleteVersion(ctx, bucket, object, fi, false, DeleteOptions{UndoWrite: true})
-		})
-		done <- e
+		done <- disk.Delete(t.Context(), bucket, object, DeleteOptions{Recursive: true})
 	}()
 	select {
 	case <-entered:
+	case e := <-done:
+		t.Fatalf("delete returned before reaching trash callback: %v", e)
 	case <-time.After(5 * time.Second):
 		t.Fatal("trash callback not reached")
 	}
-	early := false
 	select {
 	case e := <-done:
-		early = true
-		t.Errorf("outer join returned before nested disk worker completed: %v", e)
-	case <-time.After(1500 * time.Millisecond):
+		if !errors.Is(e, context.DeadlineExceeded) {
+			t.Fatalf("delete deadline: %v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lost drive timeout")
 	}
+	fi := newFileInfo(object, 2, 2)
+	fi.DataDir, fi.ModTime, fi.Erasure.Index = mustGetUUID(), UTCNow(), 1
 	updated := make(chan error, 1)
 	go func() {
-		updated <- disk.storage.UpdateMetadata(context.Background(), bucket, object, FileInfo{VersionID: fi.VersionID, Metadata: map[string]string{"after-timeout": "yes"}}, UpdateMetadataOpts{})
+		updated <- disk.WriteMetadata(t.Context(), "", bucket, object, fi)
 	}()
-	writerEarly := false
 	select {
 	case e := <-updated:
-		writerEarly = true
-		t.Errorf("later metadata writer passed unfinished deletion: %v", e)
+		t.Fatalf("later metadata writer passed unfinished deletion: %v", e)
 	case <-time.After(100 * time.Millisecond):
 	}
 	unblock()
-	if !early {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("delete did not finish")
+	select {
+	case err := <-updated:
+		if err != nil {
+			t.Fatal(err)
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("later writer did not finish")
 	}
-	if !writerEarly {
-		select {
-		case <-updated:
-		case <-time.After(5 * time.Second):
-			t.Fatal("later writer did not finish")
-		}
+	got, err := disk.ReadVersion(t.Context(), "", bucket, object, "", ReadOptions{})
+	if err != nil || got.DataDir != fi.DataDir {
+		t.Fatalf("lost subsequent write: %s, %v", got.DataDir, err)
 	}
 }
 

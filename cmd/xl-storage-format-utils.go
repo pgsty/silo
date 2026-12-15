@@ -202,6 +202,11 @@ func hashDeterministicString(m map[string]string) uint64 {
 func hashDeterministicBytes(m map[string][]byte) uint64 {
 	crc := uint64(0x1bbc7e1dde654743)
 	for k, v := range m {
+		// Undo ownership is private per-drive state. Revoking it on a
+		// metadata-only retry must not split the logical version signature.
+		if k == rollbackIDKey {
+			continue
+		}
 		crc ^= (xxh3.HashString(k) ^ 0x4ee3bbaf7ab2506b) + (xxh3.Hash(v) ^ 0x8da4c8da66194257)
 	}
 	return crc

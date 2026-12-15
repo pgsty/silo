@@ -1555,6 +1555,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 				if err != nil {
 					return nil, err
 				}
+				delete(ver.ObjectV2.MetaSys, rollbackIDKey)
 				ver.ObjectV2.MetaSys[VersionPurgeStatusKey] = []byte(fi.ReplicationState.VersionPurgeStatusInternal)
 				for k, v := range fi.ReplicationState.ResetStatusesMap {
 					ver.ObjectV2.MetaSys[k] = []byte(v)
@@ -1575,6 +1576,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (*xlMetaV2Version, error) {
 		}
 		switch fi.TransitionStatus {
 		case lifecycle.TransitionComplete:
+			delete(ver.ObjectV2.MetaSys, rollbackIDKey)
 			ver.ObjectV2.SetTransition(fi)
 			ver.ObjectV2.ResetInlineData()
 			err = x.setIdx(i, *ver)
@@ -1755,7 +1757,11 @@ func (x *xlMetaV2) UpdateObjectVersion(fi FileInfo) error {
 				if err != nil {
 					return err
 				}
+				delete(ver.ObjectV2.MetaSys, rollbackIDKey)
 				for k, v := range fi.Metadata {
+					if k == rollbackIDKey {
+						continue
+					}
 					if len(k) > len(ReservedMetadataPrefixLower) && strings.EqualFold(k[:len(ReservedMetadataPrefixLower)], ReservedMetadataPrefixLower) {
 						ver.ObjectV2.MetaSys[k] = []byte(v)
 					} else {

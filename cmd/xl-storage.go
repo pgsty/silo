@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	pathutil "path"
 	"path/filepath"
@@ -121,6 +122,7 @@ type xlStorage struct {
 	sync.RWMutex
 	formatData []byte
 	dataMoves  map[string]dataDirMove
+	mutations  driveMutations
 
 	nrRequests   uint64
 	major, minor uint32
@@ -1111,6 +1113,12 @@ func (s *xlStorage) ListDir(ctx context.Context, origvolume, volume, dirPath str
 
 func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis ...FileInfo) (err error) {
 	defer func() { err = s.objectPathError(err, volume, path) }()
+	release, err := s.mutations.acquire(ctx, pathJoin(volume, path), "")
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {
 		return err
@@ -1739,10 +1747,9 @@ func (s *xlStorage) readAllData(ctx context.Context, volume, volumeDir string, f
 }
 
 func (s *xlStorage) moveToTrash(filePath string, recursive, immediatePurge bool) (err error) {
-	w := xioutil.NewDeadlineWorker(globalDriveConfig.GetMaxTimeout())
-	return w.Run(func() (err error) {
-		return s.moveToTrashNoDeadline(filePath, recursive, immediatePurge)
-	})
+	// The outer drive operation owns the deadline. Never detach the
+	// physical rename from the mutation guard protecting the manifest.
+	return s.moveToTrashNoDeadline(filePath, recursive, immediatePurge)
 }
 
 // DeleteVersion - deletes FileInfo metadata for path at `xl.meta`. forceDelMarker
@@ -1755,6 +1762,12 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 			Immediate: false,
 		})
 	}
+
+	release, err := s.mutations.acquire(ctx, pathJoin(volume, path), "")
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {
@@ -1776,7 +1789,7 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		metaDataPoolPut(buf) // Never used, return it
 		if fi.Deleted && forceDelMarker {
 			// Create a new xl.meta with a delete marker in it
-			return s.WriteMetadata(ctx, "", volume, path, fi)
+			return s.writeMetadata(ctx, "", volume, path, fi)
 		}
 
 		s.RLock()
@@ -1817,7 +1830,8 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 
 	if opts.UndoWrite && fi.DataDir != "" {
 		_, current, err := xlMeta.findVersionStr(fi.VersionID)
-		if err != nil || current.getDataDir() != fi.DataDir || current.ObjectV2 == nil || current.ObjectV2.ModTime != fi.ModTime.UnixNano() {
+		if err != nil || current.getDataDir() != fi.DataDir || current.ObjectV2 == nil || current.ObjectV2.ModTime != fi.ModTime.UnixNano() ||
+			string(current.ObjectV2.MetaSys[rollbackIDKey]) != fi.Metadata[rollbackIDKey] {
 			return errFileVersionNotFound
 		}
 	}
@@ -1931,6 +1945,12 @@ func (s *xlStorage) UpdateMetadata(ctx context.Context, volume, path string, fi 
 		return errInvalidArgument
 	}
 
+	release, err := s.mutations.acquire(ctx, pathJoin(volume, path), "")
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {
 		return err
@@ -1976,6 +1996,21 @@ func (s *xlStorage) UpdateMetadata(ctx context.Context, volume, path string, fi 
 // WriteMetadata - writes FileInfo metadata for path at `xl.meta`
 func (s *xlStorage) WriteMetadata(ctx context.Context, origvolume, volume, path string, fi FileInfo) (err error) {
 	defer func() { err = s.objectPathError(err, volume, path) }()
+	release, err := s.mutations.acquire(ctx, pathJoin(volume, path), "")
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	return s.writeMetadata(ctx, origvolume, volume, path, fi)
+}
+
+func (s *xlStorage) writeMetadata(ctx context.Context, origvolume, volume, path string, fi FileInfo) (err error) {
+	// A subsequent metadata write owns this version, even for a no-op.
+	if _, ok := fi.Metadata[rollbackIDKey]; ok {
+		fi.Metadata = maps.Clone(fi.Metadata)
+		delete(fi.Metadata, rollbackIDKey)
+	}
 	if fi.Fresh {
 		if origvolume != "" {
 			origvolumeDir, err := s.getVolDir(origvolume)
@@ -2153,6 +2188,9 @@ func (s *xlStorage) ReadXL(ctx context.Context, volume, path string, readData bo
 		return RawFileInfo{}, err
 	}
 
+	if err := s.mutations.wait(ctx, pathJoin(volume, path)); err != nil {
+		return RawFileInfo{}, err
+	}
 	buf, _, err := s.readRaw(ctx, volume, volumeDir, filePath, readData)
 	return RawFileInfo{
 		Buf: buf,
@@ -3037,7 +3075,13 @@ func (s *xlStorage) DeleteBulk(ctx context.Context, volume string, paths ...stri
 			return err
 		}
 
-		if err = s.moveToTrash(filePath, false, false); err != nil {
+		release, err := s.mutations.acquire(ctx, pathJoin(volume, fp), pathJoin(volume, pathutil.Dir(fp)))
+		if err != nil {
+			return err
+		}
+		err = s.moveToTrash(filePath, false, false)
+		release()
+		if err != nil {
 			return err
 		}
 	}
@@ -3059,6 +3103,19 @@ func (s *xlStorage) Delete(ctx context.Context, volume string, path string, dele
 		}
 	}
 
+	// A private rollback manifest is removed by the writer already
+	// holding the object's guard. Stage cleanup must wait for publication.
+	if volume != rollbackVolume {
+		key := pathJoin(volume, pathutil.Clean(path))
+		if deleteOpts.OldDataDir != "" {
+			key = pathutil.Dir(key)
+		}
+		release, err := s.mutations.acquire(ctx, key, "")
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	if deleteOpts.OldDataDir != "" {
 		return s.retireDataDir(ctx, volume, path, deleteOpts)
 	}
@@ -3116,6 +3173,17 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 		}
 	}()
 
+	release, err := s.mutations.acquire(ctx, pathJoin(dstVolume, dstPath), pathJoin(srcVolume, srcPath))
+	if err != nil {
+		return res, err
+	}
+	defer release()
+	return s.renameData(ctx, srcVolume, srcPath, fi, dstVolume, dstPath, opts)
+}
+
+// renameData performs the physical publication with the source and destination
+// already reserved by RenameData.
+func (s *xlStorage) renameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (res RenameDataResp, err error) {
 	backupName, err := rollbackFileName(opts.RetireID)
 	if err != nil {
 		return res, err
@@ -3231,6 +3299,10 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 				}
 			}
 		}
+	}
+
+	if len(opts.IfMatch) != 0 && !bytes.Equal(opts.IfMatch, manifestDigest(dstBuf)) {
+		return res, errErasureWriteQuorum
 	}
 
 	var xlMeta xlMetaV2
@@ -3802,6 +3874,12 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	if volume == "" || path == "" {
 		return nil // Ignore
 	}
+
+	release, err := s.mutations.acquire(ctx, pathJoin(volume, path), "")
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	volumeDir, err := s.getVolDir(volume)
 	if err != nil {

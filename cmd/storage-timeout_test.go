@@ -23,21 +23,11 @@ type timeoutDiskContext struct {
 	calls            atomic.Int32
 	entered, release chan struct{}
 	tracker          healthDiskCtxValue
-	pauseDeadline    bool
-	once             sync.Once
-}
-
-func (c *timeoutDiskContext) Deadline() (time.Time, bool) {
-	if c.pauseDeadline {
-		// Metadata operations create a nested deadline in their disk worker.
-		c.once.Do(func() { close(c.entered); <-c.release })
-	}
-	return c.Context.Deadline()
 }
 
 func (c *timeoutDiskContext) Value(key any) any {
 	if _, ok := key.(healthDiskCtxKey); ok {
-		if !c.pauseDeadline && c.calls.Add(1) == 2 {
+		if c.calls.Add(1) == 2 {
 			close(c.entered)
 			<-c.release
 		}
@@ -63,8 +53,8 @@ func TestStorageTimeoutLocal(t *testing.T) {
 			if err := disk.WriteMetadata(t.Context(), "", "bucket", "object", fi); err != nil {
 				t.Fatal(err)
 			}
-			if operation == "undo" {
-				// Undo writes the surviving version's metadata. Keep enough
+			if operation == "undo" || operation == "write-metadata" || operation == "update-metadata" {
+				// Force the metadata writer down the direct I/O path. Keep enough
 				// inline data to pause at the disk writer's health callback.
 				// The caller now establishes its deadline before starting it.
 				history := fi
@@ -84,8 +74,7 @@ func TestStorageTimeoutLocal(t *testing.T) {
 				var lastSuccess int64
 				gate := &timeoutDiskContext{
 					Context: ctx, entered: make(chan struct{}), release: make(chan struct{}),
-					tracker:       healthDiskCtxValue{lastSuccess: &lastSuccess},
-					pauseDeadline: operation == "write-metadata" || operation == "update-metadata",
+					tracker: healthDiskCtxValue{lastSuccess: &lastSuccess},
 				}
 				unblock := sync.OnceFunc(func() { close(gate.release) })
 				defer unblock()
@@ -112,6 +101,7 @@ func TestStorageTimeoutLocal(t *testing.T) {
 				want := context.DeadlineExceeded
 				if operation == "rename-cancel" {
 					cancel()
+					time.Sleep(mutationDrain + time.Millisecond)
 					want = context.Canceled
 				} else {
 					time.Sleep(globalDriveConfig.GetMaxTimeout() + time.Second)
@@ -125,20 +115,29 @@ func TestStorageTimeoutLocal(t *testing.T) {
 				default:
 					t.Fatal("operation still waits for the blocked worker after its deadline")
 				}
-				// A timed-out worker must not leave a new physical mutation lock
-				// preventing subsequent work on this object.
+				// The worker is still alive. A different key must make progress.
+				// A second write of this key must remain behind the worker and
+				// have its own bounded, cancelable wait.
 				next := fi
 				next.Metadata = map[string]string{"test": "subsequent"}
+				if err := disk.WriteMetadata(t.Context(), "", "bucket", "other", next); err != nil {
+					t.Fatalf("other key blocked by timed out worker: %v", err)
+				}
+				retry, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer stop()
+				if err := disk.WriteMetadata(retry, "", "bucket", "object", next); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("second writer passed blocked worker: %v", err)
+				}
+				unblock()
 				if err := disk.WriteMetadata(t.Context(), "", "bucket", "object", next); err != nil {
 					t.Fatalf("subsequent metadata write: %v", err)
 				}
-				unblock()
 				// synctest waits for the released worker before disk teardown.
 			})
-			if operation == "undo" {
+			{
 				next, err := disk.ReadVersion(t.Context(), "", "bucket", "object", nullVersionID, ReadOptions{})
 				if err != nil || next.Metadata["test"] != "subsequent" {
-					t.Fatalf("acknowledged write after the undo worker returned: %v, %v", next.Metadata, err)
+					t.Fatalf("acknowledged write after the first worker returned: %v, %v", next.Metadata, err)
 				}
 			}
 		})

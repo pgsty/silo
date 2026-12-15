@@ -636,7 +636,9 @@ func TestXLStorageMetadataWriteSurvivesLateCleanup(t *testing.T) {
 					late.ModTime = time.Now().UTC()
 					late.Size = 1
 					late.AddObjectPart(1, "", 1, 1, late.ModTime, nil, nil)
-					_, err := s.RenameData(context.Background(), minioMetaTmpBucket, mustGetUUID(), late, "bucket", object, RenameOptions{})
+					// Inject a filesystem race below the drive guard. Normal
+					// same-key publications now serialize before reaching this code.
+					_, err := s.renameData(context.Background(), minioMetaTmpBucket, mustGetUUID(), late, "bucket", object, RenameOptions{})
 					var errs []error
 					if !errors.Is(err, errFileNotFound) {
 						errs = append(errs, fmt.Errorf("late RenameData returned %v, want %v", err, errFileNotFound))

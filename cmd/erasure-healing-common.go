@@ -23,6 +23,7 @@ import (
 	"crypto/fips140"
 	"crypto/md5"
 	"encoding/hex"
+	"maps"
 	"reflect"
 	"slices"
 	"time"
@@ -51,6 +52,10 @@ func healObjectIdentity(fi FileInfo) FileInfo {
 	fi.Erasure.Index = 0
 	fi.Erasure.Checksums = nil
 	fi.SuccessorModTime = fi.SuccessorModTime.UTC()
+	if _, ok := fi.Metadata[rollbackIDKey]; ok {
+		fi.Metadata = maps.Clone(fi.Metadata)
+		delete(fi.Metadata, rollbackIDKey)
+	}
 	fi.Metadata = healMetadataMap(fi.Metadata)
 	fi.ReplicationState.ReplicaTimeStamp = fi.ReplicationState.ReplicaTimeStamp.UTC()
 	fi.ReplicationState.ReplicationTimeStamp = fi.ReplicationState.ReplicationTimeStamp.UTC()

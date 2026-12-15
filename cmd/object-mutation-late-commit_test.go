@@ -31,11 +31,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/minio/internal/config/storageclass"
 	"github.com/minio/minio/internal/dsync"
 )
 
 func lateCommitPools(t *testing.T) (*erasureServerPools, string) {
 	t.Helper()
+	previousClass := globalStorageClass
+	globalStorageClass.Update(storageclass.Config{Standard: storageclass.StorageClass{Parity: 4}})
+	t.Cleanup(func() { globalStorageClass.Update(previousClass) })
 	ctx, cancel := context.WithCancel(context.Background())
 	dirs, err := getRandomDisks(16)
 	if err != nil {
@@ -233,6 +237,9 @@ func TestMutationReadDuringLateCommitAndUndo(t *testing.T) {
 		t.Fatalf("unexpected quorum %d/%d", qr, qw)
 	}
 	t.Logf("Before A undo: old A=%d, newer acknowledged B=%d, U=%d, Qr=%d, Qw=%d", o, n, u, qr, qw)
+	if o != 0 || n != len(disks) || u != 0 {
+		t.Errorf("stale writer replaced acknowledged shards: A=%d B=%d unknown=%d", o, n, u)
+	}
 	get := func() (string, error) {
 		rd, e := z.GetObjectNInfo(t.Context(), bucket, object, nil, nil, ObjectOptions{})
 		if e != nil {

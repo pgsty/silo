@@ -53,6 +53,8 @@ type BaseOptions struct{}
 type RenameOptions struct {
 	BaseOptions
 	RetireID string `msg:"ri,omitempty"`
+	// Metadata digest observed on this drive before a distributed commit.
+	IfMatch []byte `msg:"im,omitempty"`
 }
 
 // DiskInfoOptions options for requesting custom results.

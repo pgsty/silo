@@ -1174,11 +1174,25 @@ func (er erasureObjects) getObjectInfoAndQuorum(ctx context.Context, bucket, obj
 
 // Similar to rename but renames data from srcEntry to dstEntry at dataDir
 func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry string, metadata []FileInfo, dstBucket, dstEntry string, writeQuorum int) ([]StorageAPI, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	var previous []RawFileInfo
+	var readErrs []error
+	if distributed, _ := ctx.Value(distributedWriteKey{}).(bool); distributed {
+		// Capture every precondition before dispatching any part of the
+		// commit. A delayed writer cannot adopt a successor's manifest.
+		previous, readErrs = readAllRawFileInfo(ctx, disks, dstBucket, dstEntry, false)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
 	g := errgroup.WithNErrs(len(disks))
 
 	fvID := mustGetUUID()
 	for index := range disks {
 		metadata[index].SetTierFreeVersionID(fvID)
+		metadata[index].Metadata[rollbackIDKey] = fvID
 	}
 
 	diskVersions := make([][]byte, len(disks))
@@ -1200,7 +1214,14 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 			if !fi.IsValid() {
 				return errFileCorrupt
 			}
-			resp, err := disks[index].RenameData(ctx, srcBucket, srcEntry, fi, dstBucket, dstEntry, RenameOptions{RetireID: fvID})
+			opts := RenameOptions{RetireID: fvID}
+			if previous != nil {
+				if e := readErrs[index]; e != nil && !errors.Is(e, errFileNotFound) {
+					return e
+				}
+				opts.IfMatch = manifestDigest(previous[index].Buf)
+			}
+			resp, err := disks[index].RenameData(ctx, srcBucket, srcEntry, fi, dstBucket, dstEntry, opts)
 			if err != nil {
 				return err
 			}
@@ -1213,7 +1234,9 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 	// Wait for all renames to finish.
 	errs := g.Wait()
 
-	err := reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum)
+	// A cancellation can race with the last successful receipts. Base
+	// rollback on what the drives committed, not the caller's lifetime.
+	err := reduceWriteQuorumErrs(context.WithoutCancel(ctx), errs, objectOpIgnoredErrs, writeQuorum)
 	if errors.Is(err, errCommitMetaMissing) {
 		// Commit metadata went missing on a quorum of drives; the write
 		// did not commit. Return a 503 class error so clients retry
@@ -1223,22 +1246,32 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 	if err != nil {
 		dg := errgroup.WithNErrs(len(disks))
 		for index, nerr := range errs {
-			if nerr != nil {
+			if disks[index] == nil || errors.Is(nerr, errCommitMetaMissing) || (nerr != nil && metadata[index].DataDir == "") {
 				continue
 			}
-			index := index
-			// When we are going to return error, attempt to delete success
-			// on some of the drives, if we cannot we do not have to notify
-			// caller this dangling object will be now scheduled to be removed
-			// via active healing.
 			dg.Go(func() error {
 				id := fvID
-				if renamed[index].RetireMode == 0 {
+				oldDir := renamed[index].OldDataDir
+				if nerr != nil {
+					// A reply can be lost after publication. Only a private
+					// manifest for this exact transaction proves which version
+					// may be restored. Never guess or delete a first write.
+					r := dataRetirement{Bucket: dstBucket, Object: dstEntry, ID: id, VersionID: metadata[index].VersionID}
+					name, err := rollbackFileName(id)
+					if err != nil {
+						return err
+					}
+					target, err := r.lookupPublishedTarget(context.Background(), disks[index], name)
+					if err != nil || target.Dir == "" {
+						return err
+					}
+					oldDir = target.Dir
+				} else if renamed[index].RetireMode == 0 {
 					id = "" // The drive wrote the previous release's fixed backup.
 				}
 				return disks[index].DeleteVersion(context.Background(), dstBucket, dstEntry, metadata[index], false, DeleteOptions{
 					UndoWrite:  true,
-					OldDataDir: renamed[index].OldDataDir,
+					OldDataDir: oldDir,
 					RetireID:   id,
 				})
 			}, index)

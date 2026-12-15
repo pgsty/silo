@@ -127,6 +127,13 @@ var deadlineWorkPanics atomic.Int64
 // If the deadline/context passes before the function finishes executing,
 // the zero value and the context error is returned.
 func WithDeadline[V any](ctx context.Context, timeout time.Duration, work func(ctx context.Context) (result V, err error)) (result V, err error) {
+	return WithDeadlineAndDrain(ctx, timeout, 0, work)
+}
+
+// WithDeadlineAndDrain propagates cancellation to the worker immediately.
+// On manual cancellation only, wait briefly for a definitive result without
+// extending either deadline. This permits storage commits to return receipts.
+func WithDeadlineAndDrain[V any](ctx context.Context, timeout, drain time.Duration, work func(context.Context) (V, error)) (result V, err error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -163,6 +170,16 @@ func WithDeadline[V any](ctx context.Context, timeout time.Duration, work func(c
 	case v := <-c:
 		return v.val, v.err
 	case <-ctx.Done():
+		if drain > 0 && ctx.Err() == context.Canceled {
+			deadline, _ := ctx.Deadline()
+			timer := time.NewTimer(min(drain, time.Until(deadline)))
+			defer timer.Stop()
+			select {
+			case v := <-c:
+				return v.val, v.err
+			case <-timer.C:
+			}
+		}
 		var zero V
 		return zero, ctx.Err()
 	}

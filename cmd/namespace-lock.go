@@ -51,6 +51,7 @@ type LockContext struct {
 }
 
 type writeLockLeaseKey struct{}
+type distributedWriteKey struct{}
 
 // Ordinary I/O follows the request. Binding a previous-release drive's
 // fixed backup after publication needs the lifetime of this same write lock.
@@ -194,6 +195,7 @@ func (di *distLockInstance) acquire(ctx context.Context, timeout *dynamicTimeout
 	held := LockContext{ctx: newCtx, cancel: cancel}
 	if !read {
 		held = held.withWriteLease()
+		held.ctx = context.WithValue(held.ctx, distributedWriteKey{}, true)
 	}
 	err := di.rwMutex.Acquire(held.ctx, held.cancel, di.opsID, source, read, dsync.Options{
 		Timeout:         timeout.Timeout(),

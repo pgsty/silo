@@ -26,8 +26,8 @@ func (d compatibilityFailedOverwrite) RenameData(ctx context.Context, sv, sp str
 	return RenameDataResp{}, errDiskNotFound
 }
 
-// Maintenance compatibility requirement: after a failed overwrite with one residue, keep the previously acknowledged quorum readable.
-// This tests a known history; it does not claim the resulting snapshot proves it.
+// Maintenance compatibility requirement: after a failed overwrite with a lost reply, keep the previous value readable.
+// The private backup lets the coordinator positively identify and reverse this publication.
 func TestMaintenancePartialFailedOverwriteAvailability(t *testing.T) {
 	// Lock RPC tests configure a single-drive backend (EC:0). Pin this
 	// fixture to 12+4 so its fifteen old shards really have read quorum.
@@ -81,7 +81,12 @@ func TestMaintenancePartialFailedOverwriteAvailability(t *testing.T) {
 	if err == nil {
 		t.Fatal("partial overwrite must fail")
 	}
-	t.Logf("Overwrite completed with failure; one new residue, fifteen original shards: %v", err)
+	for i, disk := range disks {
+		current, readErr := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+		if readErr != nil || current.DataDir != fi.DataDir || !current.ModTime.Equal(fi.ModTime) {
+			t.Fatalf("drive %d lost the original generation: %s, %v", i, current.DataDir, readErr)
+		}
+	}
 	r, err := z.GetObjectNInfo(ctx, bucket, key, nil, nil, ObjectOptions{})
 	if err != nil {
 		t.Fatalf("MAINTENANCE COMPATIBILITY: previously readable acknowledged value now refused: %v", err)

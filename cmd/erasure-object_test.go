@@ -1673,7 +1673,9 @@ func TestRenameDataSurvivesConcurrentEmptyDirCleanup(t *testing.T) {
 				fi.ModTime = time.Now().UTC()
 				fi.Size = 1
 				fi.AddObjectPart(1, "", 1, 1, fi.ModTime, nil, nil)
-				_, err := s.RenameData(context.Background(), minioMetaTmpBucket, mustGetUUID(), fi, bucket, object, RenameOptions{})
+				// Inject a filesystem race below the drive guard. Normal
+				// same-key publications now serialize before reaching this code.
+				_, err := s.renameData(context.Background(), minioMetaTmpBucket, mustGetUUID(), fi, bucket, object, RenameOptions{})
 				if _, serr := os.Stat(tr.Path); !os.IsNotExist(serr) {
 					err = fmt.Errorf("late RenameData left %s (%v, rename error %v)", tr.Path, serr, err)
 				} else if errors.Is(err, errFileNotFound) {

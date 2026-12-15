@@ -418,7 +418,10 @@ func (client *storageRESTClient) CreateFile(ctx context.Context, origvolume, vol
 }
 
 func (client *storageRESTClient) WriteMetadata(ctx context.Context, origvolume, volume, path string, fi FileInfo) error {
-	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := mutationRPCContext(ctx)
 	defer cancel()
 
 	_, err := storageWriteMetadataRPC.Call(ctx, client.gridConn, &MetadataHandlerParams{
@@ -432,7 +435,10 @@ func (client *storageRESTClient) WriteMetadata(ctx context.Context, origvolume, 
 }
 
 func (client *storageRESTClient) UpdateMetadata(ctx context.Context, volume, path string, fi FileInfo, opts UpdateMetadataOpts) error {
-	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := mutationRPCContext(ctx)
 	defer cancel()
 
 	_, err := storageUpdateMetadataRPC.Call(ctx, client.gridConn, &MetadataHandlerParams{
@@ -453,7 +459,15 @@ func remainingDeleteTimeout(deadline, now time.Time) time.Duration {
 }
 
 func (client *storageRESTClient) DeleteVersion(ctx context.Context, volume, path string, fi FileInfo, forceDelMarker bool, opts DeleteOptions) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	var cancel context.CancelFunc
+	if opts.UndoWrite {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ctx, cancel = mutationRPCContext(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	}
 	defer cancel()
 
 	deadline, _ := ctx.Deadline()
@@ -512,6 +526,11 @@ func (client *storageRESTClient) CheckParts(ctx context.Context, volume string, 
 func (client *storageRESTClient) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo,
 	dstVolume, dstPath string, opts RenameOptions,
 ) (res RenameDataResp, err error) {
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	ctx, cancel := mutationRPCContext(ctx)
+	defer cancel()
 	params := RenameDataHandlerParams{
 		DiskID:    *client.diskID.Load(),
 		SrcVolume: srcVolume,

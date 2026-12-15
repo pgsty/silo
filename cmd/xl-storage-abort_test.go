@@ -295,7 +295,9 @@ func overlapShardHeal(t *testing.T, s *xlStorage, bucket, key string, fi FileInf
 	})
 	start = func() {
 		go func() {
-			_, err := s.RenameData(t.Context(), minioMetaTmpBucket, "heal", fi, bucket, key, RenameOptions{RetireID: mustGetUUID()})
+			// Inject a filesystem race below the drive guard. Normal
+			// same-key publications now serialize before reaching this code.
+			_, err := s.renameData(t.Context(), minioMetaTmpBucket, "heal", fi, bucket, key, RenameOptions{RetireID: mustGetUUID()})
 			done <- err
 		}()
 		select {
