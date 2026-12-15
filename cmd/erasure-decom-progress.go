@@ -186,6 +186,7 @@ func (z *erasureServerPools) recoverDecomRemnant(ctx context.Context, source int
 		return false, nil
 	}
 	raw, errs := readAllRawFileInfo(ctx, src, bucket, object, false)
+	defer releaseRawMetadata(raw)
 	metas := make([]FileInfo, len(src))
 	var ref FileInfo
 	present := 0

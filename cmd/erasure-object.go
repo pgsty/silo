@@ -663,13 +663,21 @@ func readAllRawFileInfo(ctx context.Context, disks []StorageAPI, bucket, object 
 	return rawFileInfos, g.Wait()
 }
 
+// Metadata-only reads copy decoded fields into FileInfo. Inline data, in
+// contrast, can still reference the raw buffer after quorum selection.
+func releaseRawMetadata(raw []RawFileInfo) {
+	for i := range raw {
+		metaDataPoolPut(raw[i].Buf)
+		raw[i].Buf = nil
+	}
+}
+
 func pickLatestQuorumFilesInfo(ctx context.Context, rawFileInfos []RawFileInfo, errs []error, bucket, object string, readData, inclFreeVers bool) ([]FileInfo, []error) {
 	metadataArray := make([]*xlMetaV2, len(rawFileInfos))
 	metaFileInfos := make([]FileInfo, len(rawFileInfos))
 	metadataShallowVersions := make([][]xlMetaV2ShallowVersion, len(rawFileInfos))
-	var v2bufs [][]byte
 	if !readData {
-		v2bufs = make([][]byte, len(rawFileInfos))
+		defer releaseRawMetadata(rawFileInfos)
 	}
 
 	// Read `xl.meta` in parallel across disks.
@@ -678,11 +686,6 @@ func pickLatestQuorumFilesInfo(ctx context.Context, rawFileInfos []RawFileInfo, 
 		if rf.Buf == nil {
 			continue
 		}
-		if !readData {
-			// Save the buffer so we can reuse it.
-			v2bufs[index] = rf.Buf
-		}
-
 		var xl xlMetaV2
 		if err := xl.LoadOrConvert(rf.Buf); err != nil {
 			errs[index] = err
@@ -745,11 +748,6 @@ func pickLatestQuorumFilesInfo(ctx context.Context, rawFileInfos []RawFileInfo, 
 
 		if readData {
 			metaFileInfos[index].Data = metadataArray[index].data.find(versionID)
-		}
-	}
-	if !readData {
-		for i := range v2bufs {
-			metaDataPoolPut(v2bufs[i])
 		}
 	}
 
@@ -1110,6 +1108,8 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 			// Keep the selected version's metadata and errors together so quorum
 			// checks and dangling cleanup use the same version.
 			metaArr, errs = pickLatestQuorumFilesInfo(ctx, rawArr, errs, bucket, object, readData, opts.InclFreeVersions)
+		} else if opts.VersionID == "" && !readData {
+			releaseRawMetadata(rawArr)
 		}
 		fi, onlineMeta, onlineDisks, modTime, etag, err = calcQuorum(metaArr, errs)
 		rw.Unlock()
@@ -1225,6 +1225,7 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 		// Capture every precondition before dispatching any part of the
 		// commit. A delayed writer cannot adopt a successor's manifest.
 		previous, readErrs = readAllRawFileInfo(ctx, disks, dstBucket, dstEntry, false)
+		defer releaseRawMetadata(previous)
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
