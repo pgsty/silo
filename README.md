@@ -14,7 +14,7 @@
   <a href="https://silo.pgsty.com/">Website</a> ·
   <a href="https://silo.pgsty.com/docs/">Documentation</a> ·
   <a href="https://silo.pgsty.com/download/">Download</a> ·
-  <a href="https://silo.pgsty.com/tags/silo/">Release Notes</a> ·
+  <a href="https://silo.pgsty.com/release/silo/">Release Notes</a> ·
   <a href="https://silo.pgsty.com/compatibility/server/">Compatibility</a> ·
   <a href="https://silo.pgsty.com/about/manifesto/">Manifesto</a> ·
   <a href="SECURITY.md">Security</a> ·
@@ -44,10 +44,12 @@ It follows one rule: **the product and its delivery surfaces are renamed; the pr
   <img src="https://silo.pgsty.com/images/silo-console/console-metrics-simple.webp" alt="Silo Console">
 </p>
 
-### SILO 20261112
+### SILO 20261216
 
 > [!WARNING]
-> [SILO 20261112](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-11-12T00-00-00Z) (`20261112000000.0.0`, source `44e848fedf8c`) fixes S3 bulk-delete path validation and Object Lock boundaries, service-account inline-policy preservation and IAM import status, active-active tagging proxy authorization, streaming trailer replay windows, `GetObjectAttributes` and ZIP archive tag authorization, compressed encrypted range reads, lifecycle old-header revision matching, and multi-pass pool decommissioning, embedding Console `v2.7.2` with `mcli 20261112`, `silo-pkg v3.16.1`, and Go `1.27.4`. Review the [release notes and upgrade requirements](https://silo.pgsty.com/blog/release/silo-20261112/) before upgrading.
+> [SILO 20261216](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-16T00-00-00Z) (`20261216000000.0.0`, source `863e1f307ed2`) fixes missing listings when an object key also serves as a prefix. It improves write consistency, readiness checks and recovery during consecutive KES restarts. Newly visible objects can enter lifecycle scans for the first time. Review expiration rules and quotas, pause mirrors and follow the [upgrade checklist](https://silo.pgsty.com/release/silo/20261216/#upgrade) to switch all nodes together.
+>
+> This build embeds Console `v2.8.5` and uses `silo-pkg v3.17.5` and Go `1.27.5`. The standard image bundles mcli 20261216. [Helm chart 7.3.5](https://silo.pgsty.com/release/silo/20261216/#helm) pins the same release tag for the server and initialization jobs.
 
 > [!NOTE]
 > On 2026-08-06, `pgsty/minio` became `pgsty/silo`, and the default branch changed from `master` to `main`. The last MinIO-branded release is [`20260804`](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-08-04T00-00-00Z) on the [`minio`](https://github.com/pgsty/silo/tree/minio) branch.
@@ -59,7 +61,7 @@ docker run -d --name silo -p 9000:9000 -p 9001:9001 \
   -e MINIO_ROOT_USER=minioadmin \
   -e MINIO_ROOT_PASSWORD=change-me-long-password \
   -v "$PWD/data:/data" \
-  docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z server /data --console-address ":9001"
+  docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z server /data --console-address ":9001"
 ```
 
 <p align="center">
@@ -94,11 +96,11 @@ Silo preserves S3 and storage-format compatibility, including existing `MINIO_*`
 
 The supported release stack is `pgsty/silo` + `pgsty/silo-console` + `pgsty/mc` + `pgsty/silo-pkg`; compatibility with unmodified upstream MinIO/MC is best effort. The Server, Console, and client retain their historical module paths where needed, while maintained code imports `github.com/pgsty/silo-pkg/v3` directly. The SDK `github.com/minio/minio-go/v7` is an explicit upstream dependency. See the current [go.mod](go.mod) for versions and replacements.
 
-Every divergence from upstream is listed in the code-verified [compatibility audit](https://silo.pgsty.com/compatibility/server/). Treat each release as a downstream upgrade: pin versions, read the [release notes](https://silo.pgsty.com/tags/silo/), and keep a rollback path.
+Every divergence from upstream is listed in the code-verified [compatibility audit](https://silo.pgsty.com/compatibility/server/). Treat each release as a downstream upgrade: pin versions, read the [release notes](https://silo.pgsty.com/release/silo/), and keep a rollback path.
 
 ### TLS and Go upgrades
 
-Server 20260916 restored Go's default key exchange; Server 20261112 retains it with Go 1.27.4.
+Server 20260916 restored Go's default key exchange; Server 20261216 retains it with Go 1.27.5.
 TLS key exchange follows Go's defaults across the S3 listener, node links,
 replication, identity providers, etcd, and external HTTP services. If an endpoint
 cannot accept ML-KEM, `GODEBUG=tlsmlkem=0` disables the default hybrid exchanges
