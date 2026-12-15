@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -452,6 +453,36 @@ func (r *stsLDAPLoginReservation) finalize(now time.Time, refund bool) {
 	r.finalized = true
 }
 
+const consoleLDAPLoginHeader = "X-Silo-Console-Ldap-Login"
+
+type consoleLDAPSourceKey struct{}
+
+// pendingConsoleLDAPLogins associates one local round trip with the browser
+// address resolved by Console. No long-lived key is sent to the endpoint.
+var pendingConsoleLDAPLogins sync.Map // random ID -> canonical IP
+
+func beginConsoleLDAPLogin(clientIP string, header http.Header) func() {
+	id := rand.Text()
+	pendingConsoleLDAPLogins.Store(id, clientIP)
+	header.Set(consoleLDAPLoginHeader, id)
+	return func() { pendingConsoleLDAPLogins.Delete(id) }
+}
+
+func consoleLDAPLoginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == SlashSeparator {
+			ids := r.Header.Values(consoleLDAPLoginHeader)
+			r.Header.Del(consoleLDAPLoginHeader)
+			if len(ids) == 1 && globalBrowserEnabled && net.ParseIP(handlers.CanonicalSourceIP(r.RemoteAddr)).IsLoopback() {
+				if ip, ok := pendingConsoleLDAPLogins.LoadAndDelete(ids[0]); ok {
+					r = r.WithContext(context.WithValue(r.Context(), consoleLDAPSourceKey{}, ip))
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func getSTSLDAPLoginSourceIP(r *http.Request) string {
 	peerIP := handlers.CanonicalSourceIP(r.RemoteAddr)
 	sourceIP := peerIP
@@ -462,10 +493,19 @@ func getSTSLDAPLoginSourceIP(r *http.Request) string {
 			sourceIP = r.RemoteAddr
 		}
 	}
-	if peerIP != "" && globalIAMSys != nil && globalIAMSys.LDAPConfig.IsSTSTrustedProxy(peerIP) {
+	if peerIP == "" || globalIAMSys == nil {
+		return sourceIP
+	}
+	if globalIAMSys.LDAPConfig.IsSTSTrustedProxy(peerIP) {
 		// Prefer X-Real-IP verbatim over right-to-left X-Forwarded-For; ignore RFC 7239 Forwarded.
 		if forwardedIP := handlers.ResolveTrustedProxyIP(r, globalIAMSys.LDAPConfig.IsSTSTrustedProxy, true, true, false); forwardedIP != "" {
 			return forwardedIP
+		}
+	} else if ip, ok := r.Context().Value(consoleLDAPSourceKey{}).(string); ok && ip != "" {
+		// Console supplies one canonical IP in process. As with a single
+		// forwarded hop, fall back to the peer if it names a trusted proxy.
+		if !globalIAMSys.LDAPConfig.IsSTSTrustedProxy(ip) {
+			return ip
 		}
 	}
 	return sourceIP

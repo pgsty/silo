@@ -54,9 +54,9 @@ func registerDistErasureRouters(router *mux.Router, endpointServerPools Endpoint
 var globalMiddlewares = []mux.MiddlewareFunc{
 	// set x-amz-request-id header and others
 	addCustomHeadersMiddleware,
-	// The generic tracer needs to be the first middleware to catch all requests
-	// returned early by any other middleware (but after the middleware that
-	// sets the amz request id).
+	// Consume local Console login IDs before tracing or auditing headers.
+	consoleLDAPLoginMiddleware,
+	// Trace after request ID setup and before any middleware can return early.
 	httpTracerMiddleware,
 	// Auth middleware verifies incoming authorization headers and routes them
 	// accordingly. Client receives a HTTP error for invalid/unsupported
