@@ -5,7 +5,6 @@ package cmd
 
 import (
 	"bytes"
-	madmin "github.com/minio/madmin-go/v3"
 	"io"
 	"net/http"
 	"os"
@@ -13,6 +12,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	madmin "github.com/minio/madmin-go/v3"
 )
 
 func TestStrictSingleNullQuorumReadAndConsumers(t *testing.T) {

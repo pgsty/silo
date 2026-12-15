@@ -50,8 +50,10 @@ type LockContext struct {
 	cancel context.CancelFunc
 }
 
-type writeLockLeaseKey struct{}
-type distributedWriteKey struct{}
+type (
+	writeLockLeaseKey   struct{}
+	distributedWriteKey struct{}
+)
 
 // Ordinary I/O follows the request. Binding a previous-release drive's
 // fixed backup after publication needs the lifetime of this same write lock.

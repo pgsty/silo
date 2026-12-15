@@ -5,13 +5,14 @@ package cmd
 
 import (
 	"context"
-	xhttp "github.com/minio/minio/internal/http"
 	"io"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestMutationReadPreservesAcknowledgedTags(t *testing.T) {
