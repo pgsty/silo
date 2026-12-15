@@ -1606,7 +1606,16 @@ func (c *Connection) handleMuxServerMsg(ctx context.Context, m message) {
 	if debugPrint {
 		fmt.Printf("%s Got mux msg: %v\n", c.Local, m)
 	}
-	v, ok := c.outgoing.Load(m.MuxID)
+	// Take ownership of terminal frames before waking the forwarder.
+	// Its deferred deleteMux must not race us to close the same client
+	// and cancel an otherwise successful stream.
+	var v *muxClient
+	var ok bool
+	if m.Flags&(FlagEOF|FlagPayloadIsErr) != 0 {
+		v, ok = c.outgoing.LoadAndDelete(m.MuxID)
+	} else {
+		v, ok = c.outgoing.Load(m.MuxID)
+	}
 	if !ok {
 		if m.Flags&FlagEOF == 0 {
 			gridLogIf(ctx, c.queueMsg(message{Op: OpDisconnectClientMux, MuxID: m.MuxID}, nil))
@@ -1624,7 +1633,6 @@ func (c *Connection) handleMuxServerMsg(ctx context.Context, m message) {
 		}
 		PutByteBuffer(m.Payload)
 		v.close()
-		c.outgoing.Delete(m.MuxID)
 		return
 	}
 	// Return payload.
@@ -1641,10 +1649,6 @@ func (c *Connection) handleMuxServerMsg(ctx context.Context, m message) {
 		v.respMu.Lock()
 		v.closeLocked()
 		v.respMu.Unlock()
-		if debugReqs {
-			fmt.Println(m.MuxID, c.String(), "handleMuxServerMsg: DELETING MUX")
-		}
-		c.outgoing.Delete(m.MuxID)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestStreamResultsClosedWithCause(t *testing.T) {
@@ -63,6 +64,59 @@ func TestStreamResultsDrainsSuccessfulClose(t *testing.T) {
 		cancel(nil)
 		if err != nil || got != "last" {
 			t.Fatalf("EOF %v returned %q, %v", eof, got, err)
+		}
+	}
+}
+
+func TestOneWayStreamTerminalResults(t *testing.T) {
+	g, err := SetupTestGrid(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Cleanup)
+
+	const readErr = RemoteErr("read failed")
+	for _, m := range g.Managers {
+		err = m.RegisterStreamingHandler(handlerTest, StreamHandler{
+			OutCapacity: 1,
+			Handle: func(_ context.Context, payload []byte, _ <-chan []byte, out chan<- []byte) *RemoteErr {
+				if string(payload) == "fail" {
+					return NewRemoteErr(readErr)
+				}
+				out <- []byte("last")
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	conn := g.Managers[0].Connection(g.Hosts[1])
+	if err := conn.WaitForConnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise both orders of the final frame and the forwarder's cleanup.
+	for range 256 {
+		for _, op := range []string{"read", "fail"} {
+			stream, err := conn.NewStream(ctx, handlerTest, []byte(op))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			err = stream.Results(func(b []byte) error {
+				got += string(b)
+				PutByteBuffer(b)
+				return nil
+			})
+			if op == "read" {
+				if got != "last" || err != nil {
+					t.Fatalf("successful stream returned %q, %v", got, err)
+				}
+			} else if got != "" || !errors.Is(err, readErr) {
+				t.Fatalf("failed stream returned %q, %v", got, err)
+			}
 		}
 	}
 }
