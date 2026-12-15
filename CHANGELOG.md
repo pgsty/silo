@@ -1,6 +1,6 @@
 # Changelog
 
-## RELEASE.2026-12-15T15-00-00Z
+## RELEASE.2026-12-15T16-30-00Z
 
 Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
 Check [server releases](https://github.com/pgsty/silo/releases) and
@@ -50,7 +50,10 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   administrative status is complete and destination data has been verified.
 - Honor prefix-based `AbortIncompleteMultipartUpload` rules in the existing
   cleanup sweep. A matching rule overrides the global stale upload timeout.
-  Query JSON document arrays with explicit S3 Select wildcards.
+- Return a retryable error when the drives disagree about a listed part.
+  An upload retired during a scan can return `NoSuchUpload`. An active
+  upload with no parts still returns an empty listing.
+- Query JSON document arrays with explicit S3 Select wildcards.
 
 - Rewriting `xl.meta` and pruning abandoned inline data now sync a staged
   replacement before renaming it. A failed staging write preserves the
@@ -137,7 +140,7 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - Embed Console v2.8.4 (`c649106861be`) and select mcli 20261215070000
   (`0ae7c5d15b34`) in the module graph. Pin the matching Linux mcli
   archives for container builds.
-- Helm chart 7.3.2 selects Server `RELEASE.2026-12-15T15-00-00Z`
+- Helm chart 7.3.3 selects Server `RELEASE.2026-12-15T16-30-00Z`
   and mcli `RELEASE.2026-12-15T07-00-00Z`. The Console worker can process a late
   usage listing page without extending the total scan timeout.
 
