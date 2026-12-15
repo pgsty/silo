@@ -29,8 +29,10 @@ import (
 	"hash/crc32"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -51,6 +53,7 @@ import (
 type TestSuiteCommon struct {
 	serverType string
 	testServer TestServer
+	stopServer func()
 	endPoint   string
 	accessKey  string
 	secretKey  string
@@ -164,6 +167,38 @@ func TestServerSuite(t *testing.T) {
 	}
 }
 
+func TestServerSuiteCleansUpOnEarlyReturn(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			suite := &TestSuiteCommon{serverType: "ErasureSD", signer: signerV4}
+			var addr string
+			var disks []string
+			t.Run("setup", func(t *testing.T) {
+				c := &check{t, suite.serverType}
+				suite.SetUpSuite(c)
+				if restart {
+					suite.RestartTestServer(c)
+				}
+				addr = suite.testServer.Server.Listener.Addr().String()
+				disks = suite.testServer.rawDiskPaths
+				// Return without TearDownSuite, as on a fatal assertion.
+			})
+			if addr == "" || len(disks) == 0 {
+				t.Fatal("test server did not start")
+			}
+			if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+				conn.Close()
+				t.Error("HTTP listener still accepts connections after suite cleanup")
+			}
+			for _, disk := range disks {
+				if _, err := os.Stat(disk); !os.IsNotExist(err) {
+					t.Errorf("test drive still present after suite cleanup: %s (stat error: %v)", disk, err)
+				}
+			}
+		})
+	}
+}
+
 // Setting up the test suite.
 // Starting the Test server with temporary backend.
 func (s *TestSuiteCommon) SetUpSuite(c *check) {
@@ -175,6 +210,13 @@ func (s *TestSuiteCommon) SetUpSuite(c *check) {
 	} else {
 		s.testServer = StartTestServer(c, s.serverType)
 	}
+
+	// A failed assertion can bypass explicit teardown while an HTTP handler
+	// still uses the current globals. Stop the active server (including any
+	// restart) before the next subtest replaces them. Some suites also tear
+	// down and set up again within one subtest.
+	s.stopServer = sync.OnceFunc(func() { s.testServer.Stop() })
+	c.Cleanup(s.stopServer)
 
 	s.client = s.testServer.Server.Client()
 	s.endPoint = s.testServer.Server.URL
@@ -204,7 +246,7 @@ func (s *TestSuiteCommon) RestartTestServer(c *check) {
 }
 
 func (s *TestSuiteCommon) TearDownSuite(c *check) {
-	s.testServer.Stop()
+	s.stopServer()
 }
 
 const (
