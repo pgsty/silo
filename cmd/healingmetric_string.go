@@ -18,9 +18,9 @@ const _healingMetric_name = "BucketObjectCheckAbandonedParts"
 var _healingMetric_index = [...]uint8{0, 6, 12, 31}
 
 func (i healingMetric) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_healingMetric_index)-1 {
+	if i < 0 || i > 2 {
 		return "healingMetric(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _healingMetric_name[_healingMetric_index[idx]:_healingMetric_index[idx+1]]
 }

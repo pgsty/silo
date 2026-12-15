@@ -18,9 +18,9 @@ const _TargetType_name = "ConsoleHTTPKafka"
 var _TargetType_index = [...]uint8{0, 7, 11, 16}
 
 func (i TargetType) String() string {
-	idx := int(i) - 1
-	if i < 1 || idx >= len(_TargetType_index)-1 {
+	if i < 1 || i > 3 {
 		return "TargetType(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 1
 	return _TargetType_name[_TargetType_index[idx]:_TargetType_index[idx+1]]
 }

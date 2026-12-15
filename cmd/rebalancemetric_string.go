@@ -20,9 +20,9 @@ const _rebalanceMetric_name = "RebalanceBucketsRebalanceBucketRebalanceObjectReb
 var _rebalanceMetric_index = [...]uint8{0, 16, 31, 46, 67, 79}
 
 func (i rebalanceMetric) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_rebalanceMetric_index)-1 {
+	if i < 0 || i > 4 {
 		return "rebalanceMetric(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _rebalanceMetric_name[_rebalanceMetric_index[idx]:_rebalanceMetric_index[idx+1]]
 }

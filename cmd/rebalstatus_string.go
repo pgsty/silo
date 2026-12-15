@@ -20,9 +20,9 @@ const _rebalStatus_name = "NoneStartedCompletedStoppedFailed"
 var _rebalStatus_index = [...]uint8{0, 4, 11, 20, 27, 33}
 
 func (i rebalStatus) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_rebalStatus_index)-1 {
+	if i < 0 || i > 4 {
 		return "rebalStatus(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _rebalStatus_name[_rebalStatus_index[idx]:_rebalStatus_index[idx+1]]
 }

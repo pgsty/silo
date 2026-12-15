@@ -46,9 +46,9 @@ const _storageMetric_name = "MakeVolBulkMakeVolListVolsStatVolDeleteVolWalkDirLi
 var _storageMetric_index = [...]uint16{0, 11, 18, 26, 33, 42, 49, 56, 64, 74, 84, 98, 108, 118, 128, 134, 148, 158, 166, 179, 192, 206, 217, 223, 230, 242, 262, 270, 280, 290, 299, 303}
 
 func (i storageMetric) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_storageMetric_index)-1 {
+	if i < 0 || i > 30 {
 		return "storageMetric(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _storageMetric_name[_storageMetric_index[idx]:_storageMetric_index[idx+1]]
 }

@@ -18,9 +18,9 @@ const _batchJobMetric_name = "ReplicationKeyRotationExpire"
 var _batchJobMetric_index = [...]uint8{0, 11, 22, 28}
 
 func (i batchJobMetric) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_batchJobMetric_index)-1 {
+	if i < 0 || i > 2 {
 		return "batchJobMetric(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _batchJobMetric_name[_batchJobMetric_index[idx]:_batchJobMetric_index[idx+1]]
 }

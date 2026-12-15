@@ -25,9 +25,9 @@ const _Action_name = "NoneActionDeleteActionDeleteVersionActionTransitionActionT
 var _Action_index = [...]uint8{0, 10, 22, 41, 57, 80, 100, 127, 150, 182, 193}
 
 func (i Action) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_Action_index)-1 {
+	if i < 0 || i > 9 {
 		return "Action(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := int64(i) - 0
 	return _Action_name[_Action_index[idx]:_Action_index[idx+1]]
 }

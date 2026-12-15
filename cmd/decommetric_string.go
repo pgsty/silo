@@ -18,9 +18,9 @@ const _decomMetric_name = "DecommissionBucketDecommissionObjectDecommissionRemov
 var _decomMetric_index = [...]uint8{0, 18, 36, 60}
 
 func (i decomMetric) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_decomMetric_index)-1 {
+	if i < 0 || i > 2 {
 		return "decomMetric(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _decomMetric_name[_decomMetric_index[idx]:_decomMetric_index[idx+1]]
 }
