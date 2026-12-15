@@ -63,25 +63,27 @@ func (c *kesConn) APIs(ctx context.Context) ([]madmin.KMSAPI, error) {
 	return list, nil
 }
 
-// Stat returns the current KES status containing a
+func kesItemState(state kes.State, err error) madmin.ItemState {
+	if err != nil || !state.KeyStoreReachable || !state.KeystoreAvailable {
+		return madmin.ItemOffline
+	}
+	return madmin.ItemOnline
+}
+
+// Status returns the current KES status containing a
 // list of KES endpoints and the default key ID.
 func (c *kesConn) Status(ctx context.Context) (map[string]madmin.ItemState, error) {
 	if len(c.client.Endpoints) == 1 {
-		if _, err := c.client.Status(ctx); err != nil {
+		state, err := c.client.Status(ctx)
+		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
 			if errors.Is(err, kes.ErrNotAllowed) {
 				return nil, ErrPermission
 			}
-
-			return map[string]madmin.ItemState{
-				c.client.Endpoints[0]: madmin.ItemOffline,
-			}, nil
 		}
-		return map[string]madmin.ItemState{
-			c.client.Endpoints[0]: madmin.ItemOnline,
-		}, nil
+		return map[string]madmin.ItemState{c.client.Endpoints[0]: kesItemState(state, err)}, nil
 	}
 
 	type Result struct {
@@ -101,15 +103,10 @@ func (c *kesConn) Status(ctx context.Context) (map[string]madmin.ItemState, erro
 				HTTPClient: c.client.HTTPClient,
 			}
 
-			var item madmin.ItemState
-			if _, err := client.Status(ctx); err == nil {
-				item = madmin.ItemOnline
-			} else {
-				item = madmin.ItemOffline
-			}
+			state, err := client.Status(ctx)
 			results[i] = Result{
 				Endpoint:  c.client.Endpoints[i],
-				ItemState: item,
+				ItemState: kesItemState(state, err),
 			}
 		}(i)
 	}
@@ -117,11 +114,7 @@ func (c *kesConn) Status(ctx context.Context) (map[string]madmin.ItemState, erro
 
 	status := make(map[string]madmin.ItemState, len(results))
 	for _, r := range results {
-		if r.ItemState == madmin.ItemOnline {
-			status[r.Endpoint] = madmin.ItemOnline
-		} else {
-			status[r.Endpoint] = madmin.ItemOffline
-		}
+		status[r.Endpoint] = r.ItemState
 	}
 	return status, nil
 }
