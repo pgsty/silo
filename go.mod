@@ -4,7 +4,7 @@ go 1.27.5
 
 // Console and MC retain their historical module paths for best-effort upstream
 // compatibility. Pin the maintained PGSTY implementations used by SILO.
-replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215115611-c8930bb39c6d
+replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215125944-1969d10dc094
 
 replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215114937-0ae7c5d15b34
 
