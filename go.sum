@@ -511,10 +511,10 @@ github.com/pandatix/go-abnf v0.5.5 h1:EXex5KkRQx4Dm6GnpAcQnIMBs9KiK0uf8p/wq+4t9P
 github.com/pandatix/go-abnf v0.5.5/go.mod h1:AE0KD3/VNoCjGzc1gqetRKshbI4SYErXQ/8kPenR5mc=
 github.com/pborman/getopt v0.0.0-20170112200414-7148bc3a4c30/go.mod h1:85jBQOZwpVEaDAr341tbn15RS4fCAsIst0qp7i8ex1o=
 github.com/pelletier/go-toml v1.2.0/go.mod h1:5z9KED0ma1S8pY6P1sdut58dfprrGBbd/94hg7ilaic=
-github.com/pgsty/mc v0.0.0-20261215073737-5e02855c44f8 h1:OXvXmpSJB0tmpDzbtTH56VlYdnnG9Eti3lWSVMDM9UM=
-github.com/pgsty/mc v0.0.0-20261215073737-5e02855c44f8/go.mod h1:btv3AxM5NOwRcv6Fqxqsnpw5UkcgUBJlN1s6DobPsic=
-github.com/pgsty/silo-console v0.0.0-20261215074001-59cc1fe7a956 h1:VgeU0EzFSJ7uju7IfabC6VhmdgtMehcDKvl8QwcUbaQ=
-github.com/pgsty/silo-console v0.0.0-20261215074001-59cc1fe7a956/go.mod h1:lrqcJM+fzRgKGuOLuuKU3zpjL/gBYNYWyLI5VbuMldk=
+github.com/pgsty/mc v0.0.0-20261215083346-c67642307675 h1:9HpvjQizeAP/6FkTwGn58FvQZXv0rkyFXoelmnnuC0M=
+github.com/pgsty/mc v0.0.0-20261215083346-c67642307675/go.mod h1:btv3AxM5NOwRcv6Fqxqsnpw5UkcgUBJlN1s6DobPsic=
+github.com/pgsty/silo-console v0.0.0-20261215083513-bc2dc6cb4a25 h1:r/6fAjzmfiyAj7sD49lvKFHKY/YVOnqm1QDeX58ZUAQ=
+github.com/pgsty/silo-console v0.0.0-20261215083513-bc2dc6cb4a25/go.mod h1:XyJT5eBkvin18aoeebzg6mRZtVKSyuqEEUbx03lg64E=
 github.com/pgsty/silo-pkg/v3 v3.17.4 h1:cq1LUT4VoCS7wkcHzN8q7879tVGf5jls704oZpCw0kw=
 github.com/pgsty/silo-pkg/v3 v3.17.4/go.mod h1:/mI6BXE2bOj/xxxnDa1ZDIjA/nM2sGa8DbjhYt9wp2U=
 github.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=

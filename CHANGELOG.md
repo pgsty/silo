@@ -114,8 +114,8 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   with a header checksum covering optional fields.
   Build static curl 8.24.0 and refresh the Go, UBI 9 and BusyBox image
   digests. Update release tooling and validate charts with Helm v4.3.3.
-- Embed Console v2.8.3 (`59cc1fe7a956`) and select mcli 20261215070000
-  (`5e02855c44f8`) in the module graph. Pin the matching Linux mcli
+- Embed Console v2.8.3 (`bc2dc6cb4a25`) and select mcli 20261215070000
+  (`c67642307675`) in the module graph. Pin the matching Linux mcli
   archives for container builds.
 - Helm chart 7.3.1 selects SILO and mcli `RELEASE.2026-12-15T07-00-00Z`
   by default.

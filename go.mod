@@ -4,9 +4,9 @@ go 1.27.5
 
 // Console and MC retain their historical module paths for best-effort upstream
 // compatibility. Pin the maintained PGSTY implementations used by SILO.
-replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215074001-59cc1fe7a956
+replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261215083513-bc2dc6cb4a25
 
-replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215073737-5e02855c44f8
+replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215083346-c67642307675
 
 // v22.7.0 does not compile on NetBSD because its unix implementation uses
 // CLOCK_MONOTONIC, which is unavailable there. Keep the last portable release
