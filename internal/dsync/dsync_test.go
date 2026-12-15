@@ -19,6 +19,7 @@ package dsync
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"os"
 	"sync"
@@ -276,36 +277,35 @@ func TestUnlockShouldNotTimeout(t *testing.T) {
 		t.Skip("skipping test in short mode.")
 	}
 
-	dm := NewDRWMutex(ds, "aap")
-	dm.refreshInterval = testDrwMutexUnlockCallTimeout
-	if !dm.GetLock(t.Context(), nil, id, source, Options{Timeout: 5 * time.Minute}) {
-		t.Fatal("GetLock() should be successful")
+	dm := NewDRWMutex(ds, uuid.NewString())
+	if !dm.GetLock(t.Context(), nil, id, source, Options{Timeout: 5 * time.Second}) {
+		t.Fatal("initial lock failed")
 	}
 
-	// Add delay to lock server responses to ensure that lock does not timeout
-	for i := range lockServers {
-		lockServers[i].setResponseDelay(5 * testDrwMutexUnlockCallTimeout)
-		defer lockServers[i].setResponseDelay(0)
-	}
+	// Unlock is asynchronous. Delay only the release RPCs, so a second
+	// acquisition can report an early release instead of itself being delayed.
+	err := func() error {
+		for _, server := range lockServers {
+			server.unlockDelay.Store(int64(5 * testDrwMutexUnlockCallTimeout))
+			defer server.unlockDelay.Store(0)
+		}
+		dm.Unlock(t.Context())
 
-	unlockReturned := make(chan struct{}, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
-		dm.Unlock(ctx)
-		// Unlock is not blocking. Try to get a new lock.
-		dm.GetLock(ctx, nil, id, source, Options{Timeout: 5 * time.Minute})
-		unlockReturned <- struct{}{}
+		// Use one deadline. A second timer cannot distinguish an early grant
+		// from the expected timeout when both deadlines coincide.
+		return dm.Acquire(t.Context(), nil, id, source, false, Options{Timeout: 2 * testDrwMutexUnlockCallTimeout})
 	}()
-
-	timer := time.NewTimer(2 * testDrwMutexUnlockCallTimeout)
-	defer timer.Stop()
-
-	select {
-	case <-unlockReturned:
-		t.Fatal("Unlock timed out, which should not happen")
-	case <-timer.C:
+	if err == nil {
+		dm.Unlock(t.Context())
+		t.Fatal("lock granted before the delayed release")
 	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting for the delayed release: %v", err)
+	}
+	if !dm.GetLock(t.Context(), nil, id, source, Options{Timeout: 5 * time.Second}) {
+		t.Fatal("lock was not released after the delay")
+	}
+	dm.Unlock(t.Context())
 }
 
 // Borrowed from mutex_test.go
