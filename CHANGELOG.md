@@ -1,13 +1,17 @@
 # Changelog
 
-## RELEASE.2026-12-15T17-35-00Z
+## RELEASE.2026-12-16T00-00-00Z
 
-Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
+Package version `20261216000000.0.0`. Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
 Check [server releases](https://github.com/pgsty/silo/releases) and
 [mcli releases](https://github.com/pgsty/mc/releases) for available builds.
 
 ### Before upgrading
 
+- When using KES with Vault or OpenBao Transit, upgrade every KES node
+  and close the rollback window before rotating the wrapping key.
+  KES 20261207070000 cannot read entries wrapped with Transit v2 or later.
+  Keep earlier wrapping key versions available for existing entries.
 - A stored object such as `reports` can have independent children such as
   `reports/2025.csv`. Listings, usage scans and lifecycle rules can now see
   previously omitted children. Check expiration rules and quota headroom
@@ -18,10 +22,15 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - If the latest object or a mutable version is ambiguous, reads can return
   HTTP 503. Restore the unavailable drives or pools and retry. A known,
   immutable version can still be read when its history is verifiable.
-- Upgrade all storage peers before relying on the write preconditions.
-  Avoid concurrent writes during a mixed-version cutover. After a timeout,
-  check the current version before retrying. Run a fresh mirror dry run in
-  each direction before enabling automatic removal.
+- Plan a maintenance window. Pause writes, install the same verified
+  binary on all storage peers and restart them together. A single upgraded
+  node can wait indefinitely for peers with matching binaries. Reserve
+  rolling restarts for maintenance on the same version.
+- Before restoring traffic, confirm that every node is ready and all
+  drives are online. Run two consecutive rounds of signed S3 writes and
+  cross-node readbacks through every node. Check the current version
+  before retrying a timed-out write. Run a fresh mirror dry run in each
+  direction before enabling automatic removal.
 - If the backend policy restricts probes to the exact key `probeobject`,
   allow writes, reads and deletes on `probeobject-*` under the configured
   tier prefix. Unversioned buckets need no additional API permissions.
@@ -112,6 +121,8 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 
 ### Configuration and compatibility
 
+- Report a KES endpoint as offline when its key store is unreachable or
+  unavailable. This applies to both single and multiple endpoints.
 - Reload the TLS certificate and key after atomic file replacements,
   including in a certificate directory reached through a symlink.
 - Keep explicit `identity_ldap sts_trusted_proxies` readable on rollback
@@ -129,7 +140,7 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 
 ### Build and deployment
 
-- Use Go 1.27.5, silo-pkg v3.17.4, x/crypto v0.61.0 and x/net v0.65.0.
+- Use Go 1.27.5, silo-pkg v3.17.5, x/crypto v0.62.0 and x/net v0.65.0.
   Keep the upstream minio-go SDK at `e5ff8843d678`. Align the standalone
   debugging modules with the server where they share dependencies.
 - Update NKeys to v0.5.1 for NATS notifications. Test against NATS Server
@@ -139,11 +150,11 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
   with a header checksum covering optional fields.
   Build static curl 8.24.0 and refresh the Go, UBI 9 and BusyBox image
   digests. Update release tooling and validate charts with Helm v4.3.3.
-- Embed Console v2.8.4 (`c649106861be`) and select mcli 20261215070000
-  (`0ae7c5d15b34`) in the module graph. Pin the matching Linux mcli
+- Embed Console v2.8.5 (`3d4dd70b50a6`) and select mcli 20261216000000
+  (`7b509c194670`) in the module graph. Pin the matching Linux mcli
   archives for container builds.
-- Helm chart 7.3.4 selects Server `RELEASE.2026-12-15T17-35-00Z`
-  and mcli `RELEASE.2026-12-15T07-00-00Z`. The Console worker can process a late
+- Helm chart 7.3.5 selects `RELEASE.2026-12-16T00-00-00Z` for Server and mcli.
+- The Console worker can process a late
   usage listing page without extending the total scan timeout.
 
 ## RELEASE.2026-12-07T07-00-00Z
