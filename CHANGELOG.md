@@ -1,6 +1,6 @@
 # Changelog
 
-## RELEASE.2026-12-15T16-30-00Z
+## RELEASE.2026-12-15T17-35-00Z
 
 Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
 Check [server releases](https://github.com/pgsty/silo/releases) and
@@ -43,6 +43,8 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - Serialize publication and cleanup of the same key on each drive. Match
   the observed manifest on distributed commits and verify rollback ownership.
   Reconcile lost acknowledgements before undoing a minority write.
+  Upgraded peers exchange a fixed-size digest for the write precondition
+  to avoid transferring the full version history on every write.
 - Wait for local write and lock quorums, bucket and IAM startup and service
   availability before advertising readiness. Liveness remains independent.
 - Checkpoint decommission progress before source retirement. After a
@@ -140,7 +142,7 @@ Check [server releases](https://github.com/pgsty/silo/releases) and
 - Embed Console v2.8.4 (`c649106861be`) and select mcli 20261215070000
   (`0ae7c5d15b34`) in the module graph. Pin the matching Linux mcli
   archives for container builds.
-- Helm chart 7.3.3 selects Server `RELEASE.2026-12-15T16-30-00Z`
+- Helm chart 7.3.4 selects Server `RELEASE.2026-12-15T17-35-00Z`
   and mcli `RELEASE.2026-12-15T07-00-00Z`. The Console worker can process a late
   usage listing page without extending the total scan timeout.
 
