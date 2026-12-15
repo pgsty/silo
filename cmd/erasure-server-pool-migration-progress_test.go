@@ -145,8 +145,8 @@ func TestDecommissionSplitMetadataDoesNotAdvance(t *testing.T) {
 	for i := range old {
 		mustIAM(t, disks[i].WriteAll(t.Context(), m.bucket, pathJoin(key, xlStorageFormatFile), old[i]))
 	}
-	if _, err := m.z.serverPools[0].GetObjectInfo(t.Context(), m.bucket, key, ObjectOptions{VersionID: nullVersionID}); !isErrVersionNotFound(err) {
-		t.Fatalf("fixture must expose the ambiguous logical NotFound, got %v", err)
+	if _, err := m.z.serverPools[0].GetObjectInfo(t.Context(), m.bucket, key, ObjectOptions{VersionID: nullVersionID}); !isErrReadQuorum(err) {
+		t.Fatalf("split source must remain retryable, got %v", err)
 	}
 	migrationProgressPrepare(t, m.z, "decommission")
 	walk := migrationProgressSnapshot(t, m.z, m.bucket, key)

@@ -52,6 +52,68 @@ func (r *dataRetirement) addTarget(d StorageAPI, t retireTarget) {
 	r.Targets[d.Endpoint().String()] = t
 }
 
+// resolveFailedRename handles the rare case where the coordinator did not
+// receive a write quorum of receipts. A lost reply can hide a committed
+// quorum. Check for that before undoing any copy. Keep the caller's original
+// error: a manifest does not reconstruct the full signed rename response.
+func resolveFailedRename(disks []StorageAPI, meta []FileInfo, receipts []RenameDataResp, errs []error, bucket, object, id string, quorum int) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), globalDriveConfig.GetMaxTimeout())
+	defer cancel()
+	published := make([]bool, len(disks))
+	var wg sync.WaitGroup
+	for i, err := range errs {
+		if err == nil {
+			published[i] = true
+			continue
+		}
+		if disks[i] == nil || errors.Is(err, errCommitMetaMissing) || meta[i].DataDir == "" {
+			continue
+		}
+		wg.Go(func() {
+			fi, err := disks[i].ReadVersion(ctx, "", bucket, object, normalizeVersionID(meta[i].VersionID), ReadOptions{})
+			published[i] = err == nil && fi.DataDir == meta[i].DataDir && fi.ModTime.Equal(meta[i].ModTime) && fi.Metadata[rollbackIDKey] == id
+		})
+	}
+	wg.Wait()
+	for _, ok := range published {
+		if ok {
+			quorum--
+		}
+	}
+	if quorum <= 0 {
+		return true
+	}
+
+	for i, ok := range published {
+		if !ok {
+			continue
+		}
+		wg.Go(func() {
+			retireID := id
+			oldDir := receipts[i].OldDataDir
+			if errs[i] != nil {
+				// Without a receipt only a private backup identifies the
+				// previous generation. Never infer a first write from its absence.
+				r := dataRetirement{Bucket: bucket, Object: object, ID: id, VersionID: meta[i].VersionID}
+				name, err := rollbackFileName(id)
+				if err != nil {
+					return
+				}
+				target, err := r.lookupPublishedTarget(ctx, disks[i], name)
+				if err != nil || target.Dir == "" {
+					return
+				}
+				oldDir = target.Dir
+			} else if receipts[i].RetireMode == 0 {
+				retireID = "" // Legacy peer uses a fixed backup name.
+			}
+			_ = disks[i].DeleteVersion(ctx, bucket, object, meta[i], false, DeleteOptions{UndoWrite: true, OldDataDir: oldDir, RetireID: retireID})
+		})
+	}
+	wg.Wait()
+	return false
+}
+
 // retireCommittedData runs after the write decision and under its object lock.
 func (er erasureObjects) retireCommittedData(ctx context.Context, r dataRetirement, disks []StorageAPI, renamed []RenameDataResp, keepParts bool) {
 	bucket, object, id := r.Bucket, r.Object, r.ID

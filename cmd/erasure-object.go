@@ -1285,40 +1285,9 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 		// instead of treating the object as absent (404).
 		err = errErasureWriteQuorum
 	}
-	if err != nil {
-		dg := errgroup.WithNErrs(len(disks))
-		for index, nerr := range errs {
-			if disks[index] == nil || errors.Is(nerr, errCommitMetaMissing) || (nerr != nil && metadata[index].DataDir == "") {
-				continue
-			}
-			dg.Go(func() error {
-				id := fvID
-				oldDir := renamed[index].OldDataDir
-				if nerr != nil {
-					// A reply can be lost after publication. Only a private
-					// manifest for this exact transaction proves which version
-					// may be restored. Never guess or delete a first write.
-					r := dataRetirement{Bucket: dstBucket, Object: dstEntry, ID: id, VersionID: metadata[index].VersionID}
-					name, err := rollbackFileName(id)
-					if err != nil {
-						return err
-					}
-					target, err := r.lookupPublishedTarget(context.Background(), disks[index], name)
-					if err != nil || target.Dir == "" {
-						return err
-					}
-					oldDir = target.Dir
-				} else if renamed[index].RetireMode == 0 {
-					id = "" // The drive wrote the previous release's fixed backup.
-				}
-				return disks[index].DeleteVersion(context.Background(), dstBucket, dstEntry, metadata[index], false, DeleteOptions{
-					UndoWrite:  true,
-					OldDataDir: oldDir,
-					RetireID:   id,
-				})
-			}, index)
-		}
-		dg.Wait()
+	committed := err == nil
+	if !committed {
+		committed = resolveFailedRename(disks, metadata, renamed, errs, dstBucket, dstEntry, fvID, writeQuorum)
 	}
 	var versions []byte
 	if err == nil {
@@ -1339,7 +1308,7 @@ func (er erasureObjects) renameData(ctx context.Context, disks []StorageAPI, src
 	// We can safely allow RenameData errors up to len(er.getDisks()) - writeQuorum
 	// otherwise return failure.
 	online := evalDisks(disks, errs)
-	if err == nil {
+	if committed {
 		r := dataRetirement{Bucket: dstBucket, Object: dstEntry, ID: fvID}
 		for i, err := range errs {
 			if err != nil && disks[i] != nil && !errors.Is(err, errCommitMetaMissing) {
