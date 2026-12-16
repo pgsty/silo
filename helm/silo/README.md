@@ -12,6 +12,18 @@ The chart and server are licensed under AGPL-3.0-or-later.
 
 ## Install
 
+For a new cluster, download the defaults from the public OCI registry with
+Helm 3.8 or later. The default deployment uses 16 replicas. Review replica
+count, drives, storage, resource requests and credentials before installation.
+Use `existingSecret` for an existing Secret with `rootUser` and `rootPassword`.
+
+```bash
+helm show values oci://ghcr.io/pgsty/charts/silo --version 7.3.5 > silo-values.yaml
+# Adjust silo-values.yaml for this cluster before running the next command.
+helm install silo oci://ghcr.io/pgsty/charts/silo --version 7.3.5 \
+  --namespace silo --create-namespace --values silo-values.yaml
+```
+
 From the source checkout:
 
 ```bash
@@ -20,9 +32,6 @@ helm install silo ./helm/silo \
   --set rootUser=silo-admin \
   --set rootPassword='replace-with-a-long-random-secret'
 ```
-
-For a version published on GHCR, use `oci://ghcr.io/pgsty/charts/silo` in
-place of `./helm/silo` and pass `--version <chart-version>`.
 
 For a disposable standalone installation:
 
@@ -84,7 +93,11 @@ helm template my-release ./helm/silo \
 
 Compare the old and new manifests. Stop if the candidate changes immutable
 selectors, StatefulSet or Service identity, PVC names, Secrets, or storage
-mounts. After review, upgrade the chart and image together:
+mounts. Before changing the server version, follow the
+[coordinated cutover procedure](https://silo.pgsty.com/operations/deployments/k8s-upgrade-minio-tenant-on-kubernetes/#cutover-20261216).
+Pause writes and mirrors, drain batch jobs and ensure all old server pods
+have stopped. Keep the PVCs. The default rolling update strategy can otherwise
+mix binaries within the cluster. Upgrade the chart and images together:
 
 ```bash
 SILO_TAG='<published-silo-release-tag>'
@@ -106,24 +119,30 @@ new chart invokes `silo server`; an old image does not provide that executable.
 The new image accepts a legacy first argv token of `minio` only to support old
 chart commands during the forward migration.
 
-When upgrading an existing Silo release to `RELEASE.2026-11-12T00-00-00Z` (chart
-`7.0.5`):
+### Upgrading to chart 7.3.5
 
-- `helm upgrade --reuse-values` keeps the previously saved `image.tag` and
-  `mcImage.tag`; pass `--set-string image.tag=RELEASE.2026-11-12T00-00-00Z` and
-  `--set-string mcImage.tag=RELEASE.2026-11-12T00-00-00Z` explicitly.
-- When upgrading from `20261109`, avoid editing service accounts on un-upgraded
-  pods or peer sites until every node runs `20261112`, drain active batch jobs,
-  and pause pool decommission or concurrent multi-pool writes during rolling pod
-  restarts so lock-ordering and cross-pool `null`-version Object Lock checks
-  apply uniformly.
-- When upgrading from `20261026` or earlier, drain or cancel active batch jobs
-  before upgrading; `20261026` cannot resume submitter-bound batch manifests on
-  downgrade, single-pool clusters whose erasure sets do not all share the same
-  pods/hosts require a drained stop-all upgrade rather than a rolling pod
-  restart, and `POST ?restore` returns `503` while mixed versions are serving.
-  See the [20261109 release notes](https://silo.pgsty.com/blog/release/silo-20261109/#upgrade)
-  and [server compatibility notes](https://silo.pgsty.com/compatibility/server/).
+Chart `7.3.5` pins `pgsty/silo` and the `pgsty/mc` initialization jobs to
+`RELEASE.2026-12-16T00-00-00Z`. If you use `helm upgrade --reuse-values`,
+override both saved tags explicitly.
+
+```bash
+helm upgrade my-release oci://ghcr.io/pgsty/charts/silo --version 7.3.5 \
+  --namespace my-namespace --reuse-values \
+  --set-string image.tag=RELEASE.2026-12-16T00-00-00Z \
+  --set-string mcImage.tag=RELEASE.2026-12-16T00-00-00Z
+```
+
+Follow the [20261216 upgrade checklist](https://silo.pgsty.com/release/silo/20261216/#upgrade).
+Review expiration rules and quotas before starting the new pods. Verify the
+initialization jobs, readiness and both old and new objects before resuming
+traffic. Rebuild both inventories before resuming mirrors.
+
+For upgrades spanning older releases, check the intervening
+[release notes](https://silo.pgsty.com/release/silo/). Preserve the boundaries
+for service-account changes, unfinished batch jobs, pool decommissioning and
+restore requests described in the
+[20261109](https://silo.pgsty.com/blog/release/silo-20261109/#upgrade) and
+[20261112](https://silo.pgsty.com/release/silo/20261112/#upgrade) guides.
 
 ## Persistence and TLS
 
