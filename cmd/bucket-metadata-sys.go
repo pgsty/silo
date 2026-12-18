@@ -49,6 +49,9 @@ import (
 type BucketMetadataSys struct {
 	objAPI ObjectLayer
 
+	// Set before serving S3 until targets are known and any rules are installed.
+	loadingNotifications atomic.Bool
+
 	sync.RWMutex
 	initialized bool
 	group       *singleflight.Group
@@ -943,6 +946,7 @@ func (sys *BucketMetadataSys) init(ctx context.Context, buckets []string) {
 		buckets = buckets[count:]
 	}
 
+	sys.loadingNotifications.Store(false)
 	sys.Lock()
 	sys.initialized = true
 	sys.Unlock()

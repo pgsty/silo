@@ -156,6 +156,54 @@ func TestGetNotificationPreservesCachedRules(t *testing.T) {
 	})
 }
 
+func TestNotificationStartupAdmission(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, bucket string, api http.Handler, cred auth.Credentials, t *testing.T) {
+			oldSys, oldEndpoints := globalBucketMetadataSys, globalEndpoints
+			defer func() { globalBucketMetadataSys, globalEndpoints = oldSys, oldEndpoints }()
+			globalEndpoints = EndpointServerPools{{SetCount: 1}}
+			sys := NewBucketMetadataSys()
+			globalBucketMetadataSys = sys
+			sys.loadingNotifications.Store(true)
+
+			check := func(method, path string, want int) {
+				t.Helper()
+				req, err := newTestSignedRequestV4(method, path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, req)
+				if rec.Code != want {
+					t.Fatalf("%s: %s %s: got %d, want %d: %s", backend, method, path, rec.Code, want, rec.Body)
+				}
+				if want == http.StatusServiceUnavailable && method != http.MethodHead && apiErrorCode(t, rec) != "XMinioServerNotInitialized" {
+					t.Fatalf("unexpected startup error: %s", rec.Body)
+				}
+			}
+
+			notification := getPutNotificationURL("", bucket)
+			key := getPutObjectURL("", bucket, "early")
+			check(http.MethodGet, "/", http.StatusOK)
+			check(http.MethodGet, notification, http.StatusServiceUnavailable)
+			check(http.MethodPut, notification, http.StatusServiceUnavailable)
+			check(http.MethodPut, key, http.StatusServiceUnavailable)
+			check(http.MethodHead, key, http.StatusServiceUnavailable)
+			check(http.MethodPost, getMultiDeleteObjectURL("", bucket), http.StatusServiceUnavailable)
+			check(http.MethodPost, getCompleteMultipartUploadURL("", bucket, "early", "id"), http.StatusServiceUnavailable)
+
+			if err := sys.Init(t.Context(), []string{bucket}, obj); err != nil {
+				t.Fatal(err)
+			}
+			check(http.MethodGet, notification, http.StatusOK)
+			check(http.MethodHead, key, http.StatusNotFound)
+			check(http.MethodPut, key, http.StatusOK)
+		},
+	})
+}
+
 func TestBucketMetadataStartupLoad(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
