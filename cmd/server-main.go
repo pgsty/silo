@@ -893,6 +893,11 @@ func serverMain(ctx *cli.Context) {
 		logger.FatalIf(initGlobalLockGrid(GlobalContext, globalEndpoints), "Unable to configure server lock grid RPC services")
 	})
 
+	// The object layer can become visible before notification targets are
+	// registered. Close the S3 gate before serving requests so an early PUT
+	// cannot race past it. Health checks and peer RPCs remain available.
+	bootstrapTrace("freezeServices", freezeServices)
+
 	// Configure server.
 	bootstrapTrace("configureServer", func() {
 		handler, err := configureServerHandler(globalEndpoints)
@@ -938,11 +943,6 @@ func serverMain(ctx *cli.Context) {
 				logger.Fatal(err, "Unable to start the server")
 			}
 		})
-	}
-
-	if globalEnableSyncBoot {
-		// Freeze the services until the bucket notification subsystem gets initialized.
-		bootstrapTrace("freezeServices", freezeServices)
 	}
 
 	var newObject ObjectLayer
@@ -1088,6 +1088,14 @@ func serverMain(ctx *cli.Context) {
 			bootLogIf(GlobalContext, globalEventNotifier.InitBucketTargets(GlobalContext, newObject))
 		})
 
+		// With asynchronous boot, only servers with notification targets
+		// need to wait for the bucket scan to install their rules. Sync boot
+		// keeps its deferred unfreeze through the remaining startup work.
+		waitForRules := len(globalEventNotifier.Targets()) > 0
+		if !globalEnableSyncBoot && !waitForRules {
+			bootstrapTrace("unfreezeServices", unfreezeServices)
+		}
+
 		var buckets []string
 		// List buckets to initialize bucket metadata sub-sys.
 		bootstrapTrace("listBuckets", func() {
@@ -1114,6 +1122,10 @@ func serverMain(ctx *cli.Context) {
 		bootstrapTrace("globalBucketMetadataSys.Init", func() {
 			globalBucketMetadataSys.Init(GlobalContext, buckets, newObject)
 		})
+
+		if !globalEnableSyncBoot && waitForRules {
+			bootstrapTrace("unfreezeServices", unfreezeServices)
+		}
 
 		// initialize replication resync state.
 		bootstrapTrace("initResync", func() {
