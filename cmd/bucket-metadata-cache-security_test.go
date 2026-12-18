@@ -105,6 +105,57 @@ func TestBucketMetadataLoadPreservesConcurrentPublication(t *testing.T) {
 	})
 }
 
+func TestGetNotificationPreservesCachedRules(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"GetBucketNotification"},
+		objAPITest: func(_ ObjectLayer, backend, bucket string, api http.Handler, cred auth.Credentials, t *testing.T) {
+			meta, err := globalBucketMetadataSys.Get(bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The bucket metadata is available before the target registers.
+			id := event.TargetID{ID: "test", Name: "webhook"}
+			arn := id.ToARN("us-west-2")
+			q := event.Queue{ARN: arn}
+			q.Events = []event.Name{event.ObjectCreatedPut}
+			meta.notificationConfig = &event.Config{QueueList: []event.Queue{q}}
+			globalBucketMetadataSys.Set(bucket, meta)
+
+			req, err := newTestSignedRequestV4(http.MethodGet, getPutNotificationURL("", bucket), 0, nil, cred.AccessKey, cred.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", backend, rec.Code, rec.Body)
+			}
+
+			var response event.Config
+			if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if len(response.QueueList) != 0 {
+				t.Fatalf("%s: returned an unregistered target", backend)
+			}
+
+			cached, err := globalBucketMetadataSys.Get(bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if queues := cached.notificationConfig.QueueList; len(queues) != 1 || queues[0].ARN != arn {
+				t.Fatalf("%s: GET changed cached queues: %+v", backend, queues)
+			}
+			matches := cached.notificationConfig.ToRulesMap().Match(event.ObjectCreatedPut, "a")
+			if _, ok := matches[id]; !ok {
+				t.Errorf("%s: GET removed cached rule for %v", backend, id)
+			}
+		},
+	})
+}
+
 func TestBucketMetadataStartupLoad(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
