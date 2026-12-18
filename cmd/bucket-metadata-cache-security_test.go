@@ -31,6 +31,7 @@ import (
 
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/event"
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 type metadataCacheLoadBarrier struct {
@@ -156,50 +157,126 @@ func TestGetNotificationPreservesCachedRules(t *testing.T) {
 	})
 }
 
+type startupWebhook struct{ event.Target }
+
+func (startupWebhook) ID() event.TargetID       { return event.TargetID{ID: "test", Name: "webhook"} }
+func (startupWebhook) Store() event.TargetStore { return nil }
+func (startupWebhook) Save(event.Event) error   { return nil }
+
 func TestNotificationStartupAdmission(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t,
 		objAPITest: func(obj ObjectLayer, backend, bucket string, api http.Handler, cred auth.Credentials, t *testing.T) {
-			oldSys, oldEndpoints := globalBucketMetadataSys, globalEndpoints
-			defer func() { globalBucketMetadataSys, globalEndpoints = oldSys, oldEndpoints }()
+			target := startupWebhook{}
+			queue := event.Queue{ARN: target.ID().ToARN("")}
+			queue.Events = []event.Name{event.ObjectCreatedPut}
+			config, err := xml.Marshal(event.Config{QueueList: []event.Queue{queue}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = globalBucketMetadataSys.Update(t.Context(), bucket, bucketNotificationConfig, config); err != nil {
+				t.Fatal(err)
+			}
+
+			// Restart with a registered target, an empty cache and no send workers.
+			oldSys, oldEndpoints, oldNotifier := globalBucketMetadataSys, globalEndpoints, globalEventNotifier
+			defer func() {
+				globalBucketMetadataSys, globalEndpoints, globalEventNotifier = oldSys, oldEndpoints, oldNotifier
+			}()
 			globalEndpoints = EndpointServerPools{{SetCount: 1}}
+			globalEventNotifier = NewEventNotifier(t.Context())
+			if err := globalEventNotifier.targetList.Add(target); err != nil {
+				t.Fatal(err)
+			}
 			sys := NewBucketMetadataSys()
 			globalBucketMetadataSys = sys
 			sys.loadingNotifications.Store(true)
 
-			check := func(method, path string, want int) {
+			check := func(method, path string, headers map[string]string, want int) {
 				t.Helper()
-				req, err := newTestSignedRequestV4(method, path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+				req, err := newTestSignedRequestV4(method, path, 0, nil, cred.AccessKey, cred.SecretKey, headers)
 				if err != nil {
 					t.Fatal(err)
+				}
+				// POST policy requests carry their signature in the form.
+				if isRequestPostPolicySignatureV4(req) {
+					req.Header.Del(xhttp.Authorization)
 				}
 				rec := httptest.NewRecorder()
 				api.ServeHTTP(rec, req)
 				if rec.Code != want {
-					t.Fatalf("%s: %s %s: got %d, want %d: %s", backend, method, path, rec.Code, want, rec.Body)
+					t.Errorf("%s: %s %s %v: got %d, want %d: %s", backend, method, path, headers, rec.Code, want, rec.Body)
+					return
 				}
-				if want == http.StatusServiceUnavailable && method != http.MethodHead && apiErrorCode(t, rec) != "XMinioServerNotInitialized" {
-					t.Fatalf("unexpected startup error: %s", rec.Body)
+				if want == http.StatusServiceUnavailable {
+					// HEAD and GetObjectAttributes report the error in headers.
+					code := rec.Header().Get(xMinIOErrCodeHeader)
+					if code == "" {
+						code = apiErrorCode(t, rec)
+					}
+					if code != "XMinioServerNotInitialized" {
+						t.Errorf("%s: %s %s: unexpected startup error %q", backend, method, path, code)
+					}
 				}
 			}
 
-			notification := getPutNotificationURL("", bucket)
-			key := getPutObjectURL("", bucket, "early")
-			check(http.MethodGet, "/", http.StatusOK)
-			check(http.MethodGet, notification, http.StatusServiceUnavailable)
-			check(http.MethodPut, notification, http.StatusServiceUnavailable)
-			check(http.MethodPut, key, http.StatusServiceUnavailable)
-			check(http.MethodHead, key, http.StatusServiceUnavailable)
-			check(http.MethodPost, getMultiDeleteObjectURL("", bucket), http.StatusServiceUnavailable)
-			check(http.MethodPost, getCompleteMultipartUploadURL("", bucket, "early", "id"), http.StatusServiceUnavailable)
+			b := "/" + bucket
+			notification := b + "?notification"
+			key := b + "/early"
+			check(http.MethodGet, "/", nil, http.StatusOK)
+			check(http.MethodHead, b, nil, http.StatusOK)
+			check(http.MethodGet, b+"?list-type=2", nil, http.StatusOK)
+			check(http.MethodGet, b+"?location", nil, http.StatusOK)
+			for _, r := range []struct {
+				method, path string
+				headers      map[string]string
+			}{
+				{http.MethodGet, notification, nil},
+				{http.MethodPut, notification, nil},
+				{http.MethodHead, key, nil},
+				{http.MethodGet, key + "?attributes", nil},
+				{http.MethodGet, key, nil},
+				{http.MethodPut, key, nil},
+				{http.MethodDelete, key, nil},
+				{http.MethodPut, key, map[string]string{xhttp.AmzCopySource: b + "/src"}},
+				{http.MethodPut, key, map[string]string{xhttp.AmzSnowballExtract: "true"}},
+				{http.MethodPost, key + "?uploadId=id", nil},
+				{http.MethodPost, key + "?select&select-type=2", nil},
+				{http.MethodPost, key + "?restore", nil},
+				{http.MethodPut, key + "?tagging", nil},
+				{http.MethodDelete, key + "?tagging", nil},
+				{http.MethodGet, key + "?retention", nil},
+				{http.MethodPut, key + "?retention", nil},
+				{http.MethodGet, key + "?legal-hold", nil},
+				{http.MethodPut, key + "?legal-hold", nil},
+				{http.MethodPut, b, nil},
+				{http.MethodPost, b, map[string]string{xhttp.ContentType: "multipart/form-data; boundary=test"}},
+				{http.MethodPost, b + "?delete", nil},
+				{http.MethodDelete, "/missing-bucket", nil},
+			} {
+				check(r.method, r.path, r.headers, http.StatusServiceUnavailable)
+			}
 
-			if err := sys.Init(t.Context(), []string{bucket}, obj); err != nil {
+			var blockedDuringScan bool
+			layer := &metadataCacheLoadBarrier{
+				ObjectLayer: obj,
+				key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+				onRead:      func() { blockedDuringScan = sys.loadingNotifications.Load() },
+			}
+			if err := sys.Init(t.Context(), []string{bucket}, layer); err != nil {
 				t.Fatal(err)
 			}
-			check(http.MethodGet, notification, http.StatusOK)
-			check(http.MethodHead, key, http.StatusNotFound)
-			check(http.MethodPut, key, http.StatusOK)
+			if !blockedDuringScan {
+				t.Fatal("event requests were admitted before the scan read the bucket rules")
+			}
+			check(http.MethodGet, notification, nil, http.StatusOK)
+			check(http.MethodHead, key, nil, http.StatusNotFound)
+			check(http.MethodPut, key, nil, http.StatusOK)
+			stats := globalEventNotifier.targetList.Stats()
+			if got := stats.CurrentQueuedCalls + stats.TotalEvents; got != 1 {
+				t.Errorf("%s: got %d events after retry, want 1", backend, got)
+			}
 		},
 	})
 }

@@ -49,7 +49,7 @@ import (
 type BucketMetadataSys struct {
 	objAPI ObjectLayer
 
-	// Set before serving S3 until targets are known and any rules are installed.
+	// Set during target discovery and, if targets exist, the initial bucket scan.
 	loadingNotifications atomic.Bool
 
 	sync.RWMutex
