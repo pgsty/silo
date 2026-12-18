@@ -265,6 +265,16 @@ func registerAPIRouter(router *mux.Router) {
 		ObjectAPI: newObjectLayerFn,
 	}
 
+	// Handlers that emit events or manage notification rules already return
+	// a retryable 503 when their object layer is unavailable. Leave other
+	// operations, including ListBuckets, available during asynchronous boot.
+	eventAPI := objectAPIHandlers{ObjectAPI: func() ObjectLayer {
+		if globalBucketMetadataSys == nil || globalBucketMetadataSys.loadingNotifications.Load() {
+			return nil
+		}
+		return newObjectLayerFn()
+	}}
+
 	// API Router
 	apiRouter := router.PathPrefix(SlashSeparator).Subrouter()
 
@@ -289,11 +299,11 @@ func registerAPIRouter(router *mux.Router) {
 		// Object operations
 		// HeadObject
 		router.Methods(http.MethodHead).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.HeadObjectHandler))
+			HandlerFunc(s3APIMiddleware(eventAPI.HeadObjectHandler))
 
 		// GetObjectAttributes
 		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectAttributesHandler, traceHdrsS3HFlag)).
+			HandlerFunc(s3APIMiddleware(eventAPI.GetObjectAttributesHandler, traceHdrsS3HFlag)).
 			Queries("attributes", "")
 
 		// CopyObjectPart
@@ -311,7 +321,7 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("uploadId", "{uploadId:.*}")
 		// CompleteMultipartUpload
 		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.CompleteMultipartUploadHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.CompleteMultipartUploadHandler)).
 			Queries("uploadId", "{uploadId:.*}")
 		// NewMultipartUpload
 		router.Methods(http.MethodPost).Path("/{object:.+}").
@@ -335,23 +345,23 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("tagging", "")
 		// PutObjectTagging
 		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectTaggingHandler, traceHdrsS3HFlag)).
+			HandlerFunc(s3APIMiddleware(eventAPI.PutObjectTaggingHandler, traceHdrsS3HFlag)).
 			Queries("tagging", "")
 		// DeleteObjectTagging
 		router.Methods(http.MethodDelete).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.DeleteObjectTaggingHandler, traceHdrsS3HFlag)).
+			HandlerFunc(s3APIMiddleware(eventAPI.DeleteObjectTaggingHandler, traceHdrsS3HFlag)).
 			Queries("tagging", "")
 		// SelectObjectContent
 		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.SelectObjectContentHandler, traceHdrsS3HFlag)).
+			HandlerFunc(s3APIMiddleware(eventAPI.SelectObjectContentHandler, traceHdrsS3HFlag)).
 			Queries("select", "").Queries("select-type", "2")
 		// GetObjectRetention
 		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectRetentionHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.GetObjectRetentionHandler)).
 			Queries("retention", "")
 		// GetObjectLegalHold
 		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectLegalHoldHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.GetObjectLegalHoldHandler)).
 			Queries("legal-hold", "")
 		// GetObject with lambda ARNs
 		router.Methods(http.MethodGet).Path("/{object:.+}").
@@ -359,24 +369,24 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("lambdaArn", "{lambdaArn:.*}")
 		// GetObject
 		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectHandler, traceHdrsS3HFlag))
+			HandlerFunc(s3APIMiddleware(eventAPI.GetObjectHandler, traceHdrsS3HFlag))
 		// CopyObject
 		router.Methods(http.MethodPut).Path("/{object:.+}").
 			HeadersRegexp(xhttp.AmzCopySource, ".*?(\\/|%2F).*?").
-			HandlerFunc(s3APIMiddleware(api.CopyObjectHandler))
+			HandlerFunc(s3APIMiddleware(eventAPI.CopyObjectHandler))
 		// PutObjectRetention
 		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectRetentionHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.PutObjectRetentionHandler)).
 			Queries("retention", "")
 		// PutObjectLegalHold
 		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectLegalHoldHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.PutObjectLegalHoldHandler)).
 			Queries("legal-hold", "")
 
 		// PutObject with auto-extract support for zip
 		router.Methods(http.MethodPut).Path("/{object:.+}").
 			HeadersRegexp(xhttp.AmzSnowballExtract, "true").
-			HandlerFunc(s3APIMiddleware(api.PutObjectExtractHandler, traceHdrsS3HFlag))
+			HandlerFunc(s3APIMiddleware(eventAPI.PutObjectExtractHandler, traceHdrsS3HFlag))
 
 		// AppendObject to be rejected
 		router.Methods(http.MethodPut).Path("/{object:.+}").
@@ -385,15 +395,15 @@ func registerAPIRouter(router *mux.Router) {
 
 		// PutObject
 		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectHandler, traceHdrsS3HFlag))
+			HandlerFunc(s3APIMiddleware(eventAPI.PutObjectHandler, traceHdrsS3HFlag))
 
 		// DeleteObject
 		router.Methods(http.MethodDelete).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.DeleteObjectHandler))
+			HandlerFunc(s3APIMiddleware(eventAPI.DeleteObjectHandler))
 
 		// PostRestoreObject
 		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PostRestoreObjectHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.PostRestoreObjectHandler)).
 			Queries("restore", "")
 
 		// Bucket operations
@@ -428,7 +438,7 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("versioning", "")
 		// GetBucketNotification
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketNotificationHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.GetBucketNotificationHandler)).
 			Queries("notification", "")
 		// ListenNotification
 		router.Methods(http.MethodGet).
@@ -546,7 +556,7 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("versioning", "")
 		// PutBucketNotification
 		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketNotificationHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.PutBucketNotificationHandler)).
 			Queries("notification", "")
 		// ResetBucketReplicationStart - MinIO extension API
 		router.Methods(http.MethodPut).
@@ -555,7 +565,7 @@ func registerAPIRouter(router *mux.Router) {
 
 		// PutBucket
 		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketHandler))
+			HandlerFunc(s3APIMiddleware(eventAPI.PutBucketHandler))
 		// HeadBucket
 		router.Methods(http.MethodHead).
 			HandlerFunc(s3APIMiddleware(api.HeadBucketHandler))
@@ -564,10 +574,10 @@ func registerAPIRouter(router *mux.Router) {
 			MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
 				return isRequestPostPolicySignatureV4(r)
 			}).
-			HandlerFunc(s3APIMiddleware(api.PostPolicyBucketHandler, traceHdrsS3HFlag))
+			HandlerFunc(s3APIMiddleware(eventAPI.PostPolicyBucketHandler, traceHdrsS3HFlag))
 		// DeleteMultipleObjects
 		router.Methods(http.MethodPost).
-			HandlerFunc(s3APIMiddleware(api.DeleteMultipleObjectsHandler)).
+			HandlerFunc(s3APIMiddleware(eventAPI.DeleteMultipleObjectsHandler)).
 			Queries("delete", "")
 		// DeleteBucketPolicy
 		router.Methods(http.MethodDelete).
@@ -587,7 +597,7 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("encryption", "")
 		// DeleteBucket
 		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketHandler))
+			HandlerFunc(s3APIMiddleware(eventAPI.DeleteBucketHandler))
 
 		// MinIO extension API for replication.
 		//
