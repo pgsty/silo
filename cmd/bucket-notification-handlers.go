@@ -21,7 +21,7 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
-	"reflect"
+	"slices"
 
 	"github.com/minio/minio/internal/event"
 	"github.com/minio/minio/internal/logger"
@@ -61,36 +61,25 @@ func (api objectAPIHandlers) GetBucketNotificationHandler(w http.ResponseWriter,
 		return
 	}
 
-	config, err := globalBucketMetadataSys.GetNotificationConfig(bucketName)
+	resident, err := globalBucketMetadataSys.GetNotificationConfig(bucketName)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
+	// Region rewriting and filtering apply only to the response. A target
+	// can be temporarily absent, and startup may reuse the resident config.
+	config := *resident
+	config.QueueList = slices.Clone(resident.QueueList)
 	region := globalSite.Region()
 	config.SetRegion(region)
 	if err = config.Validate(region, globalEventNotifier.targetList); err != nil {
-		arnErr, ok := err.(*event.ErrARNNotFound)
-		if ok {
-			for i, queue := range config.QueueList {
-				// Remove ARN not found queues, because we previously allowed
-				// adding unexpected entries into the config.
-				//
-				// With newer config disallowing changing / turning off
-				// notification targets without removing ARN in notification
-				// configuration we won't see this problem anymore.
-				if reflect.DeepEqual(queue.ARN, arnErr.ARN) && i < len(config.QueueList) {
-					config.QueueList = append(config.QueueList[:i],
-						config.QueueList[i+1:]...)
-				}
-				// This is a one time activity we shall do this
-				// here and allow stale ARN to be removed. We shall
-				// never reach a stage where we will have stale
-				// notification configs.
-			}
-		} else {
+		if _, ok := err.(*event.ErrARNNotFound); !ok {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}
+		config.QueueList = slices.DeleteFunc(config.QueueList, func(q event.Queue) bool {
+			return !globalEventNotifier.targetList.Exists(q.ARN.TargetID)
+		})
 	}
 
 	configData, err := xml.Marshal(config)
