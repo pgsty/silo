@@ -119,6 +119,18 @@ Properly format optional additional arguments to Silo binary
 {{- end -}}
 {{- end -}}
 
+{{/*
+Render a value that may contain Helm templates. Strings are rendered directly;
+other values are converted to YAML first.
+*/}}
+{{- define "silo.render" -}}
+  {{- if typeIs "string" .value -}}
+    {{- tpl .value .context -}}
+  {{- else -}}
+    {{- tpl (.value | toYaml) .context -}}
+  {{- end -}}
+{{- end -}}
+
 {{- define "silo.imagePullSecrets" -}}
 {{- with (or (.Values.global | default dict).imagePullSecrets .Values.imagePullSecrets) }}
 imagePullSecrets: {{- tpl (toYaml .) $ | nindent 2 }}

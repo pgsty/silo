@@ -1,0 +1,4 @@
+{{- range .Values.extraResources }}
+---
+{{ include "silo.render" (dict "value" . "context" $) }}
+{{- end }}
