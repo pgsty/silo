@@ -1,3 +1,6 @@
+{{- if and .Values.consoleIngress.enabled (eq (.Values.consoleService | default dict).enabled false) }}
+{{- fail "consoleIngress.enabled requires consoleService.enabled" }}
+{{- end }}
 {{- if .Values.consoleIngress.enabled -}}
 {{- $fullName := printf "%s-console" (include "silo.fullname" .) -}}
 {{- $servicePort := .Values.consoleService.port -}}
