@@ -219,6 +219,24 @@ with the existing `buckets`, `users`, `policies`, `svcaccts`, and
 compatibility command. New custom commands should target `mysilo`; the legacy
 `myminio` target remains registered so existing values continue to work.
 
+## Extra Kubernetes resources
+
+Use `extraResources` to render additional resources with the release. Entries
+may be YAML strings or maps, and Helm templates are evaluated with the release
+context. The list is empty by default.
+
+```yaml
+extraResources:
+  - |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: {{ .Release.Name }}-extra
+      namespace: {{ .Release.Namespace }}
+    data:
+      example: value
+```
+
 ## Configuration
 
 See [values.yaml](./values.yaml) for the complete values surface and the
