@@ -10,10 +10,11 @@
 {{ $penabled := .Values.persistence.enabled }}
 {{ $accessMode := .Values.persistence.accessMode }}
 {{ $psize := .Values.persistence.size }}
+{{ $claimName := .Values.persistence.claimTemplateName | default "export" }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ template "silo.fullname" . }}-svc
+  name: {{ include "silo.headlessServiceName" . }}
   labels:
     app: {{ template "silo.name" . }}
     chart: {{ template "silo.chart" . }}
@@ -31,8 +32,7 @@ spec:
       protocol: TCP
       targetPort: {{ .Values.minioAPIPort }}
   selector:
-    app: {{ template "silo.name" . }}
-    release: {{ .Release.Name }}
+    {{- include "silo.selectorLabels" . | nindent 4 }}
 ---
 apiVersion: {{ template "silo.statefulset.apiVersion" . }}
 kind: StatefulSet
@@ -57,18 +57,16 @@ spec:
   updateStrategy:
     type: {{ .Values.statefulSetUpdate.updateStrategy }}
   podManagementPolicy: "Parallel"
-  serviceName: {{ template "silo.fullname" . }}-svc
+  serviceName: {{ include "silo.headlessServiceName" . }}
   replicas: {{ $replicas }}
   selector:
     matchLabels:
-      app: {{ template "silo.name" . }}
-      release: {{ .Release.Name }}
+      {{- include "silo.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       name: {{ template "silo.fullname" . }}
       labels:
-        app: {{ template "silo.name" . }}
-        release: {{ .Release.Name }}
+        {{- include "silo.podSelectorLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
           {{- tpl (toYaml .) $ | nindent 8 }}
         {{- end }}
@@ -84,6 +82,9 @@ spec:
           {{- toYaml .Values.podAnnotations | nindent 8 }}
         {{- end }}
     spec:
+      {{- if not (kindIs "invalid" .Values.enableServiceLinks) }}
+      enableServiceLinks: {{ .Values.enableServiceLinks }}
+      {{- end }}
       {{- if .Values.priorityClassName }}
       priorityClassName: "{{ .Values.priorityClassName }}"
       {{- end }}
@@ -104,20 +105,20 @@ spec:
           command: [
             "/bin/sh",
             "-ce",
-            "/usr/bin/docker-entrypoint.sh silo server {{- range $i := until $poolCount }}{{ $factor := mul $i $nodeCount }}{{ $endIndex := add $factor $nodeCount }}{{ $beginIndex := mul $i $nodeCount }} {{ $scheme }}://{{ template `silo.fullname` $ }}-{{ `{` }}{{ $beginIndex }}...{{ sub $endIndex 1 }}{{ `}`}}.{{ template `silo.fullname` $ }}-svc.{{ $.Release.Namespace }}.svc{{if (gt $drivesPerNode 1)}}{{ $bucketRoot }}-{{ `{` }}0...{{ sub $drivesPerNode 1 }}{{ `}` }}{{ else }}{{ $bucketRoot }}{{end }}{{- end }} -S {{ .Values.certsPath }} --address :{{ .Values.minioAPIPort }} --console-address :{{ .Values.minioConsolePort }} {{- template `silo.extraArgs` . }}"
+            "/usr/bin/docker-entrypoint.sh silo server {{- range $i := until $poolCount }}{{ $factor := mul $i $nodeCount }}{{ $endIndex := add $factor $nodeCount }}{{ $beginIndex := mul $i $nodeCount }} {{ $scheme }}://{{ template `silo.fullname` $ }}-{{ `{` }}{{ $beginIndex }}...{{ sub $endIndex 1 }}{{ `}`}}.{{ include `silo.headlessServiceName` $ }}.{{ $.Release.Namespace }}.svc{{if (gt $drivesPerNode 1)}}{{ $bucketRoot }}-{{ `{` }}0...{{ sub $drivesPerNode 1 }}{{ `}` }}{{ else }}{{ $bucketRoot }}{{end }}{{- end }} -S {{ .Values.certsPath }} --address :{{ .Values.minioAPIPort }} --console-address :{{ .Values.minioConsolePort }} {{- template `silo.extraArgs` . }}"
           ]
           volumeMounts:
             {{- if $penabled }}
             {{- if (gt $drivesPerNode 1) }}
             {{- range $i := until $drivesPerNode }}
-            - name: export-{{ $i }}
+            - name: {{ $claimName }}-{{ $i }}
               mountPath: {{ $mountPath }}-{{ $i }}
               {{- if and $penabled $subPath }}
               subPath: {{ $subPath }}
               {{- end }}
             {{- end }}
             {{- else }}
-            - name: export
+            - name: {{ $claimName }}
               mountPath: {{ $mountPath }}
               {{- if and $penabled $subPath }}
               subPath: {{ $subPath }}
@@ -211,7 +212,10 @@ spec:
     - apiVersion: v1
       kind: PersistentVolumeClaim
       metadata:
-        name: export-{{ $diskId }}
+        name: {{ $claimName }}-{{ $diskId }}
+        {{- with $.Values.persistence.claimTemplateLabels }}
+        labels: {{- toYaml . | nindent 10 }}
+        {{- end }}
         {{- if $.Values.persistence.annotations }}
         annotations: {{- toYaml $.Values.persistence.annotations | nindent 10 }}
         {{- end }}
@@ -228,7 +232,10 @@ spec:
     - apiVersion: v1
       kind: PersistentVolumeClaim
       metadata:
-        name: export
+        name: {{ $claimName }}
+        {{- with $.Values.persistence.claimTemplateLabels }}
+        labels: {{- toYaml . | nindent 10 }}
+        {{- end }}
         {{- if $.Values.persistence.annotations }}
         annotations: {{- toYaml $.Values.persistence.annotations | nindent 10 }}
         {{- end }}

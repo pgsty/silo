@@ -31,14 +31,12 @@ spec:
   replicas: 1
   selector:
     matchLabels:
-      app: {{ template "silo.name" . }}
-      release: {{ .Release.Name }}
+      {{- include "silo.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       name: {{ template "silo.fullname" . }}
       labels:
-        app: {{ template "silo.name" . }}
-        release: {{ .Release.Name }}
+        {{- include "silo.podSelectorLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
           {{- tpl (toYaml .) $ | nindent 8 }}
         {{- end }}
@@ -54,6 +52,9 @@ spec:
           {{- toYaml .Values.podAnnotations | trimSuffix "\n" | nindent 8 }}
         {{- end }}
     spec:
+      {{- if not (kindIs "invalid" .Values.enableServiceLinks) }}
+      enableServiceLinks: {{ .Values.enableServiceLinks }}
+      {{- end }}
       {{- if .Values.priorityClassName }}
       priorityClassName: "{{ .Values.priorityClassName }}"
       {{- end }}
