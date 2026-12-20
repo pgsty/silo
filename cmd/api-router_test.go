@@ -59,6 +59,7 @@ func testRejectedInventoryBucketAPIsAreNonDestructive(
 		}{
 			{name: "get-trailing-slash", method: http.MethodGet, target: "/" + bucketName + "/?inventory=&id=daily-all"},
 			{name: "put-no-trailing-slash", method: http.MethodPut, target: "/" + bucketName + "?inventory=&id=daily-all", body: inventoryBody},
+			{name: "delete-no-trailing-slash", method: http.MethodDelete, target: "/" + bucketName + "?id=daily-all&inventory="},
 			{name: "delete-no-equals", method: http.MethodDelete, target: "/" + bucketName + "?inventory&id=daily-all"},
 			{name: "get-non-empty-value", method: http.MethodGet, target: "/" + bucketName + "?inventory=foo&id=daily-all"},
 			{name: "put-newline-value", method: http.MethodPut, target: "/" + bucketName + "?inventory=%0A&id=daily-all", body: inventoryBody},
