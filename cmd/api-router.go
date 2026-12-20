@@ -117,12 +117,13 @@ var rejectedObjAPIs = []rejectedAPI{
 	},
 }
 
+var rejectedBucketInventoryAPI = rejectedAPI{
+	api:     "inventory",
+	methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
+	queries: []string{"inventory", "{inventory:(?s).*}"},
+}
+
 var rejectedBucketAPIs = []rejectedAPI{
-	{
-		api:     "inventory",
-		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
-		queries: []string{"inventory", ""},
-	},
 	{
 		api:     "metrics",
 		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
@@ -406,6 +407,14 @@ func registerAPIRouter(router *mux.Router) {
 			HandlerFunc(s3APIMiddleware(eventAPI.PostRestoreObjectHandler)).
 			Queries("restore", "")
 
+		// Register the rejected Inventory API before generic bucket routes.
+		// In particular, DELETE /bucket?inventory=... must not fall through
+		// to DeleteBucketHandler. Keep this after object routes because the
+		// bucket subrouter's query-only routes also match object paths.
+		router.Methods(rejectedBucketInventoryAPI.methods...).
+			HandlerFunc(collectAPIStats(rejectedBucketInventoryAPI.api, httpTraceAll(notImplementedHandler))).
+			Queries(rejectedBucketInventoryAPI.queries...)
+
 		// Bucket operations
 
 		// GetBucketLocation
@@ -614,7 +623,7 @@ func registerAPIRouter(router *mux.Router) {
 			HandlerFunc(s3APIMiddleware(api.ValidateBucketReplicationCredsHandler)).
 			Queries("replication-check", "")
 
-		// Register rejected bucket APIs
+		// Register the remaining rejected bucket APIs.
 		for _, r := range rejectedBucketAPIs {
 			router.Methods(r.methods...).
 				HandlerFunc(collectAPIStats(r.api, httpTraceAll(notImplementedHandler))).
