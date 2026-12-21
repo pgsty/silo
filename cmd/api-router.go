@@ -20,6 +20,7 @@ package cmd
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	consoleapi "github.com/minio/console/api"
@@ -95,84 +96,43 @@ func notImplementedHandler(w http.ResponseWriter, r *http.Request) {
 	writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
 }
 
+// mux decodes query values before matching. Its default .* skips newlines,
+// but the presence of a subresource key must select the route even for %0A.
+const anySubresourceValue = "{subresourceValue:(?s).*}"
+
 type rejectedAPI struct {
-	api     string
+	name    string
 	methods []string
-	queries []string
-	path    string
+}
+
+func (r rejectedAPI) register(route *mux.Route) {
+	// mux uppercases its method arguments in place. Keep the tables read-only.
+	route.Methods(slices.Clone(r.methods)...).
+		Queries(r.name, anySubresourceValue).
+		HandlerFunc(collectAPIStats(r.name, httpTraceAll(notImplementedHandler)))
 }
 
 var rejectedObjAPIs = []rejectedAPI{
-	{
-		api:     "torrent",
-		methods: []string{http.MethodPut, http.MethodDelete, http.MethodGet},
-		queries: []string{"torrent", ""},
-		path:    "/{object:.+}",
-	},
-	{
-		api:     "acl",
-		methods: []string{http.MethodDelete},
-		queries: []string{"acl", ""},
-		path:    "/{object:.+}",
-	},
+	{"torrent", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"acl", []string{http.MethodDelete}},
 }
 
 var rejectedBucketAPIs = []rejectedAPI{
-	{
-		api:     "inventory",
-		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
-		queries: []string{"inventory", ""},
-	},
-	{
-		api:     "metrics",
-		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
-		queries: []string{"metrics", ""},
-	},
-	{
-		api:     "website",
-		methods: []string{http.MethodPut},
-		queries: []string{"website", ""},
-	},
-	{
-		api:     "logging",
-		methods: []string{http.MethodPut, http.MethodDelete},
-		queries: []string{"logging", ""},
-	},
-	{
-		api:     "accelerate",
-		methods: []string{http.MethodPut, http.MethodDelete},
-		queries: []string{"accelerate", ""},
-	},
-	{
-		api:     "requestPayment",
-		methods: []string{http.MethodPut, http.MethodDelete},
-		queries: []string{"requestPayment", ""},
-	},
-	{
-		api:     "acl",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodHead},
-		queries: []string{"acl", ""},
-	},
-	{
-		api:     "publicAccessBlock",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"publicAccessBlock", ""},
-	},
-	{
-		api:     "ownershipControls",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"ownershipControls", ""},
-	},
-	{
-		api:     "intelligent-tiering",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"intelligent-tiering", ""},
-	},
-	{
-		api:     "analytics",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"analytics", ""},
-	},
+	{"inventory", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	// minio-go uses a separate key for its Inventory extension.
+	{"minio-inventory", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"metrics", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"website", []string{http.MethodPut}},
+	{"logging", []string{http.MethodPut, http.MethodDelete}},
+	{"accelerate", []string{http.MethodPut, http.MethodDelete}},
+	{"requestPayment", []string{http.MethodPut, http.MethodDelete}},
+	// GET and PUT use the compatibility ACL handlers. HEAD retains the
+	// existing HeadBucket status and headers-only response.
+	{"acl", []string{http.MethodDelete}},
+	{"publicAccessBlock", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"ownershipControls", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"intelligent-tiering", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"analytics", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
 }
 
 // Set of s3 handler options as bit flags.
@@ -288,12 +248,8 @@ func registerAPIRouter(router *mux.Router) {
 	routers = append(routers, apiRouter.PathPrefix("/{bucket}").Subrouter())
 
 	for _, router := range routers {
-		// Register all rejected object APIs
 		for _, r := range rejectedObjAPIs {
-			t := router.Methods(r.methods...).
-				HandlerFunc(collectAPIStats(r.api, httpTraceAll(notImplementedHandler))).
-				Queries(r.queries...)
-			t.Path(r.path)
+			r.register(router.Path("/{object:.+}"))
 		}
 
 		// Object operations
@@ -334,11 +290,11 @@ func registerAPIRouter(router *mux.Router) {
 		// GetObjectACL - this is a dummy call.
 		router.Methods(http.MethodGet).Path("/{object:.+}").
 			HandlerFunc(s3APIMiddleware(api.GetObjectACLHandler, traceHdrsS3HFlag)).
-			Queries("acl", "")
+			Queries("acl", anySubresourceValue)
 		// PutObjectACL - this is a dummy call.
 		router.Methods(http.MethodPut).Path("/{object:.+}").
 			HandlerFunc(s3APIMiddleware(api.PutObjectACLHandler, traceHdrsS3HFlag)).
-			Queries("acl", "")
+			Queries("acl", anySubresourceValue)
 		// GetObjectTagging
 		router.Methods(http.MethodGet).Path("/{object:.+}").
 			HandlerFunc(s3APIMiddleware(api.GetObjectTaggingHandler, traceHdrsS3HFlag)).
@@ -406,6 +362,13 @@ func registerAPIRouter(router *mux.Router) {
 			HandlerFunc(s3APIMiddleware(eventAPI.PostRestoreObjectHandler)).
 			Queries("restore", "")
 
+		// Query-only routes also match object paths. Reject unsupported bucket
+		// operations after all object routes, but before any bucket handler
+		// can act on a second query key or fall back to creating/deleting a bucket.
+		for _, r := range rejectedBucketAPIs {
+			r.register(router.NewRoute())
+		}
+
 		// Bucket operations
 
 		// GetBucketLocation
@@ -453,11 +416,11 @@ func registerAPIRouter(router *mux.Router) {
 		// GetBucketACL -- this is a dummy call.
 		router.Methods(http.MethodGet).
 			HandlerFunc(s3APIMiddleware(api.GetBucketACLHandler)).
-			Queries("acl", "")
+			Queries("acl", anySubresourceValue)
 		// PutBucketACL -- this is a dummy call.
 		router.Methods(http.MethodPut).
 			HandlerFunc(s3APIMiddleware(api.PutBucketACLHandler)).
-			Queries("acl", "")
+			Queries("acl", anySubresourceValue)
 		// GetBucketCors
 		router.Methods(http.MethodGet).
 			HandlerFunc(s3APIMiddleware(api.GetBucketCorsHandler)).
@@ -473,19 +436,19 @@ func registerAPIRouter(router *mux.Router) {
 		// GetBucketWebsiteHandler - this is a dummy call.
 		router.Methods(http.MethodGet).
 			HandlerFunc(s3APIMiddleware(api.GetBucketWebsiteHandler)).
-			Queries("website", "")
+			Queries("website", anySubresourceValue)
 		// GetBucketAccelerateHandler - this is a dummy call.
 		router.Methods(http.MethodGet).
 			HandlerFunc(s3APIMiddleware(api.GetBucketAccelerateHandler)).
-			Queries("accelerate", "")
+			Queries("accelerate", anySubresourceValue)
 		// GetBucketRequestPaymentHandler - this is a dummy call.
 		router.Methods(http.MethodGet).
 			HandlerFunc(s3APIMiddleware(api.GetBucketRequestPaymentHandler)).
-			Queries("requestPayment", "")
+			Queries("requestPayment", anySubresourceValue)
 		// GetBucketLoggingHandler - this is a dummy call.
 		router.Methods(http.MethodGet).
 			HandlerFunc(s3APIMiddleware(api.GetBucketLoggingHandler)).
-			Queries("logging", "")
+			Queries("logging", anySubresourceValue)
 
 		// GetBucketTaggingHandler
 		router.Methods(http.MethodGet).
@@ -494,7 +457,7 @@ func registerAPIRouter(router *mux.Router) {
 		// DeleteBucketWebsiteHandler
 		router.Methods(http.MethodDelete).
 			HandlerFunc(s3APIMiddleware(api.DeleteBucketWebsiteHandler)).
-			Queries("website", "")
+			Queries("website", anySubresourceValue)
 		// DeleteBucketTaggingHandler
 		router.Methods(http.MethodDelete).
 			HandlerFunc(s3APIMiddleware(api.DeleteBucketTaggingHandler)).
@@ -613,13 +576,6 @@ func registerAPIRouter(router *mux.Router) {
 		router.Methods(http.MethodGet).
 			HandlerFunc(s3APIMiddleware(api.ValidateBucketReplicationCredsHandler)).
 			Queries("replication-check", "")
-
-		// Register rejected bucket APIs
-		for _, r := range rejectedBucketAPIs {
-			router.Methods(r.methods...).
-				HandlerFunc(collectAPIStats(r.api, httpTraceAll(notImplementedHandler))).
-				Queries(r.queries...)
-		}
 
 		// S3 ListObjectsV1 (Legacy)
 		router.Methods(http.MethodGet).
