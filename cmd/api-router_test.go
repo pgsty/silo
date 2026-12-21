@@ -22,221 +22,332 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/once"
 	"github.com/minio/mux"
 )
 
-func TestRejectedInventoryBucketAPIsAreNonDestructive(t *testing.T) {
-	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
-		t:          t,
-		objAPITest: testRejectedInventoryBucketAPIsAreNonDestructive,
-	})
+func TestRejectedAPIsPathStyle(t *testing.T) {
+	testSubresourceRoutes(t, func(bucket string) string { return "/" + bucket })
 }
 
-func testRejectedInventoryBucketAPIsAreNonDestructive(
-	obj ObjectLayer, instanceType, bucketName string, apiRouter http.Handler,
-	credentials auth.Credentials, t *testing.T,
-) {
-	t.Helper()
-	t.Run(instanceType, func(t *testing.T) {
-		ctx := t.Context()
-		metadataPath := pathJoin(bucketMetaPrefix, bucketName, bucketMetadataFile)
-		metadataBefore, err := readConfig(ctx, obj, metadataPath)
-		if err != nil {
-			t.Fatalf("read bucket metadata before request: %v", err)
-		}
-
-		const inventoryBody = "<InventoryConfiguration/>"
-		cases := []struct {
-			name   string
-			method string
-			target string
-			body   string
-		}{
-			{name: "get-trailing-slash", method: http.MethodGet, target: "/" + bucketName + "/?inventory=&id=daily-all"},
-			{name: "put-no-trailing-slash", method: http.MethodPut, target: "/" + bucketName + "?inventory=&id=daily-all", body: inventoryBody},
-			{name: "delete-no-trailing-slash", method: http.MethodDelete, target: "/" + bucketName + "?id=daily-all&inventory="},
-			{name: "delete-no-equals", method: http.MethodDelete, target: "/" + bucketName + "?inventory&id=daily-all"},
-			{name: "get-non-empty-value", method: http.MethodGet, target: "/" + bucketName + "?inventory=foo&id=daily-all"},
-			{name: "put-newline-value", method: http.MethodPut, target: "/" + bucketName + "?inventory=%0A&id=daily-all", body: inventoryBody},
-			{name: "delete-newline-value", method: http.MethodDelete, target: "/" + bucketName + "?inventory=foo%0Abar&id=daily-all"},
-			{name: "get-continuation-token", method: http.MethodGet, target: "/" + bucketName + "?continuation-token=p2&inventory="},
-			{name: "put-combination", method: http.MethodPut, target: "/" + bucketName + "?inventory=&tagging=", body: inventoryBody},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				var body io.ReadSeeker
-				headers := map[string]string(nil)
-				if tc.body != "" {
-					body = strings.NewReader(tc.body)
-					headers = map[string]string{"Content-Type": "application/xml"}
-				}
-				req, err := newTestSignedRequestV4(tc.method, tc.target, int64(len(tc.body)), body,
-					credentials.AccessKey, credentials.SecretKey, headers)
-				if err != nil {
-					t.Fatalf("create request: %v", err)
-				}
-				rec := httptest.NewRecorder()
-				apiRouter.ServeHTTP(rec, req)
-				assertNotImplementedResponse(t, rec)
-
-				assertBucketAndMetadataUnchanged(t, obj, bucketName, metadataPath, metadataBefore)
-			})
-		}
-
-		t.Run("put-missing-bucket-does-not-create", func(t *testing.T) {
-			missingBucket := getRandomBucketName()
-			req, err := newTestSignedRequestV4(http.MethodPut,
-				"/"+missingBucket+"?inventory=&id=daily-all", int64(len(inventoryBody)),
-				strings.NewReader(inventoryBody), credentials.AccessKey, credentials.SecretKey,
-				map[string]string{"Content-Type": "application/xml"})
-			if err != nil {
-				t.Fatalf("create request: %v", err)
-			}
-			rec := httptest.NewRecorder()
-			apiRouter.ServeHTTP(rec, req)
-			assertNotImplementedResponse(t, rec)
-			if _, err := obj.GetBucketInfo(ctx, missingBucket, BucketOptions{}); !isErrBucketNotFound(err) {
-				t.Fatalf("missing bucket lookup error = %v, want bucket not found", err)
-			}
-		})
-	})
-}
-
-func assertNotImplementedResponse(t *testing.T, rec *httptest.ResponseRecorder) {
-	t.Helper()
-	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusNotImplemented, rec.Body.String())
-	}
-	if got := apiErrorCode(t, rec); got != "NotImplemented" {
-		t.Fatalf("error code = %q, want NotImplemented", got)
-	}
-}
-
-func assertBucketAndMetadataUnchanged(t *testing.T, obj ObjectLayer, bucketName, metadataPath string, metadataBefore []byte) {
-	t.Helper()
-	if _, err := obj.GetBucketInfo(t.Context(), bucketName, BucketOptions{}); err != nil {
-		t.Fatalf("bucket was changed or removed: %v", err)
-	}
-	metadataAfter, err := readConfig(t.Context(), obj, metadataPath)
-	if err != nil {
-		t.Fatalf("read bucket metadata after request: %v", err)
-	}
-	if !bytes.Equal(metadataBefore, metadataAfter) {
-		t.Fatal("bucket metadata changed")
-	}
-}
-
-func TestRejectedInventoryBucketAPIsDoNotShadowObjectRoutes(t *testing.T) {
-	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
-		t:          t,
-		objAPITest: testRejectedInventoryBucketAPIsDoNotShadowObjectRoutes,
-	})
-}
-
-func testRejectedInventoryBucketAPIsDoNotShadowObjectRoutes(
-	obj ObjectLayer, instanceType, bucketName string, apiRouter http.Handler,
-	credentials auth.Credentials, t *testing.T,
-) {
-	t.Helper()
-	t.Run(instanceType, func(t *testing.T) {
-		const (
-			objectName = "inventory-object"
-			objectData = "payload"
-		)
-		if _, err := obj.PutObject(t.Context(), bucketName, objectName,
-			mustGetPutObjReader(t, strings.NewReader(objectData), int64(len(objectData)), "", getSHA256Hash([]byte(objectData))), ObjectOptions{}); err != nil {
-			t.Fatalf("create object: %v", err)
-		}
-
-		cases := []struct {
-			name       string
-			method     string
-			body       string
-			wantStatus int
-		}{
-			{name: "get", method: http.MethodGet, wantStatus: http.StatusOK},
-			{name: "put", method: http.MethodPut, body: "replacement", wantStatus: http.StatusOK},
-			{name: "delete", method: http.MethodDelete, wantStatus: http.StatusNoContent},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				var body io.ReadSeeker
-				if tc.body != "" {
-					body = strings.NewReader(tc.body)
-				}
-				target := makeTestTargetURL("", bucketName, objectName, url.Values{
-					"inventory": {""},
-					"id":        {"daily-all"},
-				})
-				req, err := newTestSignedRequestV4(tc.method, target, int64(len(tc.body)), body,
-					credentials.AccessKey, credentials.SecretKey, nil)
-				if err != nil {
-					t.Fatalf("create request: %v", err)
-				}
-				rec := httptest.NewRecorder()
-				apiRouter.ServeHTTP(rec, req)
-				if rec.Code != tc.wantStatus {
-					t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
-				}
-
-				switch tc.method {
-				case http.MethodGet:
-					if got := rec.Body.String(); got != objectData {
-						t.Fatalf("GET body = %q, want %q", got, objectData)
-					}
-				case http.MethodPut:
-					info, err := obj.GetObjectInfo(t.Context(), bucketName, objectName, ObjectOptions{})
-					if err != nil || info.Size != int64(len(tc.body)) {
-						t.Fatalf("object after PUT = size %d, error %v, want size %d", info.Size, err, len(tc.body))
-					}
-				case http.MethodDelete:
-					if _, err := obj.GetObjectInfo(t.Context(), bucketName, objectName, ObjectOptions{}); !isErrObjectNotFound(err) {
-						t.Fatalf("object lookup after DELETE error = %v, want object not found", err)
-					}
-				}
-			})
-		}
-	})
-}
-
-func TestRejectedInventoryVirtualHostRoutes(t *testing.T) {
-	saved := globalDomainNames
+func TestRejectedAPIsVirtualHost(t *testing.T) {
+	savedDomains, savedMetadata := globalDomainNames, globalBucketMetadataSys
 	globalDomainNames = []string{"s3.example.org"}
-	t.Cleanup(func() { globalDomainNames = saved })
+	globalBucketMetadataSys = NewBucketMetadataSys()
+	t.Cleanup(func() {
+		globalDomainNames, globalBucketMetadataSys = savedDomains, savedMetadata
+	})
 
+	// Walk both host and path subrouters. A route with an invalid variable
+	// or pattern is silently skipped by mux at request time.
 	router := mux.NewRouter().SkipClean(true).UseEncodedPath()
 	registerAPIRouter(router)
+	router.Use(globalMiddlewares...)
+	if err := router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		return route.GetError()
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	t.Run("bucket", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodDelete,
-			"http://photos.s3.example.org/?inventory=%0A&id=daily-all", nil)
-		var match mux.RouteMatch
-		if !router.Match(req, &match) {
-			t.Fatal("virtual-host bucket Inventory request did not match")
-		}
-		if match.Vars["bucket"] != "photos" {
-			t.Fatalf("bucket variable = %q, want photos", match.Vars["bucket"])
-		}
-		rec := httptest.NewRecorder()
-		match.Handler.ServeHTTP(rec, req)
-		assertNotImplementedResponse(t, rec)
-	})
+	// Exercise an anonymous request without a port and signed requests with one.
+	req := httptest.NewRequest(http.MethodDelete, "http://photos.s3.example.org/?inventory&id=daily-all", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	assertAPIErrorResponse(t, rec, http.StatusNotImplemented, "NotImplemented")
 
-	t.Run("object", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet,
-			"http://photos.s3.example.org/object?inventory=&id=daily-all", nil)
-		var match mux.RouteMatch
-		if !router.Match(req, &match) {
-			t.Fatal("virtual-host object Inventory request did not match")
+	testSubresourceRoutes(t, func(bucket string) string { return "http://" + bucket + ".s3.example.org:9000/" })
+}
+
+type subresourceTest struct {
+	obj         ObjectLayer
+	router      http.Handler
+	credentials auth.Credentials
+	bucket      string
+	bucketURL   func(string) string
+}
+
+func testSubresourceRoutes(t *testing.T, bucketURL func(string) string) {
+	// The fixture starts no replication workers. Let a normal DeleteBucket
+	// finish its resync cleanup even when this test runs in isolation.
+	savedPool := globalReplicationPool
+	globalReplicationPool = once.NewSingleton[ReplicationPool]()
+	globalReplicationPool.Set(nil)
+	t.Cleanup(func() { globalReplicationPool = savedPool })
+
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, credentials auth.Credentials, t *testing.T) {
+			t.Run(instanceType, func(t *testing.T) {
+				s := subresourceTest{obj, router, credentials, bucket, bucketURL}
+				t.Run("empty-bucket", s.testRejectedBucketAPIs)
+				t.Run("compatibility", s.testBucketCompatibility)
+				t.Run("objects", s.testObjectAPIs)
+			})
+		},
+	})
+}
+
+func (s subresourceTest) request(t *testing.T, method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader io.ReadSeeker
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := newTestSignedRequestV4(method, target, int64(len(body)), reader,
+		s.credentials.AccessKey, s.credentials.SecretKey, headers)
+	if err != nil {
+		t.Fatalf("create %s %s: %v", method, target, err)
+	}
+	// signRequestV4 canonicalizes RawQuery. Send the original query to mux,
+	// including valueless keys, escapes and the client's parameter order.
+	_, req.URL.RawQuery, _ = strings.Cut(target, "?")
+	rec := httptest.NewRecorder()
+	s.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func assertAPIErrorResponse(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) {
+	t.Helper()
+	if rec.Code != wantStatus {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, wantStatus, rec.Body.String())
+	}
+	if got := apiErrorCode(t, rec); got != wantCode {
+		t.Fatalf("error code = %q, want %s", got, wantCode)
+	}
+}
+
+// Keep the expected operations independent of the production tables so that
+// removing a rejected route cannot also remove its regression test.
+var rejectedBucketKeys = map[string][]string{
+	http.MethodGet: {
+		"inventory", "minio-inventory", "metrics", "publicAccessBlock",
+		"ownershipControls", "intelligent-tiering", "analytics",
+	},
+	http.MethodPut: {
+		"inventory", "minio-inventory", "metrics", "publicAccessBlock",
+		"ownershipControls", "intelligent-tiering", "analytics",
+		"logging", "accelerate", "requestPayment", "website",
+	},
+	http.MethodDelete: {
+		"inventory", "minio-inventory", "metrics", "publicAccessBlock",
+		"ownershipControls", "intelligent-tiering", "analytics",
+		"logging", "accelerate", "requestPayment", "acl",
+	},
+}
+
+func (s subresourceTest) testRejectedBucketAPIs(t *testing.T) {
+	ctx := t.Context()
+	// A real configuration makes accidental dispatch to DeleteBucketTagging observable.
+	tags := []byte("<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>")
+	if _, err := globalBucketMetadataSys.Update(ctx, s.bucket, bucketTaggingConfig, tags); err != nil {
+		t.Fatal(err)
+	}
+	metadataPath := pathJoin(bucketMetaPrefix, s.bucket, bucketMetadataFile)
+	before, err := readConfig(ctx, s.obj, metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBucket := func(t *testing.T) {
+		t.Helper()
+		if _, err := s.obj.GetBucketInfo(t.Context(), s.bucket, BucketOptions{}); err != nil {
+			t.Fatalf("bucket removed: %v", err)
 		}
-		if match.Vars["bucket"] != "photos" || match.Vars["object"] != "object" {
-			t.Fatalf("route variables = %v, want photos/object", match.Vars)
+		if after, err := readConfig(t.Context(), s.obj, metadataPath); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("bucket metadata changed or unreadable: %v", err)
+		}
+	}
+
+	base := s.bucketURL(s.bucket)
+	for method, keys := range rejectedBucketKeys {
+		for _, key := range keys {
+			t.Run(method+"/"+key, func(t *testing.T) {
+				for _, query := range []string{key + "=&id=daily-all", "id=daily-all&" + key + "=foo%0Abar"} {
+					rec := s.request(t, method, base+"?"+query, "", nil)
+					checkBucket(t)
+					assertAPIErrorResponse(t, rec, http.StatusNotImplemented, "NotImplemented")
+				}
+				if method == http.MethodPut {
+					missing := getRandomBucketName()
+					rec := s.request(t, method, s.bucketURL(missing)+"?"+key, "", nil)
+					if _, err := s.obj.GetBucketInfo(ctx, missing, BucketOptions{}); !isErrBucketNotFound(err) {
+						t.Fatalf("missing bucket lookup error = %v, want bucket not found", err)
+					}
+					assertAPIErrorResponse(t, rec, http.StatusNotImplemented, "NotImplemented")
+				}
+			})
+		}
+	}
+
+	withSlash := strings.TrimSuffix(base, "/") + "/"
+	for _, tc := range []struct {
+		name, method, target string
+	}{
+		{"inventory-list", http.MethodGet, base + "?inventory"},
+		{"inventory-pagination", http.MethodGet, base + "?continuation-token=p2&inventory="},
+		{"non-empty", http.MethodGet, withSlash + "?inventory=foo&id=daily-all"},
+		{"inventory-put", http.MethodPut, base + "?inventory=&id=daily-all"},
+		{"newline", http.MethodPut, withSlash + "?inventory=%0A&id=daily-all"},
+		{"mc-remove", http.MethodDelete, base + "?id=daily-all&inventory="},
+		{"sdk-remove", http.MethodDelete, withSlash + "?id=daily-all&minio-inventory="},
+		{"no-equals", http.MethodDelete, base + "?inventory&id=daily-all"},
+		{"duplicate", http.MethodDelete, base + "?metrics=%0A&metrics=&id=daily-all"},
+		{"encoded-key", http.MethodDelete, base + "?%69nventory=&id=daily-all"},
+		{"combined-put", http.MethodPut, base + "?inventory=&tagging="},
+		{"combined-delete", http.MethodDelete, base + "?tagging=&metrics="},
+		{"combined-policy", http.MethodDelete, base + "?policy=&inventory="},
+		{"combined-list", http.MethodGet, base + "?list-type=2&analytics="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body string
+			var headers map[string]string
+			if tc.method == http.MethodPut {
+				body = "<InventoryConfiguration/>"
+				headers = map[string]string{xhttp.ContentType: "application/xml"}
+			}
+			rec := s.request(t, tc.method, tc.target, body, headers)
+			checkBucket(t)
+			assertAPIErrorResponse(t, rec, http.StatusNotImplemented, "NotImplemented")
+		})
+	}
+
+	for _, query := range []string{"inventory=%ZZ&id=daily-all", "metrics=%2", "id=daily-all;inventory=", "acl=;id=x"} {
+		t.Run("invalid/"+query, func(t *testing.T) {
+			rec := s.request(t, http.MethodDelete, base+"?"+query, "", nil)
+			checkBucket(t)
+			assertAPIErrorResponse(t, rec, http.StatusBadRequest, "InvalidRequest")
+		})
+	}
+}
+
+func (s subresourceTest) testBucketCompatibility(t *testing.T) {
+	base := s.bucketURL(s.bucket)
+	for _, tc := range []struct {
+		method, key, wantBody string
+	}{
+		{http.MethodGet, "acl", "<Permission>FULL_CONTROL</Permission>"},
+		{http.MethodPut, "acl", ""},
+		{http.MethodHead, "acl", ""},
+		{http.MethodGet, "website", "NoSuchWebsiteConfiguration"},
+		{http.MethodDelete, "website", ""},
+		{http.MethodGet, "accelerate", "<AccelerateConfiguration"},
+		{http.MethodGet, "requestPayment", "<Payer>BucketOwner</Payer>"},
+		{http.MethodGet, "logging", "<BucketLoggingStatus"},
+	} {
+		t.Run(tc.method+"/"+tc.key, func(t *testing.T) {
+			var headers map[string]string
+			if tc.method == http.MethodPut {
+				headers = map[string]string{xhttp.AmzACL: "private"}
+			}
+			for _, suffix := range []string{"", "=%0A"} {
+				rec := s.request(t, tc.method, base+"?"+tc.key+suffix, "", headers)
+				if tc.method == http.MethodGet && tc.key == "website" {
+					assertAPIErrorResponse(t, rec, http.StatusNotFound, tc.wantBody)
+					continue
+				}
+				if tc.wantBody == "" && rec.Body.Len() != 0 {
+					t.Fatalf("%s ?%s%s: expected empty body, got %s", tc.method, tc.key, suffix, rec.Body)
+				}
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.wantBody) {
+					t.Fatalf("%s ?%s%s: unexpected response %d %s", tc.method, tc.key, suffix, rec.Code, rec.Body)
+				}
+			}
+		})
+	}
+	if _, err := s.obj.GetBucketInfo(t.Context(), s.bucket, BucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Control requests without a rejected key must still reach the ordinary
+	// handlers. HEAD ?acl must report the same bucket existence as HEAD.
+	t.Run("ordinary-bucket", func(t *testing.T) {
+		url := s.bucketURL(getRandomBucketName())
+		for _, tc := range []struct {
+			method, query string
+			status        int
+		}{
+			{http.MethodHead, "?acl", http.StatusNotFound},
+			{http.MethodPut, "", http.StatusOK},
+			{http.MethodHead, "", http.StatusOK},
+			{http.MethodGet, "?prefix=inventory", http.StatusOK},
+			{http.MethodDelete, "", http.StatusNoContent},
+			{http.MethodHead, "?acl", http.StatusNotFound},
+		} {
+			rec := s.request(t, tc.method, url+tc.query, "", nil)
+			if rec.Code != tc.status || (tc.method == http.MethodHead && rec.Body.Len() != 0) {
+				t.Fatalf("%s %s: got %d %s, want %d", tc.method, tc.query, rec.Code, rec.Body, tc.status)
+			}
 		}
 	})
+}
+
+func (s subresourceTest) testObjectAPIs(t *testing.T) {
+	const key, data = "object", "original"
+	base := s.bucketURL(s.bucket)
+	target := strings.TrimSuffix(base, "/") + "/" + key
+	if _, err := s.obj.PutObject(t.Context(), s.bucket, key,
+		mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""), ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test force deletion on a non-empty bucket, independently of empty-bucket deletion.
+	for _, name := range rejectedBucketKeys[http.MethodDelete] {
+		t.Run("force-delete/"+name, func(t *testing.T) {
+			rec := s.request(t, http.MethodDelete, base+"?"+name+"=&id=daily-all", "", map[string]string{xhttp.MinIOForceDelete: "true"})
+			assertObjectContents(t, s.obj, s.bucket, key, []byte(data))
+			assertAPIErrorResponse(t, rec, http.StatusNotImplemented, "NotImplemented")
+		})
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		queries := []string{"torrent", "torrent=foo%0Abar"}
+		if method == http.MethodDelete {
+			queries = append(queries, "acl=", "acl=%0A")
+		}
+		for _, query := range queries {
+			t.Run(method+"/"+query, func(t *testing.T) {
+				rec := s.request(t, method, target+"?"+query, "", nil)
+				assertObjectContents(t, s.obj, s.bucket, key, []byte(data))
+				assertAPIErrorResponse(t, rec, http.StatusNotImplemented, "NotImplemented")
+			})
+		}
+	}
+
+	for _, query := range []string{"acl", "acl=%0A"} {
+		t.Run("object-"+query, func(t *testing.T) {
+			rec := s.request(t, http.MethodGet, target+"?"+query, "", nil)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<Permission>FULL_CONTROL</Permission>") {
+				t.Fatalf("GET object ACL: got %d %s", rec.Code, rec.Body)
+			}
+			rec = s.request(t, http.MethodPut, target+"?"+query, "", map[string]string{xhttp.AmzACL: "private"})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PUT object ACL: got %d %s", rec.Code, rec.Body)
+			}
+			assertObjectContents(t, s.obj, s.bucket, key, []byte(data))
+		})
+	}
+
+	for _, query := range []string{"id=daily-all&inventory=", "minio-inventory=", "metrics=", "metrics=%0A"} {
+		t.Run("ordinary-object/"+query, func(t *testing.T) {
+			url := target + "?" + query
+			rec := s.request(t, http.MethodPut, url, "replacement", nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PUT object: got %d %s", rec.Code, rec.Body)
+			}
+			rec = s.request(t, http.MethodGet, url, "", nil)
+			if rec.Code != http.StatusOK || rec.Body.String() != "replacement" {
+				t.Fatalf("GET object: got %d %s", rec.Code, rec.Body)
+			}
+			rec = s.request(t, http.MethodDelete, url, "", nil)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("DELETE object: got %d %s", rec.Code, rec.Body)
+			}
+			if _, err := s.obj.GetObjectInfo(t.Context(), s.bucket, key, ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("object lookup after DELETE error = %v, want object not found", err)
+			}
+		})
+	}
 }

@@ -57,6 +57,7 @@ var resourceList = []string{
 	"logging",
 	"metadata",
 	"metrics",
+	"minio-inventory",
 	"notification",
 	"object-lock",
 	"ownershipControls",
