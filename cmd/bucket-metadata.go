@@ -368,9 +368,13 @@ func (b *BucketMetadata) parseAllConfigs(ctx context.Context, objectAPI ObjectLa
 	}
 
 	if len(b.NotificationConfigXML) != 0 {
-		if err = xml.Unmarshal(b.NotificationConfigXML, b.notificationConfig); err != nil {
+		cfg := &event.Config{}
+		if err = xml.Unmarshal(b.NotificationConfigXML, cfg); err != nil {
 			return err
 		}
+		b.notificationConfig = cfg
+	} else {
+		b.notificationConfig = &event.Config{XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/"}
 	}
 
 	if len(b.LifecycleConfigXML) != 0 {

@@ -145,8 +145,5 @@ func (api objectAPIHandlers) PutBucketNotificationHandler(w http.ResponseWriter,
 		return
 	}
 
-	rulesMap := config.ToRulesMap()
-	globalEventNotifier.AddRulesMap(bucketName, rulesMap)
-
 	writeSuccessResponseHeadersOnly(w)
 }
