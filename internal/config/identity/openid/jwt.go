@@ -48,7 +48,8 @@ func newPublicKeys() publicKeys {
 	}
 }
 
-// parseAndReplace publishes a complete key set only after every key decodes.
+// parseAndReplace publishes a key set only after every supported key decodes.
+// Unsupported keys are ignored unless there are no others.
 // An explicit empty array clears the provider's keys, unlike a missing array.
 func (pk *publicKeys) parseAndReplace(roleARN arn.ARN, b io.Reader) error {
 	var jwk JWKS
@@ -67,15 +68,23 @@ func (pk *publicKeys) parseAndReplace(roleARN arn.ARN, b io.Reader) error {
 	}
 
 	keys := make(map[string]crypto.PublicKey, len(jwk.Keys))
+	var unsupported []error
 	for _, key := range jwk.Keys {
 		if key == nil {
 			return errors.New("JWKS contains a null key")
 		}
 		pkey, err := key.DecodePublicKey()
+		if errors.Is(err, errUnsupportedJWK) {
+			unsupported = append(unsupported, err)
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		keys[key.Kid] = pkey
+	}
+	if len(keys) == 0 && len(unsupported) > 0 {
+		return fmt.Errorf("JWKS contains no supported keys: %w", errors.Join(unsupported...))
 	}
 
 	pk.replace(roleARN, keys)

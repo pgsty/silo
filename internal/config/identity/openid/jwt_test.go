@@ -84,6 +84,51 @@ func TestUpdateClaimsExpiry(t *testing.T) {
 	}
 }
 
+// Providers can publish keys for other clients that we do not support.
+func TestJWTIgnoresUnsupportedKeys(t *testing.T) {
+	const (
+		clientID = "client-id"
+		keyID    = "rsa-kid"
+	)
+
+	for _, tc := range []struct {
+		name string
+		key  *JWKS
+	}{
+		{"key type", &JWKS{Kty: "AKP", Kid: "unsupported", Alg: "ML-DSA-65"}},
+		{"EC curve", &JWKS{Kty: "EC", Kid: "unsupported", Crv: "secp256k1", X: "AA", Y: "AA"}},
+		{"OKP curve", &JWKS{Kty: "OKP", Kid: "unsupported", Crv: "X25519", X: "AA"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			privateKey := mustGenerateRSAKey(t)
+			var set JWKS
+			if err := json.Unmarshal(mustMarshalRSAJWKS(t, keyID, &privateKey.PublicKey), &set); err != nil {
+				t.Fatal(err)
+			}
+			set.Keys = append([]*JWKS{tc.key}, set.Keys...)
+			body, err := json.Marshal(set)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, _ := initCountingJWKSServer(body)
+			defer server.Close()
+
+			cfg := newTestOpenIDConfig(t, server.URL, clientID, "unused-secret")
+			if err := cfg.PopulatePublicKey(DummyRoleARN); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.pubKeys.get(DummyRoleARN, "unsupported") != nil {
+				t.Fatal("unsupported key was cached")
+			}
+
+			token := mustSignRS256Token(t, privateKey, keyID, clientID, "user", testIssuer)
+			if err := cfg.Validate(t.Context(), DummyRoleARN, token, "", "", map[string]any{}); err != nil {
+				t.Fatalf("expected the supported key to verify the token, got: %v", err)
+			}
+		})
+	}
+}
+
 func initJWKSServer() *httptest.Server {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const jsonkey = `{"keys":
@@ -605,6 +650,7 @@ func TestPublicKeySetRefresh(t *testing.T) {
 		{"null keys", `{"keys":null}`},
 		{"null entry", `{"keys":[null]}`},
 		{"incomplete key", string(partial)},
+		{"no supported keys", `{"keys":[{"kty":"AKP","kid":"next","alg":"ML-DSA-65","pub":"AAAA"}]}`},
 		{"extra document", `{"keys":[]} {}`},
 		{"invalid JSON", `{"keys":[`},
 	} {
