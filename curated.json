@@ -1,6 +1,6 @@
 {
-  "updated": "2026-12-07T01:50:00+00:00",
-  "revision": "88b0071f4c2ebafd2900c52da795cacc6056e17c",
+  "updated": "2026-12-16T01:33:05+00:00",
+  "revision": "cb3936de62f2fcefd782284801f096e14fc8043d",
   "repositories": [
     "pgsty/silo",
     "pgsty/silo-console",
@@ -265,18 +265,34 @@
       "cardNumber": "0116"
     },
     {
+      "handle": "thebrownhuman",
+      "group": "code",
+      "featured": true,
+      "what": "Implemented destination preconditions for S3 CopyObject and fixed duplicate error responses",
+      "firstContribution": "2026-12-01",
+      "cardNumber": "0121"
+    },
+    {
       "handle": "wildhi",
       "group": "code",
       "featured": true,
-      "what": "Sized Console Buckets table columns to the available container width",
+      "what": "Made the Console bucket table fit the available width",
       "firstContribution": "2026-12-03",
       "cardNumber": "0123"
+    },
+    {
+      "handle": "MansurPro",
+      "group": "code",
+      "featured": true,
+      "what": "Fixed CopyObject source condition precedence and ListObjectVersions marker validation, and tested a bucket creation failure",
+      "firstContribution": "2026-12-05",
+      "cardNumber": "0124"
     },
     {
       "handle": "veteranbv",
       "group": "code",
       "featured": true,
-      "what": "Honored Go default TLS key exchange groups on the inbound HTTPS Console listener",
+      "what": "Restored Go’s default TLS key exchange groups for the Console HTTPS listener",
       "firstContribution": "2026-12-05",
       "cardNumber": "0126"
     },
@@ -295,6 +311,14 @@
       "what": "Updated UBI 9 base-image digests across SILO Server and mcli",
       "firstContribution": "2026-11-14",
       "cardNumber": "0104"
+    },
+    {
+      "handle": "cniackz",
+      "group": "code",
+      "featured": false,
+      "what": "Co-authored the SSE-KMS key name comparisons used in policy conditions",
+      "firstContribution": "2026-12-04",
+      "cardNumber": "0133"
     },
     {
       "handle": "magicxor",
@@ -353,22 +377,6 @@
       "cardNumber": "0088"
     },
     {
-      "handle": "thebrownhuman",
-      "group": "proposed",
-      "featured": false,
-      "what": "Proposed honoring destination preconditions on S3 CopyObject",
-      "firstContribution": "2026-12-01",
-      "cardNumber": "0121"
-    },
-    {
-      "handle": "MansurPro",
-      "group": "proposed",
-      "featured": false,
-      "what": "Proposed MakeBucket rollback on metadata write failure and CopyObject source-condition precedence",
-      "firstContribution": "2026-12-05",
-      "cardNumber": "0124"
-    },
-    {
       "handle": "zepinos",
       "group": "proposed",
       "featured": false,
@@ -377,10 +385,34 @@
       "cardNumber": "0125"
     },
     {
+      "handle": "yelhouti",
+      "group": "proposed",
+      "featured": false,
+      "what": "Proposed publishing new Helm chart versions before tagging them",
+      "firstContribution": "2026-12-11",
+      "cardNumber": "0140"
+    },
+    {
+      "handle": "DmytroBurianovddscai",
+      "group": "proposed",
+      "featured": false,
+      "what": "Proposed mcli commands to manage S3 bucket inventory configurations",
+      "firstContribution": "2026-12-13",
+      "cardNumber": "0142"
+    },
+    {
+      "handle": "huguesgr",
+      "group": "proposed",
+      "featured": false,
+      "what": "Proposed Helm chart options for selectors, headless Services, volume claim templates, and pod networking",
+      "firstContribution": "2026-12-15",
+      "cardNumber": "0143"
+    },
+    {
       "handle": "vampywiz17",
       "group": "reports",
       "featured": true,
-      "what": "Reported LDAP TLS and Console login regressions",
+      "what": "Reported LDAP TLS and Console login regressions and confirmed a tenant configuration workaround",
       "firstContribution": "2026-03-23",
       "cardNumber": "0022"
     },
@@ -452,7 +484,7 @@
       "handle": "MikeVL",
       "group": "reports",
       "featured": true,
-      "what": "Reported resync throughput overflow and missing JSON status, both fixed in mcli 20261026",
+      "what": "Reported lost Console CORS settings, mcli resync throughput overflow, and missing JSON status",
       "firstContribution": "2026-10-25",
       "cardNumber": "0085"
     },
@@ -460,7 +492,7 @@
       "handle": "haf",
       "group": "reports",
       "featured": true,
-      "what": "Reported audit and logger webhook delivery stopping on peer nodes after configuration reload",
+      "what": "Reported stalled webhook delivery on peer nodes after reload and verified an operator sidecar shutdown patch",
       "firstContribution": "2026-10-26",
       "cardNumber": "0086"
     },
@@ -511,6 +543,14 @@
       "what": "Discovered the S3 Select oversized record memory exhaustion vulnerability (CVE-2026-39414)",
       "firstContribution": "2026-11-10",
       "cardNumber": "0099"
+    },
+    {
+      "handle": "gasparg1",
+      "group": "reports",
+      "featured": true,
+      "what": "Privately reported a security issue in SILO",
+      "firstContribution": "2026-12-10",
+      "cardNumber": "0139"
     },
     {
       "handle": "mosesdd",
@@ -676,7 +716,7 @@
       "handle": "chalukyaj",
       "group": "reports",
       "featured": false,
-      "what": "Proposed making the SILO Operator easier to discover",
+      "what": "Proposed making the community operator easier to find and tested a sidecar shutdown patch",
       "firstContribution": "2026-04-19",
       "cardNumber": "0028"
     },
@@ -924,7 +964,7 @@
       "handle": "RodrigoAS28",
       "group": "reports",
       "featured": false,
-      "what": "Traced blank Console deep links to the relative asset base path",
+      "what": "Reported a blank page and login redirect loop on signed-out Console deep links, then corrected the initial diagnosis",
       "firstContribution": "2026-11-12",
       "cardNumber": "0102"
     },
@@ -940,7 +980,7 @@
       "handle": "michael-p-exn",
       "group": "reports",
       "featured": false,
-      "what": "Reported a bucket metadata failure after a cluster restart",
+      "what": "Reported that a failed CreateBucket after a restart could leave a bucket without Object Lock metadata",
       "firstContribution": "2026-11-20",
       "cardNumber": "0108"
     },
@@ -948,7 +988,7 @@
       "handle": "abjoseph",
       "group": "reports",
       "featured": false,
-      "what": "Reported broken layout in the Console LDAP configuration table",
+      "what": "Reported overlapping LDAP settings in Console when environment variables are set",
       "firstContribution": "2026-11-21",
       "cardNumber": "0109"
     },
@@ -956,7 +996,7 @@
       "handle": "luckcolors",
       "group": "reports",
       "featured": false,
-      "what": "Reported build failures on 32-bit x86",
+      "what": "Diagnosed build and atomic alignment problems on 32-bit x86 and ARM",
       "firstContribution": "2026-11-24",
       "cardNumber": "0112"
     },
@@ -964,7 +1004,7 @@
       "handle": "sagiba",
       "group": "reports",
       "featured": false,
-      "what": "Reported premature end-of-list responses when resuming S3 listings",
+      "what": "Reported truncated S3 listings on resume and after folder markers, with reproducible pagination cases",
       "firstContribution": "2026-11-25",
       "cardNumber": "0114"
     },
@@ -972,7 +1012,7 @@
       "handle": "Kinny2000",
       "group": "reports",
       "featured": false,
-      "what": "Requested CORS support",
+      "what": "Asked how to configure CORS rules for individual buckets",
       "firstContribution": "2026-11-29",
       "cardNumber": "0117"
     },
@@ -1007,6 +1047,102 @@
       "what": "Requested configurable server endpoint input on the Console sign-in page",
       "firstContribution": "2026-12-03",
       "cardNumber": "0122"
+    },
+    {
+      "handle": "dknight-bg",
+      "group": "reports",
+      "featured": false,
+      "what": "Asked about restoring KES binary releases",
+      "firstContribution": "2026-03-25",
+      "cardNumber": "0127"
+    },
+    {
+      "handle": "scotCW",
+      "group": "reports",
+      "featured": false,
+      "what": "Offered to test pull requests and help maintain SILO",
+      "firstContribution": "2026-11-06",
+      "cardNumber": "0128"
+    },
+    {
+      "handle": "mibar-me",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported an HTTPS setup problem with the SILO Docker image",
+      "firstContribution": "2026-11-16",
+      "cardNumber": "0129"
+    },
+    {
+      "handle": "MohammadThabetHassan",
+      "group": "reports",
+      "featured": false,
+      "what": "Reproduced the Docker HTTPS problem and identified the wrong TLS key filename",
+      "firstContribution": "2026-11-16",
+      "cardNumber": "0130"
+    },
+    {
+      "handle": "dotansela",
+      "group": "reports",
+      "featured": false,
+      "what": "Asked about migrating MinIO deployments on Kubernetes to SILO",
+      "firstContribution": "2026-11-30",
+      "cardNumber": "0131"
+    },
+    {
+      "handle": "jdfesa",
+      "group": "reports",
+      "featured": false,
+      "what": "Explained Helm deployment choices and migration checks for Kubernetes users",
+      "firstContribution": "2026-11-30",
+      "cardNumber": "0132"
+    },
+    {
+      "handle": "Ankurmpkp",
+      "group": "reports",
+      "featured": false,
+      "what": "Asked how removing the first storage pool affects configuration and IAM data",
+      "firstContribution": "2026-12-08",
+      "cardNumber": "0134"
+    },
+    {
+      "handle": "ctheship",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported a blocked rolling upgrade between the November and December releases",
+      "firstContribution": "2026-12-08",
+      "cardNumber": "0135"
+    },
+    {
+      "handle": "LF3551",
+      "group": "reports",
+      "featured": false,
+      "what": "Discussed how to preserve configuration and IAM data when retiring the first pool",
+      "firstContribution": "2026-12-08",
+      "cardNumber": "0136"
+    },
+    {
+      "handle": "jerryliau",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported a pool decommission loop that kept processing the same usage cache",
+      "firstContribution": "2026-12-09",
+      "cardNumber": "0137"
+    },
+    {
+      "handle": "pruiz",
+      "group": "reports",
+      "featured": false,
+      "what": "Reported that a repeated DELETE could erase a delete marker awaiting replication",
+      "firstContribution": "2026-12-09",
+      "cardNumber": "0138"
+    },
+    {
+      "handle": "mimicria",
+      "group": "reports",
+      "featured": false,
+      "what": "Requested checksum comparisons in mcli diff and reported timestamp differences after mirroring",
+      "firstContribution": "2026-12-12",
+      "cardNumber": "0141"
     }
   ]
 }
