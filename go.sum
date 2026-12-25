@@ -521,10 +521,10 @@ github.com/pborman/getopt v0.0.0-20170112200414-7148bc3a4c30/go.mod h1:85jBQOZwp
 github.com/pelletier/go-toml v1.2.0/go.mod h1:5z9KED0ma1S8pY6P1sdut58dfprrGBbd/94hg7ilaic=
 github.com/pgsty/mc v0.0.0-20261215195441-7b509c194670 h1:I79eq8fLTrCxkt6tyAeHJF05j836QCUx+5Hf/oLMkz0=
 github.com/pgsty/mc v0.0.0-20261215195441-7b509c194670/go.mod h1:fU8JONqS5oY0neXlyqnbAeBRfI1+VXeksPTj/P04XG8=
-github.com/pgsty/silo-console v0.0.0-20261225132625-f823eb78b245 h1:C+wGxAa2rUQHDIv+N6F50Y+STU1wPWht733axncyxHE=
-github.com/pgsty/silo-console v0.0.0-20261225132625-f823eb78b245/go.mod h1:cNOVyubDO2V39nq3d2pOgN5ux8ZNBPmlmHapYZ8pVzQ=
-github.com/pgsty/silo-pkg/v3 v3.17.5 h1:xCFsSraSEMs9f2ZViVSdtsYRIb+20wRHO7iLtoql2hQ=
-github.com/pgsty/silo-pkg/v3 v3.17.5/go.mod h1:X+nDnvOJi8kMatUiQ9s5QxAqAghcIVARObKv0Cz1jKs=
+github.com/pgsty/silo-console v0.0.0-20261225165934-2ed884b48846 h1:Q5OOQbYXPzBXx7sLJX1eS8viWSgZ+YzEErVAhNhYuPw=
+github.com/pgsty/silo-console v0.0.0-20261225165934-2ed884b48846/go.mod h1:aC26+JIMOtWoIZchrQlfcyKIL3XNo9GsADc9cYcYxUQ=
+github.com/pgsty/silo-pkg/v3 v3.17.6 h1:u/Tu0Tu7K87fF71htivmhBy38L0X6eTLUQE3FBZLBgE=
+github.com/pgsty/silo-pkg/v3 v3.17.6/go.mod h1:LZajr1yFWGCrtE5c60VP89s9YKyw0JzP7eJO2mc2sYA=
 github.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=
 github.com/philhofer/fwd v1.2.1/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
 github.com/pierrec/lz4/v4 v4.2.0 h1:2H7H6la+rnH1saHFGCLfLrBebIki/TENdfOSCJwu21Y=

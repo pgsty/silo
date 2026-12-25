@@ -4,7 +4,7 @@ go 1.27.5
 
 // Console and MC retain their historical module paths for best-effort upstream
 // compatibility. Pin the maintained PGSTY implementations used by SILO.
-replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261225132625-f823eb78b245
+replace github.com/minio/console => github.com/pgsty/silo-console v0.0.0-20261225165934-2ed884b48846
 
 replace github.com/minio/mc => github.com/pgsty/mc v0.0.0-20261215195441-7b509c194670
 
@@ -81,7 +81,7 @@ require (
 	github.com/nats-io/stan.go v0.10.4
 	github.com/ncw/directio v1.0.5
 	github.com/nsqio/go-nsq v1.1.0
-	github.com/pgsty/silo-pkg/v3 v3.17.5
+	github.com/pgsty/silo-pkg/v3 v3.17.6
 	github.com/philhofer/fwd v1.2.1
 	github.com/pierrec/lz4/v4 v4.2.0
 	github.com/pkg/errors v0.9.1
