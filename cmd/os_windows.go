@@ -36,10 +36,8 @@ func osMkdirAll(dirPath string, perm os.FileMode, _ string) error {
 	return os.MkdirAll(dirPath, perm)
 }
 
-// readDirFn applies the fn() function on each entries at dirPath, doesn't recurse into
-// the directory itself, if the dirPath doesn't exist this function doesn't return
-// an error.
-func readDirFn(dirPath string, filter func(name string, typ os.FileMode) error) error {
+// FindNextFile already streams one entry at a time for both scans and probes.
+func readDirEntries(dirPath string, _ bool, filter func(name string, typ os.FileMode) error) error {
 	// Ensure we don't pick up files as directories.
 	globAll := filepath.Clean(dirPath) + `\*`
 	globAllP, err := syscall.UTF16PtrFromString(globAll)

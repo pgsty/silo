@@ -17,6 +17,14 @@
 
 package cmd
 
+import "os"
+
+// A full scan can use large reads from the start. A namespace probe often
+// stops after a single entry, even in a directory with millions of children.
+func readDirFn(dirPath string, fn func(string, os.FileMode) error) error {
+	return readDirEntries(dirPath, false, fn)
+}
+
 // Options for readDir function call
 type readDirOpts struct {
 	// The maximum number of entries to return

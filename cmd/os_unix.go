@@ -167,7 +167,7 @@ func parseDirEnt(buf []byte) (consumed int, name []byte, typ os.FileMode, err er
 // skipping the number of entries read so far. Inserting a sibling between
 // batches can repeat a name, even at EOF. File.ReadDir keeps one directory
 // stream open for the entire walk.
-func readDirStream(dirPath string, opts readDirOpts, fn func(string, os.FileMode) error) error {
+func readDirStream(dirPath string, opts readDirOpts, probe bool, fn func(string, os.FileMode) error) error {
 	d, err := Open(dirPath)
 	if err != nil {
 		return osErrToFileErr(err)
@@ -176,6 +176,10 @@ func readDirStream(dirPath string, opts readDirOpts, fn func(string, os.FileMode
 
 	for opts.count != 0 {
 		batch := 1000
+		if probe {
+			batch = 16
+			probe = false
+		}
 		if opts.count > 0 {
 			batch = min(batch, opts.count)
 		}
@@ -214,12 +218,11 @@ func readDirStream(dirPath string, opts readDirOpts, fn func(string, os.FileMode
 	return nil
 }
 
-// readDirFn applies the fn() function on each entries at dirPath, doesn't recurse into
-// the directory itself, if the dirPath doesn't exist this function doesn't return
-// an error.
-func readDirFn(dirPath string, fn func(name string, typ os.FileMode) error) error {
+// readDirEntries visits immediate entries until the callback returns
+// errDoneForNow. A missing directory is treated as empty.
+func readDirEntries(dirPath string, probe bool, fn func(name string, typ os.FileMode) error) error {
 	if runtime.GOOS == "darwin" {
-		err := readDirStream(dirPath, readDirOpts{count: -1}, fn)
+		err := readDirStream(dirPath, readDirOpts{count: -1}, probe, fn)
 		if err == errFileNotFound {
 			return nil
 		}
@@ -249,6 +252,11 @@ func readDirFn(dirPath string, fn func(name string, typ os.FileMode) error) erro
 	bufp := direntPool.Get()
 	defer direntPool.Put(bufp)
 	buf := *bufp
+	if probe {
+		// Avoid filling a 1 MiB getdents buffer over NFS before the
+		// callback has a chance to stop. Keep full reads for the tail.
+		buf = buf[:blockSize]
+	}
 
 	boff := 0 // starting read position in buf
 	nbuf := 0 // end valid data in buf
@@ -259,6 +267,7 @@ func readDirFn(dirPath string, fn func(name string, typ os.FileMode) error) erro
 			stop := globalOSMetrics.time(osMetricReadDirent)
 			nbuf, err = syscall.ReadDirent(fd, buf)
 			stop()
+			buf = *bufp
 			if err != nil {
 				if isSysErrNotDir(err) {
 					return nil
@@ -318,7 +327,7 @@ func readDirFn(dirPath string, fn func(name string, typ os.FileMode) error) erro
 // if count is set to -1
 func readDirWithOpts(dirPath string, opts readDirOpts) (entries []string, err error) {
 	if runtime.GOOS == "darwin" {
-		err = readDirStream(dirPath, opts, func(name string, typ os.FileMode) error {
+		err = readDirStream(dirPath, opts, false, func(name string, typ os.FileMode) error {
 			if typ.IsDir() {
 				entries = append(entries, name+SlashSeparator)
 			} else if typ.IsRegular() {

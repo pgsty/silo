@@ -648,6 +648,86 @@ func TestWalkDirPrefixProbeDepthFirst(t *testing.T) {
 	}
 }
 
+// Exercise the bounded-descriptor path with more than one batch of
+// candidates. Filesystem enumeration order is deliberately unspecified.
+func TestWalkDirPrefixProbeResume(t *testing.T) {
+	root := t.TempDir()
+	const width = 24
+	for i := range width {
+		for j := range width {
+			dir := filepath.Join(root, "a", "b", "c", fmt.Sprint(i), fmt.Sprint(j))
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, xlStorageFormatFile), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		visits  int
+		visible bool
+		err     error
+	}{
+		{"first", 1, true, nil},
+		{"after hidden subtrees", width*12 + 1, true, nil},
+		{"all hidden", width * width, false, nil},
+		{"read failure", width*12 + 1, false, syscall.EIO},
+		{"canceled", width*12 + 1, false, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			seen := make(map[string]bool)
+			ok, err := namespaceDirectory(ctx, root, false, false, func(path string) (bool, error) {
+				if seen[path] {
+					t.Fatalf("metadata visited twice: %s", path)
+				}
+				seen[path] = true
+				if len(seen) != tc.visits {
+					return false, nil
+				}
+				if tc.err == context.Canceled {
+					cancel()
+					return false, nil
+				}
+				return tc.visible, tc.err
+			})
+			if ok != tc.visible || !errors.Is(err, tc.err) || len(seen) != tc.visits {
+				t.Fatalf("visible=%t, err=%v, visited %d metadata files, want %t, %v, %d", ok, err, len(seen), tc.visible, tc.err, tc.visits)
+			}
+		})
+	}
+}
+
+// A wide prefix with a live first child should cost roughly the same at
+// either side of the open directory limit. Setup is outside the timed loop.
+func BenchmarkWalkDirWidePrefix(b *testing.B) {
+	for _, depth := range []int{1, 4, 7} {
+		b.Run(fmt.Sprintf("depth%d", depth), func(b *testing.B) {
+			root := b.TempDir()
+			parent := filepath.Join(root, strings.Repeat("level/", depth-1))
+			for i := range 4096 {
+				leaf := filepath.Join(parent, fmt.Sprintf("object-%08d", i))
+				if err := os.MkdirAll(leaf, 0o700); err != nil {
+					b.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(leaf, xlStorageFormatFile), nil, 0o600); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ok, err := namespaceDirectory(b.Context(), root, false, false, func(string) (bool, error) { return true, nil })
+				if !ok || err != nil {
+					b.Fatal(ok, err)
+				}
+			}
+		})
+	}
+}
+
 func TestWalkDirDamagedParent(t *testing.T) {
 	disk, root, err := newXLStorageTestSetup(t)
 	if err != nil {
