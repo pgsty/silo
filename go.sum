@@ -513,8 +513,8 @@ github.com/pborman/getopt v0.0.0-20170112200414-7148bc3a4c30/go.mod h1:85jBQOZwp
 github.com/pelletier/go-toml v1.2.0/go.mod h1:5z9KED0ma1S8pY6P1sdut58dfprrGBbd/94hg7ilaic=
 github.com/pgsty/mc v0.0.0-20261215195441-7b509c194670 h1:I79eq8fLTrCxkt6tyAeHJF05j836QCUx+5Hf/oLMkz0=
 github.com/pgsty/mc v0.0.0-20261215195441-7b509c194670/go.mod h1:fU8JONqS5oY0neXlyqnbAeBRfI1+VXeksPTj/P04XG8=
-github.com/pgsty/silo-console v0.0.0-20261215200819-3d4dd70b50a6 h1:AqBIxmWkFPoWmjhSlTwCiLmcWEmwCkr+HiWWwNhQ/M8=
-github.com/pgsty/silo-console v0.0.0-20261215200819-3d4dd70b50a6/go.mod h1:cNOVyubDO2V39nq3d2pOgN5ux8ZNBPmlmHapYZ8pVzQ=
+github.com/pgsty/silo-console v0.0.0-20261225132625-f823eb78b245 h1:C+wGxAa2rUQHDIv+N6F50Y+STU1wPWht733axncyxHE=
+github.com/pgsty/silo-console v0.0.0-20261225132625-f823eb78b245/go.mod h1:cNOVyubDO2V39nq3d2pOgN5ux8ZNBPmlmHapYZ8pVzQ=
 github.com/pgsty/silo-pkg/v3 v3.17.5 h1:xCFsSraSEMs9f2ZViVSdtsYRIb+20wRHO7iLtoql2hQ=
 github.com/pgsty/silo-pkg/v3 v3.17.5/go.mod h1:X+nDnvOJi8kMatUiQ9s5QxAqAghcIVARObKv0Cz1jKs=
 github.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=

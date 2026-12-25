@@ -71,20 +71,32 @@ func (evnot *EventNotifier) GetARNList() []string {
 
 // Loads notification policies for all buckets into EventNotifier.
 func (evnot *EventNotifier) set(bucket string, meta BucketMetadata) {
-	if meta.notificationConfig == nil {
-		return
+	if rules, ok := evnot.prepareRules(meta); ok {
+		evnot.setPreparedRules(bucket, rules)
 	}
+}
+
+func (evnot *EventNotifier) prepareRules(meta BucketMetadata) (event.RulesMap, bool) {
+	if evnot == nil || meta.notificationConfig == nil {
+		return nil, false
+	}
+	if len(meta.notificationConfig.QueueList) == 0 {
+		return nil, true
+	}
+
 	// SetRegion rewrites queue ARNs. The resident snapshot is shared with readers.
 	config := *meta.notificationConfig
 	config.QueueList = slices.Clone(config.QueueList)
 	region := globalSite.Region()
 	config.SetRegion(region)
-	if err := config.Validate(region, globalEventNotifier.targetList); err != nil {
-		if _, ok := err.(*event.ErrARNNotFound); !ok {
-			internalLogIf(GlobalContext, err)
+	if evnot.targetList != nil {
+		if err := config.Validate(region, evnot.targetList); err != nil {
+			if _, ok := err.(*event.ErrARNNotFound); !ok {
+				internalLogIf(GlobalContext, err)
+			}
 		}
 	}
-	evnot.AddRulesMap(bucket, config.ToRulesMap())
+	return config.ToRulesMap(), true
 }
 
 // Targets returns all the registered targets
@@ -108,17 +120,25 @@ func (evnot *EventNotifier) InitBucketTargets(ctx context.Context, objAPI Object
 // AddRulesMap - adds rules map for bucket name.
 func (evnot *EventNotifier) AddRulesMap(bucketName string, rulesMap event.RulesMap) {
 	// Prepare a private copy before taking the lock shared by all buckets.
-	rulesMap = rulesMap.Clone()
+	evnot.setPreparedRules(bucketName, rulesMap.Clone())
+}
 
+// setPreparedRules publishes a private rules map that will no longer be modified.
+func (evnot *EventNotifier) setPreparedRules(bucketName string, rulesMap event.RulesMap) {
+	if evnot == nil {
+		return
+	}
 	evnot.Lock()
 	defer evnot.Unlock()
 
-	// Do not add for an empty rulesMap.
 	if len(rulesMap) == 0 {
 		delete(evnot.bucketRulesMap, bucketName)
-	} else {
-		evnot.bucketRulesMap[bucketName] = rulesMap
+		return
 	}
+	if evnot.bucketRulesMap == nil {
+		evnot.bucketRulesMap = make(map[string]event.RulesMap)
+	}
+	evnot.bucketRulesMap[bucketName] = rulesMap
 }
 
 // RemoveNotification - removes all notification configuration for bucket name.

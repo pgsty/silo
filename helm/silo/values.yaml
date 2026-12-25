@@ -15,7 +15,7 @@ clusterDomain: cluster.local
 ##
 image:
   repository: pgsty/silo
-  tag: RELEASE.2026-12-16T00-00-00Z
+  tag: RELEASE.2026-12-26T00-00-00Z
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

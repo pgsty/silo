@@ -18,17 +18,21 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
@@ -157,11 +161,21 @@ func TestGetNotificationPreservesCachedRules(t *testing.T) {
 	})
 }
 
-type startupWebhook struct{ event.Target }
+type startupWebhook struct {
+	event.Target
+	received chan event.Event
+}
 
 func (startupWebhook) ID() event.TargetID       { return event.TargetID{ID: "test", Name: "webhook"} }
 func (startupWebhook) Store() event.TargetStore { return nil }
-func (startupWebhook) Save(event.Event) error   { return nil }
+
+func (target startupWebhook) Save(ev event.Event) error {
+	select {
+	case target.received <- ev:
+	default:
+	}
+	return nil
+}
 
 func TestNotificationStartupAdmission(t *testing.T) {
 	defer DetectTestLeak(t)()
@@ -169,13 +183,8 @@ func TestNotificationStartupAdmission(t *testing.T) {
 		t: t,
 		objAPITest: func(obj ObjectLayer, backend, bucket string, api http.Handler, cred auth.Credentials, t *testing.T) {
 			target := startupWebhook{}
-			queue := event.Queue{ARN: target.ID().ToARN("")}
-			queue.Events = []event.Name{event.ObjectCreatedPut}
-			config, err := xml.Marshal(event.Config{QueueList: []event.Queue{queue}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = globalBucketMetadataSys.Update(t.Context(), bucket, bucketNotificationConfig, config); err != nil {
+			config := notificationPutConfig(t, target.ID())
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketNotificationConfig, config); err != nil {
 				t.Fatal(err)
 			}
 
@@ -258,6 +267,30 @@ func TestNotificationStartupAdmission(t *testing.T) {
 				check(r.method, r.path, r.headers, http.StatusServiceUnavailable)
 			}
 
+			// With synchronous boot a PUT can enter maxClients before the scan.
+			// It must use the rules available when services unfreeze.
+			req, err := newTestSignedRequestV4(http.MethodPut, key, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			freezeServices()
+			resume := sync.OnceFunc(unfreezeServices)
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			incoming := globalHTTPStats.s3RequestsIncoming.Load()
+			go func() {
+				defer close(done)
+				api.ServeHTTP(rec, req)
+			}()
+			defer func() { resume(); <-done }()
+			deadline := time.Now().Add(5 * time.Second)
+			for globalHTTPStats.s3RequestsIncoming.Load() == incoming {
+				if time.Now().After(deadline) {
+					t.Fatal("PUT did not reach maxClients")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
 			var blockedDuringScan bool
 			layer := &metadataCacheLoadBarrier{
 				ObjectLayer: obj,
@@ -270,12 +303,470 @@ func TestNotificationStartupAdmission(t *testing.T) {
 			if !blockedDuringScan {
 				t.Fatal("event requests were admitted before the scan read the bucket rules")
 			}
+			select {
+			case <-done:
+				t.Fatal("PUT finished while services were frozen")
+			default:
+			}
+			resume()
+			<-done
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: queued PUT returned %d after startup: %s", backend, rec.Code, rec.Body)
+			}
 			check(http.MethodGet, notification, nil, http.StatusOK)
-			check(http.MethodHead, key, nil, http.StatusNotFound)
-			check(http.MethodPut, key, nil, http.StatusOK)
+			check(http.MethodHead, key, nil, http.StatusOK)
 			stats := globalEventNotifier.targetList.Stats()
 			if got := stats.CurrentQueuedCalls + stats.TotalEvents; got != 1 {
-				t.Errorf("%s: got %d events after retry, want 1", backend, got)
+				t.Errorf("%s: got %d events after unfreeze, want 1", backend, got)
+			}
+		},
+	})
+}
+
+type notificationMetadataFault struct {
+	ObjectLayer
+	key     string
+	offline atomic.Bool
+}
+
+func (l *notificationMetadataFault) GetObjectNInfo(ctx context.Context, bucket, key string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
+	if bucket == minioMetaBucket && key == l.key && l.offline.Load() {
+		return nil, errDiskNotFound
+	}
+	return l.ObjectLayer.GetObjectNInfo(ctx, bucket, key, rs, h, opts)
+}
+
+func notificationPutConfig(t *testing.T, target event.TargetID) []byte {
+	t.Helper()
+	queue := event.Queue{ARN: target.ToARN("")}
+	queue.Events = []event.Name{event.ObjectCreatedPut}
+	data, err := xml.Marshal(event.Config{QueueList: []event.Queue{queue}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestNotificationStartupRecovery(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, failed string, api http.Handler, cred auth.Credentials, t *testing.T) {
+			const control = "control"
+			if err := obj.MakeBucket(t.Context(), control, MakeBucketOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			config := notificationPutConfig(t, (startupWebhook{}).ID())
+			for _, bucket := range []string{failed, control} {
+				if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketNotificationConfig, config); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			oldEndpoints := globalEndpoints
+			globalEndpoints = EndpointServerPools{{SetCount: 1}}
+			globalAPIConfig.mu.Lock()
+			oldSyncEvents := globalAPIConfig.syncEvents
+			globalAPIConfig.syncEvents = true
+			globalAPIConfig.mu.Unlock()
+			defer func() {
+				globalEndpoints = oldEndpoints
+				globalAPIConfig.mu.Lock()
+				globalAPIConfig.syncEvents = oldSyncEvents
+				globalAPIConfig.mu.Unlock()
+			}()
+
+			for _, first := range []string{"PutObject", "GetBucketNotification", "ListBuckets", "ListBucketsDuringStartup"} {
+				t.Run(backend+"/"+first, func(t *testing.T) {
+					oldSys, oldNotifier, oldLayer := globalBucketMetadataSys, globalEventNotifier, newObjectLayerFn()
+					defer func() {
+						globalBucketMetadataSys, globalEventNotifier = oldSys, oldNotifier
+						setObjectLayer(oldLayer)
+					}()
+					target := startupWebhook{received: make(chan event.Event, 8)}
+					globalEventNotifier = NewEventNotifier(t.Context())
+					if err := globalEventNotifier.targetList.Add(target); err != nil {
+						t.Fatal(err)
+					}
+					sys := NewBucketMetadataSys()
+					globalBucketMetadataSys = sys
+					sys.loadingNotifications.Store(true)
+					fault := &notificationMetadataFault{
+						ObjectLayer: obj,
+						key:         pathJoin(bucketMetaPrefix, failed, bucketMetadataFile),
+					}
+					fault.offline.Store(true)
+					setObjectLayer(fault)
+
+					request := func(method, path string) *http.Request {
+						t.Helper()
+						req, err := newTestSignedRequestV4(method, path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return req
+					}
+					serve := func(req *http.Request, want int) *httptest.ResponseRecorder {
+						t.Helper()
+						rec := httptest.NewRecorder()
+						api.ServeHTTP(rec, req)
+						if rec.Code != want {
+							t.Fatalf("%s %s: status %d, want %d: %s", req.Method, req.URL, rec.Code, want, rec.Body)
+						}
+						return rec
+					}
+					put := func(bucket, key string) {
+						t.Helper()
+						serve(request(http.MethodPut, "/"+bucket+"/"+key), http.StatusOK)
+						select {
+						case ev := <-target.received:
+							if ev.EventName != event.ObjectCreatedPut || ev.S3.Bucket.Name != bucket || ev.S3.Object.Key != key {
+								t.Fatalf("unexpected event: %+v", ev)
+							}
+						default:
+							t.Fatalf("no event received for %s/%s", bucket, key)
+						}
+						if len(target.received) != 0 {
+							t.Fatal("received duplicate events")
+						}
+					}
+
+					var scanLayer ObjectLayer = fault
+					var listed *httptest.ResponseRecorder
+					var listCacheErr error
+					if first == "ListBucketsDuringStartup" {
+						list := request(http.MethodGet, "/")
+						listed = httptest.NewRecorder()
+						scanLayer = &metadataCacheLoadBarrier{
+							ObjectLayer: fault,
+							key:         fault.key,
+							onRead: func() {
+								// The scan already has its read error. Let ListBuckets recover
+								// from storage before the scan processes that error.
+								fault.offline.Store(false)
+								api.ServeHTTP(listed, list)
+								_, listCacheErr = sys.Get(failed)
+							},
+						}
+					}
+					if err := sys.Init(t.Context(), []string{failed, control}, scanLayer); err != nil {
+						t.Fatal(err)
+					}
+					if listed != nil {
+						if listed.Code != http.StatusOK || listCacheErr != nil {
+							t.Fatalf("early ListBuckets did not load metadata: %d %s, %v", listed.Code, listed.Body, listCacheErr)
+						}
+					} else if _, err := sys.Get(failed); !errors.Is(err, errConfigNotFound) {
+						t.Fatalf("expected a cold cache for %s: %v", failed, err)
+					}
+
+					notification := getPutNotificationURL("", failed)
+					if first == "PutObject" {
+						key := "/" + failed + "/before"
+						for _, route := range []struct {
+							method, path string
+							headersOnly  bool
+						}{
+							{http.MethodPut, key, false},
+							{http.MethodGet, notification, false},
+							{http.MethodHead, key, true},
+							{http.MethodGet, key + "?attributes", true},
+						} {
+							rec := serve(request(route.method, route.path), http.StatusServiceUnavailable)
+							var code string
+							if route.headersOnly {
+								if rec.Body.Len() != 0 {
+									t.Fatalf("%s %s returned an error body: %s", route.method, route.path, rec.Body)
+								}
+								code = rec.Header().Get(xMinIOErrCodeHeader)
+							} else {
+								code = apiErrorCode(t, rec)
+							}
+							if code != "XMinioServerNotInitialized" {
+								t.Fatalf("%s %s: unexpected error code %q", route.method, route.path, code)
+							}
+						}
+						if _, err := obj.GetObjectInfo(t.Context(), failed, "before", ObjectOptions{}); !isErrObjectNotFound(err) {
+							t.Fatalf("blocked PUT left an object or an unexpected error: %v", err)
+						}
+						put(control, "ok")
+						if _, err := sys.Get(failed); !errors.Is(err, errConfigNotFound) {
+							t.Fatalf("failed bucket became resident while storage was offline: %v", err)
+						}
+					}
+
+					fault.offline.Store(false)
+					switch first {
+					case "PutObject":
+						// A throttled request must not even start metadata recovery.
+						func() {
+							globalAPIConfig.mu.Lock()
+							pool := globalAPIConfig.requestsPool
+							globalAPIConfig.requestsPool = make(chan struct{})
+							globalAPIConfig.mu.Unlock()
+							defer func() {
+								globalAPIConfig.mu.Lock()
+								globalAPIConfig.requestsPool = pool
+								globalAPIConfig.mu.Unlock()
+							}()
+							serve(request(http.MethodPut, "/"+failed+"/busy"), http.StatusTooManyRequests)
+							if _, err := sys.Get(failed); !errors.Is(err, errConfigNotFound) {
+								t.Fatal("throttled PUT loaded bucket metadata")
+							}
+						}()
+					case "GetBucketNotification":
+						rec := serve(request(http.MethodGet, notification), http.StatusOK)
+						var response event.Config
+						if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+							t.Fatal(err)
+						}
+						wantARN := target.ID().ToARN(globalSite.Region())
+						if len(response.QueueList) != 1 || response.QueueList[0].ARN != wantARN {
+							t.Fatalf("notification queues = %+v, want one queue with ARN %s", response.QueueList, wantARN)
+						}
+					case "ListBuckets":
+						serve(request(http.MethodGet, "/"), http.StatusOK)
+					}
+					if first != "PutObject" {
+						if _, err := sys.Get(failed); err != nil {
+							t.Fatalf("expected metadata to be resident before PUT: %v", err)
+						}
+					}
+					put(failed, "after-"+first)
+				})
+			}
+		},
+	})
+}
+
+// The startup scan marks a listed bucket as failed when another node deletes it
+// before its turn. That name must behave like any missing bucket.
+func TestNotificationStartupDeletedBucket(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, _ string, api http.Handler, cred auth.Credentials, t *testing.T) {
+			const deleted = "deleted"
+			oldSys, oldNotifier, oldEndpoints := globalBucketMetadataSys, globalEventNotifier, globalEndpoints
+			defer func() {
+				globalBucketMetadataSys, globalEventNotifier, globalEndpoints = oldSys, oldNotifier, oldEndpoints
+			}()
+			globalEndpoints = EndpointServerPools{{SetCount: 1}}
+			globalEventNotifier = NewEventNotifier(t.Context())
+			if err := globalEventNotifier.targetList.Add(startupWebhook{}); err != nil {
+				t.Fatal(err)
+			}
+			sys := NewBucketMetadataSys()
+			globalBucketMetadataSys = sys
+			if err := sys.Init(t.Context(), []string{deleted}, obj); err != nil {
+				t.Fatal(err)
+			}
+
+			// A peer may reuse the name before DeleteObjects runs. Reject
+			// the stale request before dispatching it to the object layer.
+			gate := &bulkDeleteLockBarrier{ObjectLayer: obj, entered: make(chan struct{}), release: make(chan struct{})}
+			close(gate.release)
+			setObjectLayer(gate)
+			defer setObjectLayer(obj)
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, bulkDeleteLockRequest(t, deleted, "victim", ""))
+			select {
+			case <-gate.entered:
+				t.Fatal("bulk delete reached storage after a confirmed bucket miss")
+			default:
+			}
+			if rec.Code != http.StatusNotFound || apiErrorCode(t, rec) != "NoSuchBucket" {
+				t.Fatalf("%s: bulk delete on missing bucket: %d %s", backend, rec.Code, rec.Body)
+			}
+			rec = httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+deleted+"/key", nil))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s: anonymous request disclosed bucket status: %d", backend, rec.Code)
+			}
+
+			for _, tc := range []struct {
+				method, path string
+				want         int
+			}{
+				{http.MethodPut, "/" + deleted + "/key", http.StatusNotFound},
+				{http.MethodGet, "/" + deleted + "/key", http.StatusNotFound},
+				{http.MethodDelete, "/" + deleted, http.StatusNotFound},
+				{http.MethodPut, "/" + deleted, http.StatusOK},
+				{http.MethodPut, "/" + deleted + "/key", http.StatusOK},
+			} {
+				req, err := newTestSignedRequestV4(tc.method, tc.path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, req)
+				if rec.Code != tc.want {
+					t.Errorf("%s: %s %s returned %d, want %d: %s", backend, tc.method, tc.path, rec.Code, tc.want, rec.Body)
+				}
+			}
+		},
+	})
+}
+
+type notificationMetadataSnapshot struct {
+	ObjectLayer
+	data []byte
+}
+
+func (l notificationMetadataSnapshot) GetObjectNInfo(context.Context, string, string, *HTTPRangeSpec, http.Header, ObjectOptions) (*GetObjectReader, error) {
+	return &GetObjectReader{Reader: bytes.NewReader(l.data)}, nil
+}
+
+func TestBucketMetadataNotificationRecoveryPreservesPublication(t *testing.T) {
+	const bucket = "failed"
+	oldTarget := event.TargetID{ID: "old", Name: "webhook"}
+	newTarget := event.TargetID{ID: "new", Name: "webhook"}
+	old := newBucketMetadata(bucket)
+	old.Created = UTCNow()
+	old.NotificationConfigXML = notificationPutConfig(t, oldTarget)
+	if err := old.parseAllConfigs(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	header := binary.LittleEndian.AppendUint16(nil, bucketMetadataFormat)
+	header = binary.LittleEndian.AppendUint16(header, bucketMetadataVersion)
+	data, err := old.MarshalMsg(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, change := range []string{"replace", "clear"} {
+		t.Run(change, func(t *testing.T) {
+			previous := globalEventNotifier
+			globalEventNotifier = NewEventNotifier(t.Context())
+			defer func() { globalEventNotifier = previous }()
+			globalEventNotifier.set(bucket, old)
+			sys := NewBucketMetadataSys()
+			sys.initialized = true
+			sys.Lock()
+			sys.noteLoadFailure(bucket)
+			sys.Unlock()
+
+			newer := old
+			newer.NotificationConfigUpdatedAt = old.Created.Add(time.Second)
+			if change == "clear" {
+				newer.NotificationConfigXML = nil
+			} else {
+				newer.NotificationConfigXML = notificationPutConfig(t, newTarget)
+			}
+			if err := newer.parseAllConfigs(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+
+			read, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			layer := &metadataCacheLoadBarrier{
+				ObjectLayer: notificationMetadataSnapshot{data: data},
+				key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+				onRead:      func() { close(read); <-resume },
+			}
+			var recovered BucketMetadata
+			var reloaded bool
+			var loadErr error
+			go func() {
+				defer close(done)
+				recovered, reloaded, loadErr = sys.getConfig(t.Context(), layer, bucket, false)
+			}()
+			release := sync.OnceFunc(func() { close(resume) })
+			defer func() { release(); <-done }()
+			select {
+			case <-read:
+			case <-time.After(10 * time.Second):
+				t.Fatal("recovery did not read the old configuration")
+			}
+			sys.Set(bucket, newer)
+			release()
+			<-done
+			if loadErr != nil || reloaded || !recovered.NotificationConfigUpdatedAt.Equal(newer.NotificationConfigUpdatedAt) {
+				t.Fatalf("recovery did not return the concurrent publication: reloaded=%v err=%v updatedAt=%v", reloaded, loadErr, recovered.NotificationConfigUpdatedAt)
+			}
+			cached, err := sys.Get(bucket)
+			if err != nil || !cached.NotificationConfigUpdatedAt.Equal(newer.NotificationConfigUpdatedAt) || !bytes.Equal(cached.NotificationConfigXML, newer.NotificationConfigXML) {
+				t.Fatalf("recovery replaced the cached metadata: %s, %v", cached.NotificationConfigXML, err)
+			}
+			cachedRules := cached.notificationConfig.ToRulesMap().Match(event.ObjectCreatedPut, "object")
+			installedRules := globalEventNotifier.rulesForBucket(bucket).Match(event.ObjectCreatedPut, "object")
+			if change == "clear" {
+				if len(cachedRules) != 0 || len(installedRules) != 0 || cached.notificationConfig.XMLNS != "http://s3.amazonaws.com/doc/2006-03-01/" {
+					t.Fatalf("cleared configuration retained rules: cached=%v installed=%v", cachedRules, installedRules)
+				}
+			} else if _, cachedNew := cachedRules[newTarget]; !cachedNew || len(cachedRules) != 1 {
+				t.Fatalf("cached rules lost the new target: %v", cachedRules)
+			} else if _, installedNew := installedRules[newTarget]; !installedNew || len(installedRules) != 1 {
+				t.Fatalf("installed rules lost the new target: %v", installedRules)
+			}
+		})
+	}
+}
+
+func TestNotificationStartupTrace(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, _ string, api http.Handler, cred auth.Credentials, t *testing.T) {
+			const control, failed = "control", "failed"
+			for _, bucket := range []string{control, failed} {
+				if err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldSys, oldNotifier, oldEndpoints, oldLayer := globalBucketMetadataSys, globalEventNotifier, globalEndpoints, newObjectLayerFn()
+			defer func() {
+				globalBucketMetadataSys, globalEventNotifier, globalEndpoints = oldSys, oldNotifier, oldEndpoints
+				setObjectLayer(oldLayer)
+			}()
+			globalEndpoints = EndpointServerPools{{SetCount: 1}}
+			globalEventNotifier = NewEventNotifier(t.Context())
+			if err := globalEventNotifier.targetList.Add(startupWebhook{}); err != nil {
+				t.Fatal(err)
+			}
+			sys := NewBucketMetadataSys()
+			globalBucketMetadataSys = sys
+			sys.loadingNotifications.Store(true)
+			fault := &notificationMetadataFault{
+				ObjectLayer: obj,
+				key:         pathJoin(bucketMetaPrefix, failed, bucketMetadataFile),
+			}
+			fault.offline.Store(true)
+			setObjectLayer(fault)
+			if err := sys.Init(t.Context(), []string{control, failed}, fault); err != nil {
+				t.Fatal(err)
+			}
+
+			const controlPath, failedPath = "/" + control + "/key", "/" + failed + "/key"
+			traces := make(chan madmin.TraceInfo, 1)
+			done := make(chan struct{})
+			defer close(done)
+			if err := globalTrace.Subscribe(madmin.TraceS3|madmin.TraceInternal, traces, done, func(tr madmin.TraceInfo) bool {
+				return tr.Path == controlPath || tr.Path == failedPath
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				path string
+				want int
+			}{{controlPath, http.StatusOK}, {failedPath, http.StatusServiceUnavailable}} {
+				req, err := newTestSignedRequestV4(http.MethodPut, tc.path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				// The fixture runs registerAPIRouter with the production global
+				// middleware chain, which includes httpTracerMiddleware.
+				api.ServeHTTP(rec, req)
+				if rec.Code != tc.want {
+					t.Fatalf("%s: PUT %s returned %d, want %d: %s", backend, tc.path, rec.Code, tc.want, rec.Body)
+				}
+				select {
+				case tr := <-traces:
+					if tr.Path != tc.path || tr.TraceType != madmin.TraceS3 || tr.FuncName != "s3.PutObject" {
+						t.Fatalf("%s: PUT %s trace = path %q, type %v, name %q", backend, tc.path, tr.Path, tr.TraceType, tr.FuncName)
+					}
+				default:
+					t.Fatalf("%s: PUT %s did not publish a trace", backend, tc.path)
+				}
 			}
 		},
 	})
@@ -331,6 +822,11 @@ type metadataCacheTestLayer struct {
 	ObjectLayer
 	reads     int
 	bucketErr error
+	buckets   []BucketInfo
+}
+
+func (l *metadataCacheTestLayer) ListBuckets(context.Context, BucketOptions) ([]BucketInfo, error) {
+	return l.buckets, nil
 }
 
 func (l *metadataCacheTestLayer) GetObjectNInfo(context.Context, string, string, *HTTPRangeSpec, http.Header, ObjectOptions) (*GetObjectReader, error) {
@@ -357,7 +853,7 @@ func TestBucketMetadataCacheMiss(t *testing.T) {
 		}
 		checkDefaults := func() {
 			t.Helper()
-			meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+			meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false)
 			if err != nil || reloaded || meta.Name != bucket || meta.versioningConfig == nil || !meta.Created.IsZero() {
 				t.Fatalf("expected defaults, got name=%q created=%v reloaded=%v err=%v", meta.Name, meta.Created, reloaded, err)
 			}
@@ -378,7 +874,7 @@ func TestBucketMetadataCacheMiss(t *testing.T) {
 		// A bucket can exist on disk without a metadata file or a local publication.
 		layer.bucketErr = nil
 		time.Sleep(bucketMetadataMissTTL)
-		meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+		meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false)
 		if err != nil || !reloaded || meta.Name != bucket || sys.Count() != 1 {
 			t.Fatalf("bucket not loaded after expiry: count=%d reloaded=%v err=%v", sys.Count(), reloaded, err)
 		}
@@ -394,27 +890,82 @@ func TestBucketMetadataCacheRetry(t *testing.T) {
 	sys := NewBucketMetadataSys()
 	sys.initialized = true
 
-	meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+	meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false)
 	if err != nil || reloaded || meta.Name != bucket {
 		t.Fatalf("unexpected result after transient bucket lookup error: reloaded=%v err=%v", reloaded, err)
 	}
 	if sys.Count() != 0 || len(sys.absent) != 0 {
 		t.Fatal("transient bucket lookup error was cached")
 	}
+	if _, _, err := sys.getConfig(t.Context(), layer, bucket, true); !errors.Is(err, errServerNotInitialized) {
+		t.Fatalf("unconfirmed bucket admitted for events: %v", err)
+	}
 	sys.Lock()
 	sys.noteLoadFailure(bucket)
 	sys.Unlock()
 	layer.bucketErr = BucketNotFound{Bucket: bucket}
-	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket); err != nil || reloaded {
+	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false); err != nil || reloaded {
 		t.Fatalf("unexpected result for failed load: reloaded=%v err=%v", reloaded, err)
 	}
 	if _, _, err := sys.GetResidentCorsConfig(bucket); !errors.Is(err, errBucketMetadataNotInitialized) {
 		t.Fatalf("lost load failure marker: %v", err)
 	}
 	layer.bucketErr = nil
-	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket); err != nil || !reloaded {
+	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false); err != nil || !reloaded {
 		t.Fatalf("failed load was not retried: reloaded=%v err=%v", reloaded, err)
 	}
+}
+
+func TestBucketMetadataCancelledSharedLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bucket = "failed"
+		sys := NewBucketMetadataSys()
+		sys.initialized = true
+		sys.noteLoadFailure(bucket)
+		layer := &metadataCacheTestLayer{}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// The first request disconnects before it can confirm the bucket exists.
+		first := &metadataCacheLoadBarrier{
+			ObjectLayer: &metadataCacheTestLayer{bucketErr: context.Canceled},
+			key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+			onRead:      func() { <-ctx.Done() },
+		}
+		go func() { _, _, _ = sys.getConfig(ctx, first, bucket, true) }()
+		synctest.Wait()
+		go func() {
+			if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket, true); err != nil || !reloaded {
+				t.Errorf("live waiter did not recover metadata: reloaded=%v err=%v", reloaded, err)
+			}
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+	})
+}
+
+// A refresh can reach a bucket that was deleted after the refresh listed it.
+func TestBucketMetadataRefreshDeletedBucket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sys := NewBucketMetadataSys()
+		sys.initialized = true
+		sys.noteLoadFailure("deleted")
+		sys.objAPI = &metadataCacheTestLayer{
+			buckets:   []BucketInfo{{Name: "deleted"}},
+			bucketErr: BucketNotFound{Bucket: "deleted"},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		go sys.refreshBucketsMetadataLoop(ctx)
+		time.Sleep(20 * time.Minute)
+		cancel()
+		synctest.Wait()
+		if sys.Count() != 0 {
+			t.Fatal("refresh cached metadata for a deleted bucket")
+		}
+		if _, failed := sys.loadFailed["deleted"]; !failed {
+			t.Fatal("refresh cleared the failure without publishing a snapshot")
+		}
+	})
 }
 
 func TestBucketMetadataCachePublication(t *testing.T) {
