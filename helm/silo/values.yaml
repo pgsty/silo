@@ -61,6 +61,18 @@ extraVolumeMounts: []
 ## Additional sidecar containers
 extraContainers: []
 
+## Additional Kubernetes resources rendered as part of the release.
+## Entries may be YAML strings or maps and are evaluated with Helm templating.
+extraResources: []
+# - |
+#   apiVersion: v1
+#   kind: ConfigMap
+#   metadata:
+#     name: {{ .Release.Name }}-extra
+#     namespace: {{ .Release.Namespace }}
+#   data:
+#     example: value
+
 ## Internal port number for the Silo S3 API container.
 ## Change service.port to change external port number
 minioAPIPort: "9000"
