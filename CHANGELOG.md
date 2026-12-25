@@ -30,6 +30,13 @@ deletion by unsupported S3 requests, and OpenID startup failures.
   ([#434](https://github.com/pgsty/silo/issues/434), [#443](https://github.com/pgsty/silo/pull/443))
 - Imported bucket metadata activates its notification rules immediately.
 
+### Object listings
+
+- Skip unnecessary metadata reads when listing common prefixes in versioned
+  buckets. Prefixes containing only delete markers stay hidden. The embedded
+  Object Browser now allows up to 120 seconds per page on slow storage.
+  ([#444](https://github.com/pgsty/silo/issues/444), [#446](https://github.com/pgsty/silo/pull/446), [Console #109](https://github.com/pgsty/silo-console/pull/109))
+
 ### S3 API
 
 - Return `501 NotImplemented` for unsupported bucket subresources such as
@@ -49,10 +56,12 @@ deletion by unsupported S3 requests, and OpenID startup failures.
 
 ### Build and deployment
 
-- Embed [Console v2.8.6](https://github.com/pgsty/silo-console/commit/f823eb78b2454b88ceeb0990342cc9c3e21f824b).
+- Embed [Console v2.8.7](https://github.com/pgsty/silo-console/commit/2ed884b4884628f5a26b3fd5a15feefbbd9dc421).
   The Console now returns HTTP 400 for invalid access key expiry times,
   adds Korean translations and removes the nested scrollbar in object previews.
-- Keep Go 1.27.5, silo-pkg v3.17.5 and mcli 20261216000000.
+- Select silo-pkg v3.17.6 and refresh Go dependencies, including the S3 SDK.
+  Keep Go 1.27.5 and mcli 20261216000000.
+  ([#447](https://github.com/pgsty/silo/pull/447))
 - Helm chart 7.3.6 selects Server `RELEASE.2026-12-26T00-00-00Z` and mcli
   `RELEASE.2026-12-16T00-00-00Z`.
 
