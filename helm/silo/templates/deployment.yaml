@@ -54,6 +54,9 @@ spec:
           {{- toYaml .Values.podAnnotations | trimSuffix "\n" | nindent 8 }}
         {{- end }}
     spec:
+      {{- if ne .Values.terminationGracePeriodSeconds nil }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- end }}
       {{- if .Values.priorityClassName }}
       priorityClassName: "{{ .Values.priorityClassName }}"
       {{- end }}
