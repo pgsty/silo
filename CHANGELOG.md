@@ -49,7 +49,10 @@ deletion by unsupported S3 requests, and OpenID startup failures.
 
 ### Build and deployment
 
-- Keep Go 1.27.5, silo-pkg v3.17.5, Console v2.8.5 and mcli 20261216000000.
+- Embed [Console v2.8.6](https://github.com/pgsty/silo-console/commit/f823eb78b2454b88ceeb0990342cc9c3e21f824b).
+  The Console now returns HTTP 400 for invalid access key expiry times,
+  adds Korean translations and removes the nested scrollbar in object previews.
+- Keep Go 1.27.5, silo-pkg v3.17.5 and mcli 20261216000000.
 - Helm chart 7.3.6 selects Server `RELEASE.2026-12-26T00-00-00Z` and mcli
   `RELEASE.2026-12-16T00-00-00Z`.
 
