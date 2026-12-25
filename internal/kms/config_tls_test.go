@@ -18,6 +18,8 @@ package kms
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -44,10 +46,25 @@ func TestConnectMinKMSTLSIdentity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The default mtls key requires TLS 1.3. Keep exercising existing
+	// API keys and session resumption with TLS 1.2 as well.
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := mtls.NewPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("TLS12", func(t *testing.T) { testMinKMSTLSIdentity(t, legacy, tls.VersionTLS12) })
 	key, err := mtls.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("TLS13", func(t *testing.T) { testMinKMSTLSIdentity(t, key, tls.VersionTLS13) })
+}
+
+func testMinKMSTLSIdentity(t *testing.T, key *mtls.PrivateKey, tlsVersion uint16) {
 	var mu sync.Mutex
 	var connections []tls.ConnectionState
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +88,7 @@ func TestConnectMinKMSTLSIdentity(t *testing.T) {
 		_, _ = io.WriteString(w, `{"version":"2026-10-22T00-00-00Z","api_version":"v1"}`)
 	}))
 	server.Config.ErrorLog = log.New(io.Discard, "", 0)
-	server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12, ClientAuth: tls.RequireAnyClientCert}
+	server.TLS = &tls.Config{MinVersion: tlsVersion, MaxVersion: tlsVersion, ClientAuth: tls.RequireAnyClientCert}
 	server.StartTLS()
 	defer server.Close()
 	caDir := t.TempDir()
@@ -98,8 +115,8 @@ func TestConnectMinKMSTLSIdentity(t *testing.T) {
 		}
 	}
 	mu.Lock()
-	if len(connections) != 2 || connections[0].DidResume || !connections[1].DidResume || connections[1].Version != tls.VersionTLS12 {
-		t.Errorf("TLS 1.2 client session cache was not preserved: %+v", connections)
+	if len(connections) != 2 || connections[0].DidResume || !connections[1].DidResume || connections[1].Version != tlsVersion {
+		t.Errorf("TLS client session cache was not preserved: %+v", connections)
 	}
 	mu.Unlock()
 
