@@ -784,6 +784,9 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 			// The loader also returns defaults for buckets without a metadata
 			// file. Share the physical bucket check with all waiting callers.
 			_, infoErr := objAPI.GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true})
+			if infoErr != nil && ctx.Err() != nil {
+				return result, ctx.Err()
+			}
 			result.found = infoErr == nil
 			if isErrBucketNotFound(infoErr) {
 				result.absentUntil = time.Now().Add(bucketMetadataMissTTL)

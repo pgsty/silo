@@ -925,11 +925,14 @@ func TestBucketMetadataCancelledSharedLoad(t *testing.T) {
 		layer := &metadataCacheTestLayer{}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		// An earlier request owns the shared read and then disconnects.
-		sys.group.DoChan(bucket, func() (any, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		})
+		// The first request disconnects before it can confirm the bucket exists.
+		first := &metadataCacheLoadBarrier{
+			ObjectLayer: &metadataCacheTestLayer{bucketErr: context.Canceled},
+			key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+			onRead:      func() { <-ctx.Done() },
+		}
+		go func() { _, _, _ = sys.getConfig(ctx, first, bucket, true) }()
+		synctest.Wait()
 		go func() {
 			if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket, true); err != nil || !reloaded {
 				t.Errorf("live waiter did not recover metadata: reloaded=%v err=%v", reloaded, err)
