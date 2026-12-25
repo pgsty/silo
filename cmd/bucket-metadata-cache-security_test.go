@@ -489,6 +489,53 @@ func TestNotificationStartupRecovery(t *testing.T) {
 	})
 }
 
+// The startup scan marks a listed bucket as failed when another node deletes it
+// before its turn. That name must behave like any missing bucket.
+func TestNotificationStartupDeletedBucket(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, _ string, api http.Handler, cred auth.Credentials, t *testing.T) {
+			const deleted = "deleted"
+			oldSys, oldNotifier, oldEndpoints := globalBucketMetadataSys, globalEventNotifier, globalEndpoints
+			defer func() {
+				globalBucketMetadataSys, globalEventNotifier, globalEndpoints = oldSys, oldNotifier, oldEndpoints
+			}()
+			globalEndpoints = EndpointServerPools{{SetCount: 1}}
+			globalEventNotifier = NewEventNotifier(t.Context())
+			if err := globalEventNotifier.targetList.Add(startupWebhook{}); err != nil {
+				t.Fatal(err)
+			}
+			sys := NewBucketMetadataSys()
+			globalBucketMetadataSys = sys
+			if err := sys.Init(t.Context(), []string{deleted}, obj); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, tc := range []struct {
+				method, path string
+				want         int
+			}{
+				{http.MethodPut, "/" + deleted + "/key", http.StatusNotFound},
+				{http.MethodGet, "/" + deleted + "/key", http.StatusNotFound},
+				{http.MethodDelete, "/" + deleted, http.StatusNotFound},
+				{http.MethodPut, "/" + deleted, http.StatusOK},
+				{http.MethodPut, "/" + deleted + "/key", http.StatusOK},
+			} {
+				req, err := newTestSignedRequestV4(tc.method, tc.path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, req)
+				if rec.Code != tc.want {
+					t.Errorf("%s: %s %s returned %d, want %d: %s", backend, tc.method, tc.path, rec.Code, tc.want, rec.Body)
+				}
+			}
+		},
+	})
+}
+
 type notificationMetadataSnapshot struct {
 	ObjectLayer
 	data []byte
@@ -703,6 +750,11 @@ type metadataCacheTestLayer struct {
 	ObjectLayer
 	reads     int
 	bucketErr error
+	buckets   []BucketInfo
+}
+
+func (l *metadataCacheTestLayer) ListBuckets(context.Context, BucketOptions) ([]BucketInfo, error) {
+	return l.buckets, nil
 }
 
 func (l *metadataCacheTestLayer) GetObjectNInfo(context.Context, string, string, *HTTPRangeSpec, http.Header, ObjectOptions) (*GetObjectReader, error) {
@@ -787,6 +839,26 @@ func TestBucketMetadataCacheRetry(t *testing.T) {
 	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket); err != nil || !reloaded {
 		t.Fatalf("failed load was not retried: reloaded=%v err=%v", reloaded, err)
 	}
+}
+
+// A refresh can reach a bucket that was deleted after the refresh listed it.
+func TestBucketMetadataRefreshDeletedBucket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sys := NewBucketMetadataSys()
+		sys.initialized = true
+		sys.objAPI = &metadataCacheTestLayer{
+			buckets:   []BucketInfo{{Name: "deleted"}},
+			bucketErr: BucketNotFound{Bucket: "deleted"},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		go sys.refreshBucketsMetadataLoop(ctx)
+		time.Sleep(20 * time.Minute)
+		cancel()
+		synctest.Wait()
+		if sys.Count() != 0 {
+			t.Fatal("refresh cached metadata for a deleted bucket")
+		}
+	})
 }
 
 func TestBucketMetadataCachePublication(t *testing.T) {

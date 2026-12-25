@@ -741,7 +741,13 @@ func (sys *BucketMetadataSys) ensureBucketNotifications(ctx context.Context, buc
 	sys.RLock()
 	_, failed = sys.loadFailed[bucket]
 	sys.RUnlock()
-	return !failed
+	if !failed {
+		return true
+	}
+	// The scan also marks a listed bucket that another node deleted before its
+	// turn. It has no rules to wait for, and its name must stay reusable.
+	_, err := newObjectLayerFn().GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true})
+	return isErrBucketNotFound(err)
 }
 
 // GetConfig returns a specific configuration from the bucket metadata.
@@ -961,7 +967,7 @@ func (sys *BucketMetadataSys) refreshBucketsMetadataLoop(ctx context.Context) {
 				rules, prepared := notifier.prepareRules(meta)
 				sys.Lock()
 				// Update if the bucket metadata in the memory is older than on-disk one
-				if current, resident := sys.metadataMap[bucket]; !resident || current.lastUpdate().Before(meta.lastUpdate()) {
+				if lu := sys.metadataMap[bucket].lastUpdate(); lu.Before(meta.lastUpdate()) {
 					updated = true
 					sys.metadataMap[bucket] = meta
 					if prepared {
