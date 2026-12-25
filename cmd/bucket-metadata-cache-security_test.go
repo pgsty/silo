@@ -267,6 +267,30 @@ func TestNotificationStartupAdmission(t *testing.T) {
 				check(r.method, r.path, r.headers, http.StatusServiceUnavailable)
 			}
 
+			// With synchronous boot a PUT can enter maxClients before the scan.
+			// It must use the rules available when services unfreeze.
+			req, err := newTestSignedRequestV4(http.MethodPut, key, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			freezeServices()
+			resume := sync.OnceFunc(unfreezeServices)
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			incoming := globalHTTPStats.s3RequestsIncoming.Load()
+			go func() {
+				defer close(done)
+				api.ServeHTTP(rec, req)
+			}()
+			defer func() { resume(); <-done }()
+			deadline := time.Now().Add(5 * time.Second)
+			for globalHTTPStats.s3RequestsIncoming.Load() == incoming {
+				if time.Now().After(deadline) {
+					t.Fatal("PUT did not reach maxClients")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
 			var blockedDuringScan bool
 			layer := &metadataCacheLoadBarrier{
 				ObjectLayer: obj,
@@ -279,12 +303,21 @@ func TestNotificationStartupAdmission(t *testing.T) {
 			if !blockedDuringScan {
 				t.Fatal("event requests were admitted before the scan read the bucket rules")
 			}
+			select {
+			case <-done:
+				t.Fatal("PUT finished while services were frozen")
+			default:
+			}
+			resume()
+			<-done
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: queued PUT returned %d after startup: %s", backend, rec.Code, rec.Body)
+			}
 			check(http.MethodGet, notification, nil, http.StatusOK)
-			check(http.MethodHead, key, nil, http.StatusNotFound)
-			check(http.MethodPut, key, nil, http.StatusOK)
+			check(http.MethodHead, key, nil, http.StatusOK)
 			stats := globalEventNotifier.targetList.Stats()
 			if got := stats.CurrentQueuedCalls + stats.TotalEvents; got != 1 {
-				t.Errorf("%s: got %d events after retry, want 1", backend, got)
+				t.Errorf("%s: got %d events after unfreeze, want 1", backend, got)
 			}
 		},
 	})
@@ -464,6 +497,23 @@ func TestNotificationStartupRecovery(t *testing.T) {
 
 					fault.offline.Store(false)
 					switch first {
+					case "PutObject":
+						// A throttled request must not even start metadata recovery.
+						func() {
+							globalAPIConfig.mu.Lock()
+							pool := globalAPIConfig.requestsPool
+							globalAPIConfig.requestsPool = make(chan struct{})
+							globalAPIConfig.mu.Unlock()
+							defer func() {
+								globalAPIConfig.mu.Lock()
+								globalAPIConfig.requestsPool = pool
+								globalAPIConfig.mu.Unlock()
+							}()
+							serve(request(http.MethodPut, "/"+failed+"/busy"), http.StatusTooManyRequests)
+							if _, err := sys.Get(failed); !errors.Is(err, errConfigNotFound) {
+								t.Fatal("throttled PUT loaded bucket metadata")
+							}
+						}()
 					case "GetBucketNotification":
 						rec := serve(request(http.MethodGet, notification), http.StatusOK)
 						var response event.Config
@@ -510,6 +560,28 @@ func TestNotificationStartupDeletedBucket(t *testing.T) {
 			globalBucketMetadataSys = sys
 			if err := sys.Init(t.Context(), []string{deleted}, obj); err != nil {
 				t.Fatal(err)
+			}
+
+			// A peer may reuse the name before DeleteObjects runs. Reject
+			// the stale request before dispatching it to the object layer.
+			gate := &bulkDeleteLockBarrier{ObjectLayer: obj, entered: make(chan struct{}), release: make(chan struct{})}
+			close(gate.release)
+			setObjectLayer(gate)
+			defer setObjectLayer(obj)
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, bulkDeleteLockRequest(t, deleted, "victim", ""))
+			select {
+			case <-gate.entered:
+				t.Fatal("bulk delete reached storage after a confirmed bucket miss")
+			default:
+			}
+			if rec.Code != http.StatusNotFound || apiErrorCode(t, rec) != "NoSuchBucket" {
+				t.Fatalf("%s: bulk delete on missing bucket: %d %s", backend, rec.Code, rec.Body)
+			}
+			rec = httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+deleted+"/key", nil))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s: anonymous request disclosed bucket status: %d", backend, rec.Code)
 			}
 
 			for _, tc := range []struct {
@@ -596,7 +668,7 @@ func TestBucketMetadataNotificationRecoveryPreservesPublication(t *testing.T) {
 			var loadErr error
 			go func() {
 				defer close(done)
-				recovered, reloaded, loadErr = sys.getConfig(t.Context(), layer, bucket)
+				recovered, reloaded, loadErr = sys.getConfig(t.Context(), layer, bucket, false)
 			}()
 			release := sync.OnceFunc(func() { close(resume) })
 			defer func() { release(); <-done }()
@@ -781,7 +853,7 @@ func TestBucketMetadataCacheMiss(t *testing.T) {
 		}
 		checkDefaults := func() {
 			t.Helper()
-			meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+			meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false)
 			if err != nil || reloaded || meta.Name != bucket || meta.versioningConfig == nil || !meta.Created.IsZero() {
 				t.Fatalf("expected defaults, got name=%q created=%v reloaded=%v err=%v", meta.Name, meta.Created, reloaded, err)
 			}
@@ -802,7 +874,7 @@ func TestBucketMetadataCacheMiss(t *testing.T) {
 		// A bucket can exist on disk without a metadata file or a local publication.
 		layer.bucketErr = nil
 		time.Sleep(bucketMetadataMissTTL)
-		meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+		meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false)
 		if err != nil || !reloaded || meta.Name != bucket || sys.Count() != 1 {
 			t.Fatalf("bucket not loaded after expiry: count=%d reloaded=%v err=%v", sys.Count(), reloaded, err)
 		}
@@ -818,27 +890,55 @@ func TestBucketMetadataCacheRetry(t *testing.T) {
 	sys := NewBucketMetadataSys()
 	sys.initialized = true
 
-	meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+	meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false)
 	if err != nil || reloaded || meta.Name != bucket {
 		t.Fatalf("unexpected result after transient bucket lookup error: reloaded=%v err=%v", reloaded, err)
 	}
 	if sys.Count() != 0 || len(sys.absent) != 0 {
 		t.Fatal("transient bucket lookup error was cached")
 	}
+	if _, _, err := sys.getConfig(t.Context(), layer, bucket, true); !errors.Is(err, errServerNotInitialized) {
+		t.Fatalf("unconfirmed bucket admitted for events: %v", err)
+	}
 	sys.Lock()
 	sys.noteLoadFailure(bucket)
 	sys.Unlock()
 	layer.bucketErr = BucketNotFound{Bucket: bucket}
-	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket); err != nil || reloaded {
+	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false); err != nil || reloaded {
 		t.Fatalf("unexpected result for failed load: reloaded=%v err=%v", reloaded, err)
 	}
 	if _, _, err := sys.GetResidentCorsConfig(bucket); !errors.Is(err, errBucketMetadataNotInitialized) {
 		t.Fatalf("lost load failure marker: %v", err)
 	}
 	layer.bucketErr = nil
-	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket); err != nil || !reloaded {
+	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket, false); err != nil || !reloaded {
 		t.Fatalf("failed load was not retried: reloaded=%v err=%v", reloaded, err)
 	}
+}
+
+func TestBucketMetadataCancelledSharedLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bucket = "failed"
+		sys := NewBucketMetadataSys()
+		sys.initialized = true
+		sys.noteLoadFailure(bucket)
+		layer := &metadataCacheTestLayer{}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// An earlier request owns the shared read and then disconnects.
+		sys.group.DoChan(bucket, func() (any, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		go func() {
+			if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket, true); err != nil || !reloaded {
+				t.Errorf("live waiter did not recover metadata: reloaded=%v err=%v", reloaded, err)
+			}
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+	})
 }
 
 // A refresh can reach a bucket that was deleted after the refresh listed it.
@@ -846,6 +946,7 @@ func TestBucketMetadataRefreshDeletedBucket(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sys := NewBucketMetadataSys()
 		sys.initialized = true
+		sys.noteLoadFailure("deleted")
 		sys.objAPI = &metadataCacheTestLayer{
 			buckets:   []BucketInfo{{Name: "deleted"}},
 			bucketErr: BucketNotFound{Bucket: "deleted"},
@@ -857,6 +958,9 @@ func TestBucketMetadataRefreshDeletedBucket(t *testing.T) {
 		synctest.Wait()
 		if sys.Count() != 0 {
 			t.Fatal("refresh cached metadata for a deleted bucket")
+		}
+		if _, failed := sys.loadFailed["deleted"]; !failed {
+			t.Fatal("refresh cleared the failure without publishing a snapshot")
 		}
 	})
 }

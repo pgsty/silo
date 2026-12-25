@@ -718,46 +718,34 @@ func (sys *BucketMetadataSys) GetConfigFromDisk(ctx context.Context, bucket stri
 var errBucketMetadataNotInitialized = errors.New("bucket metadata not initialized yet")
 
 // ensureBucketNotifications admits event requests once the bucket's rules are available.
-func (sys *BucketMetadataSys) ensureBucketNotifications(ctx context.Context, bucket string) bool {
+func (sys *BucketMetadataSys) ensureBucketNotifications(ctx context.Context, bucket string) error {
 	if sys == nil || sys.loadingNotifications.Load() {
-		return false
+		return errServerNotInitialized
 	}
 	if bucket == "" {
-		return true
+		return nil
 	}
 	sys.RLock()
-	var failed bool
-	if len(sys.loadFailed) > 0 {
-		_, failed = sys.loadFailed[bucket]
-	}
+	_, failed := sys.loadFailed[bucket]
 	sys.RUnlock()
 	if !failed || globalEventNotifier == nil || len(globalEventNotifier.Targets()) == 0 {
-		return true
+		return nil
 	}
 
-	if _, _, err := sys.GetConfig(ctx, bucket); err != nil {
-		return false
-	}
-	sys.RLock()
-	_, failed = sys.loadFailed[bucket]
-	sys.RUnlock()
-	if !failed {
-		return true
-	}
-	// The scan also marks a listed bucket that another node deleted before its
-	// turn. It has no rules to wait for, and its name must stay reusable.
-	_, err := newObjectLayerFn().GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true})
-	return isErrBucketNotFound(err)
+	// Defaults cannot tell a deleted bucket from one whose existence is
+	// still unknown. Require a confirmed result from the shared disk read.
+	_, _, err := sys.getConfig(ctx, newObjectLayerFn(), bucket, true)
+	return err
 }
 
 // GetConfig returns a specific configuration from the bucket metadata.
 // The returned object may not be modified.
 // reloaded is true when this call publishes metadata loaded from disk.
 func (sys *BucketMetadataSys) GetConfig(ctx context.Context, bucket string) (meta BucketMetadata, reloaded bool, err error) {
-	return sys.getConfig(ctx, newObjectLayerFn(), bucket)
+	return sys.getConfig(ctx, newObjectLayerFn(), bucket, false)
 }
 
-func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer, bucket string) (BucketMetadata, bool, error) {
+func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer, bucket string, requireBucket bool) (BucketMetadata, bool, error) {
 	if objAPI == nil {
 		return newBucketMetadata(bucket), false, errServerNotInitialized
 	}
@@ -768,7 +756,7 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 
 	sys.RLock()
 	meta, ok := sys.metadataMap[bucket]
-	if !ok {
+	if !ok && !requireBucket {
 		if miss, found := sys.absent[bucket]; found && time.Now().Before(miss.expires) {
 			meta, ok = miss.meta, true
 		}
@@ -786,7 +774,7 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 		rules       event.RulesMap
 		prepared    bool
 	}
-	val, err, _ := sys.group.Do(bucket, func() (any, error) {
+	load := func() (any, error) {
 		meta, err := loadBucketMetadata(ctx, objAPI, bucket)
 		if err != nil && !sys.Initialized() {
 			return loadResult{meta: newBucketMetadata(bucket)}, errBucketMetadataNotInitialized
@@ -806,7 +794,13 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 			result.rules, result.prepared = result.notifier.prepareRules(meta)
 		}
 		return result, err
-	})
+	}
+	val, err, shared := sys.group.Do(bucket, load)
+	// The first caller owns the read context. If it disconnected, give
+	// live waiters one shared retry with their own context.
+	if shared && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		val, err, _ = sys.group.Do(bucket, load)
+	}
 	result, _ := val.(loadResult)
 	meta = result.meta
 
@@ -818,9 +812,18 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 		return current, false, nil
 	}
 	if err != nil {
+		if requireBucket {
+			return meta, false, errServerNotInitialized
+		}
 		return meta, false, err
 	}
 	if !result.found {
+		if requireBucket {
+			if !result.absentUntil.IsZero() {
+				return meta, false, BucketNotFound{Bucket: bucket}
+			}
+			return meta, false, errServerNotInitialized
+		}
 		// Preserve the loader's answer, but only remember definite absence.
 		// Retry transient errors and known buckets with failed loads immediately.
 		if _, failed := sys.loadFailed[bucket]; !failed && !result.absentUntil.IsZero() {
@@ -973,8 +976,8 @@ func (sys *BucketMetadataSys) refreshBucketsMetadataLoop(ctx context.Context) {
 					if prepared {
 						notifier.setPreparedRules(bucket, rules)
 					}
+					sys.clearLoadState(bucket)
 				}
-				sys.clearLoadState(bucket)
 				sys.Unlock()
 
 				if updated {
@@ -1008,10 +1011,10 @@ func (sys *BucketMetadataSys) init(ctx context.Context, buckets []string) {
 		buckets = buckets[count:]
 	}
 
-	sys.loadingNotifications.Store(false)
 	sys.Lock()
 	sys.initialized = true
 	sys.Unlock()
+	sys.loadingNotifications.Store(false)
 
 	if globalIsDistErasure {
 		go sys.refreshBucketsMetadataLoop(ctx)

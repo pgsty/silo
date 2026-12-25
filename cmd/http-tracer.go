@@ -234,6 +234,10 @@ func httpTracerMiddleware(h http.Handler) http.Handler {
 }
 
 func httpTrace(f http.HandlerFunc, logBody bool) http.HandlerFunc {
+	return httpTraceNamed(f, logBody, getOpName(runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name()))
+}
+
+func httpTraceNamed(f http.HandlerFunc, logBody bool, name string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
 		if !ok {
@@ -242,7 +246,7 @@ func httpTrace(f http.HandlerFunc, logBody bool) http.HandlerFunc {
 			return
 		}
 
-		tc.FuncName = getOpName(runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name())
+		tc.FuncName = name
 		tc.RequestRecorder.LogBody = logBody
 		tc.ResponseRecorder.LogAllBody = logBody
 		tc.ResponseRecorder.LogErrBody = true
