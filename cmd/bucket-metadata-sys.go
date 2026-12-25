@@ -52,6 +52,7 @@ type BucketMetadataSys struct {
 	// Set during target discovery and, if targets exist, the initial bucket scan.
 	loadingNotifications atomic.Bool
 
+	// Acquire this mutex before EventNotifier.RWMutex when publishing both snapshots.
 	sync.RWMutex
 	initialized bool
 	group       *singleflight.Group
@@ -142,9 +143,14 @@ func (sys *BucketMetadataSys) RemoveStaleBuckets(diskBuckets set.StringSet) {
 // Data is not persisted to disk.
 func (sys *BucketMetadataSys) Set(bucket string, meta BucketMetadata) {
 	if !isMinioMetaBucketName(bucket) {
+		notifier := globalEventNotifier
+		rules, prepared := notifier.prepareRules(meta)
 		sys.Lock()
 		sys.metadataMap[bucket] = meta
 		sys.clearLoadState(bucket)
+		if prepared {
+			notifier.setPreparedRules(bucket, rules)
+		}
 		sys.Unlock()
 	}
 }
@@ -711,6 +717,39 @@ func (sys *BucketMetadataSys) GetConfigFromDisk(ctx context.Context, bucket stri
 
 var errBucketMetadataNotInitialized = errors.New("bucket metadata not initialized yet")
 
+// ensureBucketNotifications admits event requests once the bucket's rules are available.
+func (sys *BucketMetadataSys) ensureBucketNotifications(ctx context.Context, bucket string) bool {
+	if sys == nil || sys.loadingNotifications.Load() {
+		return false
+	}
+	if bucket == "" {
+		return true
+	}
+	sys.RLock()
+	var failed bool
+	if len(sys.loadFailed) > 0 {
+		_, failed = sys.loadFailed[bucket]
+	}
+	sys.RUnlock()
+	if !failed || globalEventNotifier == nil || len(globalEventNotifier.Targets()) == 0 {
+		return true
+	}
+
+	if _, _, err := sys.GetConfig(ctx, bucket); err != nil {
+		return false
+	}
+	sys.RLock()
+	_, failed = sys.loadFailed[bucket]
+	sys.RUnlock()
+	if !failed {
+		return true
+	}
+	// The scan also marks a listed bucket that another node deleted before its
+	// turn. It has no rules to wait for, and its name must stay reusable.
+	_, err := newObjectLayerFn().GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true})
+	return isErrBucketNotFound(err)
+}
+
 // GetConfig returns a specific configuration from the bucket metadata.
 // The returned object may not be modified.
 // reloaded is true when this call publishes metadata loaded from disk.
@@ -743,6 +782,9 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 		meta        BucketMetadata
 		found       bool
 		absentUntil time.Time
+		notifier    *EventNotifier
+		rules       event.RulesMap
+		prepared    bool
 	}
 	val, err, _ := sys.group.Do(bucket, func() (any, error) {
 		meta, err := loadBucketMetadata(ctx, objAPI, bucket)
@@ -759,10 +801,15 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 				result.absentUntil = time.Now().Add(bucketMetadataMissTTL)
 			}
 		}
+		if err == nil && result.found {
+			result.notifier = globalEventNotifier
+			result.rules, result.prepared = result.notifier.prepareRules(meta)
+		}
 		return result, err
 	})
 	result, _ := val.(loadResult)
 	meta = result.meta
+
 	sys.Lock()
 	defer sys.Unlock()
 	// A writer may have published a newer configuration while the disk read
@@ -786,6 +833,9 @@ func (sys *BucketMetadataSys) getConfig(ctx context.Context, objAPI ObjectLayer,
 	}
 	sys.metadataMap[bucket] = meta
 	sys.clearLoadState(bucket)
+	if result.prepared {
+		result.notifier.setPreparedRules(bucket, result.rules)
+	}
 
 	return meta, true, nil
 }
@@ -807,6 +857,11 @@ func (sys *BucketMetadataSys) Init(ctx context.Context, buckets []string, objAPI
 func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []string) {
 	g := errgroup.WithNErrs(len(buckets))
 	bucketMetas := make([]BucketMetadata, len(buckets))
+	notifier := globalEventNotifier
+	bucketRules := make([]struct {
+		rules event.RulesMap
+		ok    bool
+	}, len(buckets))
 	for index := range buckets {
 		g.Go(func() error {
 			// Sleep and stagger to avoid blocked CPU and thundering
@@ -821,6 +876,7 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []stri
 				return err
 			}
 			bucketMetas[index] = meta
+			bucketRules[index].rules, bucketRules[index].ok = notifier.prepareRules(meta)
 			return nil
 		}, index)
 	}
@@ -836,20 +892,23 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []stri
 	// Hold lock here to update in-memory map at once,
 	// instead of serializing the Go routines.
 	sys.Lock()
-	for i, meta := range bucketMetas {
-		if errs[i] != nil {
-			sys.noteLoadFailure(buckets[i])
-			continue
-		}
-		sys.clearLoadState(buckets[i])
+	for i, bucket := range buckets {
 		// Startup fills gaps. A writer, peer reload or GetConfig may already
-		// have published this bucket while the batch was loading. Use that
-		// snapshot for the notification and replication targets below too.
-		if current, ok := sys.metadataMap[buckets[i]]; ok {
+		// have published this bucket and its rules while the batch was loading.
+		if current, ok := sys.metadataMap[bucket]; ok {
 			bucketMetas[i] = current
+			errs[i] = nil
 			continue
 		}
-		sys.metadataMap[buckets[i]] = meta
+		if errs[i] != nil {
+			sys.noteLoadFailure(bucket)
+			continue
+		}
+		sys.metadataMap[bucket] = bucketMetas[i]
+		sys.clearLoadState(bucket)
+		if prepared := bucketRules[i]; prepared.ok {
+			notifier.setPreparedRules(bucket, prepared.rules)
+		}
 	}
 	sys.Unlock()
 
@@ -857,8 +916,7 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []stri
 		if errs[i] != nil {
 			continue
 		}
-		globalEventNotifier.set(buckets[i], meta)   // set notification targets
-		globalBucketTargetSys.set(buckets[i], meta) // set remote replication targets
+		globalBucketTargetSys.set(buckets[i], meta)
 	}
 }
 
@@ -905,17 +963,21 @@ func (sys *BucketMetadataSys) refreshBucketsMetadataLoop(ctx context.Context) {
 					continue
 				}
 
+				notifier := globalEventNotifier
+				rules, prepared := notifier.prepareRules(meta)
 				sys.Lock()
 				// Update if the bucket metadata in the memory is older than on-disk one
 				if lu := sys.metadataMap[bucket].lastUpdate(); lu.Before(meta.lastUpdate()) {
 					updated = true
 					sys.metadataMap[bucket] = meta
+					if prepared {
+						notifier.setPreparedRules(bucket, rules)
+					}
 				}
 				sys.clearLoadState(bucket)
 				sys.Unlock()
 
 				if updated {
-					globalEventNotifier.set(bucket, meta)
 					globalBucketTargetSys.set(bucket, meta)
 				}
 
