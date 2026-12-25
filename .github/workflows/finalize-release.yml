@@ -150,7 +150,7 @@ jobs:
             printf '%s\n' "${signature_output}"
             normalized_signature="$(printf '%s\n' "${signature_output}" | tr '[:upper:]' '[:lower:]')"
             full_fingerprint="$(printf '%s' "${expected_fingerprint}" | tr '[:upper:]' '[:lower:]')"
-            if ! printf '%s\n' "${normalized_signature}" | grep -Eq "key id ${key_id}: ok|key fingerprint: ${full_fingerprint}: ok"; then
+            if ! grep -Eq "key id ${key_id}: ok|key fingerprint: ${full_fingerprint}: ok" <<<"${normalized_signature}"; then
               echo "Signature verification failed for ${rpm_file}" >&2
               exit 1
             fi

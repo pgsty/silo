@@ -48,8 +48,8 @@ jobs:
             case "${author_email}" in
               *"[bot]@users.noreply.github.com") continue ;;
             esac
-            if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "${sha}" |
-              grep -qiF "<${author_email}>"; then
+            trailers="$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "${sha}")"
+            if ! grep -qiF "<${author_email}>" <<<"${trailers}"; then
               echo "::error::commit ${sha} by ${author_name} <${author_email}> lacks a matching Signed-off-by trailer; sign with 'git commit -s', repair with 'git rebase --signoff'"
               fail=1
             fi
