@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -141,17 +142,31 @@ func namespaceDirectory(ctx context.Context, root string, includeSelf, legacy bo
 	// establish a wide prefix without allocating every sibling path.
 	// Bound simultaneous open directories even on very deep keys.
 	const maxOpenDirs = 4
+	// At the descriptor limit, close the directory before descending.
+	// Keep just the first few names until we know we need more.
+	const firstBatch = 8
+	type siblings struct {
+		dir   string
+		names []string
+		next  int
+		more  bool
+	}
 	var visit func(string, int) (bool, error)
 	visit = func(dir string, depth int) (bool, error) {
 		// Finish this subtree before resuming a streaming ancestor.
-		var pending []string
+		var pending []siblings
+		var skip []string
 		for {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
 			var found bool
 			var probeErr error
-			err := readDirFn(dir, func(name string, typ os.FileMode) error {
+			children := siblings{dir: dir}
+			// Resume by name, not by offset. Concurrent changes may
+			// reorder the directory between opens.
+			canDefer := skip == nil
+			err := readDirEntries(dir, true, func(name string, typ os.FileMode) error {
 				if probeErr = ctx.Err(); probeErr != nil {
 					return errDoneForNow
 				}
@@ -161,24 +176,31 @@ func namespaceDirectory(ctx context.Context, root string, includeSelf, legacy bo
 						found = true
 						return errDoneForNow
 					}
-					child := pathJoin(dir, name)
 					if depth == maxOpenDirs {
-						pending = append(pending, child)
+						if slices.Contains(skip, name) {
+							return nil
+						}
+						if canDefer && len(children.names) == firstBatch {
+							children.more = true
+							return errDoneForNow
+						}
+						children.names = append(children.names, name)
 						return nil
 					}
-					found, probeErr = visit(child, depth+1)
+					found, probeErr = visit(pathJoin(dir, name), depth+1)
 				case typ.IsRegular() && (includeSelf || dir != root) &&
 					(name == xlStorageFormatFile || legacy && name == xlStorageFormatFileV1):
 					if visible == nil {
 						found = true
 						return errDoneForNow
 					}
+					canDefer = false // Never repeat a metadata read on resume.
 					found, probeErr = visible(pathJoin(dir, name))
 					if osIsNotExist(probeErr) || isSysErrIsDir(probeErr) || isSysErrNotDir(probeErr) {
 						probeErr = nil
 					}
 				}
-				// readDirFn only stops on errDoneForNow.
+				// readDirEntries only stops on errDoneForNow.
 				if found || probeErr != nil {
 					return errDoneForNow
 				}
@@ -190,10 +212,26 @@ func namespaceDirectory(ctx context.Context, root string, includeSelf, legacy bo
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			if found || probeErr != nil || len(pending) == 0 {
+			if found || probeErr != nil {
 				return found, probeErr
 			}
-			dir = pending[len(pending)-1]
+			if len(children.names) != 0 {
+				pending = append(pending, children)
+			}
+			if len(pending) == 0 {
+				return false, nil
+			}
+			group := &pending[len(pending)-1]
+			if group.next < len(group.names) {
+				dir, skip = pathJoin(group.dir, group.names[group.next]), nil
+				group.next++
+				if group.next < len(group.names) || group.more {
+					continue
+				}
+			} else {
+				// The batch was hidden. Reopen once to collect the rest.
+				dir, skip = group.dir, group.names
+			}
 			pending = pending[:len(pending)-1]
 		}
 	}

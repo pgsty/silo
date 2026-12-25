@@ -36,10 +36,9 @@ func osMkdirAll(dirPath string, perm os.FileMode, _ string) error {
 	return os.MkdirAll(dirPath, perm)
 }
 
-// readDirFn applies the fn() function on each entries at dirPath, doesn't recurse into
-// the directory itself, if the dirPath doesn't exist this function doesn't return
-// an error.
-func readDirFn(dirPath string, filter func(name string, typ os.FileMode) error) error {
+// readDirEntries visits immediate entries until the callback returns
+// errDoneForNow. A missing directory is treated as empty.
+func readDirEntries(dirPath string, probe bool, filter func(name string, typ os.FileMode) error) error {
 	d, err := Open(dirPath)
 	if err != nil {
 		if osErrToFileErr(err) == errFileNotFound {
@@ -50,9 +49,13 @@ func readDirFn(dirPath string, filter func(name string, typ os.FileMode) error) 
 	defer d.Close()
 
 	maxEntries := 1000
+	if probe {
+		maxEntries = 16
+	}
 	for {
 		// Read up to max number of entries.
 		fis, err := d.Readdir(maxEntries)
+		maxEntries = 1000
 		if err != nil {
 			if err == io.EOF {
 				break
