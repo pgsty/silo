@@ -75,10 +75,9 @@ func (filter *FilterRule) UnmarshalXML(d *xml.Decoder, start xml.StartElement) e
 		return &ErrInvalidFilterName{rule.Name}
 	}
 
-	if err := ValidateFilterRuleValue(filter.Value); err != nil {
-		return err
-	}
-
+	// Filter rule values are validated on write/import in ParseConfig rather
+	// than during XML decoding so previously persisted bucket metadata remains
+	// loadable for inspection and repair.
 	*filter = FilterRule(rule)
 
 	return nil
@@ -340,6 +339,14 @@ func ParseConfig(reader io.Reader, region string, targetList *TargetList) (*Conf
 
 	if err := xml.NewDecoder(reader).Decode(&config); err != nil {
 		return nil, err
+	}
+
+	for _, queue := range config.QueueList {
+		for _, rule := range queue.Filter.RuleList.Rules {
+			if err := ValidateFilterRuleValue(rule.Value); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if err := config.Validate(region, targetList); err != nil {
