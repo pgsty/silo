@@ -1138,6 +1138,9 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 			return globalBucketMetadataSys.saveMetadata(lockCtx, objectAPI, &merged)
 		}()
 		if err != nil {
+			if isErrCorsSidecarSync(err) {
+				globalNotificationSys.LoadBucketMetadata(bgContext(ctx), bucket)
+			}
 			rpt.SetStatus(bucket, "", err)
 			continue
 		}

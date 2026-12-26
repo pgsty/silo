@@ -19,7 +19,12 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"path"
 	"testing"
 	"time"
 
@@ -27,6 +32,121 @@ import (
 	bucketsse "github.com/minio/minio/internal/bucket/encryption"
 	"github.com/tinylib/msgp/msgp"
 )
+
+type corsSidecarSnapshot struct {
+	ObjectLayer
+	metadata, sidecar []byte
+	sidecarErr        error
+}
+
+func (s corsSidecarSnapshot) GetObjectNInfo(_ context.Context, _, key string, _ *HTTPRangeSpec, _ http.Header, _ ObjectOptions) (*GetObjectReader, error) {
+	switch path.Base(key) {
+	case bucketMetadataFile:
+		return &GetObjectReader{Reader: bytes.NewReader(s.metadata)}, nil
+	case bucketCorsSidecarFile:
+		if s.sidecarErr != nil {
+			return nil, s.sidecarErr
+		}
+		return &GetObjectReader{Reader: bytes.NewReader(s.sidecar)}, nil
+	default:
+		return nil, errFileNotFound
+	}
+}
+
+func TestBucketMetadataCorsSidecarRead(t *testing.T) {
+	const name = "sidecar-read"
+	created := time.Unix(100, 0).UTC()
+	at := created.Add(time.Second)
+	live := []byte(testCORSDoc)
+	newer := []byte(testSiteReplicationCORSDoc)
+	base := bucketCorsSidecar{Version: bucketCorsSidecarVersion, Bucket: name, BucketCreated: created, UpdatedAt: at, XML: live}
+	encode := func(s bucketCorsSidecar) []byte {
+		t.Helper()
+		data, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	stale := base
+	stale.BucketCreated = created.Add(-time.Second)
+	wrongBucket := base
+	wrongBucket.Bucket = "other-bucket"
+	invalid := base
+	invalid.Version++
+	newSidecar := base
+	newSidecar.UpdatedAt = at.Add(time.Second)
+	newSidecar.XML = newer
+	tombstone := newSidecar
+	tombstone.XML, tombstone.Deleted = nil, true
+	brokenDelete := tombstone
+	brokenDelete.XML = live
+	transient := errors.New("sidecar read failed")
+	for _, tc := range []struct {
+		name                             string
+		xml                              []byte
+		at                               time.Time
+		sidecar                          []byte
+		readErr                          error
+		wantXML                          []byte
+		wantAt                           time.Time
+		wantSync, wantStale, wantCorsErr bool
+		wantBackfill                     bool
+	}{
+		{name: "absent", readErr: errFileNotFound},
+		{name: "backfill-zero-timestamp", xml: live, readErr: errFileNotFound, wantXML: live, wantSync: true},
+		{name: "restore", sidecar: encode(base), wantXML: live, wantAt: at, wantBackfill: true},
+		{name: "restore-delete", sidecar: encode(tombstone), wantAt: tombstone.UpdatedAt, wantBackfill: true},
+		{name: "newer-sidecar", xml: live, at: at, sidecar: encode(newSidecar), wantXML: newer, wantAt: newSidecar.UpdatedAt, wantBackfill: true},
+		{name: "newer-sidecar-delete", xml: live, at: at, sidecar: encode(tombstone), wantAt: tombstone.UpdatedAt, wantBackfill: true},
+		{name: "equal-timestamp-metadata-wins", xml: newer, at: at, sidecar: encode(base), wantXML: newer, wantAt: at, wantSync: true},
+		{name: "matching", xml: live, at: at, sidecar: encode(base), wantXML: live, wantAt: at},
+		{name: "stale-created", sidecar: encode(stale), wantStale: true},
+		{name: "stale-name", sidecar: encode(wrongBucket), wantStale: true},
+		{name: "stale-with-metadata", xml: live, at: at, sidecar: encode(stale), wantXML: live, wantAt: at, wantStale: true},
+		{name: "invalid-json", sidecar: []byte("{"), wantCorsErr: true},
+		{name: "invalid-version", sidecar: encode(invalid), wantCorsErr: true},
+		{name: "invalid-tombstone", sidecar: encode(brokenDelete), wantCorsErr: true},
+		{name: "invalid-with-metadata", xml: live, at: at, sidecar: encode(invalid), wantXML: live, wantAt: at, wantSync: true},
+		{name: "invalid-with-delete", at: at, sidecar: encode(invalid), wantAt: at, wantSync: true},
+		{name: "transient-read-error", xml: live, at: at, readErr: transient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := newBucketMetadata(name)
+			meta.Created = created
+			meta.CorsConfigXML, meta.CorsConfigUpdatedAt = tc.xml, tc.at
+			header := binary.LittleEndian.AppendUint16(nil, bucketMetadataFormat)
+			header = binary.LittleEndian.AppendUint16(header, bucketMetadataVersion)
+			data, err := meta.MarshalMsg(header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			layer := corsSidecarSnapshot{metadata: data, sidecar: tc.sidecar, sidecarErr: tc.readErr}
+			got, err := readBucketMetadata(t.Context(), layer, name)
+			if errors.Is(tc.readErr, transient) {
+				if !errors.Is(err, transient) {
+					t.Fatalf("read error = %v, want %v", err, transient)
+				}
+				if _, err := loadBucketMetadata(t.Context(), layer, name); !errors.Is(err, transient) {
+					t.Fatalf("load error = %v, want %v", err, transient)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := got.parseAllConfigs(t.Context(), layer); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.CorsConfigXML, tc.wantXML) || !got.CorsConfigUpdatedAt.Equal(tc.wantAt) || got.corsSidecarNeedsSync != tc.wantSync || got.corsSidecarStale != tc.wantStale || (got.corsConfigErr != nil) != tc.wantCorsErr || (got.corsConfig != nil) != (len(tc.wantXML) > 0) {
+				t.Fatalf("CORS = (%q, %v), sync=%v stale=%v err=%v parsed=%v", got.CorsConfigXML, got.CorsConfigUpdatedAt, got.corsSidecarNeedsSync, got.corsSidecarStale, got.corsConfigErr, got.corsConfig != nil)
+			}
+			if got.corsMetaNeedsBackfill != tc.wantBackfill {
+				t.Fatalf("metadata backfill = %v, want %v", got.corsMetaNeedsBackfill, tc.wantBackfill)
+			}
+		})
+	}
+}
 
 func TestBucketMetadataCorsRoundTrip(t *testing.T) {
 	meta := newBucketMetadata("test-cors")
@@ -74,8 +194,9 @@ func TestBucketMetadataRetiredAccessTiering(t *testing.T) {
 	}
 }
 
-// A legacy writer re-encodes just the fields it understands. Its tag
-// edit must survive, and an absent CORS extension must stay absent.
+// A legacy writer re-encodes just the fields it understands. The raw
+// msgpack decoder preserves its tag edit and leaves CORS restoration to
+// the disk loader.
 func TestBucketMetadataLegacyTagRewrite(t *testing.T) {
 	meta := newBucketMetadata("legacy-tags")
 	meta.Created = UTCNow()
