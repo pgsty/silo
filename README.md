@@ -62,10 +62,16 @@ Keep backups, KES key history and previous packages. Pause mirrors and follow th
 
 ## Quick Start
 
+For a local test, set `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in the current shell. Use a unique username and a long random password. Keep both in a password manager. The example publishes the API and Console on this host only.
+
+See [the container guide](https://silo.pgsty.com/operations/deployments/baremetal-deploy-minio-as-a-container/#start-the-container) for interactive setup.
+
 ```bash
-docker run -d --name silo -p 9000:9000 -p 9001:9001 \
-  -e MINIO_ROOT_USER=minioadmin \
-  -e MINIO_ROOT_PASSWORD=change-me-long-password \
+export MINIO_ROOT_USER MINIO_ROOT_PASSWORD
+: "${MINIO_ROOT_USER:?}" "${MINIO_ROOT_PASSWORD:?}" &&
+docker run -d --name silo -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 \
+  -e MINIO_ROOT_USER \
+  -e MINIO_ROOT_PASSWORD \
   -v "$PWD/data:/data" \
   docker.io/pgsty/silo:RELEASE.2026-12-26T00-00-00Z server /data --console-address ":9001"
 ```
@@ -74,12 +80,15 @@ docker run -d --name silo -p 9000:9000 -p 9001:9001 \
   <img src="https://silo.pgsty.com/images/silo-console/console-login.webp" alt="Silo Console">
 </p>
 
-Console on <http://localhost:9001>, S3 API on <http://localhost:9000>. The image bundles the client as `mcli`:
+Console on <http://127.0.0.1:9001>, S3 API on <http://127.0.0.1:9000>. The image bundles the client as `mcli`:
 
 ```bash
-docker exec silo mcli alias set local http://127.0.0.1:9000 minioadmin change-me-long-password
+docker exec silo silo healthcheck ready &&
+printf '%s\n%s\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" | docker exec -i silo mcli alias set local http://127.0.0.1:9000 &&
 docker exec silo mcli mb local/demo && docker exec silo mcli ls local
 ```
+
+If the readiness check fails during startup, wait for it to pass before running the client commands in the same shell. Use a fresh `demo` bucket.
 
 > [!WARNING]
 > For production, pin a release, use unique credentials and TLS, monitor the service, keep independent backups, and test recovery. Start from the [documentation](https://silo.pgsty.com/docs/).

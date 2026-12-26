@@ -62,10 +62,16 @@ Server 内嵌 Console `v2.8.7`、mc 20261216 和 `silo-pkg v3.17.6`。标准镜�
 
 ## 快速上手
 
+本地试用前，在当前终端设置 `MINIO_ROOT_USER` 和 `MINIO_ROOT_PASSWORD`，使用独立的用户名和随机长密码，并妥善保存在密码管理器中。示例只在本机开放 API 和控制台。
+
+交互式设置方法见[容器部署指南](https://silo.pgsty.com/zh/operations/deployments/baremetal-deploy-minio-as-a-container/#start-the-container)。
+
 ```bash
-docker run -d --name silo -p 9000:9000 -p 9001:9001 \
-  -e MINIO_ROOT_USER=minioadmin \
-  -e MINIO_ROOT_PASSWORD=change-me-long-password \
+export MINIO_ROOT_USER MINIO_ROOT_PASSWORD
+: "${MINIO_ROOT_USER:?}" "${MINIO_ROOT_PASSWORD:?}" &&
+docker run -d --name silo -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 \
+  -e MINIO_ROOT_USER \
+  -e MINIO_ROOT_PASSWORD \
   -v "$PWD/data:/data" \
   docker.io/pgsty/silo:RELEASE.2026-12-26T00-00-00Z server /data --console-address ":9001"
 ```
@@ -74,12 +80,15 @@ docker run -d --name silo -p 9000:9000 -p 9001:9001 \
   <img src="https://silo.pgsty.com/images/silo-console/console-login.webp" alt="Silo 控制台">
 </p>
 
-控制台位于 <http://localhost:9001>，S3 API 位于 <http://localhost:9000>。镜像内置客户端 `mcli`：
+控制台位于 <http://127.0.0.1:9001>，S3 API 位于 <http://127.0.0.1:9000>。镜像内置客户端 `mcli`：
 
 ```bash
-docker exec silo mcli alias set local http://127.0.0.1:9000 minioadmin change-me-long-password
+docker exec silo silo healthcheck ready &&
+printf '%s\n%s\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" | docker exec -i silo mcli alias set local http://127.0.0.1:9000 &&
 docker exec silo mcli mb local/demo && docker exec silo mcli ls local
 ```
+
+若启动过程中就绪检查未通过，请等到检查成功，再在同一终端执行客户端命令。示例使用新建的 `demo` 桶。
 
 > [!WARNING]
 > 生产环境应锁定版本，使用独立凭据与 TLS，配置监控，保留独立备份，并验证恢复流程。请从[文档](https://silo.pgsty.com/zh/docs/)开始。
