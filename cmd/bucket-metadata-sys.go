@@ -185,7 +185,7 @@ func (sys *BucketMetadataSys) mutateLocked(ctx context.Context, bucket string, p
 	if err != nil {
 		return err
 	}
-	var changed bool
+	var notify bool
 	err = func() error {
 		defer unlock()
 		meta, err := loadBucketMetadataParse(lockCtx, objAPI, bucket, parse)
@@ -200,19 +200,33 @@ func (sys *BucketMetadataSys) mutateLocked(ctx context.Context, bucket string, p
 		if at := srExpectedCreated(ctx); !at.IsZero() && !meta.Created.Equal(at) {
 			return errSRBucketConflict
 		}
-		changed, err = fn(lockCtx, objAPI, &meta)
-		if err != nil || !changed {
+		changed, err := fn(lockCtx, objAPI, &meta)
+		if err != nil {
 			return err
 		}
-		return sys.saveMetadata(lockCtx, objAPI, &meta)
+		if changed {
+			err = sys.saveMetadata(lockCtx, objAPI, &meta)
+			notify = err == nil || isErrCorsSidecarSync(err)
+			return err
+		}
+		if meta.corsRepaired {
+			if _, err = objAPI.GetBucketInfo(lockCtx, bucket, BucketOptions{NoMetadata: true}); err != nil {
+				return err
+			}
+			if !parse {
+				if err = meta.parseAllConfigs(lockCtx, objAPI); err != nil {
+					return err
+				}
+			}
+			sys.Set(bucket, meta)
+			notify = true
+		}
+		return nil
 	}()
-	if err != nil {
-		return err
-	}
-	if changed {
+	if notify {
 		globalNotificationSys.LoadBucketMetadata(bgContext(notifyCtx), bucket)
 	}
-	return nil
+	return err
 }
 
 func (sys *BucketMetadataSys) updateAndParseMetadata(ctx context.Context, bucket string, configFile string, configData []byte, parse, lifecycleDelete bool, sourceTime *time.Time) (result bucketMetadataUpdate, err error) {
@@ -312,12 +326,11 @@ func (sys *BucketMetadataSys) save(ctx context.Context, meta BucketMetadata) err
 		return errInvalidArgument
 	}
 
-	if err := sys.saveMetadata(ctx, objAPI, &meta); err != nil {
-		return err
+	err := sys.saveMetadata(ctx, objAPI, &meta)
+	if err == nil || isErrCorsSidecarSync(err) {
+		globalNotificationSys.LoadBucketMetadata(bgContext(ctx), meta.Name) // Do not use caller context here
 	}
-
-	globalNotificationSys.LoadBucketMetadata(bgContext(ctx), meta.Name) // Do not use caller context here
-	return nil
+	return err
 }
 
 // saveMetadata persists and publishes metadata locally. Callers performing a
@@ -328,11 +341,12 @@ func (sys *BucketMetadataSys) saveMetadata(ctx context.Context, objAPI ObjectLay
 	if _, err := objAPI.GetBucketInfo(ctx, meta.Name, BucketOptions{NoMetadata: true}); err != nil {
 		return err
 	}
-	if err := meta.Save(ctx, objAPI); err != nil {
+	err := meta.Save(ctx, objAPI)
+	if err != nil && !isErrCorsSidecarSync(err) {
 		return err
 	}
 	sys.Set(meta.Name, *meta)
-	return nil
+	return err
 }
 
 func lockBucketMetadata(ctx context.Context, objectAPI ObjectLayer, bucket string) (context.Context, func(), error) {

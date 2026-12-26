@@ -49,9 +49,11 @@ const (
 	legacyBucketObjectLockEnabledConfigFile = "object-lock-enabled.json"
 	legacyBucketObjectLockEnabledConfig     = `{"x-amz-bucket-object-lock-enabled":true}`
 
-	bucketMetadataFile    = ".metadata.bin"
-	bucketMetadataFormat  = 1
-	bucketMetadataVersion = 1
+	bucketMetadataFile       = ".metadata.bin"
+	bucketMetadataFormat     = 1
+	bucketMetadataVersion    = 1
+	bucketCorsSidecarFile    = ".silo-cors.json"
+	bucketCorsSidecarVersion = 1
 )
 
 var (
@@ -114,6 +116,36 @@ type BucketMetadata struct {
 	bucketTargetConfigMeta map[string]string
 	corsConfig             *cors.Config
 	corsConfigErr          error
+	corsSidecarErr         error
+	corsSidecarPresent     bool
+	corsSidecarNeedsSync   bool
+	corsSidecarStale       bool
+	corsMetaNeedsBackfill  bool
+	corsRepaired           bool
+}
+
+// bucketCorsSidecar preserves CORS across metadata rewrites by older servers.
+type bucketCorsSidecar struct {
+	Version       int       `json:"version"`
+	Bucket        string    `json:"bucket"`
+	BucketCreated time.Time `json:"bucketCreated"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+	Deleted       bool      `json:"deleted"`
+	XML           []byte    `json:"xml"`
+}
+
+func (s bucketCorsSidecar) validate() error {
+	if s.Version != bucketCorsSidecarVersion || s.Bucket == "" || s.BucketCreated.IsZero() {
+		return errors.New("invalid CORS sidecar version or bucket identity")
+	}
+	if s.Deleted != (len(s.XML) == 0) || (s.Deleted && s.UpdatedAt.IsZero()) {
+		return errors.New("invalid CORS sidecar payload")
+	}
+	return nil
+}
+
+func (b BucketMetadata) hasCorsMetadata() bool {
+	return len(b.CorsConfigXML) > 0 || !b.CorsConfigUpdatedAt.IsZero()
 }
 
 // newBucketMetadata creates BucketMetadata with the supplied name and Created to Now.
@@ -260,7 +292,45 @@ func readBucketMetadata(ctx context.Context, api ObjectLayer, name string) (Buck
 		return b, fmt.Errorf("loadBucketMetadata: unknown version: %d", binary.LittleEndian.Uint16(data[2:4]))
 	}
 	_, err = b.UnmarshalMsg(data[4:])
-	return b, err
+	if err != nil || b.Created.IsZero() {
+		return b, err
+	}
+	data, err = readConfig(ctx, api, path.Join(bucketMetaPrefix, name, bucketCorsSidecarFile))
+	if errors.Is(err, errConfigNotFound) {
+		b.corsSidecarNeedsSync = b.hasCorsMetadata()
+		return b, nil
+	}
+	if err != nil {
+		return b, err
+	}
+	var sidecar bucketCorsSidecar
+	if err = json.Unmarshal(data, &sidecar); err == nil {
+		err = sidecar.validate()
+	}
+	if err != nil {
+		if b.hasCorsMetadata() {
+			b.corsSidecarNeedsSync = true
+		} else {
+			b.corsSidecarErr = err
+		}
+		return b, nil
+	}
+	b.corsSidecarPresent = true
+	if sidecar.Bucket != name || !sidecar.BucketCreated.Equal(b.Created) {
+		b.corsSidecarStale = true
+		return b, nil
+	}
+	if !b.hasCorsMetadata() || sidecar.UpdatedAt.After(b.CorsConfigUpdatedAt) {
+		b.CorsConfigXML = sidecar.XML
+		if sidecar.Deleted {
+			b.CorsConfigXML = nil
+		}
+		b.CorsConfigUpdatedAt = sidecar.UpdatedAt.UTC()
+		b.corsMetaNeedsBackfill = true
+	} else {
+		b.corsSidecarNeedsSync = !bytes.Equal(b.CorsConfigXML, sidecar.XML) || !b.CorsConfigUpdatedAt.Equal(sidecar.UpdatedAt)
+	}
+	return b, nil
 }
 
 func loadBucketMetadataParse(ctx context.Context, objectAPI ObjectLayer, bucket string, parse bool) (BucketMetadata, error) {
@@ -307,10 +377,36 @@ func loadBucketMetadataParse(ctx context.Context, objectAPI ObjectLayer, bucket 
 			return b, err
 		}
 	}
-	if b.corsConfigErr != nil {
-		// Keep the rest of the bucket metadata available so an operator can
-		// replace or delete a CORS document accepted by an older, more lenient
-		// build. Defer unrelated metadata migration until CORS is repaired.
+	if b.corsMetaNeedsBackfill || b.corsSidecarNeedsSync || b.corsSidecarStale {
+		if !bucketMetadataLockHeld(ctx, bucket) {
+			migrated, lockErr := loadBucketMetadataParseUnderLock(ctx, objectAPI, bucket, parse)
+			if lockErr == nil {
+				return migrated, nil
+			}
+			if !errors.Is(lockErr, errBucketMetadataMigrationLockUnavailable) {
+				return b, lockErr
+			}
+			internalLogOnceIf(ctx, fmt.Errorf("unable to synchronize bucket CORS sidecar for %s: %w", bucket, lockErr), "bucket-cors-sidecar-lock-"+bucket)
+			return b, nil
+		}
+		// Preserve the raw CORS document even if a legacy configuration
+		// fails current validation. Older SILO builds read metadata.bin only.
+		if b.corsMetaNeedsBackfill {
+			if err = b.saveMetadataFile(ctx, objectAPI); err != nil {
+				return b, err
+			}
+			b.corsMetaNeedsBackfill = false
+		}
+		if b.corsSidecarNeedsSync || b.corsSidecarStale {
+			if err = b.syncCorsSidecar(ctx, objectAPI); err != nil {
+				return b, err
+			}
+		}
+		b.corsRepaired = true
+	}
+	if b.corsConfigErr != nil || b.corsSidecarErr != nil {
+		// Keep the rest of the bucket metadata available for repair and
+		// defer unrelated metadata migration until CORS is repaired.
 		return b, nil
 	}
 
@@ -411,7 +507,11 @@ func (b *BucketMetadata) parseAllConfigs(ctx context.Context, objectAPI ObjectLa
 	}
 
 	b.corsConfigErr = nil
-	if len(b.CorsConfigXML) != 0 {
+	switch {
+	case b.corsSidecarErr != nil && len(b.CorsConfigXML) == 0:
+		b.corsConfig = nil
+		b.corsConfigErr = fmt.Errorf("invalid bucket CORS sidecar: %w", b.corsSidecarErr)
+	case len(b.CorsConfigXML) != 0:
 		cfg, corsErr := cors.ParseBucketCorsConfig(bytes.NewReader(b.CorsConfigXML))
 		if corsErr == nil {
 			corsErr = cfg.Validate()
@@ -422,7 +522,7 @@ func (b *BucketMetadata) parseAllConfigs(ctx context.Context, objectAPI ObjectLa
 		} else {
 			b.corsConfig = cfg
 		}
-	} else {
+	default:
 		b.corsConfig = nil
 	}
 
@@ -617,13 +717,39 @@ func (b *BucketMetadata) defaultTimestamps() {
 
 // Save config to supplied ObjectLayer api.
 func (b *BucketMetadata) Save(ctx context.Context, api ObjectLayer) error {
+	// A CORS update or explicit deletion can repair an unreadable sidecar.
+	if b.hasCorsMetadata() {
+		b.corsSidecarErr = nil
+	}
 	if err := b.parseAllConfigs(ctx, api); err != nil {
 		return err
 	}
 	if b.corsConfigErr != nil {
 		return b.corsConfigErr
 	}
+	if err := b.saveMetadataFile(ctx, api); err != nil {
+		return err
+	}
+	b.corsMetaNeedsBackfill = false
+	if err := b.syncCorsSidecar(ctx, api); err != nil {
+		return errCorsSidecarSync{err: err}
+	}
+	return nil
+}
 
+// errCorsSidecarSync indicates that metadata.bin committed before the
+// companion CORS record failed to synchronize.
+type errCorsSidecarSync struct{ err error }
+
+func (e errCorsSidecarSync) Error() string { return e.err.Error() }
+func (e errCorsSidecarSync) Unwrap() error { return e.err }
+
+func isErrCorsSidecarSync(err error) bool {
+	var syncErr errCorsSidecarSync
+	return errors.As(err, &syncErr)
+}
+
+func (b *BucketMetadata) saveMetadataFile(ctx context.Context, api ObjectLayer) error {
 	data := make([]byte, 4, b.Msgsize()+4)
 
 	// Initialize the header.
@@ -638,6 +764,36 @@ func (b *BucketMetadata) Save(ctx context.Context, api ObjectLayer) error {
 
 	configFile := path.Join(bucketMetaPrefix, b.Name, bucketMetadataFile)
 	return saveConfig(ctx, api, configFile, data)
+}
+
+func (b *BucketMetadata) syncCorsSidecar(ctx context.Context, api ObjectLayer) error {
+	configFile := path.Join(bucketMetaPrefix, b.Name, bucketCorsSidecarFile)
+	if !b.Created.IsZero() && b.hasCorsMetadata() {
+		sidecar := bucketCorsSidecar{
+			Version:       bucketCorsSidecarVersion,
+			Bucket:        b.Name,
+			BucketCreated: b.Created.UTC(),
+			UpdatedAt:     b.CorsConfigUpdatedAt.UTC(),
+			Deleted:       len(b.CorsConfigXML) == 0,
+			XML:           b.CorsConfigXML,
+		}
+		data, err := json.Marshal(sidecar)
+		if err != nil {
+			return err
+		}
+		if err = saveConfig(ctx, api, configFile, data); err != nil {
+			return err
+		}
+		b.corsSidecarPresent = true
+	} else if b.corsSidecarStale || (b.corsSidecarPresent && !b.hasCorsMetadata()) {
+		if err := deleteConfig(ctx, api, configFile); err != nil && !errors.Is(err, errConfigNotFound) {
+			return err
+		}
+		b.corsSidecarPresent = false
+	}
+	b.corsSidecarNeedsSync = false
+	b.corsSidecarStale = false
+	return nil
 }
 
 // migrate config for remote targets by encrypting data if currently unencrypted and kms is configured.

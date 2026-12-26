@@ -613,7 +613,10 @@ type notificationMetadataSnapshot struct {
 	data []byte
 }
 
-func (l notificationMetadataSnapshot) GetObjectNInfo(context.Context, string, string, *HTTPRangeSpec, http.Header, ObjectOptions) (*GetObjectReader, error) {
+func (l notificationMetadataSnapshot) GetObjectNInfo(_ context.Context, _ string, key string, _ *HTTPRangeSpec, _ http.Header, _ ObjectOptions) (*GetObjectReader, error) {
+	if !bytes.HasSuffix([]byte(key), []byte("/"+bucketMetadataFile)) {
+		return nil, errFileNotFound
+	}
 	return &GetObjectReader{Reader: bytes.NewReader(l.data)}, nil
 }
 
