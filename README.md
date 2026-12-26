@@ -44,12 +44,18 @@ It follows one rule: **the product and its delivery surfaces are renamed; the pr
   <img src="https://silo.pgsty.com/images/silo-console/console-metrics-simple.webp" alt="Silo Console">
 </p>
 
-### SILO 20261216
+### SILO 20261226
 
 > [!WARNING]
-> [SILO 20261216](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-16T00-00-00Z) (`20261216000000.0.0`, source `863e1f307ed2`) fixes missing listings when an object key also serves as a prefix. It improves write consistency, readiness checks and recovery during consecutive KES restarts. Newly visible objects can enter lifecycle scans for the first time. Review expiration rules and quotas, pause mirrors and follow the [upgrade checklist](https://silo.pgsty.com/release/silo/20261216/#upgrade) to switch all nodes together.
->
-> This build embeds Console `v2.8.5` and uses `silo-pkg v3.17.5` and Go `1.27.5`. The standard image bundles mcli 20261216. [Helm chart 7.3.5](https://silo.pgsty.com/release/silo/20261216/#helm) pins the same release tag for the server and initialization jobs.
+> **Defer upgrades if you purge delete markers by exact version across sites.** In [#217](https://silo.pgsty.com/release/silo/20261226/#replication), a late marker can hide an object at one site while other replicas still return it. A rollback may leave the sites out of sync. Check current and historical reads at every site.
+
+[SILO 20261226](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-26T00-00-00Z) (package `20261226000000.0.0`, source `a5b4d63c3efe`) restores bucket notification rules after transient startup failures and speeds up listings in large versioned buckets. Webhooks can still lose events if a persistent queue is missing or full. [Monitor capacity and reconcile deliveries](https://silo.pgsty.com/release/silo/20261226/#webhook).
+
+Server embeds Console `v2.8.7`, mc 20261216 and `silo-pkg v3.17.6`. The standard image and [Helm 7.3.6](https://silo.pgsty.com/release/silo/20261226/#helm) bucket jobs keep mcli 20261216. [Standalone Console 2.8.8 and mcli 20261226](https://silo.pgsty.com/compatibility/versions/#server-20261226) upgrade separately.
+
+<a id="silo-20261216"></a>
+
+Keep backups, KES key history and previous packages. Pause mirrors and follow the [upgrade checklist](https://silo.pgsty.com/release/silo/20261226/#upgrade) to switch all nodes together. When upgrading from before [20261216](https://silo.pgsty.com/release/silo/20261216/#before-upgrade), review expiration rules and quotas for objects newly visible to the scanner.
 
 > [!NOTE]
 > On 2026-08-06, `pgsty/minio` became `pgsty/silo`, and the default branch changed from `master` to `main`. The last MinIO-branded release is [`20260804`](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-08-04T00-00-00Z) on the [`minio`](https://github.com/pgsty/silo/tree/minio) branch.
@@ -61,7 +67,7 @@ docker run -d --name silo -p 9000:9000 -p 9001:9001 \
   -e MINIO_ROOT_USER=minioadmin \
   -e MINIO_ROOT_PASSWORD=change-me-long-password \
   -v "$PWD/data:/data" \
-  docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z server /data --console-address ":9001"
+  docker.io/pgsty/silo:RELEASE.2026-12-26T00-00-00Z server /data --console-address ":9001"
 ```
 
 <p align="center">
@@ -100,7 +106,7 @@ Every divergence from upstream is listed in the code-verified [compatibility aud
 
 ### TLS and Go upgrades
 
-Server 20260916 restored Go's default key exchange; Server 20261216 retains it with Go 1.27.5.
+Server 20260916 restored Go's default key exchange; Server 20261226 retains it with Go 1.27.5.
 TLS key exchange follows Go's defaults across the S3 listener, node links,
 replication, identity providers, etcd, and external HTTP services. If an endpoint
 cannot accept ML-KEM, `GODEBUG=tlsmlkem=0` disables the default hybrid exchanges
