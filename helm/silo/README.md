@@ -150,7 +150,7 @@ For upgrades spanning older releases, check the intervening
 [release notes](https://silo.pgsty.com/release/silo/). Preserve the boundaries
 for service-account changes, unfinished batch jobs, pool decommissioning and
 restore requests described in the
-[20261109](https://silo.pgsty.com/blog/release/silo-20261109/#upgrade) and
+[20261109](https://silo.pgsty.com/release/silo/20261109/#upgrade) and
 [20261112](https://silo.pgsty.com/release/silo/20261112/#upgrade) guides.
 
 ## Persistence and TLS
