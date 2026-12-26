@@ -18,19 +18,25 @@ count, drives, storage, resource requests and credentials before installation.
 Use `existingSecret` for an existing Secret with `rootUser` and `rootPassword`.
 
 ```bash
-helm show values oci://ghcr.io/pgsty/charts/silo --version 7.3.5 > silo-values.yaml
+helm show values oci://ghcr.io/pgsty/charts/silo --version 7.3.6 > silo-values.yaml
 # Adjust silo-values.yaml for this cluster before running the next command.
-helm install silo oci://ghcr.io/pgsty/charts/silo --version 7.3.5 \
+helm install silo oci://ghcr.io/pgsty/charts/silo --version 7.3.6 \
   --namespace silo --create-namespace --values silo-values.yaml
 ```
 
-From the source checkout:
+The signed `chart-7.3.6` snapshot and the packaged README still show older
+7.3.5 commands. Verify the [OCI digest and chart SHA-256](https://silo.pgsty.com/compatibility/versions/#helm-736)
+and inspect `helm show chart` and `helm show values` for the package you pulled.
+
+For the source examples below, first provision the `silo` namespace and an
+existing Secret named `silo-root` in it with `rootUser` and `rootPassword`
+keys. Keep credentials out of shell arguments and command history.
+From the source checkout, choose one installation mode.
 
 ```bash
 helm install silo ./helm/silo \
   --namespace silo --create-namespace \
-  --set rootUser=silo-admin \
-  --set rootPassword='replace-with-a-long-random-secret'
+  --set existingSecret=silo-root
 ```
 
 For a disposable standalone installation:
@@ -42,8 +48,7 @@ helm install silo ./helm/silo \
   --set replicas=1 \
   --set persistence.enabled=false \
   --set resources.requests.memory=512Mi \
-  --set rootUser=silo-admin \
-  --set rootPassword='replace-with-a-long-random-secret'
+  --set existingSecret=silo-root
 ```
 
 The default server image is `docker.io/pgsty/silo` (which contains the `silo`
@@ -74,9 +79,10 @@ Do not upgrade an existing release without first pinning its current resource
 names. Export the complete values and render the candidate chart offline:
 
 ```bash
+umask 077
 helm get values my-release -n my-namespace -a > values.before-silo.yaml
-SILO_TAG='<published-silo-release-tag>'
-MCLI_TAG='<published-mcli-release-tag>'
+SILO_TAG='RELEASE.2026-12-26T00-00-00Z'
+MCLI_TAG='RELEASE.2026-12-16T00-00-00Z'
 
 helm template my-release ./helm/silo \
   -n my-namespace \
@@ -91,51 +97,54 @@ helm template my-release ./helm/silo \
   > rendered.silo.yaml
 ```
 
+Treat the saved values and rendered manifests as sensitive. For a distributed
+StatefulSet, stage and verify `statefulSetUpdate.updateStrategy=OnDelete`
+on the current release before changing versions. Include this override in
+the reviewed values. For a standalone Deployment, use `deploymentUpdate.type=Recreate`.
+
 Compare the old and new manifests. Stop if the candidate changes immutable
 selectors, StatefulSet or Service identity, PVC names, Secrets, or storage
 mounts. Before changing the server version, follow the
-[coordinated cutover procedure](https://silo.pgsty.com/operations/deployments/k8s-upgrade-minio-tenant-on-kubernetes/#cutover-20261216).
-Pause writes and mirrors, drain batch jobs and ensure all old server pods
-have stopped. Keep the PVCs. The default rolling update strategy can otherwise
-mix binaries within the cluster. Upgrade the chart and images together:
+[coordinated cutover procedure](https://silo.pgsty.com/operations/deployments/k8s-upgrade-minio-tenant-on-kubernetes/#cutover-20261226).
+Pause writes and mirrors, drain batch jobs and take an offline recovery
+point. Keep the PVCs and compare their identities before and after the switch.
+Do not run different server versions together. Review the rendered hooks
+before applying the chart. Follow the linked procedure for replacing all
+pods as a group and rolling back a complete revision.
+
+### Upgrading to chart 7.3.6
+
+The default server image is `pgsty/silo:RELEASE.2026-12-26T00-00-00Z`.
+Initialization jobs retain `pgsty/mc:RELEASE.2026-12-16T00-00-00Z`.
+The separately published 20261226 client does not change that pin.
+
+Render the reviewed values before a distributed upgrade. Replace the release
+name, namespace and file with those for your deployment. Include a bucket in
+a separate offline test render to inspect the job image when no jobs are enabled.
 
 ```bash
-SILO_TAG='<published-silo-release-tag>'
-MCLI_TAG='<published-mcli-release-tag>'
-helm upgrade my-release ./helm/silo \
-  -n my-namespace \
-  -f values.before-silo.yaml \
-  --set nameOverride=minio \
-  --set fullnameOverride=my-existing-fullname \
-  --set serviceAccount.name=minio-sa \
-  --set image.repository=pgsty/silo \
-  --set mcImage.repository=pgsty/mc \
-  --set-string image.tag="${SILO_TAG}" \
-  --set-string mcImage.tag="${MCLI_TAG}"
-```
-
-Rollback is chart-level: use `helm rollback`, not an image-only downgrade. The
-new chart invokes `silo server`; an old image does not provide that executable.
-The new image accepts a legacy first argv token of `minio` only to support old
-chart commands during the forward migration.
-
-### Upgrading to chart 7.3.5
-
-Chart `7.3.5` pins `pgsty/silo` and the `pgsty/mc` initialization jobs to
-`RELEASE.2026-12-16T00-00-00Z`. If you use `helm upgrade --reuse-values`,
-override both saved tags explicitly.
-
-```bash
-helm upgrade my-release oci://ghcr.io/pgsty/charts/silo --version 7.3.5 \
-  --namespace my-namespace --reuse-values \
-  --set-string image.tag=RELEASE.2026-12-16T00-00-00Z \
+helm template my-release oci://ghcr.io/pgsty/charts/silo --version 7.3.6 \
+  --namespace my-namespace --values reviewed-values.yaml \
+  --set-string statefulSetUpdate.updateStrategy=OnDelete \
+  --set-string image.tag=RELEASE.2026-12-26T00-00-00Z \
   --set-string mcImage.tag=RELEASE.2026-12-16T00-00-00Z
 ```
 
-Follow the [20261216 upgrade checklist](https://silo.pgsty.com/release/silo/20261216/#upgrade).
+Use the same overrides with `helm upgrade` after review. If you reuse values,
+set both tags explicitly. Follow the [20261226 upgrade checklist](https://silo.pgsty.com/release/silo/20261226/#upgrade).
 Review expiration rules and quotas before starting the new pods. Verify the
-initialization jobs, readiness and both old and new objects before resuming
-traffic. Rebuild both inventories before resuming mirrors.
+initialization jobs, readiness and signed reads of old and new objects before
+resuming traffic. Rebuild both inventories before resuming mirrors.
+
+Defer the upgrade if you purge delete markers by exact version across sites.
+A late marker can cause persistent read divergence. Check each site as
+[described in the release notes](https://silo.pgsty.com/release/silo/20261226/#replication).
+A binary rollback may leave the divergence in place.
+
+### Upgrading to chart 7.3.5
+
+For the earlier chart, both images use 20261216. See the
+[20261216 upgrade checklist](https://silo.pgsty.com/release/silo/20261216/#upgrade).
 
 For upgrades spanning older releases, check the intervening
 [release notes](https://silo.pgsty.com/release/silo/). Preserve the boundaries
