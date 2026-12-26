@@ -117,6 +117,7 @@ type BucketMetadata struct {
 	corsConfig             *cors.Config
 	corsConfigErr          error
 	corsSidecarErr         error
+	corsSidecarPresent     bool
 	corsSidecarNeedsSync   bool
 	corsSidecarStale       bool
 	corsMetaNeedsBackfill  bool
@@ -314,6 +315,7 @@ func readBucketMetadata(ctx context.Context, api ObjectLayer, name string) (Buck
 		}
 		return b, nil
 	}
+	b.corsSidecarPresent = true
 	if sidecar.Bucket != name || !sidecar.BucketCreated.Equal(b.Created) {
 		b.corsSidecarStale = true
 		return b, nil
@@ -782,10 +784,12 @@ func (b *BucketMetadata) syncCorsSidecar(ctx context.Context, api ObjectLayer) e
 		if err = saveConfig(ctx, api, configFile, data); err != nil {
 			return err
 		}
-	} else if b.corsSidecarStale {
+		b.corsSidecarPresent = true
+	} else if b.corsSidecarStale || (b.corsSidecarPresent && !b.hasCorsMetadata()) {
 		if err := deleteConfig(ctx, api, configFile); err != nil && !errors.Is(err, errConfigNotFound) {
 			return err
 		}
+		b.corsSidecarPresent = false
 	}
 	b.corsSidecarNeedsSync = false
 	b.corsSidecarStale = false
