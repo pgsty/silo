@@ -36,25 +36,23 @@ const (
 
 func evalSQLLike(text, pattern string, escape rune) (match bool, err error) {
 	s := []rune{}
-	prev := runeZero
 	hasLeadingPercent := false
-	patLen := len([]rune(pattern))
-	for i, r := range pattern {
-		if i > 0 && prev == escape {
-			switch r {
+	patternRunes := []rune(pattern)
+	for i := 0; i < len(patternRunes); i++ {
+		r := patternRunes[i]
+		if escape != runeZero && r == escape {
+			i++
+			if i == len(patternRunes) {
+				return false, errMalformedEscapeSequence
+			}
+			switch next := patternRunes[i]; next {
 			case percent, escape, underscore:
-				s = append(s, r)
-				prev = r
-				if r == escape {
-					prev = runeZero
-				}
+				s = append(s, next)
 			default:
 				return false, errMalformedEscapeSequence
 			}
 			continue
 		}
-
-		prev = r
 
 		var ok bool
 		switch r {
@@ -71,7 +69,7 @@ func evalSQLLike(text, pattern string, escape rune) (match bool, err error) {
 			hasLeadingPercent = true
 			s = []rune{}
 
-			if i == patLen-1 {
+			if i == len(patternRunes)-1 {
 				// Last pattern character is a %, so
 				// we are done.
 				return true, nil
@@ -97,12 +95,6 @@ func evalSQLLike(text, pattern string, escape rune) (match bool, err error) {
 				return false, nil
 			}
 			s = []rune{}
-
-		case escape:
-			if i == patLen-1 {
-				return false, errMalformedEscapeSequence
-			}
-			// Otherwise do nothing.
 
 		default:
 			s = append(s, r)

@@ -156,33 +156,16 @@ func coalesce(args []*Value) (res *Value, err error) {
 	return FromNull(), nil
 }
 
-func nullif(v1, v2 *Value) (res *Value, err error) {
-	// Handle Null cases
+func nullif(v1, v2 *Value) (*Value, error) {
 	if v1.IsNull() || v2.IsNull() {
 		return v1, nil
 	}
 
-	err = inferTypesForCmp(v1, v2)
+	equal, err := v1.compareOp(opEq, v2)
 	if err != nil {
 		return nil, err
 	}
-
-	atleastOneNumeric := v1.isNumeric() || v2.isNumeric()
-	bothNumeric := v1.isNumeric() && v2.isNumeric()
-	if atleastOneNumeric || !bothNumeric {
-		return v1, nil
-	}
-
-	if v1.SameTypeAs(*v2) {
-		return v1, nil
-	}
-
-	cmpResult, cmpErr := v1.compareOp(opEq, v2)
-	if cmpErr != nil {
-		return nil, cmpErr
-	}
-
-	if cmpResult {
+	if equal {
 		return FromNull(), nil
 	}
 
