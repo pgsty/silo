@@ -136,8 +136,8 @@ func dateAdd(timePart string, qty float64, t time.Time) (*Value, error) {
 
 // dateDiff computes the difference between two times in terms of the
 // `timePart` which can be years, months, days, hours, minutes or
-// seconds. For difference in years, months or days, the time part,
-// including timezone is ignored.
+// seconds. Years and months use calendar dates. Smaller units count
+// complete elapsed intervals.
 func dateDiff(timePart string, ts1, ts2 time.Time) (*Value, error) {
 	if ts2.Before(ts1) {
 		v, err := dateDiff(timePart, ts2, ts1)
@@ -147,7 +147,13 @@ func dateDiff(timePart string, ts1, ts2 time.Time) (*Value, error) {
 		return v, err
 	}
 
-	duration := ts2.Sub(ts1)
+	// Time.Sub saturates at about 292 years. Count whole seconds instead,
+	// borrowing one when the last second is incomplete.
+	seconds := ts2.Unix() - ts1.Unix()
+	if ts2.Nanosecond() < ts1.Nanosecond() {
+		seconds--
+	}
+
 	y1, m1, d1 := ts1.Date()
 	y2, m2, d2 := ts2.Date()
 
@@ -164,16 +170,13 @@ func dateDiff(timePart string, ts1, ts2 time.Time) (*Value, error) {
 
 		return FromInt(int64(m2 - m1)), nil
 	case timePartDay:
-		return FromInt(int64(duration / (24 * time.Hour))), nil
+		return FromInt(seconds / (24 * 60 * 60)), nil
 	case timePartHour:
-		hours := duration / time.Hour
-		return FromInt(int64(hours)), nil
+		return FromInt(seconds / (60 * 60)), nil
 	case timePartMinute:
-		minutes := duration / time.Minute
-		return FromInt(int64(minutes)), nil
+		return FromInt(seconds / 60), nil
 	case timePartSecond:
-		seconds := duration / time.Second
-		return FromInt(int64(seconds)), nil
+		return FromInt(seconds), nil
 	default:
 	}
 	return nil, errNotImplemented
