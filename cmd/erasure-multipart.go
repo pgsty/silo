@@ -1138,6 +1138,7 @@ func (er erasureObjects) ListObjectParts(ctx context.Context, bucket, object, up
 	result.UploadID = uploadID
 	result.MaxParts = maxParts
 	result.PartNumberMarker = partNumberMarker
+	result.StorageClass = fi.Metadata[xhttp.AmzStorageClass]
 	result.UserDefined = cloneMSS(fi.Metadata)
 	result.ChecksumAlgorithm = fi.Metadata[hash.MinIOMultipartChecksum]
 	result.ChecksumType = fi.Metadata[hash.MinIOMultipartChecksumType]
@@ -1166,22 +1167,14 @@ func (er erasureObjects) ListObjectParts(ctx context.Context, bucket, object, up
 		return result, nil
 	}
 
-	start := objectPartIndexNums(partNums, partNumberMarker)
-	if partNumberMarker > 0 && start == -1 {
-		// Marker not present among what is present on the
-		// server, we return an empty list.
+	// The marker is an exclusive lower bound. Uploads can have gaps.
+	start := sort.Search(len(partNums), func(i int) bool {
+		return partNums[i] > partNumberMarker
+	})
+	if start == len(partNums) {
 		return result, nil
 	}
-
-	if partNumberMarker > 0 && start != -1 {
-		if start+1 >= len(partNums) {
-			// Marker indicates that we are the end
-			// of the list, so we simply return empty
-			return result, nil
-		}
-
-		partNums = partNums[start+1:]
-	}
+	partNums = partNums[start:]
 
 	result.Parts = make([]PartInfo, 0, len(partNums))
 	partMetaPaths := make([]string, len(partNums))

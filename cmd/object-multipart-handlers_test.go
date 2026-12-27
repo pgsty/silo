@@ -29,7 +29,53 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/config/storageclass"
+	xhttp "github.com/minio/minio/internal/http"
 )
+
+func TestAPIListObjectPartsStorageClass(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"NewMultipart", "ListObjectParts"},
+		objAPITest: func(_ ObjectLayer, instanceType, bucket string, router http.Handler, credentials auth.Credentials, t *testing.T) {
+			request := func(method, url string, headers map[string]string, out any) {
+				t.Helper()
+				req, err := newTestSignedRequestV4(method, url, 0, nil, credentials.AccessKey, credentials.SecretKey, headers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s: %s %s: HTTP %d: %s", instanceType, method, url, rec.Code, rec.Body)
+				}
+				if err := xml.Unmarshal(rec.Body.Bytes(), out); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, tc := range []struct {
+				key     string
+				headers map[string]string
+				want    string
+			}{
+				{"default", nil, storageclass.STANDARD},
+				{"reduced", map[string]string{xhttp.AmzStorageClass: storageclass.RRS}, storageclass.RRS},
+			} {
+				var upload InitiateMultipartUploadResponse
+				request(http.MethodPost, getNewMultipartURL("", bucket, tc.key), tc.headers, &upload)
+
+				// The storage class is known even before the first part arrives.
+				var parts ListPartsResponse
+				request(http.MethodGet, getListMultipartURLWithParams("", bucket, tc.key, upload.UploadID, "1", "", ""), nil, &parts)
+				if parts.StorageClass != tc.want {
+					t.Errorf("%s: ListParts for %s returned storage class %q, want %q", instanceType, tc.key, parts.StorageClass, tc.want)
+				}
+			}
+		},
+	})
+}
 
 func TestValidateCompletePartNumbers(t *testing.T) {
 	for _, tc := range []struct {

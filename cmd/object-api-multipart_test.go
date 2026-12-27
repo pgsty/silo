@@ -24,6 +24,7 @@ import (
 	"math/rand"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1767,6 +1768,56 @@ func testListObjectPartsDiskNotFound(obj ObjectLayer, instanceType string, disks
 			}
 		}
 	}
+}
+
+// A part-number-marker is an exclusive lower bound, even when the
+// corresponding part has not yet been uploaded.
+func TestListObjectPartsSparseMarker(t *testing.T) {
+	ExecObjectLayerTest(t, func(obj ObjectLayer, instanceType string, t TestErrHandler) {
+		ctx := t.Context()
+		const bucket, object = "sparse-parts", "parts.bin"
+		if err := obj.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		upload, err := obj.NewMultipartUpload(ctx, bucket, object, ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, number := range []int{1, 3, 5} {
+			reader := mustGetPutObjReader(t, strings.NewReader("part"), 4, "", "")
+			if _, err := obj.PutObjectPart(ctx, bucket, object, upload.UploadID, number, reader, ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, tc := range []struct {
+			marker, limit int
+			want          []int
+			next          int
+		}{
+			{2, 2, []int{3, 5}, 0},
+			{2, 1, []int{3}, 3},
+			{3, 1, []int{5}, 0},
+			{4, 1, []int{5}, 0},
+			{5, 1, nil, 0},
+			{6, 1, nil, 0},
+		} {
+			page, err := obj.ListObjectParts(ctx, bucket, object, upload.UploadID, tc.marker, tc.limit, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int
+			for _, part := range page.Parts {
+				got = append(got, part.PartNumber)
+			}
+			if !slices.Equal(got, tc.want) || page.PartNumberMarker != tc.marker ||
+				page.IsTruncated != (tc.next != 0) || page.NextPartNumberMarker != tc.next {
+				t.Errorf("%s: marker %d, limit %d: got parts %v, marker %d, truncated %t, next %d; want parts %v, marker %d, truncated %t, next %d",
+					instanceType, tc.marker, tc.limit, got, page.PartNumberMarker, page.IsTruncated, page.NextPartNumberMarker,
+					tc.want, tc.marker, tc.next != 0, tc.next)
+			}
+		}
+	})
 }
 
 // Wrapper for calling TestListObjectParts tests for both Erasure multiple disks and single node setup.

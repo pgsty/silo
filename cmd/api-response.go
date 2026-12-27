@@ -865,7 +865,10 @@ func generateListPartsResponse(partsInfo ListPartsInfo, encodingType string) Lis
 	listPartsResponse.Bucket = partsInfo.Bucket
 	listPartsResponse.Key = s3EncodeName(partsInfo.Object, encodingType)
 	listPartsResponse.UploadID = partsInfo.UploadID
-	listPartsResponse.StorageClass = globalMinioDefaultStorageClass
+	listPartsResponse.StorageClass = partsInfo.StorageClass
+	if listPartsResponse.StorageClass == "" {
+		listPartsResponse.StorageClass = globalMinioDefaultStorageClass
+	}
 
 	// Dumb values not meaningful
 	listPartsResponse.Initiator = Initiator{
