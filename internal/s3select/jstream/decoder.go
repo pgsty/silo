@@ -222,7 +222,7 @@ func (d *Decoder) decode() {
 		recent = make([]int, cap(d.metaCh)+1)
 	}
 	d.skipSpaces()
-	for d.remaining() > 0 {
+	for !d.eof {
 		before := d.valueCount
 		_, err := d.emitAny()
 		if err != nil {
@@ -240,13 +240,13 @@ func (d *Decoder) decode() {
 }
 
 func (d *Decoder) emitAny() (any, error) {
-	if d.pos >= atomic.LoadInt64(&d.end) {
+	if d.eof {
 		return nil, d.mkError(ErrUnexpectedEOF)
 	}
 	offset := d.pos - 1
 	i, t, err := d.any()
-	// Never publish a partial record when the value limit stops decoding.
-	if d.willEmit() && err != ErrMaxValues {
+	// A partial record could satisfy LIMIT and hide the decoding error.
+	if err == nil && d.willEmit() {
 		d.metaCh <- &MetaValue{
 			Offset:    int(offset),
 			Length:    int(d.pos - offset),
@@ -468,9 +468,6 @@ func (d *Decoder) number() (float64, error) {
 		d.scratch.add(c)
 
 		for {
-			if d.remaining() == 0 {
-				return 0, d.mkError(ErrUnexpectedEOF)
-			}
 			if c = d.next(); c < '0' || c > '9' {
 				break
 			}
@@ -489,11 +486,15 @@ func (d *Decoder) number() (float64, error) {
 			if c = d.next(); c < '0' || c > '9' {
 				return 0, d.mkError(ErrSyntax, "in exponent of numeric literal")
 			}
-			d.scratch.add(c)
 		}
 		for ; c >= '0' && c <= '9'; c = d.next() {
 			d.scratch.add(c)
 		}
+	}
+
+	// A failed read can leave a valid prefix of a longer number.
+	if d.eof && d.readerErr != nil {
+		return 0, d.mkError(ErrUnexpectedEOF)
 	}
 
 	if isFloat {
@@ -733,7 +734,7 @@ out:
 
 // returns the next char after white spaces
 func (d *Decoder) skipSpaces() byte {
-	for d.pos < atomic.LoadInt64(&d.end) {
+	for !d.eof {
 		switch c := d.next(); c {
 		case '\n':
 			d.lineStart = d.pos
@@ -756,6 +757,9 @@ func (d *Decoder) mkError(err DecoderError, context ...string) error {
 	err.atChar = d.cur()
 	err.pos[0] = d.lineNo + 1
 	err.pos[1] = int(d.pos - d.lineStart)
-	err.readerErr = d.readerErr
+	// The prefetch goroutine publishes readerErr before setting end.
+	if atomic.LoadInt64(&d.end) != maxInt {
+		err.readerErr = d.readerErr
+	}
 	return err
 }
