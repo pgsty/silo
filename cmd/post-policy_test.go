@@ -1681,3 +1681,123 @@ func newPostRequestV4(endPoint, bucketName, objectName string, objData []byte, a
 	policy := buildGenericPolicy(t, accessKey, region, bucketName, objectName, false)
 	return newPostRequestV4Generic(endPoint, bucketName, objectName, objData, accessKey, secretKey, region, t, policy, nil, false, false, false)
 }
+
+func TestPostPolicyEncryptedUploadETag(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy", "HeadObject"},
+		wrapDisk:   func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: testPostPolicyEncryptedUploadETag,
+	})
+}
+
+func testPostPolicyEncryptedUploadETag(_ ObjectLayer, instanceType, bucketName string, apiRouter http.Handler,
+	credentials auth.Credentials, t *testing.T,
+) {
+	oldKMS, oldTLS := GlobalKMS, globalIsTLS
+	GlobalKMS, globalIsTLS = kms.NewStub("post-etag-key"), true
+	defer func() { GlobalKMS, globalIsTLS = oldKMS, oldTLS }()
+
+	data := []byte("daily report")
+	ssecHeaders := ssecTestHeaders(0x37)
+	upload := func(t *testing.T, prefix string, fields map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		now := UTCNow()
+		var form struct {
+			Expiration string `json:"expiration"`
+			Conditions []any  `json:"conditions"`
+		}
+		if err := json.Unmarshal(buildGenericPolicy(now, credentials.AccessKey, globalMinioDefaultRegion, bucketName, prefix, false), &form); err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range fields {
+			form.Conditions = append(form.Conditions, []string{"eq", "$" + strings.ToLower(name), value})
+		}
+		signed, err := json.Marshal(form)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := newPostRequestV4Generic("", bucketName, prefix, data, credentials.AccessKey, credentials.SecretKey,
+			globalMinioDefaultRegion, now, signed, fields, false, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		apiRouter.ServeHTTP(rec, req)
+		return rec
+	}
+	headETag := func(t *testing.T, prefix string, headers map[string]string) string {
+		t.Helper()
+		rec := attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodHead,
+			getHeadObjectURL("", bucketName, prefix+"/upload.txt"), nil, headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: HEAD returned %d", instanceType, rec.Code)
+		}
+		return rec.Header()[xhttp.ETag][0]
+	}
+
+	for _, tc := range []struct {
+		name          string
+		fields        map[string]string
+		headHeaders   map[string]string
+		bucketDefault bool
+	}{
+		{name: "plain"},
+		{name: "sse-s3", fields: map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionAES}},
+		{name: "sse-kms", fields: map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionKMS}},
+		{name: "sse-c", fields: ssecHeaders, headHeaders: ssecHeaders},
+		{name: "bucket-default", bucketDefault: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.bucketDefault {
+				const config = `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`
+				if _, err := globalBucketMetadataSys.Update(t.Context(), bucketName, bucketSSEConfig, []byte(config)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			fields := maps.Clone(tc.fields)
+			if fields == nil {
+				fields = make(map[string]string)
+			}
+			fields["success_action_status"] = "201"
+			prefix := "created-" + tc.name
+			rec := upload(t, prefix, fields)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("%s: upload returned %d: %s", instanceType, rec.Code, rec.Body)
+			}
+			var response PostResponse
+			if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			want := headETag(t, prefix, tc.headHeaders)
+			if got := rec.Header()[xhttp.ETag][0]; got != want {
+				t.Errorf("%s: ETag header = %s, want %s", instanceType, got, want)
+			}
+			if response.ETag != want {
+				t.Errorf("%s: PostResponse ETag = %s, want %s", instanceType, response.ETag, want)
+			}
+			if response.Bucket != bucketName || response.Key != prefix+"/upload.txt" {
+				t.Errorf("%s: PostResponse names %s/%s", instanceType, response.Bucket, response.Key)
+			}
+
+			delete(fields, "success_action_status")
+			fields["success_action_redirect"] = "https://example.com/done?from=form"
+			prefix = "redirected-" + tc.name
+			rec = upload(t, prefix, fields)
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("%s: redirected upload returned %d: %s", instanceType, rec.Code, rec.Body)
+			}
+			location, err := url.Parse(rec.Header().Get(xhttp.Location))
+			if err != nil {
+				t.Fatal(err)
+			}
+			query := location.Query()
+			if got, want := query.Get("etag"), headETag(t, prefix, tc.headHeaders); got != want {
+				t.Errorf("%s: redirect etag = %s, want %s", instanceType, got, want)
+			}
+			if query.Get("from") != "form" || query.Get("bucket") != bucketName || query.Get("key") != prefix+"/upload.txt" {
+				t.Errorf("%s: redirect query = %v", instanceType, query)
+			}
+		})
+	}
+}
