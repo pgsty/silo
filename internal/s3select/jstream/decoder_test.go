@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -131,6 +132,47 @@ func TestDecoderFlat(t *testing.T) {
 
 	if err := decoder.Err(); err != nil {
 		t.Fatalf("decoder error: %s", err)
+	}
+}
+
+func TestDecoderExponents(t *testing.T) {
+	for _, input := range []string{
+		"1e-7", "1e-07", "1.5e-10", "-1.5e-10", "1e+21", "1E+21", "1E-7", "2.5e+3", "6.02214076e+23",
+		"1.7976931348623157e+308", "2.2250738585072014e-308", "0e+0", "1e-0", "1e7", "1.5E10", "0.000001", "-3.25",
+	} {
+		t.Run(input, func(t *testing.T) {
+			want, err := strconv.ParseFloat(input, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoder := NewDecoder(mkReader("["+input+", "+input+"]"), 1)
+			count := 0
+			for mv := range decoder.Stream() {
+				count++
+				if mv.ValueType != Number || mv.Value != want {
+					t.Errorf("got %v (%v), want %v", mv.Value, mv.ValueType, want)
+				}
+			}
+			if err := decoder.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if count != 2 {
+				t.Fatalf("got %d values, want 2", count)
+			}
+		})
+	}
+}
+
+func TestDecoderRejectsEmptyExponents(t *testing.T) {
+	for _, input := range []string{"1e", "1e+", "1e-", "1e-x", "1e+-7"} {
+		t.Run(input, func(t *testing.T) {
+			decoder := NewDecoder(mkReader("["+input+"]"), 1)
+			for range decoder.Stream() {
+			}
+			if decoder.Err() == nil {
+				t.Fatal("want an error")
+			}
+		})
 	}
 }
 

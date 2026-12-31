@@ -474,6 +474,50 @@ func TestEvaluatePreservesSelectErrorEvents(t *testing.T) {
 	}
 }
 
+func TestSelectSignedExponents(t *testing.T) {
+	const records = `{"id":"a","v":1e-7}
+{"id":"b","v":1.5E-10}
+{"id":"c","v":6.02214076e+23}
+{"id":"d","v":2.5e3}
+`
+	const want = `{"id":"a","v":1e-7}
+{"id":"b","v":1.5e-10}
+{"id":"c","v":6.02214076e+23}
+{"id":"d","v":2500}`
+	tests := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"whole record", "SELECT * FROM S3Object s", want},
+		{"fields", "SELECT s.id, s.v FROM S3Object s", want},
+		{"small value", "SELECT s.id FROM S3Object s WHERE s.v > 0.00000005 AND s.v < 1", `{"id":"a"}`},
+		{"large value", "SELECT s.id FROM S3Object s WHERE s.v > 10000 AND s.v < 1000000000000000000000000", `{"id":"c"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization>%s</OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), `<JSON><Type>LINES</Type></JSON>`, `<JSON></JSON>`)
+			got, err := evaluateSelectForTest(t, request, []byte(records))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
 func TestJSONQueries(t *testing.T) {
 	input := `{"id": 0,"title": "Test Record","desc": "Some text","synonyms": ["foo", "bar", "whatever"]}
 	{"id": 1,"title": "Second Record","desc": "another text","synonyms": ["some", "synonym", "value"]}

@@ -489,7 +489,6 @@ func (d *Decoder) number() (float64, error) {
 			if c = d.next(); c < '0' || c > '9' {
 				return 0, d.mkError(ErrSyntax, "in exponent of numeric literal")
 			}
-			d.scratch.add(c)
 		}
 		for ; c >= '0' && c <= '9'; c = d.next() {
 			d.scratch.add(c)
