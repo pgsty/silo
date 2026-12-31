@@ -408,6 +408,7 @@ const (
 	opGte   = ">="
 	opEq    = "="
 	opIneq  = "!="
+	opNeq   = "<>"
 	opIs    = "IS"
 	opIsNot = "ISNOT"
 )
@@ -483,6 +484,8 @@ func (v *Value) compareOp(op string, a *Value) (res bool, err error) {
 			return !v.IsMissing(), nil
 		}
 		// Forward to not equal.
+		op = opIneq
+	case opNeq:
 		op = opIneq
 	default:
 	}
@@ -858,7 +861,7 @@ func inferTypeAsString(v *Value) {
 
 func isValidComparisonOperator(op string) bool {
 	switch op {
-	case opLt, opLte, opGt, opGte, opEq, opIneq, opIs, opIsNot:
+	case opLt, opLte, opGt, opGte, opEq, opIneq, opNeq, opIs, opIsNot:
 	default:
 		return false
 	}
