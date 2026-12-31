@@ -26,6 +26,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
@@ -36,6 +37,7 @@ import (
 	"net/url"
 	"path"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -4668,4 +4670,174 @@ func testAPIListObjectPartsHandler(obj ObjectLayer, instanceType, bucketName str
 	// execute the object layer set to `nil` test.
 	// `ExecObjectLayerAPINilTest` sets the Object Layer to `nil` and calls the handler.
 	ExecObjectLayerAPINilTest(t, nilBucket, nilObject, instanceType, apiRouter, nilReq)
+}
+
+func TestAPIGetObjectPartNumberGaps(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPIGetObjectPartNumberGaps})
+}
+
+func testAPIGetObjectPartNumberGaps(_ ObjectLayer, instanceType, bucketName string, apiRouter http.Handler,
+	credentials auth.Credentials, t *testing.T,
+) {
+	previousTLS := globalIsTLS
+	globalIsTLS = true
+	defer func() { globalIsTLS = previousTLS }()
+	enableAttributesPartsCompression(t)
+
+	bodies := [][]byte{
+		bytes.Repeat([]byte("abcd"), 5*1024*1024/4),
+		bytes.Repeat([]byte("efghi"), 1024*1024+1),
+		bytes.Repeat([]byte("xyz"), 101),
+	}
+	checksums := make([]string, len(bodies))
+	for i, body := range bodies {
+		checksums[i] = minhash.NewChecksumFromData(minhash.ChecksumCRC32C, body).Encoded
+	}
+
+	for _, variant := range []struct {
+		name, extension string
+		headers         map[string]string
+	}{
+		{name: "plain", extension: ".bin"},
+		{name: "compressed", extension: ".txt"},
+		{name: "ssec", extension: ".bin", headers: ssecTestHeaders(0x21)},
+	} {
+		for _, numbers := range [][]int{{1, 2, 3}, {1, 3, 7}, {2, 3, 4}, {3, 5, 10000}, {10000}} {
+			t.Run(fmt.Sprintf("%s/%v", variant.name, numbers), func(t *testing.T) {
+				object := fmt.Sprintf("gaps-%s-%d-%d%s", variant.name, numbers[0], numbers[len(numbers)-1], variant.extension)
+				with := func(extra map[string]string) map[string]string {
+					headers := maps.Clone(variant.headers)
+					if headers == nil {
+						headers = make(map[string]string)
+					}
+					maps.Copy(headers, extra)
+					return headers
+				}
+
+				rec := attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodPost,
+					getNewMultipartURL("", bucketName, object), nil, with(map[string]string{xhttp.AmzChecksumAlgo: "CRC32C"}))
+				var upload InitiateMultipartUploadResponse
+				if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &upload) != nil {
+					t.Fatalf("%s: initiate: %d %s", instanceType, rec.Code, rec.Body)
+				}
+				var complete CompleteMultipartUpload
+				var total int
+				parts := bodies[:len(numbers)]
+				for i, body := range parts {
+					total += len(body)
+					rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodPut,
+						getPutObjectPartURL("", bucketName, object, upload.UploadID, strconv.Itoa(numbers[i])), body,
+						with(map[string]string{xhttp.AmzChecksumCRC32C: checksums[i]}))
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s: part %d: %d %s", instanceType, numbers[i], rec.Code, rec.Body)
+					}
+					complete.Parts = append(complete.Parts, CompletePart{
+						PartNumber: numbers[i], ETag: rec.Header()[xhttp.ETag][0], ChecksumCRC32C: checksums[i],
+					})
+				}
+				completeBody, err := xml.Marshal(complete)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodPost,
+					getCompleteMultipartUploadURL("", bucketName, object, upload.UploadID), completeBody, with(nil))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s: complete: %d %s", instanceType, rec.Code, rec.Body)
+				}
+
+				var start int
+				for i, body := range parts {
+					wantRange := fmt.Sprintf("bytes %d-%d/%d", start, start+len(body)-1, total)
+					start += len(body)
+					for _, method := range []string{http.MethodHead, http.MethodGet} {
+						rec = attributesPartsSignedRequest(t, apiRouter, credentials, method,
+							getGetObjectURL("", bucketName, object)+"?partNumber="+strconv.Itoa(numbers[i]), nil,
+							with(map[string]string{xhttp.AmzChecksumMode: "ENABLED"}))
+						if rec.Code != http.StatusPartialContent {
+							t.Errorf("%s: %s part %d: status %d", instanceType, method, numbers[i], rec.Code)
+							continue
+						}
+						if got := rec.Header().Get(xhttp.ContentRange); got != wantRange {
+							t.Errorf("%s: %s part %d: Content-Range %q, want %q", instanceType, method, numbers[i], got, wantRange)
+						}
+						if got := rec.Header().Get(xhttp.ContentLength); got != strconv.Itoa(len(body)) {
+							t.Errorf("%s: %s part %d: Content-Length %s, want %d", instanceType, method, numbers[i], got, len(body))
+						}
+						if got := rec.Header().Get(xhttp.AmzChecksumCRC32C); got != checksums[i] {
+							t.Errorf("%s: %s part %d: checksum %q, want %q", instanceType, method, numbers[i], got, checksums[i])
+						}
+						if method == http.MethodGet && !bytes.Equal(rec.Body.Bytes(), body) {
+							t.Errorf("%s: GET part %d returned %d bytes of other data", instanceType, numbers[i], rec.Body.Len())
+						}
+					}
+				}
+
+				for _, number := range []int{1, 2, 4, 6, 9999} {
+					if slices.Contains(numbers, number) {
+						continue
+					}
+					target := getGetObjectURL("", bucketName, object) + "?partNumber=" + strconv.Itoa(number)
+					rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodHead, target, nil, with(nil))
+					if rec.Code != http.StatusRequestedRangeNotSatisfiable {
+						t.Errorf("%s: HEAD missing part %d: status %d", instanceType, number, rec.Code)
+					}
+					rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodGet, target, nil, with(nil))
+					if want := errorCodes[ErrInvalidPartNumber]; rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+						t.Errorf("%s: GET missing part %d: status %d", instanceType, number, rec.Code)
+					}
+				}
+			})
+		}
+	}
+
+	for name, body := range map[string][]byte{"single": []byte("data"), "empty": nil} {
+		checksum := mustChecksum(t, minhash.ChecksumCRC32C, body)
+		if rec := attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodPut,
+			getPutObjectURL("", bucketName, name), body, map[string]string{xhttp.AmzChecksumCRC32C: checksum}); rec.Code != http.StatusOK {
+			t.Fatalf("%s: put %s: %d", instanceType, name, rec.Code)
+		}
+		for _, method := range []string{http.MethodHead, http.MethodGet} {
+			rec := attributesPartsSignedRequest(t, apiRouter, credentials, method,
+				getGetObjectURL("", bucketName, name)+"?partNumber=1", nil, map[string]string{xhttp.AmzChecksumMode: "ENABLED"})
+			if rec.Code != http.StatusPartialContent || (method == http.MethodGet && !bytes.Equal(rec.Body.Bytes(), body)) {
+				t.Errorf("%s: %s part 1 of %s object: status %d, %d bytes", instanceType, method, name, rec.Code, rec.Body.Len())
+			}
+			if got := rec.Header().Get(xhttp.AmzChecksumCRC32C); got != checksum {
+				t.Errorf("%s: %s part 1 of %s object: checksum %q, want %q", instanceType, method, name, got, checksum)
+			}
+		}
+	}
+}
+
+func TestMissingPartChecksum(t *testing.T) {
+	fi := checksumTestObject(t, minhash.ChecksumCRC32C, false, []byte("first"), []byte("second"))
+	fi.Parts[1].Number = 3
+	oi := fi.ToObjectInfo("bucket", "object", false)
+	if cs, _ := oi.decryptChecksums(2, nil); len(cs) != 0 {
+		t.Errorf("missing part 2 returned a checksum for part 3: %v", cs)
+	}
+
+	fi = checksumTestObject(t, minhash.ChecksumCRC32C, false, []byte("onetwo"))
+	fi.Parts = []ObjectPartInfo{{Number: 1, Size: 3, ActualSize: 3}, {Number: 2, Size: 3, ActualSize: 3}}
+	oi = fi.ToObjectInfo("bucket", "object", false)
+	if cs, _ := oi.decryptChecksums(1, nil); len(cs) != 0 {
+		t.Errorf("first storage fragment returned the whole-object checksum: %v", cs)
+	}
+}
+
+func TestPartNumberToRangeSpecMissingPart(t *testing.T) {
+	oi := ObjectInfo{Size: 30, Parts: []ObjectPartInfo{
+		{Number: 2, Size: 10, ActualSize: 10}, {Number: 5, Size: 20, ActualSize: 20},
+	}}
+	for _, number := range []int{1, 3, 4, 6} {
+		if rs, err := partNumberToRangeSpec(oi, number); !errors.Is(err, errInvalidRange) {
+			t.Errorf("part %d: range %+v, error %v", number, rs, err)
+		}
+	}
+	for number, want := range map[int]HTTPRangeSpec{2: {Start: 0, End: 9}, 5: {Start: 10, End: 29}} {
+		if rs, err := partNumberToRangeSpec(oi, number); err != nil || rs == nil || *rs != want {
+			t.Errorf("part %d: range %+v, error %v, want %+v", number, rs, err, want)
+		}
+	}
 }
