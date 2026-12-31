@@ -308,9 +308,9 @@ func checkPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Requ
 
 	// If-None-Match : Return the object only if its entity tag (ETag) is different from the
 	// one specified otherwise, return a 304 (not modified).
-	ifNoneMatchETagHeader := r.Header.Get(xhttp.IfNoneMatch)
+	ifNoneMatchETagHeader := strings.Join(r.Header.Values(xhttp.IfNoneMatch), ",")
 	if ifNoneMatchETagHeader != "" {
-		if isETagEqual(objInfo.ETag, ifNoneMatchETagHeader) {
+		if matchesETagList(objInfo.ETag, ifNoneMatchETagHeader, true) {
 			// Do not care If-Modified-Since, Because:
 			// 1. If If-Modified-Since condition evaluates to true.
 			//  If both of the If-None-Match and If-Modified-Since headers are present in the request as follows:
@@ -342,9 +342,9 @@ func checkPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Requ
 
 	// If-Match : Return the object only if its entity tag (ETag) is the same as the one specified;
 	// otherwise return a 412 (precondition failed).
-	ifMatchETagHeader := r.Header.Get(xhttp.IfMatch)
+	ifMatchETagHeader := strings.Join(r.Header.Values(xhttp.IfMatch), ",")
 	if ifMatchETagHeader != "" {
-		if !isETagEqual(objInfo.ETag, ifMatchETagHeader) {
+		if !matchesETagList(objInfo.ETag, ifMatchETagHeader, false) {
 			// If the object ETag does not match with the specified ETag.
 			writeHeadersPrecondition(w, objInfo)
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
@@ -412,6 +412,33 @@ func isETagEqual(left, right string) bool {
 		return true
 	}
 	return canonicalizeETag(left) == canonicalizeETag(right)
+}
+
+func matchesETagList(etag, header string, weakComparison bool) bool {
+	if isETagEqual(etag, header) {
+		return true
+	}
+	etag = canonicalizeETag(etag)
+	for {
+		header = strings.TrimLeft(header, " \t,")
+		if header == "" {
+			return false
+		}
+		value, weak := strings.CutPrefix(header, "W/")
+		var candidate string
+		if quoted, ok := strings.CutPrefix(value, `"`); ok {
+			candidate, header, ok = strings.Cut(quoted, `"`)
+			if !ok {
+				return false
+			}
+		} else {
+			candidate, header, _ = strings.Cut(value, ",")
+			candidate = strings.TrimSpace(candidate)
+		}
+		if candidate == etag && (weakComparison || !weak) {
+			return true
+		}
+	}
 }
 
 // setPutObjHeaders sets all the necessary headers returned back
