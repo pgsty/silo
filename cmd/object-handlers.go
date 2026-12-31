@@ -2127,6 +2127,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
+	if !srcInfo.Expires.IsZero() && !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) {
+		srcInfo.UserDefined["expires"] = srcInfo.ExpiresStr()
+	}
 
 	objTags := srcInfo.UserTags
 	// If x-amz-tagging-directive header is REPLACE, get passed tags.
