@@ -219,7 +219,12 @@ func (e *Like) evalLikeNode(r Record, arg *Value, tableAlias string) (*Value, er
 			return nil, errLikeInvalidInputs(err)
 		}
 
-		if len([]rune(escapeStr)) > 1 {
+		switch runes := []rune(escapeStr); len(runes) {
+		case 0:
+			// An empty escape disables escaping.
+		case 1:
+			escape = runes[0]
+		default:
 			err := errLikeInvalidEscape
 			return nil, errLikeInvalidInputs(err)
 		}

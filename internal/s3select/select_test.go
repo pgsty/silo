@@ -488,6 +488,61 @@ func TestJSONQueries(t *testing.T) {
 		withJSON   string // Override JSON input
 	}{
 		{
+			name:  "like-escape-underscore",
+			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE 'a!_b' ESCAPE '!'`,
+			withJSON: `{"id":1,"title":"a_b"}
+{"id":2,"title":"a!xb"}`,
+			wantResult: `{"id":1}`,
+		},
+		{
+			name:  "not-like-escape-percent",
+			query: `SELECT s.id FROM S3Object s WHERE s.title NOT LIKE 'a!%b' ESCAPE '!'`,
+			withJSON: `{"id":1,"title":"a%b"}
+{"id":2,"title":"a!xb"}`,
+			wantResult: `{"id":2}`,
+		},
+		{
+			name:  "like-retry-after-percent",
+			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE '%a_b'`,
+			withJSON: `{"id":1,"title":"axayb"}
+{"id":2,"title":"axaybc"}`,
+			wantResult: `{"id":1}`,
+		},
+		{
+			name:  "like-retry-escaped-underscore",
+			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE '%!__b' ESCAPE '!'`,
+			withJSON: `{"id":1,"title":"_x_yb"}
+{"id":2,"title":"_yb"}
+{"id":3,"title":"ayb"}`,
+			wantResult: `{"id":1}
+{"id":2}`,
+		},
+		{
+			name:       "like-escape-unicode",
+			query:      `SELECT s.id FROM S3Object s WHERE s.title LIKE 'a§_b' ESCAPE '§'`,
+			withJSON:   `{"id":1,"title":"a_b"}`,
+			wantResult: `{"id":1}`,
+		},
+		{
+			name:       "like-escape-after-unicode",
+			query:      `SELECT s.id FROM S3Object s WHERE s.title LIKE 'é!_' ESCAPE '!'`,
+			withJSON:   `{"id":1,"title":"é_"}`,
+			wantResult: `{"id":1}`,
+		},
+		{
+			name:  "like-escape-wildcard",
+			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE 'a%_b' ESCAPE '%'`,
+			withJSON: `{"id":1,"title":"a_b"}
+{"id":2,"title":"axb"}`,
+			wantResult: `{"id":1}`,
+		},
+		{
+			name:       "like-no-escape",
+			query:      `SELECT s.id FROM S3Object s WHERE s.title LIKE 'a!_b'`,
+			withJSON:   `{"id":1,"title":"a!xb"}`,
+			wantResult: `{"id":1}`,
+		},
+		{
 			name:       "select-in-array-full",
 			query:      `SELECT * from s3object s WHERE 'bar' IN s.synonyms[*]`,
 			wantResult: `{"id":0,"title":"Test Record","desc":"Some text","synonyms":["foo","bar","whatever"]}`,
@@ -969,6 +1024,27 @@ func TestJSONQueries(t *testing.T) {
 			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu", "Address": "Templestowe", "Car": "Jeep" }, { "Id": 2, "Name": "Ben Mostafa", "Address": "Las Vegas", "Car": "Mustang" }, { "Id": 3, "Name": "Rohan Wood", "Address": "Wooddon", "Car": "VW" } ] }`,
 		},
 		{
+			name:  "nullif-number",
+			query: `SELECT NULLIF(s.id, 0) AS n FROM S3Object s LIMIT 2`,
+			wantResult: `{"n":null}
+{"n":1}`,
+		},
+		{
+			name:       "nullif-mixed-numbers",
+			query:      `SELECT NULLIF(1, 1.0) AS n FROM S3Object LIMIT 1`,
+			wantResult: `{"n":null}`,
+		},
+		{
+			name:       "nullif-string-filter",
+			query:      `SELECT s.id FROM S3Object s WHERE NULLIF(s.title, 'Test Record') IS NULL`,
+			wantResult: `{"id":0}`,
+		},
+		{
+			name:       "nullif-null-arguments",
+			query:      `SELECT NULLIF(NULL, 7) AS a, NULLIF(7, NULL) AS b FROM S3Object LIMIT 1`,
+			wantResult: `{"a":null,"b":7}`,
+		},
+		{
 			name:       "lower-case-is",
 			query:      `select * from s3object[*] as s where s.request.header['User-Agent'] is not null`,
 			wantResult: `{"request":{"uri":"/1","header":{"User-Agent":"test"}}}`,
@@ -1287,6 +1363,12 @@ func TestCSVQueries2(t *testing.T) {
 			wantResult: `{"id":"2","time":"2017-01-02T03:04Z","num":"-5","num2":" 0.765111","text":""}`,
 		},
 		{
+			name:       "like-escape-character",
+			input:      []byte("id,title\n1,pay!now\n2,pay!!now\n"),
+			query:      `SELECT id FROM S3Object s WHERE title LIKE 'pay!!now' ESCAPE '!'`,
+			wantResult: `{"id":"1"}`,
+		},
+		{
 			name:       "select-text-convert",
 			input:      testInput,
 			query:      `SELECT CAST(text AS STRING) AS text from s3object s WHERE id = 1`,
@@ -1339,6 +1421,13 @@ func TestCSVQueries2(t *testing.T) {
 			input:      testInput,
 			query:      `SELECT _1 as first, s._100 from s3object s LIMIT 1`,
 			wantResult: `{"first":"1","_100":null}`,
+		},
+		{
+			name:  "nullif-empty-string",
+			input: testInput,
+			query: `SELECT NULLIF(text, '') AS cleaned FROM S3Object s`,
+			wantResult: `{"cleaned":"a text, with comma"}
+{"cleaned":null}`,
 		},
 		{
 			name:       "select-is_null_noresults",
