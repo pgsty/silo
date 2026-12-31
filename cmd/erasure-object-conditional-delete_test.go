@@ -120,7 +120,6 @@ func TestDeleteObjectConditionalWithReadQuorumFailure(t *testing.T) {
 	defer removeRoots(fsDirs)
 
 	z := obj.(*erasureServerPools)
-	xl := z.serverPools[0].sets[0]
 
 	bucket := "test-bucket"
 	object := "test-object"
@@ -141,16 +140,8 @@ func TestDeleteObjectConditionalWithReadQuorumFailure(t *testing.T) {
 	}
 	existingETag := objInfo.ETag
 
-	// Simulate read-quorum loss by taking 8 of 16 disks offline (EC 8+8).
-	erasureDisks := xl.getDisks()
-	z.serverPools[0].erasureDisksMu.Lock()
-	xl.getDisks = func() []StorageAPI {
-		for i := range erasureDisks[:8] {
-			erasureDisks[i] = nil
-		}
-		return erasureDisks
-	}
-	z.serverPools[0].erasureDisksMu.Unlock()
+	// Take half the drives offline using the same locked disk view as healing.
+	defer offlineDrives(z, 0, 0, 1, 2, 3, 4, 5, 6, 7)()
 
 	// Even with the correct ETag we must not delete: the current state (hence the
 	// ETag) cannot be verified under read-quorum loss.
