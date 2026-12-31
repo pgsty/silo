@@ -31,9 +31,6 @@ type Filter struct {
 	Prefix  string
 	And     And
 	Tag     Tag
-
-	// Caching tags, only once
-	cachedTags map[string]string
 }
 
 // IsEmpty returns true if filter is not set
@@ -94,21 +91,9 @@ func (f Filter) Validate() error {
 	return nil
 }
 
-// TestTags tests if the object tags satisfy the Filter tags requirement,
-// it returns true if there is no tags in the underlying Filter.
+// TestTags reports whether every tag required by the filter matches the object.
 func (f *Filter) TestTags(userTags string) bool {
-	if f.cachedTags == nil {
-		cached := make(map[string]string)
-		for _, t := range append(f.And.Tags, f.Tag) {
-			if !t.IsEmpty() {
-				cached[t.Key] = t.Value
-			}
-		}
-		f.cachedTags = cached
-	}
-
-	// This filter does not have any tags, always return true
-	if len(f.cachedTags) == 0 {
+	if f.Tag.IsEmpty() && len(f.And.Tags) == 0 {
 		return true
 	}
 
@@ -118,21 +103,15 @@ func (f *Filter) TestTags(userTags string) bool {
 	}
 
 	tagsMap := parsedTags.ToMap()
-
-	// This filter has tags configured but this object
-	// does not have any tag, skip this object
-	if len(tagsMap) == 0 {
-		return false
+	matches := func(tag Tag) bool {
+		v, ok := tagsMap[tag.Key]
+		return ok && v == tag.Value
 	}
-
-	// Both filter and object have tags, find a match,
-	// skip this object otherwise
-	for k, cv := range f.cachedTags {
-		v, ok := tagsMap[k]
-		if ok && v == cv {
-			return true
+	// Rule copies share the backing array of And.Tags. Never append to it.
+	for _, tag := range f.And.Tags {
+		if !matches(tag) {
+			return false
 		}
 	}
-
-	return false
+	return f.Tag.IsEmpty() || matches(f.Tag)
 }

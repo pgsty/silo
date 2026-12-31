@@ -20,6 +20,8 @@ package replication
 import (
 	"bytes"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -413,5 +415,97 @@ func TestFilterActionableRules(t *testing.T) {
 				t.Fatalf("Expected order of filtered rules to be identical: `%v`, got: `%v`", tc.ExpectedRules, got)
 			}
 		}
+	}
+}
+
+func TestReplicateTagFilters(t *testing.T) {
+	const rule = `<Rule><Status>Enabled</Status><Priority>%d</Priority><DeleteMarkerReplication><Status>Disabled</Status></DeleteMarkerReplication><DeleteReplication><Status>Enabled</Status></DeleteReplication><Filter>%s</Filter><Destination><Bucket>arn:minio:replication::%s:bucket</Bucket></Destination></Rule>`
+	const (
+		prod    = `<Tag><Key>env</Key><Value>prod</Value></Tag>`
+		billing = `<Tag><Key>team</Key><Value>billing</Value></Tag>`
+	)
+	parse := func(t *testing.T, rules ...string) *Config {
+		t.Helper()
+		cfg, err := ParseConfig(strings.NewReader("<ReplicationConfiguration>" + strings.Join(rules, "") + "</ReplicationConfiguration>"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = cfg.Validate("src", false); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+
+	for _, tc := range []struct {
+		filter, name, tags string
+		want               bool
+	}{
+		{"<And>" + prod + billing + "</And>", "obj", "env=prod&team=billing", true},
+		{"<And>" + prod + billing + "</And>", "obj", "team=billing&x=y&env=prod", true},
+		{"<And>" + prod + billing + "</And>", "obj", "env=prod", false},
+		{"<And>" + prod + billing + "</And>", "obj", "team=billing", false},
+		{"<And>" + prod + billing + "</And>", "obj", "env=dev&team=billing", false},
+		{"<And>" + prod + billing + "</And>", "obj", "env=billing&team=prod", false},
+		{"<And>" + prod + billing + "</And>", "obj", "", false},
+		{"<And><Prefix>p/</Prefix>" + prod + billing + "</And>", "p/obj", "env=prod&team=billing", true},
+		{"<And><Prefix>p/</Prefix>" + prod + billing + "</And>", "p/obj", "env=prod", false},
+		{"<And><Prefix>p/</Prefix>" + prod + billing + "</And>", "obj", "env=prod&team=billing", false},
+		{"<And><Prefix>p/</Prefix>" + prod + "</And>", "p/obj", "env=prod&x=y", true},
+		{prod, "obj", "env=prod&team=billing", true},
+		{prod, "obj", "env=dev", false},
+		{prod, "obj", "", false},
+		{"<Prefix>p/</Prefix>", "p/obj", "", true},
+		{"", "obj", "env=dev", true},
+	} {
+		t.Run(tc.filter+"/"+tc.name+"/"+tc.tags, func(t *testing.T) {
+			cfg := parse(t, fmt.Sprintf(rule, 1, tc.filter, "id2"))
+			obj := ObjectOpts{Name: tc.name, UserTags: tc.tags}
+			for range 2 {
+				if got := cfg.Replicate(obj); got != tc.want {
+					t.Fatalf("Replicate = %v, expected %v", got, tc.want)
+				}
+			}
+			if got := len(cfg.FilterTargetArns(obj)); got != 0 != tc.want {
+				t.Fatalf("got %d targets, expected a match: %v", got, tc.want)
+			}
+			obj.VersionID, obj.OpType = "v1", DeleteReplicationType
+			if got := cfg.Replicate(obj); got != tc.want {
+				t.Fatalf("Replicate version delete = %v, expected %v", got, tc.want)
+			}
+		})
+	}
+
+	cfg := parse(t,
+		fmt.Sprintf(rule, 2, "<And>"+prod+billing+"</And>", "id2"),
+		fmt.Sprintf(rule, 1, prod, "id"))
+	got := cfg.FilterTargetArns(ObjectOpts{Name: "obj", UserTags: "env=prod"})
+	if len(got) != 1 || got[0] != "arn:minio:replication::id:bucket" {
+		t.Fatalf("partial match selected targets %v", got)
+	}
+}
+
+func TestReplicateTagFiltersReadOnly(t *testing.T) {
+	// Copies of a rule share the tag slice, including its spare capacity.
+	tags := []Tag{{Key: "env", Value: "prod"}, {Key: "team", Value: "billing"}, {Key: "note"}, {Key: "sentinel"}}
+	cfg := Config{Rules: []Rule{{
+		Status: Enabled,
+		Filter: Filter{And: And{Tags: tags[:3]}},
+	}}}
+
+	var wg sync.WaitGroup
+	for userTags, want := range map[string]bool{
+		"env=prod&team=billing&note=":  true,
+		"env=prod&team=billing":        false,
+		"env=prod&team=billing&note=x": false,
+	} {
+		wg.Go(func() {
+			if got := cfg.Replicate(ObjectOpts{Name: "obj", UserTags: userTags}); got != want {
+				t.Errorf("Replicate(%q) = %v, want %v", userTags, got, want)
+			}
+		})
+	}
+	wg.Wait()
+	if tags[3].Key != "sentinel" {
+		t.Error("matching wrote past the end of the rule's tag slice")
 	}
 }
