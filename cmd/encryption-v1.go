@@ -1174,5 +1174,13 @@ func (o *ObjectInfo) decryptChecksums(part int, h http.Header) (cs map[string]st
 		}
 		data = decrypted
 	}
+	if part > 0 {
+		for i := range o.Parts {
+			if o.Parts[i].Number == part {
+				part = i + 1
+				break
+			}
+		}
+	}
 	return hash.ReadCheckSums(data, part)
 }

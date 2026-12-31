@@ -291,7 +291,7 @@ func checkPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 
 	// Check if the part number is correct.
-	if opts.PartNumber > 1 {
+	if opts.PartNumber > 1 || (opts.PartNumber == 1 && len(objInfo.Parts) > 0) {
 		partFound := false
 		for _, pi := range objInfo.Parts {
 			if pi.Number == opts.PartNumber {

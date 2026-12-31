@@ -698,10 +698,10 @@ func partNumberToRangeSpec(oi ObjectInfo, partNumber int) (*HTTPRangeSpec, error
 
 	var start int64
 	end := int64(-1)
-	for i := 0; i < len(oi.Parts) && i < partNumber; i++ {
-		partSize := oi.Parts[i].ActualSize
+	for _, part := range oi.Parts {
+		partSize := part.ActualSize
 		if deriveFromSize {
-			decrypted, err := sio.DecryptedSize(uint64(oi.Parts[i].Size))
+			decrypted, err := sio.DecryptedSize(uint64(part.Size))
 			if err != nil {
 				return nil, errObjectTampered
 			}
@@ -709,9 +709,12 @@ func partNumberToRangeSpec(oi ObjectInfo, partNumber int) (*HTTPRangeSpec, error
 		}
 		start = end + 1
 		end = start + partSize - 1
+		if part.Number == partNumber {
+			return &HTTPRangeSpec{Start: start, End: end}, nil
+		}
 	}
 
-	return &HTTPRangeSpec{Start: start, End: end}, nil
+	return nil, errInvalidRange
 }
 
 // Returns the compressed offset which should be skipped.
