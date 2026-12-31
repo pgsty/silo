@@ -211,13 +211,13 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 		apiMultipartListing, // Tolerate the retired key without changing other API settings.
 	}
 
-	disableODirect := env.Get(EnvAPIDisableODirect, kvs.Get(apiDisableODirect)) == config.EnableOn
-	enableODirect := env.Get(EnvAPIODirect, kvs.Get(apiODirect)) == config.EnableOn
+	disableODirect := env.Get(EnvAPIDisableODirect, kvs.Get(apiDisableODirect)) == config.EnableOn ||
+		env.Get(EnvAPIODirect, kvs.Get(apiODirect)) == config.EnableOff
 	gzipObjects := env.Get(EnvAPIGzipObjects, kvs.Get(apiGzipObjects)) == config.EnableOn
 	rootAccess := env.Get(EnvAPIRootAccess, kvs.Get(apiRootAccess)) == config.EnableOn
 
 	cfg = Config{
-		EnableODirect: enableODirect || !disableODirect,
+		EnableODirect: !disableODirect,
 		GzipObjects:   gzipObjects,
 		RootAccess:    rootAccess,
 	}
