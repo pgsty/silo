@@ -30,6 +30,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
@@ -485,10 +486,34 @@ func removeFTPDirectory(clnt *minio.Client, bucket, prefix string) error {
 		return clnt.RemoveBucket(ctx, bucket)
 	}
 
-	opts := minio.ListObjectsOptions{Prefix: prefix, Recursive: true}
-	objects := ftpObjectsToRemove(ctx, clnt.ListObjectsIter(ctx, bucket, opts))
+	opts := minio.ListObjectsOptions{Prefix: retainSlash(prefix), Recursive: true}
+	var found bool
+	var listErr error
+	objects := ftpObjectsToRemove(ctx, func(yield func(minio.ObjectInfo) bool) {
+		for object := range clnt.ListObjectsIter(ctx, bucket, opts) {
+			found = true
+			listErr = object.Err
+			if !yield(object) {
+				return
+			}
+		}
+	})
 	results := clnt.RemoveObjects(context.Background(), bucket, objects, minio.RemoveObjectsOptions{})
-	return drainFTPRemoveErrors(results, cancel)
+	if err := drainFTPRemoveErrors(results, cancel); err != nil {
+		return err
+	}
+	if found {
+		return listErr
+	}
+
+	_, err := clnt.StatObject(ctx, bucket, prefix, minio.StatObjectOptions{})
+	if err == nil {
+		return fmt.Errorf("%s: %w", prefix, syscall.ENOTDIR)
+	}
+	if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		return nil
+	}
+	return err
 }
 
 // Iterate in the forwarding goroutine so cancellation can stop both the

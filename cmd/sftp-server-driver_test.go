@@ -257,11 +257,47 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			if err := client.Mkdir(dir); err != nil {
 				t.Fatal(err)
 			}
+			upload := func(name string) {
+				t.Helper()
+				f, err := client.Create(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.Write([]byte(name)); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			upload(dir + "/nested/file")
+			siblings := []string{dir + ".txt", dir + "-other/file"}
+			for _, sibling := range siblings {
+				upload(sibling)
+			}
 			if err := readonly.RemoveDirectory(dir); err == nil {
 				t.Fatal("readonly directory removal succeeded")
 			}
 			if err := client.RemoveDirectory(dir); err != nil {
 				t.Fatal(err)
+			}
+			entries, err = client.ReadDir(bucket)
+			if err != nil || len(entries) != len(siblings) {
+				t.Fatalf("list after directory removal: %d entries, want %d, err=%v", len(entries), len(siblings), err)
+			}
+			if err := client.RemoveDirectory(siblings[0]); err == nil {
+				t.Fatal("directory removal of a file succeeded")
+			}
+			if err := client.RemoveDirectory(dir); err != nil {
+				t.Fatalf("directory removal is not repeatable: %v", err)
+			}
+			for _, sibling := range siblings {
+				if got := read(client, sibling); string(got) != sibling {
+					t.Fatalf("directory removal changed %s: %q", sibling, got)
+				}
+				if err := client.Remove(sibling); err != nil {
+					t.Fatal(err)
+				}
 			}
 			entries, err = client.ReadDir(bucket)
 			if err != nil || len(entries) != 0 {
