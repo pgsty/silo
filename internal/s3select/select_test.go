@@ -488,6 +488,14 @@ func TestJSONQueries(t *testing.T) {
 		withJSON   string // Override JSON input
 	}{
 		{
+			name:  "like-nul-escape-column",
+			query: `SELECT s.title LIKE s.pat ESCAPE s.esc AS explicit, s.title LIKE s.pat AS implicit FROM S3Object s`,
+			withJSON: `{"title":"_","pat":"\u0000_","esc":"\u0000"}
+{"title":"_","pat":"\u0000_","esc":""}`,
+			wantResult: `{"explicit":true,"implicit":false}
+{"explicit":false,"implicit":false}`,
+		},
+		{
 			name:  "like-escape-underscore",
 			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE 'a!_b' ESCAPE '!'`,
 			withJSON: `{"id":1,"title":"a_b"}
@@ -577,6 +585,11 @@ func TestJSONQueries(t *testing.T) {
 			name:       "in-expression-precedence-2",
 			query:      "select * from s3object s where 'some' in ('somex', s.synonyms[0]) and s.id = 1",
 			wantResult: `{"id":1,"title":"Second Record","desc":"another text","synonyms":["some","synonym","value"]}`,
+		},
+		{
+			name:       "wrapped-aggregate-nullif",
+			query:      `SELECT NULLIF(COUNT(*),4) AS n FROM S3Object s`,
+			wantResult: `{"n":null}`,
 		},
 		{
 			name:       "wrapped-aggregate-like",
