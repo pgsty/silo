@@ -1148,21 +1148,25 @@ func (o *ObjectInfo) decryptChecksum(h http.Header) ([]byte, error) {
 	return data, nil
 }
 
-// decryptChecksums will attempt to decode checksums and return it/them if set.
-// if part > 0, and we have the checksum for the part that will be returned.
-// Returns whether the checksum (main part 0) is a multipart checksum.
+// decryptChecksums returns the object checksum for part 0 or the checksum
+// for the specified upload part number, and whether the checksum is multipart.
 func (o *ObjectInfo) decryptChecksums(part int, h http.Header) (cs map[string]string, isMP bool) {
 	data := o.Checksum
 	if len(data) == 0 {
 		return nil, false
 	}
-	if part > 0 && !crypto.SSEC.IsEncrypted(o.UserDefined) {
-		// already decrypted in ToObjectInfo for multipart objects
-		for _, pi := range o.Parts {
-			if pi.Number == part {
-				return pi.Checksums, true
-			}
+	if part > 0 && len(o.Parts) > 0 {
+		i := objectPartIndex(o.Parts, part)
+		if i < 0 {
+			return nil, false
 		}
+		// ToObjectInfo caches multipart checksums unless a customer key
+		// is required. A regular PUT has only an object checksum for part 1.
+		if !crypto.SSEC.IsEncrypted(o.UserDefined) && len(o.Parts[i].Checksums) > 0 {
+			return o.Parts[i].Checksums, true
+		}
+		// The serialized checksums use one-based positions, even for sparse uploads.
+		part = i + 1
 	}
 	if _, encrypted := crypto.IsEncrypted(o.UserDefined); encrypted {
 		decrypted, err := o.metadataDecrypter(h)("object-checksum", data)
@@ -1174,13 +1178,11 @@ func (o *ObjectInfo) decryptChecksums(part int, h http.Header) (cs map[string]st
 		}
 		data = decrypted
 	}
-	if part > 0 {
-		for i := range o.Parts {
-			if o.Parts[i].Number == part {
-				part = i + 1
-				break
-			}
-		}
+	cs, isMP = hash.ReadCheckSums(data, part)
+	// An older single PUT may span several storage fragments. Its
+	// whole-object checksum does not describe the first fragment.
+	if part > 0 && !isMP && len(o.Parts) > 1 {
+		return nil, false
 	}
-	return hash.ReadCheckSums(data, part)
+	return cs, isMP
 }

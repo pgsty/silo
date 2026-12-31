@@ -4656,9 +4656,9 @@ func testAPIGetObjectPartNumberGaps(_ ObjectLayer, instanceType, bucketName stri
 		{name: "compressed", extension: ".txt"},
 		{name: "ssec", extension: ".bin", headers: ssecTestHeaders(0x21)},
 	} {
-		for _, numbers := range [][]int{{1, 2, 3}, {1, 3, 7}, {2, 3, 4}, {3, 5, 10000}} {
+		for _, numbers := range [][]int{{1, 2, 3}, {1, 3, 7}, {2, 3, 4}, {3, 5, 10000}, {10000}} {
 			t.Run(fmt.Sprintf("%s/%v", variant.name, numbers), func(t *testing.T) {
-				object := fmt.Sprintf("gaps-%s-%d-%d%s", variant.name, numbers[0], numbers[2], variant.extension)
+				object := fmt.Sprintf("gaps-%s-%d-%d%s", variant.name, numbers[0], numbers[len(numbers)-1], variant.extension)
 				with := func(extra map[string]string) map[string]string {
 					headers := maps.Clone(variant.headers)
 					if headers == nil {
@@ -4675,7 +4675,10 @@ func testAPIGetObjectPartNumberGaps(_ ObjectLayer, instanceType, bucketName stri
 					t.Fatalf("%s: initiate: %d %s", instanceType, rec.Code, rec.Body)
 				}
 				var complete CompleteMultipartUpload
-				for i, body := range bodies {
+				var total int
+				parts := bodies[:len(numbers)]
+				for i, body := range parts {
+					total += len(body)
 					rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodPut,
 						getPutObjectPartURL("", bucketName, object, upload.UploadID, strconv.Itoa(numbers[i])), body,
 						with(map[string]string{xhttp.AmzChecksumCRC32C: checksums[i]}))
@@ -4696,9 +4699,8 @@ func testAPIGetObjectPartNumberGaps(_ ObjectLayer, instanceType, bucketName stri
 					t.Fatalf("%s: complete: %d %s", instanceType, rec.Code, rec.Body)
 				}
 
-				total := len(bodies[0]) + len(bodies[1]) + len(bodies[2])
 				var start int
-				for i, body := range bodies {
+				for i, body := range parts {
 					wantRange := fmt.Sprintf("bytes %d-%d/%d", start, start+len(body)-1, total)
 					start += len(body)
 					for _, method := range []string{http.MethodHead, http.MethodGet} {
@@ -4728,8 +4730,12 @@ func testAPIGetObjectPartNumberGaps(_ ObjectLayer, instanceType, bucketName stri
 					if slices.Contains(numbers, number) {
 						continue
 					}
-					rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodGet,
-						getGetObjectURL("", bucketName, object)+"?partNumber="+strconv.Itoa(number), nil, with(nil))
+					target := getGetObjectURL("", bucketName, object) + "?partNumber=" + strconv.Itoa(number)
+					rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodHead, target, nil, with(nil))
+					if rec.Code != http.StatusRequestedRangeNotSatisfiable {
+						t.Errorf("%s: HEAD missing part %d: status %d", instanceType, number, rec.Code)
+					}
+					rec = attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodGet, target, nil, with(nil))
 					if want := errorCodes[ErrInvalidPartNumber]; rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
 						t.Errorf("%s: GET missing part %d: status %d", instanceType, number, rec.Code)
 					}
@@ -4739,15 +4745,37 @@ func testAPIGetObjectPartNumberGaps(_ ObjectLayer, instanceType, bucketName stri
 	}
 
 	for name, body := range map[string][]byte{"single": []byte("data"), "empty": nil} {
+		checksum := mustChecksum(t, minhash.ChecksumCRC32C, body)
 		if rec := attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodPut,
-			getPutObjectURL("", bucketName, name), body, nil); rec.Code != http.StatusOK {
+			getPutObjectURL("", bucketName, name), body, map[string]string{xhttp.AmzChecksumCRC32C: checksum}); rec.Code != http.StatusOK {
 			t.Fatalf("%s: put %s: %d", instanceType, name, rec.Code)
 		}
-		rec := attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodGet,
-			getGetObjectURL("", bucketName, name)+"?partNumber=1", nil, nil)
-		if rec.Code/100 != 2 || !bytes.Equal(rec.Body.Bytes(), body) {
-			t.Errorf("%s: GET part 1 of %s object: status %d, %d bytes", instanceType, name, rec.Code, rec.Body.Len())
+		for _, method := range []string{http.MethodHead, http.MethodGet} {
+			rec := attributesPartsSignedRequest(t, apiRouter, credentials, method,
+				getGetObjectURL("", bucketName, name)+"?partNumber=1", nil, map[string]string{xhttp.AmzChecksumMode: "ENABLED"})
+			if rec.Code != http.StatusPartialContent || (method == http.MethodGet && !bytes.Equal(rec.Body.Bytes(), body)) {
+				t.Errorf("%s: %s part 1 of %s object: status %d, %d bytes", instanceType, method, name, rec.Code, rec.Body.Len())
+			}
+			if got := rec.Header().Get(xhttp.AmzChecksumCRC32C); got != checksum {
+				t.Errorf("%s: %s part 1 of %s object: checksum %q, want %q", instanceType, method, name, got, checksum)
+			}
 		}
+	}
+}
+
+func TestMissingPartChecksum(t *testing.T) {
+	fi := checksumTestObject(t, minhash.ChecksumCRC32C, false, []byte("first"), []byte("second"))
+	fi.Parts[1].Number = 3
+	oi := fi.ToObjectInfo("bucket", "object", false)
+	if cs, _ := oi.decryptChecksums(2, nil); len(cs) != 0 {
+		t.Errorf("missing part 2 returned a checksum for part 3: %v", cs)
+	}
+
+	fi = checksumTestObject(t, minhash.ChecksumCRC32C, false, []byte("onetwo"))
+	fi.Parts = []ObjectPartInfo{{Number: 1, Size: 3, ActualSize: 3}, {Number: 2, Size: 3, ActualSize: 3}}
+	oi = fi.ToObjectInfo("bucket", "object", false)
+	if cs, _ := oi.decryptChecksums(1, nil); len(cs) != 0 {
+		t.Errorf("first storage fragment returned the whole-object checksum: %v", cs)
 	}
 }
 

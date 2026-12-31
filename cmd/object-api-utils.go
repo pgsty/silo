@@ -856,12 +856,6 @@ func NewGetObjectReader(rs *HTTPRangeSpec, oi ObjectInfo, opts ObjectOptions, h 
 	switch {
 	case isCompressed:
 		var firstPart int
-		if opts.PartNumber > 0 {
-			// firstPart is an index to Parts slice,
-			// make sure that PartNumber uses the
-			// index value properly.
-			firstPart = opts.PartNumber - 1
-		}
 
 		// If compressed, we start from the beginning of the part.
 		// Read the decompressed size from the meta.json.
