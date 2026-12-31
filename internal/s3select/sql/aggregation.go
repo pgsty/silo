@@ -90,7 +90,7 @@ func (e *FuncExpr) evalAggregationNode(r Record, tableAlias string) error {
 		}
 	}
 
-	if val.IsNull() {
+	if val.IsNull() || val.IsMissing() {
 		// E.g. the column or field does not exist in the
 		// record - in all such cases the aggregation is not
 		// updated.

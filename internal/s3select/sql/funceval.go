@@ -148,7 +148,7 @@ func (e *FuncExpr) evalSQLFnNode(r Record, tableAlias string) (res *Value, err e
 
 func coalesce(args []*Value) (res *Value, err error) {
 	for _, arg := range args {
-		if arg.IsNull() {
+		if arg.IsNull() || arg.IsMissing() {
 			continue
 		}
 		return arg, nil

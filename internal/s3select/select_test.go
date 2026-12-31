@@ -1338,6 +1338,57 @@ func TestCSVQueries(t *testing.T) {
 	}
 }
 
+func TestSelectSkipsMissingValues(t *testing.T) {
+	const input = `{"id":1,"v":10}
+{"id":2}
+{"id":3,"v":null}
+{"id":4,"v":30}
+`
+	tests := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"count", "SELECT COUNT(s.v) FROM S3Object s", `{"_1":2}`},
+		{"count all records", "SELECT COUNT(*) FROM S3Object s", `{"_1":4}`},
+		{"sum", "SELECT SUM(s.v) FROM S3Object s", `{"_1":40}`},
+		{"average", "SELECT AVG(s.v) FROM S3Object s", `{"_1":20}`},
+		{"minimum and maximum", "SELECT MIN(s.v), MAX(s.v) FROM S3Object s", `{"_1":10,"_2":30}`},
+		{"first record lacks the field", "SELECT MIN(s.v) FROM S3Object s WHERE s.id > 1", `{"_1":30}`},
+		{"no record has the field", "SELECT COUNT(s.x), AVG(s.x), MIN(s.x), MAX(s.x) FROM S3Object s", `{"_1":0,"_2":null,"_3":null,"_4":null}`},
+		{"coalesce field", "SELECT s.id, COALESCE(s.v, 0) AS v FROM S3Object s", `{"id":1,"v":10}
+{"id":2,"v":0}
+{"id":3,"v":0}
+{"id":4,"v":30}`},
+		{"coalesce missing literal", "SELECT COALESCE(missing, 1) AS a, COALESCE(null, missing, 'x') AS b FROM S3Object s LIMIT 1", `{"a":1,"b":"x"}`},
+		{"coalesce without a value", "SELECT COALESCE(missing) AS a, COALESCE(missing, missing) AS b, COALESCE(null, missing) AS c FROM S3Object s LIMIT 1", `{"a":null,"b":null,"c":null}`},
+		{"coalesce keeps the first value", "SELECT COALESCE(1, missing) AS a, COALESCE(false, 1) AS b, COALESCE('', 1) AS c FROM S3Object s LIMIT 1", `{"a":1,"b":false,"c":""}`},
+		{"sum of defaults", "SELECT SUM(COALESCE(s.v, 1)) FROM S3Object s", `{"_1":42}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization>%s</OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), `<JSON><Type>LINES</Type></JSON>`, `<JSON></JSON>`)
+			got, err := evaluateSelectForTest(t, request, []byte(input))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
 func TestCSVQueries2(t *testing.T) {
 	testInput := []byte(`id,time,num,num2,text
 1,2010-01-01T,7867786,4565.908123,"a text, with comma"
