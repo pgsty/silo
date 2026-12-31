@@ -135,11 +135,8 @@ func (a ElasticsearchArgs) Validate() error {
 	if a.URL.IsEmpty() {
 		return errors.New("empty URL")
 	}
-	if a.Format != "" {
-		f := strings.ToLower(a.Format)
-		if f != event.NamespaceFormat && f != event.AccessFormat {
-			return errors.New("format value unrecognized")
-		}
+	if a.Format != "" && !validFormat(strings.ToLower(a.Format)) {
+		return errors.New("format value unrecognized")
 	}
 	if a.Index == "" {
 		return errors.New("empty index value")
@@ -262,7 +259,7 @@ func (target *ElasticsearchTarget) send(eventData event.Event) error {
 		return target.client.addEntry(ctx, target.args.Index, eventData)
 	}
 
-	return nil
+	return errInvalidFormat
 }
 
 // SendFromStore - reads an event from store and sends it to Elasticsearch.
@@ -350,6 +347,10 @@ func (target *ElasticsearchTarget) init() error {
 }
 
 func (target *ElasticsearchTarget) initElasticsearch() error {
+	if !validFormat(target.args.Format) {
+		return errInvalidFormat
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

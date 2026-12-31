@@ -737,6 +737,15 @@ func GetNotifyMQTT(mqttKVS map[string]config.KVS, rootCAs *x509.CertPool) (map[s
 	return mqttTargets, nil
 }
 
+// Only a missing key selects the default. Keep explicit blanks so the
+// affected target can reject them without preventing other targets from loading.
+func notifyFormat(envKey, format string, present bool) string {
+	if !present {
+		format = formatNamespace
+	}
+	return strings.ToLower(env.Get(envKey, format))
+}
+
 // DefaultMySQLKVS - default KV for MySQL
 var (
 	DefaultMySQLKVS = config.KVS{
@@ -827,9 +836,10 @@ func GetNotifyMySQL(mysqlKVS map[string]config.KVS) (map[string]target.MySQLArgs
 			return nil, cErr
 		}
 
+		format, hasFormat := kv.Lookup(target.MySQLFormat)
 		mysqlArgs := target.MySQLArgs{
 			Enable:             enabled,
-			Format:             strings.ToLower(env.Get(formatEnv, kv.Get(target.MySQLFormat))),
+			Format:             notifyFormat(formatEnv, format, hasFormat),
 			DSN:                env.Get(dsnStringEnv, kv.Get(target.MySQLDSNString)),
 			Table:              env.Get(tableEnv, kv.Get(target.MySQLTable)),
 			QueueDir:           env.Get(queueDirEnv, kv.Get(target.MySQLQueueDir)),
@@ -1325,9 +1335,10 @@ func GetNotifyPostgres(postgresKVS map[string]config.KVS) (map[string]target.Pos
 			return nil, cErr
 		}
 
+		format, hasFormat := kv.Lookup(target.PostgresFormat)
 		psqlArgs := target.PostgreSQLArgs{
 			Enable:             enabled,
-			Format:             strings.ToLower(env.Get(formatEnv, kv.Get(target.PostgresFormat))),
+			Format:             notifyFormat(formatEnv, format, hasFormat),
 			ConnectionString:   env.Get(connectionStringEnv, kv.Get(target.PostgresConnectionString)),
 			Table:              env.Get(tableEnv, kv.Get(target.PostgresTable)),
 			QueueDir:           env.Get(queueDirEnv, kv.Get(target.PostgresQueueDir)),
@@ -1434,9 +1445,10 @@ func GetNotifyRedis(redisKVS map[string]config.KVS) (map[string]target.RedisArgs
 		if k != config.Default {
 			queueDirEnv = queueDirEnv + config.Default + k
 		}
+		format, hasFormat := kv.Lookup(target.RedisFormat)
 		redisArgs := target.RedisArgs{
 			Enable:     enabled,
-			Format:     strings.ToLower(env.Get(formatEnv, kv.Get(target.RedisFormat))),
+			Format:     notifyFormat(formatEnv, format, hasFormat),
 			Addr:       *addr,
 			Password:   env.Get(passwordEnv, kv.Get(target.RedisPassword)),
 			User:       env.Get(userEnv, kv.Get(target.RedisUser)),
@@ -1654,9 +1666,10 @@ func GetNotifyES(esKVS map[string]config.KVS, transport *http.Transport) (map[st
 			passwordEnv = passwordEnv + config.Default + k
 		}
 
+		format, hasFormat := kv.Lookup(target.ElasticFormat)
 		esArgs := target.ElasticsearchArgs{
 			Enable:     enabled,
-			Format:     strings.ToLower(env.Get(formatEnv, kv.Get(target.ElasticFormat))),
+			Format:     notifyFormat(formatEnv, format, hasFormat),
 			URL:        *url,
 			Index:      env.Get(indexEnv, kv.Get(target.ElasticIndex)),
 			QueueDir:   env.Get(queueDirEnv, kv.Get(target.ElasticQueueDir)),

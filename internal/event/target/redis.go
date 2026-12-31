@@ -80,11 +80,8 @@ func (r RedisArgs) Validate() error {
 		return nil
 	}
 
-	if r.Format != "" {
-		f := strings.ToLower(r.Format)
-		if f != event.NamespaceFormat && f != event.AccessFormat {
-			return fmt.Errorf("unrecognized format")
-		}
+	if r.Format != "" && !validFormat(strings.ToLower(r.Format)) {
+		return fmt.Errorf("unrecognized format")
 	}
 
 	if r.Key == "" {
@@ -188,9 +185,6 @@ func (target *RedisTarget) Save(eventData event.Event) error {
 
 // send - sends an event to the redis.
 func (target *RedisTarget) send(eventData event.Event) error {
-	conn := target.pool.Get()
-	defer conn.Close()
-
 	if target.args.Format == event.NamespaceFormat {
 		objectName, err := url.QueryUnescape(eventData.S3.Object.Key)
 		if err != nil {
@@ -198,6 +192,8 @@ func (target *RedisTarget) send(eventData event.Event) error {
 		}
 		key := eventData.S3.Bucket.Name + "/" + objectName
 
+		conn := target.pool.Get()
+		defer conn.Close()
 		if eventData.EventName == event.ObjectRemovedDelete {
 			_, err = conn.Do("HDEL", target.args.Key, key)
 		} else {
@@ -208,9 +204,7 @@ func (target *RedisTarget) send(eventData event.Event) error {
 
 			_, err = conn.Do("HSET", target.args.Key, key, data)
 		}
-		if err != nil {
-			return err
-		}
+		return err
 	}
 
 	if target.args.Format == event.AccessFormat {
@@ -218,12 +212,13 @@ func (target *RedisTarget) send(eventData event.Event) error {
 		if err != nil {
 			return err
 		}
-		if _, err := conn.Do("RPUSH", target.args.Key, data); err != nil {
-			return err
-		}
+		conn := target.pool.Get()
+		defer conn.Close()
+		_, err = conn.Do("RPUSH", target.args.Key, data)
+		return err
 	}
 
-	return nil
+	return errInvalidFormat
 }
 
 // SendFromStore - reads an event from store and sends it to redis.
@@ -288,6 +283,10 @@ func (target *RedisTarget) init() error {
 }
 
 func (target *RedisTarget) initRedis() error {
+	if !validFormat(target.args.Format) {
+		return errInvalidFormat
+	}
+
 	conn := target.pool.Get()
 	defer conn.Close()
 

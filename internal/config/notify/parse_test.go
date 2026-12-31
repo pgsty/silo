@@ -612,8 +612,7 @@ func resolveKeyExpr(t *testing.T, fset *token.FileSet, src string, e ast.Expr, t
 	return "", false
 }
 
-// collectKVGetKeys finds every `<x>.Get(<key>)` call inside fn. This is how
-// GetNotifyX reads a stored config value.
+// collectKVGetKeys finds kv.Get and kv.Lookup calls inside GetNotifyX.
 func collectKVGetKeys(fset *token.FileSet, fn *ast.FuncDecl, resolve func(ast.Expr) (string, bool)) map[string]token.Position {
 	keys := map[string]token.Position{}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -622,7 +621,7 @@ func collectKVGetKeys(fset *token.FileSet, fn *ast.FuncDecl, resolve func(ast.Ex
 			return true
 		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Get" {
+		if !ok || (sel.Sel.Name != "Get" && sel.Sel.Name != "Lookup") {
 			return true
 		}
 		recv, ok := sel.X.(*ast.Ident)
@@ -745,44 +744,68 @@ func TestParseTargetPkgStringConsts(t *testing.T) {
 	}
 }
 
-func TestNotifyFormatIgnoresCase(t *testing.T) {
-	build := func(defaults config.KVS, settings ...string) map[string]config.KVS {
-		kvs := defaults.Clone()
-		kvs.Set(config.Enable, config.EnableOn)
-		for i := 0; i < len(settings); i += 2 {
-			kvs.Set(settings[i], settings[i+1])
-		}
-		return map[string]config.KVS{config.Default: kvs}
-	}
-	for _, format := range []string{"access", "ACCESS", "Access"} {
-		t.Run(format, func(t *testing.T) {
+func TestNotifyFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored, env, want string
+		missing                 bool
+	}{
+		{name: "access", stored: "access", want: event.AccessFormat},
+		{name: "uppercase", stored: "ACCESS", want: event.AccessFormat},
+		{name: "mixed case", stored: "Access", want: event.AccessFormat},
+		{name: "namespace", stored: " NameSpace ", want: event.NamespaceFormat},
+		{name: "missing", missing: true, want: event.NamespaceFormat},
+		{name: "override", stored: "namespace", env: " AcCeSs ", want: event.AccessFormat},
+		{name: "empty"},
+		{name: "blank", stored: "   "},
+		{name: "blank override", stored: "access", env: "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range []string{target.EnvMySQLFormat, target.EnvPostgresFormat, target.EnvRedisFormat, target.EnvElasticFormat} {
+				t.Setenv(key, tc.env)
+			}
+			build := func(defaults config.KVS, formatKey string, settings ...string) map[string]config.KVS {
+				kvs := defaults.Clone()
+				kvs.Set(config.Enable, config.EnableOn)
+				if tc.missing {
+					kvs.Delete(formatKey)
+				} else {
+					kvs.Set(formatKey, tc.stored)
+				}
+				for i := 0; i < len(settings); i += 2 {
+					kvs.Set(settings[i], settings[i+1])
+				}
+				return map[string]config.KVS{config.Default: kvs}
+			}
 			mysql, err := GetNotifyMySQL(build(DefaultMySQLKVS,
-				target.MySQLFormat, format,
+				target.MySQLFormat,
 				target.MySQLDSNString, "user:password@tcp(localhost:3306)/events",
 				target.MySQLTable, "events"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			postgres, err := GetNotifyPostgres(build(DefaultPostgresKVS,
-				target.PostgresFormat, format,
+				target.PostgresFormat,
 				target.PostgresConnectionString, "host=localhost dbname=events",
 				target.PostgresTable, "events"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			redis, err := GetNotifyRedis(build(DefaultRedisKVS,
-				target.RedisFormat, format,
+				target.RedisFormat,
 				target.RedisAddress, "localhost:6379",
 				target.RedisKey, "events"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			elastic, err := GetNotifyES(build(DefaultESKVS,
-				target.ElasticFormat, format,
+				target.ElasticFormat,
 				target.ElasticURL, "http://localhost:9200",
 				target.ElasticIndex, "events"), nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !mysql[config.Default].Enable || !postgres[config.Default].Enable || !redis[config.Default].Enable || !elastic[config.Default].Enable {
+				t.Fatal("expected all targets to remain registered")
 			}
 			for name, got := range map[string]string{
 				"mysql":         mysql[config.Default].Format,
@@ -790,8 +813,8 @@ func TestNotifyFormatIgnoresCase(t *testing.T) {
 				"redis":         redis[config.Default].Format,
 				"elasticsearch": elastic[config.Default].Format,
 			} {
-				if got != event.AccessFormat {
-					t.Errorf("%s: got format %q, want %q", name, got, event.AccessFormat)
+				if got != tc.want {
+					t.Errorf("%s: got format %q, want %q", name, got, tc.want)
 				}
 			}
 		})
