@@ -227,6 +227,7 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 				put("empty-pair", nil)
 				twice, _ := put("twice", nil)
 				put("repeated", nil)
+				put("nested", nil)
 				put("folder/", nil)
 
 				response := bulkDeleteETagRequest(t, router, bucket,
@@ -242,6 +243,7 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 					"<Object><Key>empty-pair</Key><ETag></ETag></Object>",
 					"<Object><Key>twice</Key><ETag/><ETag>"+twice+"</ETag></Object>",
 					"<Object><Key>repeated</Key><ETag>"+stale+"</ETag><ETag>*</ETag></Object>",
+					bulkDeleteETagItem("nested", "", "*<extra/>"),
 					bulkDeleteETagItem("folder/", "", stale),
 					bulkDeleteETagItem("absent", "", stale),
 					bulkDeleteETagItem("absent/", "", stale),
@@ -265,13 +267,13 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 					"changed": "PreconditionFailed", "sealed-changed": "PreconditionFailed", "folder/": "PreconditionFailed",
 					"absent": "NoSuchKey", "absent/": "NoSuchKey",
 					"unconditional": "PreconditionFailed", "empty": "PreconditionFailed", "empty-pair": "PreconditionFailed",
-					"twice": "PreconditionFailed", "repeated": "PreconditionFailed",
+					"twice": "PreconditionFailed", "repeated": "PreconditionFailed", "nested": "PreconditionFailed",
 				}; len(response.Errors) != len(want) || !maps.Equal(refused, want) {
 					t.Errorf("errors %v, want %v", refused, want)
 				}
 				for key, want := range map[string]bool{
 					"changed": true, "sealed-changed": true, "folder/": true, "empty": true, "empty-pair": true,
-					"twice": true, "repeated": true,
+					"twice": true, "repeated": true, "nested": true,
 					"quoted": false, "bare": false, "sealed": false, "any": false, "unconditional": false,
 				} {
 					if got := readable(key, ""); got != want {

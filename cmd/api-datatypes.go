@@ -59,7 +59,7 @@ type ObjectV struct {
 }
 
 // Keep the condition comparable by value for DeleteObjects deduplication.
-// An empty or repeated ETag is present but can never authorize a deletion.
+// Empty, repeated and nested ETags are present but cannot authorize deletion.
 type deleteETag struct {
 	value string
 	set   bool
@@ -71,7 +71,18 @@ func (e *deleteETag) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error 
 		return d.Skip()
 	}
 	e.set = true
-	return d.DecodeElement(&e.value, &start)
+	// Decoding directly into a string silently skips child elements.
+	var tag struct {
+		Value string    `xml:",chardata"`
+		Child *struct{} `xml:",any"`
+	}
+	if err := d.DecodeElement(&tag, &start); err != nil {
+		return err
+	}
+	if tag.Child == nil {
+		e.value = tag.Value
+	}
+	return nil
 }
 
 func (e deleteETag) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
