@@ -510,6 +510,9 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	lockedNullDelete := func(obj ObjectToDelete) bool {
 		return obj.VersionID == "" && rcfg.LockEnabled && !vc.PrefixEnabled(obj.ObjectName)
 	}
+	deletedAlone := func(obj ObjectToDelete) bool {
+		return obj.VersionID != "" || obj.ETag.set || lockedNullDelete(obj)
+	}
 	authCtx := withObjectConditions(ctx, r)
 	oss := make([]*objSweeper, len(deleteObjectsReq.Objects))
 	for index, object := range deleteObjectsReq.Objects {
@@ -520,6 +523,10 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			apiErrCode = ErrInvalidObjectName
 		} else {
 			apiErrCode = authorizeRequest(authCtx, r, deleteObjectAction(object.VersionID))
+		}
+		// Only an omitted ETag permits an unconditional delete.
+		if apiErrCode == ErrNone && object.ETag.set && object.ETag.value == "" {
+			apiErrCode = ErrPreconditionFailed
 		}
 		if apiErrCode != ErrNone {
 			apiErr := errorCodes.ToAPIErr(apiErrCode)
@@ -560,7 +567,7 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		// Every physical version delete checks the version's own protection
 		// under its mutation lock. Bucket metadata may be stale or unavailable
 		// and cannot establish that a stored version is unprotected.
-		if object.VersionID != "" || lockedNullDelete(object) {
+		if deletedAlone(object) {
 			if first, ok := objectsToDelete[object]; ok {
 				duplicateOf[index] = first
 			} else {
@@ -606,27 +613,31 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		}
 	}
 
-	toNames := func(input map[ObjectToDelete]int) (output []ObjectToDelete) {
-		output = make([]ObjectToDelete, len(input))
-		idx := 0
-		for obj := range input {
-			output[idx] = obj
-			idx++
+	// Remove named versions before creating markers, as in DeleteObjects.
+	// In a suspended bucket an explicit null delete could otherwise remove
+	// the replacement null marker created by a conditional delete.
+	deleteList := make([]ObjectToDelete, 0, len(objectsToDelete))
+	for object := range objectsToDelete {
+		if object.VersionID != "" {
+			deleteList = append(deleteList, object)
 		}
-		return output
+	}
+	for object := range objectsToDelete {
+		if object.VersionID == "" {
+			deleteList = append(deleteList, object)
+		}
 	}
 
 	// Disable timeouts and cancellation
 	ctx = bgContext(ctx)
 	authCtx = bgContext(authCtx)
 
-	deleteList := toNames(objectsToDelete)
 	dObjects := make([]DeletedObject, len(deleteList))
 	errs := make([]error, len(deleteList))
 	bulk := make([]ObjectToDelete, 0, len(deleteList))
 	bulkIndex := make([]int, 0, len(deleteList))
 	for i, object := range deleteList {
-		if object.VersionID == "" && !lockedNullDelete(object) {
+		if !deletedAlone(object) {
 			bulk = append(bulk, object)
 			bulkIndex = append(bulkIndex, i)
 			continue
@@ -646,7 +657,16 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			}
 			oss[index] = newObjSweeper(bucket, object.ObjectName).WithVersion(sweepVID).WithVersioning(opts.Versioned, opts.VersionSuspended)
 		}
+		if object.ETag.set {
+			opts.HasIfMatch = true
+			opts.CheckPrecondFn = func(oi ObjectInfo) bool {
+				return deleteIfMatchPreconditionFailed(r.Header, object.ETag.value, oi)
+			}
+		}
 		opts.SetEvalRetentionBypassFn(func(oi ObjectInfo, err error) error {
+			if object.VersionID == "" && opts.Versioned {
+				return nil
+			}
 			checkObj := object
 			if checkObj.VersionID == "" {
 				checkObj.VersionID = nullVersionID
@@ -698,7 +718,14 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		// Match by the input identity: replication decisions may have changed
 		// under the mutation lock, and a missing version has no stored identity.
 		dindex := objectsToDelete[deleteList[i]]
-		if errs[i] == nil || isErrObjectNotFound(errs[i]) || isErrVersionNotFound(errs[i]) {
+		notFound := isErrObjectNotFound(errs[i]) || isErrVersionNotFound(errs[i])
+		if notFound && deleteList[i].ETag.set {
+			if deleteObjectsReq.Objects[dindex].VersionID == "" {
+				errs[i] = ObjectNotFound{Bucket: bucket, Object: deleteList[i].ObjectName}
+			}
+			notFound = false
+		}
+		if errs[i] == nil || notFound {
 			// A missing key or version is an idempotent success. Discard any
 			// provisional marker ID and replication state, preserving just
 			// the requested identity and the same NoOP event as single DELETE.
@@ -710,7 +737,7 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 				}
 				continue
 			}
-			if replicateDeletes && deleteList[i].VersionID == "" && !lockedNullDelete(deleteList[i]) {
+			if replicateDeletes && !deletedAlone(deleteList[i]) {
 				dObjects[i].ReplicationState = deleteList[i].ReplicationState()
 			}
 			deleteResults[dindex].delInfo = dObjects[i]
