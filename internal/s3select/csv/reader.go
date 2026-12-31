@@ -207,7 +207,7 @@ func (r *Reader) startReaders(newReader func(io.Reader) *csv.Reader) error {
 		// Read column names
 		// Get one line.
 		b, err := r.nextSplit(0, nil)
-		if err != nil {
+		if err != nil && err != io.EOF {
 			r.err = err
 			return err
 		}
@@ -216,7 +216,7 @@ func (r *Reader) startReaders(newReader func(io.Reader) *csv.Reader) error {
 		}
 		reader := newReader(bytes.NewReader(b))
 		record, err := readCSVRecord(reader)
-		if err != nil {
+		if err != nil && len(b) > 0 {
 			r.err = err
 			if err != io.EOF {
 				r.err = errCSVParsingError(err)
