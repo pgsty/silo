@@ -99,11 +99,8 @@ func (m MySQLArgs) Validate() error {
 		return nil
 	}
 
-	if m.Format != "" {
-		f := strings.ToLower(m.Format)
-		if f != event.NamespaceFormat && f != event.AccessFormat {
-			return fmt.Errorf("unrecognized format")
-		}
+	if m.Format != "" && !validFormat(strings.ToLower(m.Format)) {
+		return fmt.Errorf("unrecognized format")
 	}
 
 	if m.Table == "" {
@@ -246,7 +243,7 @@ func (target *MySQLTarget) send(eventData event.Event) error {
 		return err
 	}
 
-	return nil
+	return errInvalidFormat
 }
 
 // SendFromStore - reads an event from store and sends it to MySQL.
@@ -354,6 +351,10 @@ func (target *MySQLTarget) init() error {
 }
 
 func (target *MySQLTarget) initMySQL() error {
+	if !validFormat(target.args.Format) {
+		return errInvalidFormat
+	}
+
 	args := target.args
 
 	db, err := sql.Open("mysql", args.DSN)

@@ -102,11 +102,8 @@ func (p PostgreSQLArgs) Validate() error {
 		return err
 	}
 
-	if p.Format != "" {
-		f := strings.ToLower(p.Format)
-		if f != event.NamespaceFormat && f != event.AccessFormat {
-			return fmt.Errorf("unrecognized format value")
-		}
+	if p.Format != "" && !validFormat(strings.ToLower(p.Format)) {
+		return fmt.Errorf("unrecognized format value")
 	}
 
 	if p.ConnectionString != "" {
@@ -244,12 +241,11 @@ func (target *PostgreSQLTarget) send(eventData event.Event) error {
 			return err
 		}
 
-		if _, err = target.insertStmt.Exec(eventTime, data); err != nil {
-			return err
-		}
+		_, err = target.insertStmt.Exec(eventTime, data)
+		return err
 	}
 
-	return nil
+	return errInvalidFormat
 }
 
 // SendFromStore - reads an event from store and sends it to PostgreSQL.
@@ -356,6 +352,10 @@ func (target *PostgreSQLTarget) init() error {
 }
 
 func (target *PostgreSQLTarget) initPostgreSQL() error {
+	if !validFormat(target.args.Format) {
+		return errInvalidFormat
+	}
+
 	args := target.args
 
 	db, err := sql.Open("postgres", target.connString)
