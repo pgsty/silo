@@ -136,7 +136,7 @@ func LookupConfig(kvs config.KVS) (Config, error) {
 	}
 
 	if compressExtensionsLegacy != "" {
-		extensions, err := parseCompressIncludes(compressExtensions)
+		extensions, err := parseCompressIncludes(compressExtensionsLegacy)
 		if err != nil {
 			return cfg, fmt.Errorf("%s: Invalid MINIO_COMPRESS_EXTENSIONS value (`%s`)", err, extensions)
 		}
