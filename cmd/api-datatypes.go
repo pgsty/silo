@@ -62,6 +62,8 @@ type ObjectV struct {
 type ObjectToDelete struct {
 	ObjectV
 
+	ETag string `xml:"ETag,omitempty"`
+
 	// Replication state is computed by the server and excluded from DeleteObjects XML.
 	DeleteMarkerReplicationStatus string `xml:"-"`
 	// Status of versioned delete (of object or DeleteMarker)

@@ -21,13 +21,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/dustin/go-humanize"
+	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/bucket/replication"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/kms"
+	"github.com/minio/minio/internal/once"
 )
 
 // TestAPIDeleteObjectHandlerIfMatch verifies conditional DeleteObject behavior
@@ -150,5 +159,229 @@ func testAPIDeleteObjectHandlerIfMatch(obj ObjectLayer, instanceType, bucketName
 				t.Fatalf("%s: got %d %s, want 404 %s", instanceType, rec.Code, apiErr.Code, tc.want)
 			}
 		})
+	}
+}
+
+func bulkDeleteETagItem(key, versionID, etag string) string {
+	item := "<Object><Key>" + key + "</Key>"
+	if versionID != "" {
+		item += "<VersionId>" + versionID + "</VersionId>"
+	}
+	if etag != "" {
+		item += "<ETag>" + etag + "</ETag>"
+	}
+	return item + "</Object>"
+}
+
+func bulkDeleteETagRequest(t *testing.T, router http.Handler, bucket string, items ...string) DeleteObjectsResponse {
+	t.Helper()
+	rec := r5Request(t, router, globalActiveCred, http.MethodPost, getDeleteMultipleObjectsURL("", bucket),
+		"<Delete>"+strings.Join(items, "")+"</Delete>", nil)
+	var response DeleteObjectsResponse
+	if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &response) != nil {
+		t.Fatalf("bulk delete returned %d: %s", rec.Code, rec.Body)
+	}
+	return response
+}
+
+func TestBulkDeleteETagCondition(t *testing.T) {
+	previousKMS := GlobalKMS
+	GlobalKMS = kms.NewStub("bulk-delete-key")
+	defer func() { GlobalKMS = previousKMS }()
+
+	const stale = "&quot;00000000000000000000000000000000&quot;"
+	for _, pools := range []int{1, 2} {
+		for _, versioned := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pools=%d/versioned=%v", pools, versioned), func(t *testing.T) {
+				z, _ := bulkDeletePools(t, pools)
+				bucket, router, err := initAPIHandlerTest(t.Context(), z, nil, MakeBucketOptions{VersioningEnabled: versioned})
+				if err != nil {
+					t.Fatal(err)
+				}
+				put := func(key string, headers map[string]string) (etag, versionID string) {
+					rec := r5Request(t, router, globalActiveCred, http.MethodPut, getPutObjectURL("", bucket, key), "data of "+key, headers)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("PUT %s returned %d: %s", key, rec.Code, rec.Body)
+					}
+					return strings.Trim(rec.Header()[xhttp.ETag][0], `"`), strings.Join(rec.Header()[xhttp.AmzVersionID], "")
+				}
+				readable := func(key, versionID string) bool {
+					target := getGetObjectURL("", bucket, key)
+					if versionID != "" {
+						target += "?versionId=" + versionID
+					}
+					rec := r5Request(t, router, globalActiveCred, http.MethodGet, target, "", nil)
+					return rec.Code == http.StatusOK && rec.Body.String() == "data of "+key
+				}
+				encrypted := map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionAES}
+
+				changed, _ := put("changed", nil)
+				quoted, _ := put("quoted", nil)
+				bare, _ := put("bare", nil)
+				sealed, _ := put("sealed", encrypted)
+				put("sealed-changed", encrypted)
+				put("any", nil)
+				put("unconditional", nil)
+				put("folder/", nil)
+
+				response := bulkDeleteETagRequest(t, router, bucket,
+					bulkDeleteETagItem("changed", "", stale),
+					bulkDeleteETagItem("quoted", "", "&quot;"+quoted+"&quot;"),
+					bulkDeleteETagItem("bare", "", bare),
+					bulkDeleteETagItem("sealed", "", sealed),
+					bulkDeleteETagItem("sealed-changed", "", changed),
+					bulkDeleteETagItem("any", "", "*"),
+					bulkDeleteETagItem("unconditional", "", ""),
+					bulkDeleteETagItem("folder/", "", stale),
+					bulkDeleteETagItem("absent", "", stale),
+					bulkDeleteETagItem("absent/", "", stale),
+					bulkDeleteETagItem("absent", "", ""),
+				)
+				var deleted []string
+				for _, object := range response.DeletedObjects {
+					deleted = append(deleted, object.ObjectName)
+					if wantMarker := versioned && object.ObjectName != "absent"; object.DeleteMarker != wantMarker || (object.DeleteMarkerVersionID != "") != wantMarker {
+						t.Errorf("deleted %s: %+v", object.ObjectName, object)
+					}
+				}
+				if want := []string{"quoted", "bare", "sealed", "any", "unconditional", "absent"}; !slices.Equal(deleted, want) {
+					t.Errorf("deleted %v, want %v", deleted, want)
+				}
+				refused := make(map[string]string)
+				for _, failure := range response.Errors {
+					refused[failure.Key] = failure.Code
+				}
+				if want := map[string]string{
+					"changed": "PreconditionFailed", "sealed-changed": "PreconditionFailed", "folder/": "PreconditionFailed",
+					"absent": "NoSuchKey", "absent/": "NoSuchKey",
+				}; !maps.Equal(refused, want) {
+					t.Errorf("errors %v, want %v", refused, want)
+				}
+				for key, want := range map[string]bool{
+					"changed": true, "sealed-changed": true, "folder/": true,
+					"quoted": false, "bare": false, "sealed": false, "any": false, "unconditional": false,
+				} {
+					if got := readable(key, ""); got != want {
+						t.Errorf("%s readable = %v, want %v", key, got, want)
+					}
+				}
+				if !versioned {
+					return
+				}
+
+				rec := r5Request(t, router, globalActiveCred, http.MethodPut, getPutObjectURL("", bucket, "history"), "older", nil)
+				olderETag := strings.Trim(rec.Header()[xhttp.ETag][0], `"`)
+				older := strings.Join(rec.Header()[xhttp.AmzVersionID], "")
+				latestETag, latest := put("history", nil)
+				response = bulkDeleteETagRequest(t, router, bucket, bulkDeleteETagItem("history", latest, olderETag))
+				if len(response.Errors) != 1 || response.Errors[0].Code != "PreconditionFailed" || response.Errors[0].VersionID != latest {
+					t.Errorf("version with another ETag: %+v", response)
+				}
+				if !readable("history", latest) {
+					t.Error("a version was removed although its ETag differs")
+				}
+				response = bulkDeleteETagRequest(t, router, bucket,
+					bulkDeleteETagItem("history", older, olderETag), bulkDeleteETagItem("history", mustGetUUID(), latestETag))
+				if len(response.DeletedObjects) != 1 || response.DeletedObjects[0].VersionID != older ||
+					len(response.Errors) != 1 || response.Errors[0].Code != "NoSuchVersion" {
+					t.Errorf("version with its own ETag: %+v", response)
+				}
+				if !readable("history", latest) || batchVersionExists(t, z, bucket, "history", older) {
+					t.Error("the wrong version was removed")
+				}
+				response = bulkDeleteETagRequest(t, router, bucket, bulkDeleteETagItem("quoted", "", "*"))
+				if len(response.Errors) != 1 || response.Errors[0].Code != "PreconditionFailed" {
+					t.Errorf("condition on a delete marker: %+v", response)
+				}
+			})
+		}
+	}
+}
+
+func TestBulkDeleteETagConditionObjectLock(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, nil, MakeBucketOptions{LockEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := r5Request(t, router, globalActiveCred, http.MethodPut, getPutObjectURL("", bucket, "held"), "data",
+		map[string]string{xhttp.AmzObjectLockLegalHold: "ON"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT returned %d: %s", rec.Code, rec.Body)
+	}
+	etag, versionID := rec.Header()[xhttp.ETag][0], strings.Join(rec.Header()[xhttp.AmzVersionID], "")
+	etag = strings.Trim(etag, `"`)
+
+	response := bulkDeleteETagRequest(t, router, bucket, bulkDeleteETagItem("held", versionID, etag))
+	if len(response.Errors) != 1 || response.Errors[0].Code != "InvalidRequest" || !strings.Contains(response.Errors[0].Message, "WORM") {
+		t.Errorf("held version with a matching ETag: %+v", response)
+	}
+	response = bulkDeleteETagRequest(t, router, bucket, bulkDeleteETagItem("held", "", etag))
+	if len(response.Errors) != 0 || len(response.DeletedObjects) != 1 || !response.DeletedObjects[0].DeleteMarker {
+		t.Errorf("delete marker over a held version: %+v", response)
+	}
+	if _, err := z.GetObjectInfo(t.Context(), bucket, "held", ObjectOptions{VersionID: versionID, Versioned: true}); err != nil {
+		t.Errorf("held version: %v", err)
+	}
+}
+
+func TestBulkDeleteETagConditionReplication(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, nil, MakeBucketOptions{VersioningEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := minio.New("127.0.0.1:1", &minio.Options{Region: "us-east-1", MaxRetries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arn := "arn:minio:replication::" + mustGetUUID() + ":bucket"
+	oldTargets, oldPool := globalBucketTargetSys, globalReplicationPool
+	defer func() { globalBucketTargetSys, globalReplicationPool = oldTargets, oldPool }()
+	globalBucketTargetSys = &BucketTargetSys{
+		arnRemotesMap: map[string]arnTarget{arn: {Client: &TargetClient{Client: client, ARN: arn, Bucket: "target"}, lastRefresh: UTCNow()}},
+		targetsMap:    map[string][]madmin.BucketTarget{bucket: {{Arn: arn, TargetBucket: "target"}}},
+		hc:            map[string]epHealth{client.EndpointURL().Host: {Online: true}},
+	}
+	worker := make(chan ReplicationWorkerOperation, 8)
+	globalReplicationPool = once.NewSingleton[ReplicationPool]()
+	globalReplicationPool.Set(&ReplicationPool{
+		ctx: t.Context(), objLayer: z, workers: []chan ReplicationWorkerOperation{worker},
+		stats: globalReplicationStats.Load(), mrfSaveCh: make(chan MRFReplicateEntry, 8),
+	})
+
+	etags := make(map[string]string)
+	for _, key := range []string{"matching", "changed", "unconditional"} {
+		etags[key] = batchPutVersion(t, z, bucket, key, nil).ETag
+	}
+	meta, err := globalBucketMetadataSys.Get(bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := configs[0]
+	cfg.RoleArn = arn
+	meta.replicationConfig = &cfg
+	globalBucketMetadataSys.Set(bucket, meta)
+
+	response := bulkDeleteETagRequest(t, router, bucket,
+		bulkDeleteETagItem("matching", "", etags["matching"]),
+		bulkDeleteETagItem("changed", "", "00000000000000000000000000000000"),
+		bulkDeleteETagItem("unconditional", "", ""))
+	markers := make(map[string]string)
+	for _, object := range response.DeletedObjects {
+		markers[object.ObjectName] = object.DeleteMarkerVersionID
+	}
+	if len(markers) != 2 || len(response.Errors) != 1 || response.Errors[0].Key != "changed" {
+		t.Fatalf("response: %+v", response)
+	}
+	if len(worker) != 2 {
+		t.Fatalf("scheduled %d replication deletes, want 2", len(worker))
+	}
+	for range 2 {
+		scheduled := (<-worker).(DeletedObjectReplicationInfo)
+		if want := markers[scheduled.ObjectName]; want == "" || scheduled.DeleteMarkerVersionID != want ||
+			!scheduled.DeleteMarker || scheduled.VersionID != "" || scheduled.DeleteMarkerReplicationStatus() != replication.Pending {
+			t.Errorf("scheduled %s: %+v, want marker %q", scheduled.ObjectName, scheduled.DeletedObject, want)
+		}
 	}
 }
