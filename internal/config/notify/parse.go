@@ -829,7 +829,7 @@ func GetNotifyMySQL(mysqlKVS map[string]config.KVS) (map[string]target.MySQLArgs
 
 		mysqlArgs := target.MySQLArgs{
 			Enable:             enabled,
-			Format:             env.Get(formatEnv, kv.Get(target.MySQLFormat)),
+			Format:             strings.ToLower(env.Get(formatEnv, kv.Get(target.MySQLFormat))),
 			DSN:                env.Get(dsnStringEnv, kv.Get(target.MySQLDSNString)),
 			Table:              env.Get(tableEnv, kv.Get(target.MySQLTable)),
 			QueueDir:           env.Get(queueDirEnv, kv.Get(target.MySQLQueueDir)),
@@ -1327,7 +1327,7 @@ func GetNotifyPostgres(postgresKVS map[string]config.KVS) (map[string]target.Pos
 
 		psqlArgs := target.PostgreSQLArgs{
 			Enable:             enabled,
-			Format:             env.Get(formatEnv, kv.Get(target.PostgresFormat)),
+			Format:             strings.ToLower(env.Get(formatEnv, kv.Get(target.PostgresFormat))),
 			ConnectionString:   env.Get(connectionStringEnv, kv.Get(target.PostgresConnectionString)),
 			Table:              env.Get(tableEnv, kv.Get(target.PostgresTable)),
 			QueueDir:           env.Get(queueDirEnv, kv.Get(target.PostgresQueueDir)),
@@ -1436,7 +1436,7 @@ func GetNotifyRedis(redisKVS map[string]config.KVS) (map[string]target.RedisArgs
 		}
 		redisArgs := target.RedisArgs{
 			Enable:     enabled,
-			Format:     env.Get(formatEnv, kv.Get(target.RedisFormat)),
+			Format:     strings.ToLower(env.Get(formatEnv, kv.Get(target.RedisFormat))),
 			Addr:       *addr,
 			Password:   env.Get(passwordEnv, kv.Get(target.RedisPassword)),
 			User:       env.Get(userEnv, kv.Get(target.RedisUser)),
@@ -1656,7 +1656,7 @@ func GetNotifyES(esKVS map[string]config.KVS, transport *http.Transport) (map[st
 
 		esArgs := target.ElasticsearchArgs{
 			Enable:     enabled,
-			Format:     env.Get(formatEnv, kv.Get(target.ElasticFormat)),
+			Format:     strings.ToLower(env.Get(formatEnv, kv.Get(target.ElasticFormat))),
 			URL:        *url,
 			Index:      env.Get(indexEnv, kv.Get(target.ElasticIndex)),
 			QueueDir:   env.Get(queueDirEnv, kv.Get(target.ElasticQueueDir)),

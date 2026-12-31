@@ -33,6 +33,7 @@ import (
 	"testing"
 
 	"github.com/minio/minio/internal/config"
+	"github.com/minio/minio/internal/event"
 	"github.com/minio/minio/internal/event/target"
 )
 
@@ -741,5 +742,58 @@ func TestParseTargetPkgStringConsts(t *testing.T) {
 	}
 	if slices.Contains([]string{""}, consts["NATSSubject"]) {
 		t.Error("target.NATSSubject resolved to empty string")
+	}
+}
+
+func TestNotifyFormatIgnoresCase(t *testing.T) {
+	build := func(defaults config.KVS, settings ...string) map[string]config.KVS {
+		kvs := defaults.Clone()
+		kvs.Set(config.Enable, config.EnableOn)
+		for i := 0; i < len(settings); i += 2 {
+			kvs.Set(settings[i], settings[i+1])
+		}
+		return map[string]config.KVS{config.Default: kvs}
+	}
+	for _, format := range []string{"access", "ACCESS", "Access"} {
+		t.Run(format, func(t *testing.T) {
+			mysql, err := GetNotifyMySQL(build(DefaultMySQLKVS,
+				target.MySQLFormat, format,
+				target.MySQLDSNString, "user:password@tcp(localhost:3306)/events",
+				target.MySQLTable, "events"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			postgres, err := GetNotifyPostgres(build(DefaultPostgresKVS,
+				target.PostgresFormat, format,
+				target.PostgresConnectionString, "host=localhost dbname=events",
+				target.PostgresTable, "events"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			redis, err := GetNotifyRedis(build(DefaultRedisKVS,
+				target.RedisFormat, format,
+				target.RedisAddress, "localhost:6379",
+				target.RedisKey, "events"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			elastic, err := GetNotifyES(build(DefaultESKVS,
+				target.ElasticFormat, format,
+				target.ElasticURL, "http://localhost:9200",
+				target.ElasticIndex, "events"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, got := range map[string]string{
+				"mysql":         mysql[config.Default].Format,
+				"postgresql":    postgres[config.Default].Format,
+				"redis":         redis[config.Default].Format,
+				"elasticsearch": elastic[config.Default].Format,
+			} {
+				if got != event.AccessFormat {
+					t.Errorf("%s: got format %q, want %q", name, got, event.AccessFormat)
+				}
+			}
+		})
 	}
 }
