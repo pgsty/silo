@@ -319,7 +319,7 @@ func (e *FuncExpr) analyze(s *Select) (result qProp) {
 		case e.Substring.From != nil:
 			result.combine(e.Substring.From.analyze(s))
 			if e.Substring.For != nil {
-				result.combine(e.Substring.Expr.analyze(s))
+				result.combine(e.Substring.For.analyze(s))
 			}
 		case e.Substring.Arg2 != nil:
 			result.combine(e.Substring.Arg2.analyze(s))

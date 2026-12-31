@@ -524,6 +524,46 @@ func TestJSONQueries(t *testing.T) {
 			wantResult: `{"id":1,"title":"Second Record","desc":"another text","synonyms":["some","synonym","value"]}`,
 		},
 		{
+			name:       "wrapped-aggregate-like",
+			query:      `SELECT CAST(COUNT(*) AS STRING) LIKE '4' AS matches FROM S3Object s`,
+			wantResult: `{"matches":true}`,
+		},
+		{
+			name:       "wrapped-aggregate-cast",
+			query:      `SELECT CAST(COUNT(*) AS INT) AS n FROM S3Object s WHERE s.id >= 2`,
+			wantResult: `{"n":2}`,
+		},
+		{
+			name:       "wrapped-aggregate-coalesce",
+			query:      `SELECT COALESCE(MAX(s.id), 9) AS n, SUM(s.id) AS total FROM S3Object s`,
+			wantResult: `{"n":3,"total":6}`,
+		},
+		{
+			name:       "wrapped-aggregate-no-rows",
+			query:      `SELECT COALESCE(MAX(s.id), 9) AS n FROM S3Object s WHERE s.id > 3`,
+			wantResult: `{"n":9}`,
+		},
+		{
+			name:       "wrapped-aggregate-substring",
+			query:      `SELECT SUBSTRING('abcdef', 2, COUNT(*)) AS part FROM S3Object`,
+			wantResult: `{"part":"bcde"}`,
+		},
+		{
+			name:       "wrapped-aggregate-nested",
+			query:      `SELECT SUBSTRING(CAST(COUNT(*) AS STRING) FROM 1 FOR 1) AS digit FROM S3Object`,
+			wantResult: `{"digit":"4"}`,
+		},
+		{
+			name:       "wrapped-aggregate-substring-for",
+			query:      `SELECT SUBSTRING('abcdef' FROM 2 FOR COUNT(*)) AS part FROM S3Object`,
+			wantResult: `{"part":"bcde"}`,
+		},
+		{
+			name:       "wrapped-aggregate-date",
+			query:      `SELECT EXTRACT(DAY FROM DATE_ADD(DAY, COUNT(*), '2020-01-01T')) AS d FROM S3Object`,
+			wantResult: `{"d":5}`,
+		},
+		{
 			name:       "in-expression-with-aggregation",
 			query:      "select SUM(s.id) from s3object s Where 2 in s.numbers[*] or 'some' in s.synonyms[*]",
 			wantResult: `{"_1":3}`,
@@ -773,6 +813,26 @@ func TestJSONQueries(t *testing.T) {
   "data": "asdascasdc1234e123erdasdas"
 }`,
 			wantResult: `{"element_type":"__elem__merfu","element_id":"d868aefe-ef9a-4be2-b9b2-c9fd89cc43eb","attributes":{"__attr__image_dpi":300,"__attr__image_size":[2550,3299],"__attr__image_index":2,"__attr__image_format":"JPEG","__attr__file_extension":"jpg","__attr__data":null}}`,
+		},
+		{
+			name:       "date_diff_long_days",
+			query:      `SELECT DATE_DIFF(day, '1600T', '2000T') FROM S3Object LIMIT 1`,
+			wantResult: `{"_1":146097}`,
+		},
+		{
+			name:       "date_diff_long_seconds_reversed",
+			query:      `SELECT DATE_DIFF(second, '2000T', '1600T') FROM S3Object LIMIT 1`,
+			wantResult: `{"_1":-12622780800}`,
+		},
+		{
+			name:       "date_diff_long_fractional",
+			query:      `SELECT DATE_DIFF(hour, '1600-01-01T00:00:00.1Z', '2000T') FROM S3Object LIMIT 1`,
+			wantResult: `{"_1":3506327}`,
+		},
+		{
+			name:       "date_diff_subsecond",
+			query:      `SELECT DATE_DIFF(second, '2020-01-01T00:00:00.9Z', '2020-01-01T00:00:01.1Z') FROM S3Object LIMIT 1`,
+			wantResult: `{"_1":0}`,
 		},
 		{
 			name:       "date_diff_month",

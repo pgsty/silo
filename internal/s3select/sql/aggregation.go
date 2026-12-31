@@ -220,7 +220,10 @@ func (e *ConditionOperand) aggregateRow(r Record, tableAlias string) error {
 		if err != nil {
 			return err
 		}
-		return e.ConditionRHS.Like.EscapeChar.aggregateRow(r, tableAlias)
+		if e.ConditionRHS.Like.EscapeChar != nil {
+			return e.ConditionRHS.Like.EscapeChar.aggregateRow(r, tableAlias)
+		}
+		return nil
 	default:
 		return errInvalidASTNode
 	}
@@ -277,10 +280,46 @@ func (e *FuncExpr) aggregateRow(r Record, tableAlias string) error {
 	switch e.getFunctionName() {
 	case aggFnAvg, aggFnSum, aggFnMax, aggFnMin, aggFnCount:
 		return e.evalAggregationNode(r, tableAlias)
+	case sqlFnCast:
+		return e.Cast.Expr.aggregateRow(r, tableAlias)
+	case sqlFnExtract:
+		return e.Extract.From.aggregateRow(r, tableAlias)
+	case sqlFnDateAdd:
+		if err := e.DateAdd.Quantity.aggregateRow(r, tableAlias); err != nil {
+			return err
+		}
+		return e.DateAdd.Timestamp.aggregateRow(r, tableAlias)
+	case sqlFnDateDiff:
+		if err := e.DateDiff.Timestamp1.aggregateRow(r, tableAlias); err != nil {
+			return err
+		}
+		return e.DateDiff.Timestamp2.aggregateRow(r, tableAlias)
+	case sqlFnTrim:
+		if e.Trim.TrimChars != nil {
+			if err := e.Trim.TrimChars.aggregateRow(r, tableAlias); err != nil {
+				return err
+			}
+		}
+		return e.Trim.TrimFrom.aggregateRow(r, tableAlias)
+	case sqlFnSubstring:
+		sub := e.Substring
+		if err := sub.Expr.aggregateRow(r, tableAlias); err != nil {
+			return err
+		}
+		for _, arg := range []*Operand{sub.From, sub.For, sub.Arg2, sub.Arg3} {
+			if arg == nil {
+				continue
+			}
+			if err := arg.aggregateRow(r, tableAlias); err != nil {
+				return err
+			}
+		}
 	default:
-		// TODO: traverse arguments and call aggregateRow on
-		// them if they could be an ancestor of an
-		// aggregation.
+		for _, arg := range e.SFunc.ArgsList {
+			if err := arg.aggregateRow(r, tableAlias); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
