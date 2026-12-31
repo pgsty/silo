@@ -227,6 +227,10 @@ func (target *ElasticsearchTarget) send(eventData event.Event) error {
 	defer cancel()
 
 	if target.args.Format == event.NamespaceFormat {
+		if eventData.EventName == event.ObjectRemovedNoOP {
+			return nil
+		}
+
 		objectName, err := url.QueryUnescape(eventData.S3.Object.Key)
 		if err != nil {
 			return err
@@ -247,7 +251,7 @@ func (target *ElasticsearchTarget) send(eventData event.Event) error {
 			}
 		}
 
-		if eventData.EventName == event.ObjectRemovedDelete {
+		if removesObject(eventData.EventName) {
 			err = target.client.removeEntry(ctx, target.args.Index, keyHash)
 		} else {
 			err = target.client.updateEntry(ctx, target.args.Index, keyHash, eventData)

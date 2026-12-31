@@ -186,6 +186,10 @@ func (target *RedisTarget) Save(eventData event.Event) error {
 // send - sends an event to the redis.
 func (target *RedisTarget) send(eventData event.Event) error {
 	if target.args.Format == event.NamespaceFormat {
+		if eventData.EventName == event.ObjectRemovedNoOP {
+			return nil
+		}
+
 		objectName, err := url.QueryUnescape(eventData.S3.Object.Key)
 		if err != nil {
 			return err
@@ -194,7 +198,7 @@ func (target *RedisTarget) send(eventData event.Event) error {
 
 		conn := target.pool.Get()
 		defer conn.Close()
-		if eventData.EventName == event.ObjectRemovedDelete {
+		if removesObject(eventData.EventName) {
 			_, err = conn.Do("HDEL", target.args.Key, key)
 		} else {
 			var data []byte
@@ -378,4 +382,13 @@ func NewRedisTarget(id string, args RedisArgs, loggerOnce logger.LogOnce) (*Redi
 	}
 
 	return target, nil
+}
+
+func removesObject(name event.Name) bool {
+	switch name {
+	case event.ObjectRemovedDelete, event.ObjectRemovedDeleteMarkerCreated,
+		event.ObjectRemovedDeleteAllVersions, event.ILMDelMarkerExpirationDelete:
+		return true
+	}
+	return false
 }
