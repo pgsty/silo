@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -480,5 +481,31 @@ func TestReplicateTagFilters(t *testing.T) {
 	got := cfg.FilterTargetArns(ObjectOpts{Name: "obj", UserTags: "env=prod"})
 	if len(got) != 1 || got[0] != "arn:minio:replication::id:bucket" {
 		t.Fatalf("partial match selected targets %v", got)
+	}
+}
+
+func TestReplicateTagFiltersReadOnly(t *testing.T) {
+	// Copies of a rule share the tag slice, including its spare capacity.
+	tags := []Tag{{Key: "env", Value: "prod"}, {Key: "team", Value: "billing"}, {Key: "note"}, {Key: "sentinel"}}
+	cfg := Config{Rules: []Rule{{
+		Status: Enabled,
+		Filter: Filter{And: And{Tags: tags[:3]}},
+	}}}
+
+	var wg sync.WaitGroup
+	for userTags, want := range map[string]bool{
+		"env=prod&team=billing&note=":  true,
+		"env=prod&team=billing":        false,
+		"env=prod&team=billing&note=x": false,
+	} {
+		wg.Go(func() {
+			if got := cfg.Replicate(ObjectOpts{Name: "obj", UserTags: userTags}); got != want {
+				t.Errorf("Replicate(%q) = %v, want %v", userTags, got, want)
+			}
+		})
+	}
+	wg.Wait()
+	if tags[3].Key != "sentinel" {
+		t.Error("matching wrote past the end of the rule's tag slice")
 	}
 }
