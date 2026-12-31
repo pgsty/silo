@@ -118,21 +118,11 @@ func (f *Filter) TestTags(userTags string) bool {
 	}
 
 	tagsMap := parsedTags.ToMap()
-
-	// This filter has tags configured but this object
-	// does not have any tag, skip this object
-	if len(tagsMap) == 0 {
-		return false
-	}
-
-	// Both filter and object have tags, find a match,
-	// skip this object otherwise
 	for k, cv := range f.cachedTags {
-		v, ok := tagsMap[k]
-		if ok && v == cv {
-			return true
+		if v, ok := tagsMap[k]; !ok || v != cv {
+			return false
 		}
 	}
 
-	return false
+	return true
 }
