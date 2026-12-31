@@ -209,8 +209,8 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			}
 			name := bucket + "/中文-café-65537"
 			original := read(client, name)
-			// Include list permission because Client.Remove also tries Rmdir;
-			// both requests must observe the denied delete, not a failed listing.
+			// Client.Remove retries Rmdir after a failed file deletion.
+			// Give the first reader permission to list the directory.
 			readonly := connect("consolereadonly")
 			if !bytes.Equal(read(readonly, name), original) {
 				t.Fatal("readonly download changed content")
@@ -232,10 +232,11 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			if !bytes.Equal(read(client, name), original) {
 				t.Fatal("denied operation modified content")
 			}
-			// Remove retries Rmdir, which can mask a listing error for a user
-			// without ListBucket. Check the stored object even if it returns nil.
+			// Without ListBucket, the Rmdir fallback must not hide the listing error.
 			withoutList := connect("readonly")
-			withoutList.Remove(name)
+			if err := withoutList.Remove(name); err == nil {
+				t.Fatal("readonly delete without listing permission reported success")
+			}
 			if !bytes.Equal(read(client, name), original) {
 				t.Fatal("readonly user without listing permission deleted content")
 			}
@@ -271,7 +272,8 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 				}
 			}
 			upload(dir + "/nested/file")
-			siblings := []string{dir + ".txt", dir + "-other/file"}
+			// The object "folder" can coexist with "folder/" and its children.
+			siblings := []string{dir, dir + ".txt", dir + "-other/file"}
 			for _, sibling := range siblings {
 				upload(sibling)
 			}
@@ -285,11 +287,8 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			if err != nil || len(entries) != len(siblings) {
 				t.Fatalf("list after directory removal: %d entries, want %d, err=%v", len(entries), len(siblings), err)
 			}
-			if err := client.RemoveDirectory(siblings[0]); err == nil {
-				t.Fatal("directory removal of a file succeeded")
-			}
-			if err := client.RemoveDirectory(dir); err != nil {
-				t.Fatalf("directory removal is not repeatable: %v", err)
+			if err := client.RemoveDirectory(dir); err == nil {
+				t.Fatal("directory removal succeeded with only the same-named file left")
 			}
 			for _, sibling := range siblings {
 				if got := read(client, sibling); string(got) != sibling {
@@ -298,6 +297,9 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 				if err := client.Remove(sibling); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if err := client.RemoveDirectory(dir); err != nil {
+				t.Fatalf("directory removal is not repeatable: %v", err)
 			}
 			entries, err = client.ReadDir(bucket)
 			if err != nil || len(entries) != 0 {
