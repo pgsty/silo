@@ -58,11 +58,34 @@ type ObjectV struct {
 	VersionID  string `xml:"VersionId"`
 }
 
+// Keep the condition comparable by value for DeleteObjects deduplication.
+// An empty or repeated ETag is present but can never authorize a deletion.
+type deleteETag struct {
+	value string
+	set   bool
+}
+
+func (e *deleteETag) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if e.set {
+		e.value = ""
+		return d.Skip()
+	}
+	e.set = true
+	return d.DecodeElement(&e.value, &start)
+}
+
+func (e deleteETag) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
+	if !e.set {
+		return nil
+	}
+	return enc.EncodeElement(e.value, start)
+}
+
 // ObjectToDelete identifies an object to delete by key and optional version ID.
 type ObjectToDelete struct {
 	ObjectV
 
-	ETag string `xml:"ETag,omitempty"`
+	ETag deleteETag `xml:"ETag"`
 
 	// Replication state is computed by the server and excluded from DeleteObjects XML.
 	DeleteMarkerReplicationStatus string `xml:"-"`

@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/madmin-go/v3"
@@ -222,6 +223,10 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 				put("sealed-changed", encrypted)
 				put("any", nil)
 				put("unconditional", nil)
+				put("empty", nil)
+				put("empty-pair", nil)
+				twice, _ := put("twice", nil)
+				put("repeated", nil)
 				put("folder/", nil)
 
 				response := bulkDeleteETagRequest(t, router, bucket,
@@ -232,6 +237,11 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 					bulkDeleteETagItem("sealed-changed", "", changed),
 					bulkDeleteETagItem("any", "", "*"),
 					bulkDeleteETagItem("unconditional", "", ""),
+					"<Object><Key>unconditional</Key><ETag/></Object>",
+					"<Object><Key>empty</Key><ETag/></Object>",
+					"<Object><Key>empty-pair</Key><ETag></ETag></Object>",
+					"<Object><Key>twice</Key><ETag/><ETag>"+twice+"</ETag></Object>",
+					"<Object><Key>repeated</Key><ETag>"+stale+"</ETag><ETag>*</ETag></Object>",
 					bulkDeleteETagItem("folder/", "", stale),
 					bulkDeleteETagItem("absent", "", stale),
 					bulkDeleteETagItem("absent/", "", stale),
@@ -254,11 +264,14 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 				if want := map[string]string{
 					"changed": "PreconditionFailed", "sealed-changed": "PreconditionFailed", "folder/": "PreconditionFailed",
 					"absent": "NoSuchKey", "absent/": "NoSuchKey",
-				}; !maps.Equal(refused, want) {
+					"unconditional": "PreconditionFailed", "empty": "PreconditionFailed", "empty-pair": "PreconditionFailed",
+					"twice": "PreconditionFailed", "repeated": "PreconditionFailed",
+				}; len(response.Errors) != len(want) || !maps.Equal(refused, want) {
 					t.Errorf("errors %v, want %v", refused, want)
 				}
 				for key, want := range map[string]bool{
-					"changed": true, "sealed-changed": true, "folder/": true,
+					"changed": true, "sealed-changed": true, "folder/": true, "empty": true, "empty-pair": true,
+					"twice": true, "repeated": true,
 					"quoted": false, "bare": false, "sealed": false, "any": false, "unconditional": false,
 				} {
 					if got := readable(key, ""); got != want {
@@ -273,12 +286,16 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 				olderETag := strings.Trim(rec.Header()[xhttp.ETag][0], `"`)
 				older := strings.Join(rec.Header()[xhttp.AmzVersionID], "")
 				latestETag, latest := put("history", nil)
-				response = bulkDeleteETagRequest(t, router, bucket, bulkDeleteETagItem("history", latest, olderETag))
-				if len(response.Errors) != 1 || response.Errors[0].Code != "PreconditionFailed" || response.Errors[0].VersionID != latest {
-					t.Errorf("version with another ETag: %+v", response)
-				}
-				if !readable("history", latest) {
-					t.Error("a version was removed although its ETag differs")
+				for _, condition := range []string{
+					"<ETag/>",
+					"<ETag>" + olderETag + "</ETag>",
+					"<ETag>" + olderETag + "</ETag><ETag>" + latestETag + "</ETag>",
+				} {
+					response = bulkDeleteETagRequest(t, router, bucket,
+						"<Object><Key>history</Key><VersionId>"+latest+"</VersionId>"+condition+"</Object>")
+					if len(response.Errors) != 1 || response.Errors[0].Code != "PreconditionFailed" || response.Errors[0].VersionID != latest || !readable("history", latest) {
+						t.Fatalf("version with condition %s: %+v", condition, response)
+					}
 				}
 				response = bulkDeleteETagRequest(t, router, bucket,
 					bulkDeleteETagItem("history", older, olderETag), bulkDeleteETagItem("history", mustGetUUID(), latestETag))
@@ -295,6 +312,50 @@ func TestBulkDeleteETagCondition(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestBulkDeleteETagConditionSuspended(t *testing.T) {
+	for _, pools := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pools=%d", pools), func(t *testing.T) {
+			z, _ := bulkDeletePools(t, pools)
+			bucket, router := conditionalPutBucket(t, z, "suspended")
+			for _, namedFirst := range []bool{false, true} {
+				for _, match := range []string{"*", "history", "null"} {
+					key := fmt.Sprintf("named-first-%v-%s", namedFirst, match)
+					history := putConsistencyObject(t, z, bucket, key, 0, "history", ObjectOptions{Versioned: true, MTime: UTCNow().Add(-time.Hour)})
+					current := putConsistencyObject(t, z, bucket, key, pools-1, "current", ObjectOptions{MTime: UTCNow().Add(-time.Minute)})
+					etag := map[string]string{"*": "*", "history": history.ETag, "null": current.ETag}[match]
+					items := []string{bulkDeleteETagItem(key, "", etag), bulkDeleteETagItem(key, nullVersionID, "")}
+					if namedFirst {
+						slices.Reverse(items)
+					}
+					response := bulkDeleteETagRequest(t, router, bucket, items...)
+					deleted := response.DeletedObjects
+					// The conditional delete must compare with the version now
+					// visible under its lock, after the named null was removed.
+					if match == "null" {
+						if len(deleted) != 1 || deleted[0].VersionID != nullVersionID || len(response.Errors) != 1 ||
+							response.Errors[0].Code != "PreconditionFailed" || response.Errors[0].VersionID != "" ||
+							bulkDeleteBody(t, z, bucket, key, "") != "history" {
+							t.Fatalf("%s: %+v", key, response)
+						}
+						continue
+					}
+					if namedFirst {
+						slices.Reverse(deleted)
+					}
+					if len(response.Errors) != 0 || len(deleted) != 2 || !deleted[0].DeleteMarker ||
+						deleted[0].DeleteMarkerVersionID != nullVersionID || deleted[1].VersionID != nullVersionID {
+						t.Fatalf("%s: %+v", key, response)
+					}
+					info, err := z.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionSuspended: true})
+					if !info.DeleteMarker || !isErrObjectNotFound(err) || bulkDeleteBody(t, z, bucket, key, history.VersionID) != "history" {
+						t.Fatalf("%s: lost replacement marker or history: %+v, %v", key, info, err)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -365,13 +426,17 @@ func TestBulkDeleteETagConditionReplication(t *testing.T) {
 
 	response := bulkDeleteETagRequest(t, router, bucket,
 		bulkDeleteETagItem("matching", "", etags["matching"]),
+		bulkDeleteETagItem("matching", "", etags["matching"]),
+		"<Object><Key>changed</Key><ETag/></Object>",
 		bulkDeleteETagItem("changed", "", "00000000000000000000000000000000"),
 		bulkDeleteETagItem("unconditional", "", ""))
 	markers := make(map[string]string)
 	for _, object := range response.DeletedObjects {
 		markers[object.ObjectName] = object.DeleteMarkerVersionID
 	}
-	if len(markers) != 2 || len(response.Errors) != 1 || response.Errors[0].Key != "changed" {
+	if len(markers) != 2 || len(response.DeletedObjects) != 3 ||
+		response.DeletedObjects[0].DeleteMarkerVersionID != response.DeletedObjects[1].DeleteMarkerVersionID ||
+		len(response.Errors) != 2 || response.Errors[0].Key != "changed" || response.Errors[1].Key != "changed" {
 		t.Fatalf("response: %+v", response)
 	}
 	if len(worker) != 2 {
