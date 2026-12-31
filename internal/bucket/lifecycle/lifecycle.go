@@ -40,6 +40,8 @@ var (
 	errLifecycleBucketLocked = Errorf("ExpiredObjectAllVersions element and DelMarkerExpiration action cannot be used on an object locked bucket")
 )
 
+var maxExpiryTime = time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC)
+
 const (
 	// TransitionComplete marks completed transition
 	TransitionComplete = "complete"
@@ -540,8 +542,11 @@ func ExpectedExpiryTime(modTime time.Time, days int) time.Time {
 	if days == 0 {
 		return modTime
 	}
-	t := modTime.UTC().Add(time.Duration(days+1) * 24 * time.Hour)
-	return t.Truncate(24 * time.Hour)
+	t := modTime.UTC().Truncate(24 * time.Hour)
+	if int64(days) >= (maxExpiryTime.Unix()-t.Unix())/86400 {
+		return maxExpiryTime
+	}
+	return t.AddDate(0, 0, days+1)
 }
 
 // SetPredictionHeaders sets time to expiry and transition headers on w for a
