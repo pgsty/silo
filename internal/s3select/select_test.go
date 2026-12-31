@@ -518,6 +518,24 @@ func TestSelectSignedExponents(t *testing.T) {
 	}
 }
 
+func TestSelectInvalidExponentWithLimit(t *testing.T) {
+	// A failed decode must not satisfy LIMIT before the reader reports the error.
+	for _, mode := range []string{"LINES", "DOCUMENT"} {
+		request := fmt.Appendf(nil, `<SelectObjectContentRequest>
+    <Expression>SELECT * FROM S3Object LIMIT 1</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization><JSON><Type>%s</Type></JSON></InputSerialization>
+    <OutputSerialization><JSON/></OutputSerialization>
+</SelectObjectContentRequest>`, mode)
+		for _, input := range []string{"1e+", "1E-", "1e+309", `{"v":1e-}`} {
+			got, err := evaluateSelectForTest(t, request, []byte(input))
+			if len(got) != 0 || err == nil || !strings.Contains(err.Error(), "JSONParsingError") {
+				t.Errorf("%s %q: got %q, %v, want no records and JSONParsingError", mode, input, got, err)
+			}
+		}
+	}
+}
+
 func TestJSONQueries(t *testing.T) {
 	input := `{"id": 0,"title": "Test Record","desc": "Some text","synonyms": ["foo", "bar", "whatever"]}
 	{"id": 1,"title": "Second Record","desc": "another text","synonyms": ["some", "synonym", "value"]}
