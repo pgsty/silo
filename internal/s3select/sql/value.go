@@ -46,7 +46,8 @@ var (
 // the type may not be determined yet. In these cases, a byte-slice is
 // used.
 type Value struct {
-	value any
+	value    any
+	fromJSON bool
 }
 
 // Missing is used to indicate a non-existing value.
@@ -692,7 +693,7 @@ func (v *Value) arithOp(op string, a *Value) error {
 	intV, ok1i := v.ToInt()
 	intA, ok2i := a.ToInt()
 	switch {
-	case ok1i && ok2i:
+	case ok1i && ok2i && !v.fromJSON && !a.fromJSON:
 		res, err := intArithOp(op, intV, intA)
 		v.setInt(res)
 		return err

@@ -147,8 +147,8 @@ func parseLimit(v *LitValue) (int64, error) {
 	case v.Int == nil:
 		return -1, errBadLimitSpecified
 	default:
-		r := int64(*v.Int)
-		if r < 0 {
+		r, ok := Value(*v.Int).ToInt()
+		if !ok || r < 0 {
 			return -1, errBadLimitSpecified
 		}
 		return r, nil

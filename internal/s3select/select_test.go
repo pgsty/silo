@@ -1257,6 +1257,77 @@ func TestJSONQueries(t *testing.T) {
 	}
 }
 
+func TestSelectLargeIntegers(t *testing.T) {
+	const jsonLines = `<JSON><Type>LINES</Type></JSON>`
+	const jsonDocument = `<JSON><Type>DOCUMENT</Type></JSON>`
+	const csvRows = `<CSV></CSV>`
+	const records = `{"id":1234567890123456789,"n":5}
+{"id":1234567890123456790,"n":-3}
+{"id":-9007199254740993,"n":2.5}
+`
+	const rows = "1234567890123456789,a\n1234567890123456790,b\n"
+	tests := []struct {
+		name   string
+		query  string
+		input  string
+		output string
+		data   string
+		want   string
+	}{
+		{"whole record", "SELECT * FROM S3Object s", jsonLines, "JSON", records, strings.TrimSpace(records)},
+		{"document", "SELECT * FROM S3Object s", jsonDocument, "JSON", records, strings.TrimSpace(records)},
+		{"whole record as CSV", "SELECT * FROM S3Object s", jsonLines, "CSV", records, "1234567890123456789,5\n1234567890123456790,-3\n-9007199254740993,2.5"},
+		{"field", "SELECT s.id FROM S3Object s LIMIT 1", jsonLines, "JSON", records, `{"id":1234567890123456789}`},
+		{"field as CSV", "SELECT s.id FROM S3Object s", jsonLines, "CSV", records, "1234567890123456789\n1234567890123456790\n-9007199254740993"},
+		{"nested", "SELECT s.a FROM S3Object s", jsonLines, "JSON", `{"a":{"ids":[9223372036854775807,-9223372036854775808]}}`, `{"a":{"ids":[9223372036854775807,-9223372036854775808]}}`},
+		{"equal literal", "SELECT s.n FROM S3Object s WHERE s.id = 1234567890123456789", jsonLines, "JSON", records, `{"n":5}`},
+		{"unequal literal", "SELECT s.n FROM S3Object s WHERE s.id > 1234567890123456789", jsonLines, "JSON", records, `{"n":-3}`},
+		{"negative literal", "SELECT s.n FROM S3Object s WHERE s.id = -9007199254740993", jsonLines, "JSON", records, `{"n":2.5}`},
+		{"in", "SELECT s.n FROM S3Object s WHERE s.id IN (1, 1234567890123456790)", jsonLines, "JSON", records, `{"n":-3}`},
+		{"maximum", "SELECT MAX(s.id) FROM S3Object s", jsonLines, "JSON", records, `{"_1":1234567890123456790}`},
+		{"literal", "SELECT 9223372036854775807 AS a, 9007199254740993 AS b FROM S3Object LIMIT 1", jsonLines, "JSON", records, `{"a":9223372036854775807,"b":9007199254740993}`},
+		{"cast", "SELECT CAST(_1 AS INT) AS id FROM S3Object LIMIT 1", csvRows, "JSON", rows, `{"id":1234567890123456789}`},
+		{"CSV column", "SELECT _2 FROM S3Object WHERE _1 = 1234567890123456789", csvRows, "CSV", rows, "a"},
+		{"CSV cast", "SELECT _2 FROM S3Object WHERE CAST(_1 AS INT) = 1234567890123456790", csvRows, "CSV", rows, "b"},
+		{"division keeps fractions", "SELECT s.n / 2 AS h FROM S3Object s", jsonLines, "JSON", records, `{"h":2.5}
+{"h":-1.5}
+{"h":1.25}`},
+		{"arithmetic", "SELECT s.id / 1000000000 AS d, s.id * 10 AS m, 2 * s.id AS t FROM S3Object s LIMIT 1", jsonLines, "JSON", records, `{"d":1234567890.1234567,"m":12345678901234567000,"t":2469135780246913500}`},
+		{"outside the integer range", "SELECT s.id, 18446744073709551616 AS b FROM S3Object s", jsonLines, "JSON", `{"id":100000000000000000000}`, `{"id":100000000000000000000,"b":18446744073709552000}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization><%[3]s></%[3]s></OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), test.input, test.output)
+			got, err := evaluateSelectForTest(t, request, []byte(test.data))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
+func TestSelectLargeIntegerLimit(t *testing.T) {
+	for limit, valid := range map[string]bool{"0": true, "10": true, "9223372036854775807": true, "9223372036854775808": false, "1.5": false, "-1": false} {
+		_, err := sql.ParseSelectStatement("SELECT * FROM S3Object LIMIT " + limit)
+		if (err == nil) != valid {
+			t.Errorf("LIMIT %s: got error %v, want valid %t", limit, err, valid)
+		}
+	}
+}
+
 func TestCSVQueries(t *testing.T) {
 	input := `index,ID,CaseNumber,Date,Day,Month,Year,Block,IUCR,PrimaryType,Description,LocationDescription,Arrest,Domestic,Beat,District,Ward,CommunityArea,FBI Code,XCoordinate,YCoordinate,UpdatedOn,Latitude,Longitude,Location
 2700763,7732229,,2010-05-26 00:00:00,26,May,2010,113XX S HALSTED ST,1150,,CREDIT CARD FRAUD,,False,False,2233,22.0,34.0,,11,,,,41.688043288,-87.6422444,"(41.688043288, -87.6422444)"`

@@ -294,6 +294,12 @@ func (e *In) evalInNode(r Record, lhs *Value, tableAlias string) (*Value, error)
 			}
 			return true
 		}
+		aI, aOK := a.ToInt()
+		bI, bOK := b.ToInt()
+		if aOK && bOK {
+			return aI == bI
+		}
+
 		// Try as numbers
 		aF, aOK := a.ToFloat()
 		bF, bOK := b.ToFloat()
@@ -446,7 +452,7 @@ func jsonToValue(result any) (*Value, error) {
 	case float64:
 		return FromFloat(rval), nil
 	case int64:
-		return FromInt(rval), nil
+		return &Value{value: rval, fromJSON: true}, nil
 	case uint64:
 		if rval <= math.MaxInt64 {
 			return FromInt(int64(rval)), nil
@@ -521,10 +527,8 @@ func (e *FuncExpr) evalNode(r Record, tableAlias string) (res *Value, err error)
 func (e *LitValue) evalNode(_ Record) (res *Value, err error) {
 	switch {
 	case e.Int != nil:
-		if *e.Int < math.MaxInt64 && *e.Int > math.MinInt64 {
-			return FromInt(int64(*e.Int)), nil
-		}
-		return FromFloat(*e.Int), nil
+		v := Value(*e.Int)
+		return &v, nil
 	case e.Float != nil:
 		return FromFloat(*e.Float), nil
 	case e.String != nil:
