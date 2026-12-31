@@ -33,11 +33,11 @@ var (
 const (
 	percent    rune = '%'
 	underscore rune = '_'
-	runeZero   rune = 0
 
-	// Negative runes distinguish wildcards from escaped literals.
-	likeAny rune = -1
-	likeOne rune = -2
+	// Keep wildcards and the absence of ESCAPE distinct from all literals, including NUL.
+	likeAny      rune = -1
+	likeOne      rune = -2
+	likeNoEscape rune = -3
 )
 
 func evalSQLLike(text, pattern string, escape rune) (bool, error) {
@@ -46,16 +46,16 @@ func evalSQLLike(text, pattern string, escape rune) (bool, error) {
 	tokens := runes[:0]
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
-		switch {
-		case escape != runeZero && r == escape:
+		switch r {
+		case escape:
 			i++
 			if i == len(runes) || (runes[i] != percent && runes[i] != underscore && runes[i] != escape) {
 				return false, errMalformedEscapeSequence
 			}
 			r = runes[i]
-		case r == percent:
+		case percent:
 			r = likeAny
-		case r == underscore:
+		case underscore:
 			r = likeOne
 		}
 		tokens = append(tokens, r)
@@ -90,6 +90,19 @@ func evalSQLLike(text, pattern string, escape rune) (bool, error) {
 func matchLikeChunk(text string, chunk []rune, search bool) (string, bool) {
 	// Use the literal prefix to find candidate positions in long fields.
 	n := slices.Index(chunk, likeOne)
+	// %_ is equivalent to _%. Consume leading wildcards once so we can
+	// search for the following literal. Keep RuneError on the decoder
+	// path since it can also match an invalid UTF-8 byte.
+	if search && n == 0 && !slices.Contains(chunk, utf8.RuneError) {
+		for len(chunk) > 0 && chunk[0] == likeOne {
+			_, size := utf8.DecodeRuneInString(text)
+			if size == 0 {
+				return "", false
+			}
+			text, chunk = text[size:], chunk[1:]
+		}
+		n = slices.Index(chunk, likeOne)
+	}
 	if n < 0 {
 		n = len(chunk)
 	}
@@ -117,9 +130,16 @@ retry:
 				if !search {
 					return "", false
 				}
-				// Let the preceding % consume one more rune and retry the whole chunk.
-				_, size = utf8.DecodeRuneInString(text)
-				text = text[size:]
+				// This literal has a fixed rune offset in the chunk.
+				// Shift the start by the distance to its next occurrence.
+				next := strings.IndexRune(rest, token)
+				if next < 0 {
+					return "", false
+				}
+				for range rest[:next] {
+					_, size = utf8.DecodeRuneInString(text)
+					text = text[size:]
+				}
 				continue retry
 			}
 			rest = rest[size:]

@@ -204,7 +204,7 @@ func (e *Like) evalLikeNode(r Record, arg *Value, tableAlias string) (*Value, er
 		return nil, errLikeInvalidInputs(err)
 	}
 
-	escape := runeZero
+	escape := likeNoEscape
 	if e.EscapeChar != nil {
 		escapeVal, err2 := e.EscapeChar.evalNode(r, tableAlias)
 		if err2 != nil {
