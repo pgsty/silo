@@ -145,7 +145,7 @@ func (f *sftpDriver) AccessKey() string {
 func (f *sftpDriver) Fileread(r *sftp.Request) (ra io.ReaderAt, err error) {
 	// This is not timing the actual read operation, but the time it takes to prepare the reader.
 	stopFn := globalSftpMetrics.log(r, f.AccessKey())
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	flags := r.Pflags()
 	if !flags.Read {
@@ -311,7 +311,7 @@ func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 
 func (f *sftpDriver) Filecmd(r *sftp.Request) (err error) {
 	stopFn := globalSftpMetrics.log(r, f.AccessKey())
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	clnt, err := f.getMinIOClient()
 	if err != nil {
@@ -376,7 +376,7 @@ func (f listerAt) ListAt(ls []os.FileInfo, offset int64) (int, error) {
 
 func (f *sftpDriver) Filelist(r *sftp.Request) (la sftp.ListerAt, err error) {
 	stopFn := globalSftpMetrics.log(r, f.AccessKey())
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	clnt, err := f.getMinIOClient()
 	if err != nil {
