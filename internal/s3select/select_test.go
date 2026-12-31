@@ -502,6 +502,22 @@ func TestJSONQueries(t *testing.T) {
 			wantResult: `{"id":2}`,
 		},
 		{
+			name:  "like-retry-after-percent",
+			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE '%a_b'`,
+			withJSON: `{"id":1,"title":"axayb"}
+{"id":2,"title":"axaybc"}`,
+			wantResult: `{"id":1}`,
+		},
+		{
+			name:  "like-retry-escaped-underscore",
+			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE '%!__b' ESCAPE '!'`,
+			withJSON: `{"id":1,"title":"_x_yb"}
+{"id":2,"title":"_yb"}
+{"id":3,"title":"ayb"}`,
+			wantResult: `{"id":1}
+{"id":2}`,
+		},
+		{
 			name:       "like-escape-unicode",
 			query:      `SELECT s.id FROM S3Object s WHERE s.title LIKE 'a§_b' ESCAPE '§'`,
 			withJSON:   `{"id":1,"title":"a_b"}`,

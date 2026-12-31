@@ -22,46 +22,6 @@ import (
 )
 
 func TestEvalSQLLike(t *testing.T) {
-	dropCases := []struct {
-		input, resultExpected string
-		matchExpected         bool
-	}{
-		{"", "", false},
-		{"a", "", true},
-		{"ab", "b", true},
-		{"தமிழ்", "மிழ்", true},
-	}
-
-	for i, tc := range dropCases {
-		res, ok := dropRune(tc.input)
-		if res != tc.resultExpected || ok != tc.matchExpected {
-			t.Errorf("DropRune Case %d failed", i)
-		}
-	}
-
-	matcherCases := []struct {
-		iText, iPat        string
-		iHasLeadingPercent bool
-		resultExpected     string
-		matchExpected      bool
-	}{
-		{"abcd", "bcd", false, "", false},
-		{"abcd", "bcd", true, "", true},
-		{"abcd", "abcd", false, "", true},
-		{"abcd", "abcd", true, "", true},
-		{"abcd", "ab", false, "cd", true},
-		{"abcd", "ab", true, "cd", true},
-		{"abcd", "bc", false, "", false},
-		{"abcd", "bc", true, "d", true},
-	}
-
-	for i, tc := range matcherCases {
-		res, ok := matcher(tc.iText, tc.iPat, tc.iHasLeadingPercent)
-		if res != tc.resultExpected || ok != tc.matchExpected {
-			t.Errorf("Matcher Case %d failed", i)
-		}
-	}
-
 	evalCases := []struct {
 		iText, iPat   string
 		iEsc          rune
@@ -78,13 +38,22 @@ func TestEvalSQLLike(t *testing.T) {
 		{"abcd", "____%", runeZero, true, nil},
 		{"abcd", "%____", runeZero, true, nil},
 		{"abcd", "%__", runeZero, true, nil},
-		{"abcd", "____", runeZero, true, nil},
 
 		{"", "_", runeZero, false, nil},
 		{"", "%", runeZero, true, nil},
 		{"abcd", "%%%%%", runeZero, true, nil},
 		{"abcd", "_____", runeZero, false, nil},
-		{"abcd", "%%%%%", runeZero, true, nil},
+		{"", "", runeZero, true, nil},
+
+		{"aaaxb", "%aa_b%", runeZero, true, nil},
+		{"aaaxb", "aa_b%", runeZero, false, nil},
+		{"abc", "ab%bc", runeZero, false, nil},
+		{"界x界猫b尾", "%界_b%尾", runeZero, true, nil},
+		{"界x界猫猫b尾", "%界_b%尾", runeZero, false, nil},
+		{"a%猫b", "%§%_b", '§', true, nil},
+		{"a_b", "a__b", '_', true, nil},
+		{"abc", "abc!", '!', false, errMalformedEscapeSequence},
+		{"abc", "x%!a", '!', false, errMalformedEscapeSequence},
 
 		{"a%%d", `a\%\%d`, '\\', true, nil},
 		{"a%%d", `a\%d`, '\\', false, nil},
@@ -98,11 +67,11 @@ func TestEvalSQLLike(t *testing.T) {
 		{`a%__%\`, `a?%?_?_?%\`, '?', true, nil},
 	}
 
-	for i, tc := range evalCases {
-		// fmt.Println("Case:", i)
+	for _, tc := range evalCases {
 		res, err := evalSQLLike(tc.iText, tc.iPat, tc.iEsc)
 		if res != tc.matchExpected || err != tc.errExpected {
-			t.Errorf("Eval Case %d failed: %v %v", i, res, err)
+			t.Errorf("evalSQLLike(%q, %q, %q) = (%v, %v), want (%v, %v)",
+				tc.iText, tc.iPat, tc.iEsc, res, err, tc.matchExpected, tc.errExpected)
 		}
 	}
 }
