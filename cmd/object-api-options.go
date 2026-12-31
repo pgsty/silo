@@ -84,14 +84,8 @@ func getOpts(ctx context.Context, r *http.Request, bucket, object string) (Objec
 	var err error
 	if pn := r.Form.Get(xhttp.PartNumber); pn != "" {
 		partNumber, err = strconv.Atoi(pn)
-		if err != nil {
-			return opts, err
-		}
-		if isMaxPartID(partNumber) {
+		if err != nil || partNumber <= 0 || isMaxPartID(partNumber) {
 			return opts, errInvalidMaxParts
-		}
-		if partNumber <= 0 {
-			return opts, errInvalidArgument
 		}
 	}
 

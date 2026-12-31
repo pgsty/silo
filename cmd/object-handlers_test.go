@@ -988,6 +988,53 @@ func testAPIGetObjectWithMPHandler(obj ObjectLayer, instanceType, bucketName str
 	ExecObjectLayerAPINilTest(t, nilBucket, nilObject, instanceType, apiRouter, nilReq)
 }
 
+func TestAPIGetObjectInvalidPartNumber(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, objAPITest: testAPIGetObjectInvalidPartNumber,
+		endpoints: []string{"PutObject", "GetObject", "HeadObject", "GetObjectAttributes"},
+	})
+}
+
+func testAPIGetObjectInvalidPartNumber(_ ObjectLayer, instanceType, bucketName string, apiRouter http.Handler,
+	credentials auth.Credentials, t *testing.T,
+) {
+	data := []byte("content")
+	if rec := attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodPut,
+		getPutObjectURL("", bucketName, "object"), data, nil); rec.Code != http.StatusOK {
+		t.Fatalf("%s: PUT returned %d: %s", instanceType, rec.Code, rec.Body)
+	}
+	request := func(method, partNumber string) *httptest.ResponseRecorder {
+		target := getGetObjectURL("", bucketName, "object") + "?partNumber=" + url.QueryEscape(partNumber)
+		return attributesPartsSignedRequest(t, apiRouter, credentials, method, target, nil, nil)
+	}
+
+	want := errorCodes[ErrInvalidMaxParts]
+	for _, partNumber := range []string{"abc", "1.5", "1a", " 1", "0", "-1", "10001", "99999999999999999999"} {
+		if rec := request(http.MethodHead, partNumber); rec.Code != want.HTTPStatusCode {
+			t.Errorf("%s: HEAD partNumber=%q returned %d, want %d", instanceType, partNumber, rec.Code, want.HTTPStatusCode)
+		}
+		rec := request(http.MethodGet, partNumber)
+		if got := apiError(t, rec); rec.Code != want.HTTPStatusCode || got.Code != want.Code || got.Message != want.Description {
+			t.Errorf("%s: GET partNumber=%q returned %d %s %q, want %d %s %q", instanceType, partNumber,
+				rec.Code, got.Code, got.Message, want.HTTPStatusCode, want.Code, want.Description)
+		}
+	}
+
+	if rec := request(http.MethodGet, "1"); rec.Code != http.StatusPartialContent || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Errorf("%s: GET partNumber=1 returned %d: %s", instanceType, rec.Code, rec.Body)
+	}
+	if rec := request(http.MethodGet, ""); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Errorf("%s: GET with an empty partNumber returned %d: %s", instanceType, rec.Code, rec.Body)
+	}
+	for partNumber, code := range map[string]APIErrorCode{"2": ErrInvalidPartNumber, "10000": ErrInvalidPartNumber} {
+		rec := request(http.MethodGet, partNumber)
+		if want := errorCodes[code]; rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+			t.Errorf("%s: GET partNumber=%s returned %d, want %d", instanceType, partNumber, rec.Code, want.HTTPStatusCode)
+		}
+	}
+}
+
 // Wrapper for calling GetObject API handler tests for both Erasure multiple disks and FS single drive setup.
 func TestAPIGetObjectWithPartNumberHandler(t *testing.T) {
 	globalPolicySys = NewPolicySys()
