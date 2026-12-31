@@ -79,6 +79,58 @@ func TestBulkDeleteMissingMarker(t *testing.T) {
 	}
 }
 
+func TestDeleteMarkerRemovalEvent(t *testing.T) {
+	for _, bulk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bulk=%v", bulk), func(t *testing.T) {
+			z, _ := bulkDeletePools(t, 1)
+			bucket, router, err := initAPIHandlerTest(t.Context(), z, nil, MakeBucketOptions{VersioningEnabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			batchPutVersion(t, z, bucket, "object", nil)
+			events := make(chan event.Event, 8)
+			done := make(chan struct{})
+			defer close(done)
+			if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectRemovedAll), events, done, nil); err != nil {
+				t.Fatal(err)
+			}
+			remove := func(versionID string) event.Event {
+				t.Helper()
+				method, target, body := http.MethodDelete, getDeleteObjectURL("", bucket, "object"), ""
+				if versionID != "" {
+					target += "?versionId=" + versionID
+				}
+				if bulk {
+					method, target = http.MethodPost, getDeleteMultipleObjectsURL("", bucket)
+					body = string(encodeResponse(DeleteObjectsRequest{Objects: []ObjectToDelete{
+						{ObjectV: ObjectV{ObjectName: "object", VersionID: versionID}},
+					}}))
+				}
+				rec := r5Request(t, router, globalActiveCred, method, target, body, nil)
+				if rec.Code != http.StatusOK && rec.Code != http.StatusNoContent {
+					t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+				}
+				if len(events) != 1 {
+					t.Fatalf("got %d events, want 1", len(events))
+				}
+				return <-events
+			}
+
+			created := remove("")
+			if created.EventName != event.ObjectRemovedDeleteMarkerCreated || created.S3.Object.VersionID == "" {
+				t.Fatalf("creating the marker reported %v for version %q", created.EventName, created.S3.Object.VersionID)
+			}
+			removed := remove(created.S3.Object.VersionID)
+			if removed.EventName != event.ObjectRemovedDelete || removed.S3.Object.VersionID != created.S3.Object.VersionID {
+				t.Errorf("removing the marker reported %v for version %q", removed.EventName, removed.S3.Object.VersionID)
+			}
+			if _, err := z.GetObjectInfo(t.Context(), bucket, "object", ObjectOptions{}); err != nil {
+				t.Errorf("object was not restored: %v", err)
+			}
+		})
+	}
+}
+
 func TestBulkDeleteMissingData(t *testing.T) {
 	for _, pools := range []int{1, 2} {
 		for _, versioned := range []bool{false, true} {
