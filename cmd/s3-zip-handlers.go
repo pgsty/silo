@@ -284,6 +284,7 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 		count           int
 		isTruncated     bool
 		nextToken       string
+		lastPrefix      string
 		listObjectsInfo ListObjectsV2Info
 	)
 
@@ -298,20 +299,24 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 			continue
 		}
 		if strings.HasPrefix(objName, prefix) {
+			var commonPrefix string
+			if delimiter != "" {
+				if i := strings.Index(objName[len(prefix):], delimiter); i >= 0 {
+					commonPrefix = objName[:len(prefix)+i+1]
+				}
+			}
+			if commonPrefix != "" && (commonPrefix == lastPrefix || strings.HasPrefix(token, commonPrefix)) {
+				goto next
+			}
 			if count == maxKeys {
 				isTruncated = true
 				break
 			}
-			if delimiter != "" {
-				i := strings.Index(objName[len(prefix):], delimiter)
-				if i >= 0 {
-					commonPrefix := objName[:len(prefix)+i+1]
-					if len(listObjectsInfo.Prefixes) == 0 || commonPrefix != listObjectsInfo.Prefixes[len(listObjectsInfo.Prefixes)-1] {
-						listObjectsInfo.Prefixes = append(listObjectsInfo.Prefixes, commonPrefix)
-						count++
-					}
-					goto next
-				}
+			if commonPrefix != "" {
+				listObjectsInfo.Prefixes = append(listObjectsInfo.Prefixes, commonPrefix)
+				lastPrefix = commonPrefix
+				count++
+				goto next
 			}
 			listObjectsInfo.Objects = append(listObjectsInfo.Objects, ObjectInfo{
 				Bucket:  bucket,

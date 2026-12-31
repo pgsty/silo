@@ -25,6 +25,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -345,5 +346,54 @@ func TestListObjectsV2InArchivePageLimit(t *testing.T) {
 	}
 	if empty := list(0, "", "/"); len(empty.Objects)+len(empty.Prefixes) != 0 {
 		t.Fatal("max-keys=0 returned entries")
+	}
+}
+
+func TestListObjectsV2InArchiveCommonPrefixPages(t *testing.T) {
+	const prefix = "archive.zip/"
+	var files zipindex.Files
+	for _, name := range []string{"a/1", "a/2", "a/3", "b.txt", "c/1", "c/2"} {
+		files = append(files, zipindex.File{Name: name})
+	}
+	index, err := files.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := archiveListingLayer{index: string(index)}
+	want := []string{prefix + "a/", prefix + "b.txt", prefix + "c/"}
+
+	for maxKeys := 1; maxKeys <= len(want)+1; maxKeys++ {
+		var (
+			got   []string
+			token string
+			pages int
+		)
+		for {
+			ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{BucketName: "bucket", Cred: globalActiveCred, Owner: true})
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bucket", nil)
+			page, err := listObjectsV2InArchive(ctx, layer, "bucket", prefix, token, "/", maxKeys, "", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pages++
+			got = append(got, page.Prefixes...)
+			for _, object := range page.Objects {
+				got = append(got, object.Name)
+			}
+			if !page.IsTruncated {
+				break
+			}
+			if page.NextContinuationToken <= token {
+				t.Fatalf("max-keys=%d: token did not advance from %q to %q", maxKeys, token, page.NextContinuationToken)
+			}
+			token = page.NextContinuationToken
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("max-keys=%d: listed %v, want %v", maxKeys, got, want)
+		}
+		if wantPages := (len(want) + maxKeys - 1) / maxKeys; pages != wantPages {
+			t.Errorf("max-keys=%d: %d pages, want %d", maxKeys, pages, wantPages)
+		}
 	}
 }
