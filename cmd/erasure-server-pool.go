@@ -1175,11 +1175,8 @@ func (z *erasureServerPools) GetObjectNInfo(ctx context.Context, bucket, object 
 }
 
 // metaEvidence is how a set's drives answered a metadata-bucket lookup,
-// recorded before quorum resolution. A set reports the object missing when
-// that is its most common answer from at least floor(N/2) drives, as with
-// floor(N/2) drives missing and the others silent. When every drive answers
-// but no version reaches quorum, it counts the drives holding one as missing
-// too.
+// recorded before quorum resolution. Count the original replies because
+// version selection and dangling cleanup can change the errors a set returns.
 type metaEvidence struct {
 	drives, missing int
 }

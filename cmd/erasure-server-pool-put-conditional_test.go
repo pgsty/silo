@@ -676,6 +676,60 @@ func TestPoolsReplicaPutMetadataDuringUpload(t *testing.T) {
 	}
 }
 
+// Two writers can reach different majorities during startup. Only one drive
+// in the second writer's view has the first writer's committed object. The
+// other drives reporting NotFound cannot rule out a committed copy. With
+// five drives those two errors outnumber the one partial copy, avoiding a
+// dependency on how a three-drive tie is resolved.
+func TestConditionalPutOverlappingQuorums(t *testing.T) {
+	for _, tc := range []struct {
+		drives                      int
+		firstOffline, secondOffline []int
+	}{
+		{3, []int{0}, []int{2}},
+		{5, []int{0, 1}, []int{3, 4}},
+	} {
+		t.Run(fmt.Sprintf("drives=%d", tc.drives), func(t *testing.T) {
+			z := configPools(t, tc.drives)
+			bucket, router := conditionalPutBucket(t, z, "unversioned")
+			setTestStandardParity(t, tc.drives/2)
+			const object = "create-once"
+			defer conditionalPutPool(t, z, object, 0)()
+			url := getPutObjectURL("", bucket, object)
+			create := map[string]string{xhttp.IfNoneMatch: "*"}
+
+			// Both conditional writes see an absent key before reading the
+			// body. Resume the second only after the first has committed.
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			restore := offlineDrives(z, 0, tc.secondOffline...)
+			finish := pausePutObject(ctx, t, z, bucket, object, "loser", ObjectOptions{
+				CheckPrecondFn: func(ObjectInfo) bool { return true },
+			})
+			restore()
+			restore = offlineDrives(z, 0, tc.firstOffline...)
+			winner := multipartConditionRequest(t, router, http.MethodPut, url, "winner", create)
+			restore()
+			if winner.Code != http.StatusOK {
+				t.Fatalf("first create: %d %s", winner.Code, winner.Body)
+			}
+
+			restore = offlineDrives(z, 0, tc.secondOffline...)
+			err := finish()
+			restore()
+			if !isErrReadQuorum(err) {
+				t.Errorf("second create: got %v, want a read quorum error", err)
+			}
+
+			checkWritePreconditionFailed(t, multipartConditionRequest(t, router, http.MethodPut, url, "retry", create))
+			got := multipartConditionRequest(t, router, http.MethodGet, url, "", nil)
+			if got.Code != http.StatusOK || got.Body.String() != "winner" || multipartConditionResponseETag(got) != multipartConditionResponseETag(winner) {
+				t.Fatalf("winner lost: %d %q %v", got.Code, got.Body, got.Header())
+			}
+		})
+	}
+}
+
 func TestSinglePoolConditionalPutHTTP(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	obj, dirs, err := prepareErasure16(ctx)
