@@ -46,16 +46,16 @@ func evalSQLLike(text, pattern string, escape rune) (bool, error) {
 	tokens := runes[:0]
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
-		switch {
-		case r == escape:
+		switch r {
+		case escape:
 			i++
 			if i == len(runes) || (runes[i] != percent && runes[i] != underscore && runes[i] != escape) {
 				return false, errMalformedEscapeSequence
 			}
 			r = runes[i]
-		case r == percent:
+		case percent:
 			r = likeAny
-		case r == underscore:
+		case underscore:
 			r = likeOne
 		}
 		tokens = append(tokens, r)
