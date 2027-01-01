@@ -87,6 +87,31 @@ func TestKVFields(t *testing.T) {
 			keys:           []string{"connection_string", "comment"},
 			expectedFields: map[string]struct{}{},
 		},
+		{
+			input: `cors_allow_origin=https://example.com disable_odirect=on`,
+			keys:  []string{"cors_allow_origin", "disable_odirect", "odirect"},
+			expectedFields: map[string]struct{}{
+				`cors_allow_origin=https://example.com`: {},
+				`disable_odirect=on`:                    {},
+			},
+		},
+		{
+			input: "disable_odirect=on\todirect=off",
+			keys:  []string{"odirect", "disable_odirect"},
+			expectedFields: map[string]struct{}{
+				`disable_odirect=on`: {},
+				`odirect=off`:        {},
+			},
+		},
+		{
+			input: `endpoint=https://example.com/hook?auth_token=abc queue_limit=10 auth_token=def`,
+			keys:  []string{"endpoint", "auth_token", "queue_limit"},
+			expectedFields: map[string]struct{}{
+				`endpoint=https://example.com/hook?auth_token=abc`: {},
+				`queue_limit=10`: {},
+				`auth_token=def`: {},
+			},
+		},
 	}
 	for _, test := range tests {
 		t.Run("", func(t *testing.T) {

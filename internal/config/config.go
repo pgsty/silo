@@ -919,11 +919,11 @@ func GetSubSys(s string) (subSys string, inputs []string, tgt string, e error) {
 func kvFields(input string, keys []string) []string {
 	valueIndexes := make([]int, 0, len(keys))
 	for _, key := range keys {
-		i := strings.Index(input, key+KvSeparator)
-		if i == -1 {
+		loc := regexp.MustCompile(`(^|\s)` + regexp.QuoteMeta(key+KvSeparator)).FindStringIndex(input)
+		if loc == nil {
 			continue
 		}
-		valueIndexes = append(valueIndexes, i)
+		valueIndexes = append(valueIndexes, loc[0])
 	}
 
 	sort.Ints(valueIndexes)
