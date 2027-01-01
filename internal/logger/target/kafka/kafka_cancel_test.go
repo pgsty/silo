@@ -1,0 +1,106 @@
+// Copyright (c) 2027 Dwin Gharibi
+//
+// This file is part of Silo Object Storage stack
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+package kafka
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/IBM/sarama"
+	xnet "github.com/pgsty/silo-pkg/v3/net"
+)
+
+func newTargetToCancel(t *testing.T, queueDir string, produce sarama.MockResponse) (*sarama.MockBroker, *Target) {
+	t.Helper()
+	broker := sarama.NewMockBroker(t, 1)
+	t.Cleanup(broker.Close)
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t).SetApiKeys([]sarama.ApiVersionsResponseKey{
+			{ApiKey: 0, MinVersion: 0, MaxVersion: 8},
+			{ApiKey: 3, MinVersion: 0, MaxVersion: 11},
+			{ApiKey: 18, MinVersion: 0, MaxVersion: 3},
+		}),
+		"MetadataRequest": sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID()).SetLeader("events", 0, broker.BrokerID()),
+		"ProduceRequest":  produce,
+	})
+	host, err := xnet.ParseHost(broker.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return broker, New(Config{
+		Enabled: true, Brokers: []xnet.Host{*host}, Topic: "events", QueueSize: 1000, QueueDir: queueDir,
+		LogOnce: func(context.Context, error, string, ...any) {},
+	})
+}
+
+func TestCancelWithQueuedEntries(t *testing.T) {
+	const queued = 1000
+	for _, test := range []struct {
+		name     string
+		produce  sarama.MockResponse
+		sendsAll bool
+	}{
+		{name: "broker accepts", produce: sarama.NewMockProduceResponse(t), sendsAll: true},
+		{name: "broker refuses", produce: sarama.NewMockProduceResponse(t).SetError("events", 0, sarama.ErrMessageSizeTooLarge)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			broker, target := newTargetToCancel(t, "", test.produce)
+			for range queued {
+				if err := target.Send(t.Context(), "entry"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := target.Init(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for target.Stats().TotalMessages < 3 {
+				time.Sleep(time.Millisecond)
+			}
+			target.Cancel()
+
+			sent := 0
+			for _, exchange := range broker.History() {
+				if _, ok := exchange.Request.(*sarama.ProduceRequest); ok {
+					sent++
+				}
+			}
+			if (sent == queued) != test.sendsAll {
+				t.Errorf("broker got %d of %d queued entries", sent, queued)
+			}
+		})
+	}
+}
+
+func TestSendFromStoreAfterCancel(t *testing.T) {
+	_, target := newTargetToCancel(t, t.TempDir(), sarama.NewMockProduceResponse(t))
+	if err := target.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	target.Cancel()
+	key, err := target.store.Put("entry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.SendFromStore(key); err != nil {
+		t.Error(err)
+	}
+	if got := target.store.Len(); got != 1 {
+		t.Errorf("%d entries left in the queue, want 1", got)
+	}
+}
