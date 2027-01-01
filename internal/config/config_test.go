@@ -130,6 +130,33 @@ func TestValidRegion(t *testing.T) {
 	}
 }
 
+func TestLookupSiteRegion(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"stored", nil, "stored"},
+		{"site region", map[string]string{EnvSiteRegion: "site"}, "site"},
+		{"legacy region name", map[string]string{EnvRegionName: "name"}, "name"},
+		{"legacy region name before site region", map[string]string{EnvRegionName: "name", EnvSiteRegion: "site"}, "name"},
+		{"legacy region first", map[string]string{EnvRegion: "region", EnvRegionName: "name", EnvSiteRegion: "site"}, "region"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			site, err := LookupSite(KVS{KV{Key: RegionKey, Value: "stored"}}, DefaultRegionKVS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := site.Region(); got != tc.want {
+				t.Errorf("got region %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // The invalid-keys error is logged by the server and printed by `mc`. A
 // rejected key may carry a credential, so only key names may appear in it.
 func TestCheckValidKeysDoesNotLeakValues(t *testing.T) {

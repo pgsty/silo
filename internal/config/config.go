@@ -582,7 +582,7 @@ func LookupSite(siteKV KVS, regionKV KVS) (s Site, err error) {
 	}
 	region := env.Get(EnvRegion, "")
 	if region == "" {
-		env.Get(EnvRegionName, "")
+		region = env.Get(EnvRegionName, "")
 	}
 	if region == "" {
 		region = env.Get(EnvSiteRegion, siteKV.Get(RegionKey))
