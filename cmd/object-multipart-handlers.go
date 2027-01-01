@@ -407,6 +407,7 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 	}
 
 	srcBucket, srcObject := path2BucketObject(cpSrcPath)
+	srcObject = trimLeadingSlash(srcObject)
 	if s3Error := checkCopySource(srcBucket, srcObject); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
