@@ -1818,7 +1818,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		v := redirectURL.Query()
 		v.Add("bucket", objInfo.Bucket)
 		v.Add("key", objInfo.Name)
-		v.Add("etag", "\""+objInfo.ETag+"\"")
+		v.Add("etag", "\""+etag+"\"")
 		redirectURL.RawQuery = v.Encode()
 		writeRedirectSeeOther(w, redirectURL.String())
 		return
@@ -1835,7 +1835,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		resp := encodeResponse(PostResponse{
 			Bucket:   objInfo.Bucket,
 			Key:      objInfo.Name,
-			ETag:     `"` + objInfo.ETag + `"`,
+			ETag:     `"` + etag + `"`,
 			Location: w.Header().Get(xhttp.Location),
 		})
 		writeResponse(w, http.StatusCreated, resp, mimeXML)
