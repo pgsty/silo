@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -46,6 +47,22 @@ func (b BatchJobYamlErr) message() string {
 // Error implements Error interface
 func (b BatchJobYamlErr) Error() string {
 	return fmt.Sprintf("%s\n Hint: error near line: %d, col: %d", b.msg, b.line, b.col)
+}
+
+// YAML null bypasses field-level UnmarshalYAML. Reject explicitly empty
+// filters before they can be mistaken for omitted constraints.
+func checkBatchFilterValues(node *yaml.Node, names ...string) error {
+	var fields map[string]yaml.Node
+	if err := node.Decode(&fields); err != nil {
+		return err
+	}
+	for _, name := range names {
+		value, ok := fields[name]
+		if ok && (value.ShortTag() == "!!null" || (value.Kind == yaml.ScalarNode && strings.TrimSpace(value.Value) == "")) {
+			return BatchJobYamlErr{line: value.Line, col: value.Column, msg: "empty batch-job filter: " + name}
+		}
+	}
+	return nil
 }
 
 // BatchJobKV is a key-value data type which supports wildcard matching
@@ -234,21 +251,26 @@ func (b BatchJobSnowball) Validate() error {
 // BatchJobSizeFilter supports size based filters - LesserThan and GreaterThan
 type BatchJobSizeFilter struct {
 	line, col  int
-	UpperBound BatchJobSize `yaml:"lessThan" json:"lessThan"`
-	LowerBound BatchJobSize `yaml:"greaterThan" json:"greaterThan"`
+	UpperBound BatchJobSize `yaml:"lessThan,omitempty" json:"lessThan"`
+	LowerBound BatchJobSize `yaml:"greaterThan,omitempty" json:"greaterThan"`
 }
 
-// UnmarshalYAML - BatchJobSizeFilter extends unmarshal to extract line, column information
+// UnmarshalYAML reserves zero for omitted limits in persisted jobs.
+// A misspelled, null or zero limit must never turn into an unbounded purge.
 func (sf *BatchJobSizeFilter) UnmarshalYAML(val *yaml.Node) error {
-	type sizeFilter BatchJobSizeFilter
-	var tmp sizeFilter
-	err := val.Decode(&tmp)
-	if err != nil {
-		return err
+	var limits map[string]BatchJobSize
+	if err := val.Decode(&limits); err != nil {
+		return BatchJobYamlErr{line: val.Line, col: val.Column, msg: err.Error()}
 	}
-
-	*sf = BatchJobSizeFilter(tmp)
-	sf.line, sf.col = val.Line, val.Column
+	if len(limits) == 0 {
+		return BatchJobYamlErr{line: val.Line, col: val.Column, msg: "missing batch-job size limit"}
+	}
+	for name, size := range limits {
+		if (name != "lessThan" && name != "greaterThan") || size <= 0 {
+			return BatchJobYamlErr{line: val.Line, col: val.Column, msg: "expected a positive lessThan or greaterThan size"}
+		}
+	}
+	*sf = BatchJobSizeFilter{line: val.Line, col: val.Column, UpperBound: limits["lessThan"], LowerBound: limits["greaterThan"]}
 	return nil
 }
 
@@ -269,7 +291,7 @@ func (sf BatchJobSizeFilter) InRange(sz int64) bool {
 
 // Validate checks if sf is a valid batch-job size filter
 func (sf BatchJobSizeFilter) Validate() error {
-	if sf.LowerBound > 0 && sf.UpperBound > 0 && sf.LowerBound >= sf.UpperBound {
+	if sf.LowerBound < 0 || sf.UpperBound < 0 || (sf.UpperBound > 0 && sf.LowerBound >= sf.UpperBound) {
 		return BatchJobYamlErr{
 			line: sf.line,
 			col:  sf.col,
@@ -279,7 +301,7 @@ func (sf BatchJobSizeFilter) Validate() error {
 	return nil
 }
 
-// BatchJobSize supports humanized byte values in yaml files type BatchJobSize uint64
+// BatchJobSize supports humanized byte values in YAML files.
 type BatchJobSize int64
 
 // UnmarshalYAML to parse humanized byte values
@@ -292,6 +314,9 @@ func (s *BatchJobSize) UnmarshalYAML(unmarshal func(any) error) error {
 	sz, err := humanize.ParseBytes(batchExpireSz)
 	if err != nil {
 		return err
+	}
+	if sz == 0 || sz > math.MaxInt64 {
+		return fmt.Errorf("batch-job size must be between 1 and %d bytes", int64(math.MaxInt64))
 	}
 	*s = BatchJobSize(sz)
 	return nil
