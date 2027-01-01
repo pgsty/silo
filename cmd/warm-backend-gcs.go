@@ -155,13 +155,13 @@ func gcsToObjectError(err error, params ...string) error {
 	}
 
 	// in some cases just a plain error is being returned
-	switch err.Error() {
-	case "storage: bucket doesn't exist":
+	switch {
+	case errors.Is(err, storage.ErrBucketNotExist):
 		err = BucketNotFound{
 			Bucket: bucket,
 		}
 		return err
-	case "storage: object doesn't exist":
+	case errors.Is(err, storage.ErrObjectNotExist):
 		if uploadID != "" {
 			err = InvalidUploadID{
 				UploadID: uploadID,
