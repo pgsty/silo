@@ -1668,6 +1668,10 @@ func TestSelectNotEqualOperators(t *testing.T) {
 {"id":3,"v":null}
 {"id":4}
 `
+	const listPairs = `{"id":1,"a":[1,2],"b":[1]}
+{"id":2,"a":[1],"b":[]}
+{"id":3,"a":[],"b":[]}
+`
 	const rows = "id,v,name\n1,10,ab\n2,20.5,cd\n"
 	tests := []struct {
 		name  string
@@ -1683,6 +1687,8 @@ func TestSelectNotEqualOperators(t *testing.T) {
 		{"different types", jsonLines, records, "s.name %s 1", "1 2 3 4"},
 		{"null", jsonLines, records, "s.v %s NULL", "1 2 4"},
 		{"list", jsonLines, records, "s.id < 3 AND s.list %s (1, 2)", "2"},
+		{"longer list on left", jsonLines, listPairs, "s.a %s s.b", "1 2"},
+		{"longer list on right", jsonLines, listPairs, "s.b %s s.a", "1 2"},
 		{"timestamp", jsonLines, records, "s.id < 3 AND CAST(s.at AS TIMESTAMP) %s CAST('2024-01-01T00:00:00Z' AS TIMESTAMP)", "2"},
 		{"fields", jsonLines, records, "s.id %s s.id", ""},
 		{"negated", jsonLines, records, "NOT (s.v %s 10)", "1"},

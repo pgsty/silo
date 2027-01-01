@@ -966,6 +966,9 @@ func arrayCompare(op string, left, right []Value) (bool, error) {
 		}
 		return true, nil
 	case opIneq:
+		if len(left) != len(right) {
+			return true, nil
+		}
 		for i, l := range left {
 			eq, err := l.compareOp(op, &right[i])
 			if eq || err != nil {
