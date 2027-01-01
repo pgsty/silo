@@ -354,7 +354,11 @@ func (v Value) CSVString() string {
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case float64:
-		return strconv.FormatFloat(x, 'g', -1, 64)
+		format := byte('f')
+		if abs := math.Abs(x); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+			format = 'g'
+		}
+		return strconv.FormatFloat(x, format, -1, 64)
 	case time.Time:
 		return FormatSQLTimestamp(x)
 	case []byte:

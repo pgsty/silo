@@ -1867,6 +1867,56 @@ true`,
 	}
 }
 
+func TestCSVOutputFloat(t *testing.T) {
+	const csvInput = `<CSV></CSV>`
+	const jsonInput = `<JSON><Type>LINES</Type></JSON>`
+	const inventory = `"DOC-EXAMPLE-BUCKET","example-folder/","0"
+"DOC-EXAMPLE-BUCKET","example-folder/object1","2011267"
+"DOC-EXAMPLE-BUCKET","example-folder/object2","1570024"
+`
+	tests := []struct {
+		name  string
+		query string
+		input string
+		data  string
+		want  string
+	}{
+		{"sum of sizes", "SELECT SUM(CAST(_3 as INT)) FROM s3object s WHERE _2 LIKE 'example-folder/%' AND _2 != 'example-folder/'", csvInput, inventory, "3581291"},
+		{"average", "SELECT AVG(CAST(_3 as INT)) FROM s3object s WHERE CAST(_3 as INT) > 0", csvInput, inventory, "1790645.5"},
+		{"arithmetic", "SELECT CAST(_3 AS FLOAT) * 2 FROM s3object s WHERE _3 = 1570024", csvInput, inventory, "3140048"},
+		{"field", "SELECT s.p FROM S3Object s", jsonInput, `{"p":1234567.5}`, "1234567.5"},
+		{"whole record", "SELECT * FROM S3Object s", jsonInput, `{"p":1234567.5}`, "1234567.5"},
+		{"negative", "SELECT s.p FROM S3Object s", jsonInput, `{"p":-20000000}`, "-20000000"},
+		{"below the old limit", "SELECT s.p FROM S3Object s", jsonInput, `{"p":999999.25}`, "999999.25"},
+		{"small", "SELECT s.p FROM S3Object s", jsonInput, `{"p":0.00001}`, "0.00001"},
+		{"zero", "SELECT s.p FROM S3Object s", jsonInput, `{"p":0}`, "0"},
+		{"exponent for large values", "SELECT s.p FROM S3Object s", jsonInput, `{"p":1e21}`, "1e+21"},
+		{"exponent for small values", "SELECT s.p FROM S3Object s", jsonInput, `{"p":1.5e-10}`, "1.5e-10"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization>%s</OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), test.input, `<CSV></CSV>`)
+			got, err := evaluateSelectForTest(t, request, []byte(test.data))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
 func TestCSVOutputFieldDelimiter(t *testing.T) {
 	const request = `<SelectObjectContentRequest>
 	<Expression>SELECT * FROM S3Object</Expression>
