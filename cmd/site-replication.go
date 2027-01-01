@@ -5751,6 +5751,7 @@ func (c *SiteReplicationSys) getSiteMetrics(ctx context.Context) (madmin.SRMetri
 func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *string, updatedAt time.Time) ([]byte, error) {
 	rMap := make(map[string]lifecycle.Rule)
 	var xmlName xml.Name
+	var currentUpdate time.Time
 	if len(meta.LifecycleConfigXML) > 0 {
 		var lcCfg lifecycle.Lifecycle
 		if err := xml.Unmarshal(meta.LifecycleConfigXML, &lcCfg); err != nil {
@@ -5760,6 +5761,9 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 			rMap[rl.ID] = rl
 		}
 		xmlName = lcCfg.XMLName
+		if lcCfg.ExpiryUpdatedAt != nil {
+			currentUpdate = *lcCfg.ExpiryUpdatedAt
+		}
 	}
 
 	// get latest expiry rules
@@ -5779,6 +5783,10 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 		xmlName = cfg.XMLName
 	}
 
+	if currentUpdate.Equal(updatedAt) && hasDelMarkerExpiration(rMap) && !hasDelMarkerExpiration(newRMap) {
+		return meta.LifecycleConfigXML, nil
+	}
+
 	// check if current expiry rules are there in new one. if not remove the expiration
 	// part of rule as they may have been removed from latest updated one
 	for id, rl := range rMap {
@@ -5791,6 +5799,7 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 					delete(rMap, id)
 				} else {
 					rl.Expiration = lifecycle.Expiration{}
+					rl.DelMarkerExpiration = lifecycle.DelMarkerExpiration{}
 					rl.AbortIncompleteMultipartUpload = nil
 					rl.NoncurrentVersionExpiration = lifecycle.NoncurrentVersionExpiration{}
 					rMap[id] = rl
@@ -5848,6 +5857,15 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 	}
 
 	return finalConfigData, nil
+}
+
+func hasDelMarkerExpiration(rules map[string]lifecycle.Rule) bool {
+	for _, rl := range rules {
+		if !rl.DelMarkerExpiration.Empty() {
+			return true
+		}
+	}
+	return false
 }
 
 func ilmExpiryReplicationEnabled(sites map[string]madmin.PeerInfo) bool {

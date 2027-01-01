@@ -33,7 +33,7 @@ func (a *AbortIncompleteMultipartUpload) UnmarshalXML(d *xml.Decoder, start xml.
 
 // HasExpiry includes actions replicated with lifecycle expiry rules.
 func (r Rule) HasExpiry() bool {
-	return !r.Expiration.IsNull() || !r.NoncurrentVersionExpiration.IsNull() || r.AbortIncompleteMultipartUpload != nil
+	return !r.Expiration.IsNull() || !r.NoncurrentVersionExpiration.IsNull() || r.AbortIncompleteMultipartUpload != nil || !r.DelMarkerExpiration.Empty()
 }
 
 // HasUploadExpiry reports whether an upload's bucket and key are needed.
