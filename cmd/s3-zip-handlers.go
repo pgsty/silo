@@ -302,7 +302,7 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 			var commonPrefix string
 			if delimiter != "" {
 				if i := strings.Index(objName[len(prefix):], delimiter); i >= 0 {
-					commonPrefix = objName[:len(prefix)+i+1]
+					commonPrefix = objName[:len(prefix)+i+len(delimiter)]
 				}
 			}
 			if commonPrefix != "" && (commonPrefix == lastPrefix || strings.HasPrefix(token, commonPrefix)) {

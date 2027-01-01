@@ -397,3 +397,39 @@ func TestListObjectsV2InArchiveCommonPrefixPages(t *testing.T) {
 		}
 	}
 }
+
+func TestListObjectsV2InArchiveUTF8Delimiter(t *testing.T) {
+	const prefix = "a.zip/"
+	// è and é share their first UTF-8 byte. A token for aè0 must not suppress aé.
+	files := zipindex.Files{{Name: "aè0"}, {Name: "aé1"}}
+	index, err := files.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := archiveListingLayer{index: string(index)}
+	checkPage := func(maxKeys int, token string, wantObjects, wantPrefixes []string, wantNext string) string {
+		t.Helper()
+		ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{BucketName: "bucket", Cred: globalActiveCred, Owner: true})
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bucket", nil)
+		page, err := listObjectsV2InArchive(ctx, layer, "bucket", prefix, token, "é", maxKeys, "", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var objects []string
+		for _, obj := range page.Objects {
+			objects = append(objects, obj.Name)
+		}
+		if !slices.Equal(objects, wantObjects) || !slices.Equal(page.Prefixes, wantPrefixes) ||
+			page.IsTruncated != (wantNext != "") || page.NextContinuationToken != wantNext {
+			t.Errorf("max-keys=%d token=%q: objects=%q prefixes=%q truncated=%v next=%q", maxKeys, token,
+				objects, page.Prefixes, page.IsTruncated, page.NextContinuationToken)
+		}
+		return page.NextContinuationToken
+	}
+
+	objects := []string{prefix + "aè0"}
+	prefixes := []string{prefix + "aé"}
+	next := checkPage(1, "", objects, nil, objects[0])
+	checkPage(1, next, nil, prefixes, "")
+	checkPage(2, "", objects, prefixes, "")
+}
