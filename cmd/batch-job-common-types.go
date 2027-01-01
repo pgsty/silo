@@ -58,7 +58,14 @@ func checkBatchFilterValues(node *yaml.Node, names ...string) error {
 	}
 	for _, name := range names {
 		value, ok := fields[name]
-		if ok && (value.ShortTag() == "!!null" || (value.Kind == yaml.ScalarNode && strings.TrimSpace(value.Value) == "")) {
+		if !ok {
+			continue
+		}
+		// Node.Value on an alias contains the anchor name.
+		if value.Kind == yaml.AliasNode && value.Alias != nil {
+			value = *value.Alias
+		}
+		if value.ShortTag() == "!!null" || (value.Kind == yaml.ScalarNode && strings.TrimSpace(value.Value) == "") {
 			return BatchJobYamlErr{line: value.Line, col: value.Column, msg: "empty batch-job filter: " + name}
 		}
 	}

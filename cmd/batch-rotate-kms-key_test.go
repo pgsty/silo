@@ -54,8 +54,10 @@ func TestBatchRotationKMSKeyFilter(t *testing.T) {
 		{"key and wrong tag", "kmskey: rotation-key" + strings.Replace(tags, "ready", "pending", 1), 0},
 		{"key and date", "kmskey: rotation-key\n      createdBefore: 2020-01-01T00:00:00Z", 0},
 		{"both spellings", "kmskeyid: rotation-key\n      kmskey: arn:aws:kms:rotation-key", 1},
+		{"aliased key", "kmskey: &source rotation-key\n      kmskeyid: *source", 1},
 		{"null key", "kmskey: null", -1},
 		{"empty legacy key", "kmskeyid: ''", -1},
+		{"empty alias", "unused: &source ''\n      kmskey: *source", -1},
 		{"blank key", "kmskey: ' '", -1},
 		{"conflict", "kmskey: rotation-key\n      kmskeyid: other-key", -1},
 	} {
