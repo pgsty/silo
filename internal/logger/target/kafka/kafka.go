@@ -198,16 +198,26 @@ func (h *Target) startKafkaLogger() {
 	// Create a routine which sends json logs received
 	// from an internal channel.
 	for entry := range logCh {
-		h.logEntry(entry)
+		if err := h.logEntry(entry); err != nil && h.isClosing() {
+			return
+		}
 	}
 }
 
-func (h *Target) logEntry(entry any) {
+func (h *Target) isClosing() bool {
+	h.logChMu.RLock()
+	defer h.logChMu.RUnlock()
+	return h.logCh == nil
+}
+
+func (h *Target) logEntry(entry any) error {
 	h.totalMessages.Add(1)
-	if err := h.send(entry); err != nil {
+	err := h.send(entry)
+	if err != nil {
 		h.failedMessages.Add(1)
 		h.kconfig.LogOnce(context.Background(), err, h.kconfig.Topic)
 	}
+	return err
 }
 
 func (h *Target) send(entry any) error {
@@ -341,6 +351,15 @@ func (h *Target) Send(_ context.Context, entry any) error {
 
 // SendFromStore - reads the log from store and sends it to kafka.
 func (h *Target) SendFromStore(key store.Key) (err error) {
+	h.logChMu.RLock()
+	if h.logCh == nil {
+		h.logChMu.RUnlock()
+		return nil
+	}
+	h.wg.Add(1)
+	defer h.wg.Done()
+	h.logChMu.RUnlock()
+
 	auditEntry, err := h.store.Get(key)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -375,13 +394,13 @@ func (h *Target) Cancel() {
 	h.logCh = nil
 	h.logChMu.Unlock()
 
+	// Wait for messages to be sent...
+	h.wg.Wait()
+
 	if h.producer != nil {
 		h.producer.Close()
 		h.client.Close()
 	}
-
-	// Wait for messages to be sent...
-	h.wg.Wait()
 }
 
 // New initializes a new logger target which
