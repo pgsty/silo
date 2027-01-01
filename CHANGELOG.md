@@ -1,5 +1,64 @@
 # Changelog
 
+## RELEASE.2027-01-01T00-00-00Z
+
+Package version `20270101000000.0.0`. Changes since [SILO 20261226](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-26T00-00-00Z).
+
+### Before upgrading
+
+- Defer upgrades for deployments that purge delete markers by exact version across sites.
+  A late marker can hide the current object at one site. Keep version IDs and
+  compare current and historical reads at every site. A rollback may leave
+  the divergence in place. [#217](https://github.com/pgsty/silo/issues/217)
+- Preserve volumes, configuration, keys, notification target IDs and queues.
+  Check event table schemas and reconcile old replicas. Drain writes and
+  mirrors, then stop, upgrade and start all nodes together.
+  The storage format is unchanged.
+
+### Object writes, deletion and expiration
+
+- Prevent duplicate conditional creates during cold starts on odd-sized
+  erasure sets. Keep the original write conditions when retrying a 503.
+  [#522](https://github.com/pgsty/silo/pull/522)
+- Check each DeleteObjects ETag under the write lock. Inspect individual
+  errors even when the response is HTTP 200. [#510](https://github.com/pgsty/silo/pull/510)
+- Limit FTP and SFTP directory removal to the directory marker and its subtree.
+  Return listing failures. [#477](https://github.com/pgsty/silo/pull/477)
+- Use calendar arithmetic for lifecycle rules with long retention periods.
+  [#492](https://github.com/pgsty/silo/pull/492)
+
+### Multipart uploads
+
+- List parts after a marker in a gap and return the upload's storage class.
+  [#455](https://github.com/pgsty/silo/pull/455)
+- Locate ranges and checksums by part number on GET and HEAD.
+  Return 400 for invalid part numbers and 416 for missing valid numbers.
+  [#512](https://github.com/pgsty/silo/pull/512), [#518](https://github.com/pgsty/silo/pull/518)
+
+### Replication and notifications
+
+- Require all tags in a replication rule to match. Retain existing replicas.
+  [#493](https://github.com/pgsty/silo/pull/493)
+- Handle mixed-case notification formats for MySQL, PostgreSQL, Redis and
+  Elasticsearch. Report blank formats on the affected target. Retain queued
+  Elasticsearch deletes on failed document checks.
+  [#480](https://github.com/pgsty/silo/pull/480), [#519](https://github.com/pgsty/silo/pull/519)
+
+### S3 Select
+
+- Fix NULLIF, LIKE escapes and retries, aggregates inside scalar functions
+  and DATE_DIFF over long intervals.
+  [#453](https://github.com/pgsty/silo/pull/453), [#454](https://github.com/pgsty/silo/pull/454), [#520](https://github.com/pgsty/silo/pull/520)
+- Decode signed JSON exponents once and reject truncated numbers at EOF.
+  [#502](https://github.com/pgsty/silo/pull/502)
+
+### Distribution
+
+- Refresh UBI 9 Micro in the standard image and the UBI certificate stage
+  in both builds. [#466](https://github.com/pgsty/silo/pull/466)
+- Refresh the bilingual quick start and Helm upgrade guidance. Bind local
+  Docker examples to loopback. [#451](https://github.com/pgsty/silo/pull/451), [#452](https://github.com/pgsty/silo/pull/452)
+
 ## RELEASE.2026-12-26T00-00-00Z
 
 Package version `20261226000000.0.0`. Changes since [SILO 20261216](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-16T00-00-00Z).
