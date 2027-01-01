@@ -184,6 +184,44 @@ func TestCheckPreconditions(t *testing.T) {
 	}
 }
 
+func TestCheckPreconditionsETagList(t *testing.T) {
+	obj := ObjectInfo{ETag: "current", ModTime: time.Unix(100, 0)}
+	for _, tc := range []struct {
+		name, header string
+		values       []string
+		wantCode     int
+	}{
+		{"none-match first", xhttp.IfNoneMatch, []string{`"current", "old"`}, http.StatusNotModified},
+		{"none-match last", xhttp.IfNoneMatch, []string{`"old","current"`}, http.StatusNotModified},
+		{"none-match unquoted", xhttp.IfNoneMatch, []string{`old, current`}, http.StatusNotModified},
+		{"none-match weak", xhttp.IfNoneMatch, []string{`W/"current"`}, http.StatusNotModified},
+		{"none-match weak in list", xhttp.IfNoneMatch, []string{`"old", W/"current"`}, http.StatusNotModified},
+		{"none-match repeated header", xhttp.IfNoneMatch, []string{`"old"`, `"current"`}, http.StatusNotModified},
+		{"none-match absent", xhttp.IfNoneMatch, []string{`"old", "older"`}, http.StatusOK},
+		{"none-match comma inside tag", xhttp.IfNoneMatch, []string{`"old,current"`}, http.StatusOK},
+		{"none-match unterminated", xhttp.IfNoneMatch, []string{`"old", "curr`}, http.StatusOK},
+		{"match in list", xhttp.IfMatch, []string{`"old", "current"`}, http.StatusOK},
+		{"match repeated header", xhttp.IfMatch, []string{`"old"`, `"current"`}, http.StatusOK},
+		{"match absent", xhttp.IfMatch, []string{`"old", "older"`}, http.StatusPreconditionFailed},
+		{"match weak", xhttp.IfMatch, []string{`W/"current"`}, http.StatusPreconditionFailed},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				req := httptest.NewRequest(method, "/bucket/object", nil)
+				req.Header[http.CanonicalHeaderKey(tc.header)] = tc.values
+				rec := httptest.NewRecorder()
+				stop := checkPreconditions(t.Context(), rec, req, obj, ObjectOptions{})
+				if want := tc.wantCode != http.StatusOK; stop != want {
+					t.Errorf("stop = %v, want %v", stop, want)
+				}
+				if rec.Code != tc.wantCode {
+					t.Errorf("status = %d, want %d", rec.Code, tc.wantCode)
+				}
+			})
+		}
+	}
+}
+
 func TestCheckPreconditionsPUT(t *testing.T) {
 	obj := ObjectInfo{ETag: "current", ModTime: time.Unix(100, 0)}
 	for _, tc := range []struct {
