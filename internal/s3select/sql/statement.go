@@ -284,6 +284,9 @@ func (e *SelectStatement) isPassingWhereClause(input Record) (bool, error) {
 		return false, err
 	}
 
+	if value.isUnknown() {
+		return false, nil
+	}
 	b, ok := value.ToBool()
 	if !ok {
 		err = fmt.Errorf("WHERE expression did not return bool")

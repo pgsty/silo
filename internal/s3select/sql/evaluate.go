@@ -60,11 +60,15 @@ func (e *Expression) evalNode(r Record, tableAlias string) (*Value, error) {
 	}
 
 	// Compute OR of conditions
-	result := false
+	unknown := false
 	for _, ex := range e.And {
 		res, err := ex.evalNode(r, tableAlias)
 		if err != nil {
 			return nil, err
+		}
+		if res.isUnknown() {
+			unknown = true
+			continue
 		}
 		b, ok := res.ToBool()
 		if !ok {
@@ -73,9 +77,11 @@ func (e *Expression) evalNode(r Record, tableAlias string) (*Value, error) {
 		if b {
 			return FromBool(true), nil
 		}
-		result = result || b
 	}
-	return FromBool(result), nil
+	if unknown {
+		return FromNull(), nil
+	}
+	return FromBool(false), nil
 }
 
 func (e *AndCondition) evalNode(r Record, tableAlias string) (*Value, error) {
@@ -85,11 +91,15 @@ func (e *AndCondition) evalNode(r Record, tableAlias string) (*Value, error) {
 	}
 
 	// Compute AND of conditions
-	result := true
+	unknown := false
 	for _, ex := range e.Condition {
 		res, err := ex.evalNode(r, tableAlias)
 		if err != nil {
 			return nil, err
+		}
+		if res.isUnknown() {
+			unknown = true
+			continue
 		}
 		b, ok := res.ToBool()
 		if !ok {
@@ -98,9 +108,11 @@ func (e *AndCondition) evalNode(r Record, tableAlias string) (*Value, error) {
 		if !b {
 			return FromBool(false), nil
 		}
-		result = result && b
 	}
-	return FromBool(result), nil
+	if unknown {
+		return FromNull(), nil
+	}
+	return FromBool(true), nil
 }
 
 func (e *Condition) evalNode(r Record, tableAlias string) (*Value, error) {
@@ -113,6 +125,9 @@ func (e *Condition) evalNode(r Record, tableAlias string) (*Value, error) {
 	res, err := e.Not.evalNode(r, tableAlias)
 	if err != nil {
 		return nil, err
+	}
+	if res.isUnknown() {
+		return FromNull(), nil
 	}
 	b, ok := res.ToBool()
 	if !ok {
@@ -135,8 +150,7 @@ func (e *ConditionOperand) evalNode(r Record, tableAlias string) (*Value, error)
 			return nil, cmpRErr
 		}
 
-		b, err := opVal.compareOp(strings.ToUpper(e.ConditionRHS.Compare.Operator), cmpRight)
-		return FromBool(b), err
+		return opVal.orderOp(strings.ToUpper(e.ConditionRHS.Compare.Operator), cmpRight)
 
 	case e.ConditionRHS.Between != nil:
 		return e.ConditionRHS.Between.evalBetweenNode(r, opVal, tableAlias)
@@ -163,17 +177,24 @@ func (e *Between) evalBetweenNode(r Record, arg *Value, tableAlias string) (*Val
 		return nil, endErr
 	}
 
-	part1, err1 := stVal.compareOp(opLte, arg)
+	part1, err1 := stVal.orderOp(opLte, arg)
 	if err1 != nil {
 		return nil, err1
 	}
 
-	part2, err2 := arg.compareOp(opLte, endVal)
+	part2, err2 := arg.orderOp(opLte, endVal)
 	if err2 != nil {
 		return nil, err2
 	}
 
-	result := part1 && part2
+	aboveStart, startKnown := part1.ToBool()
+	belowEnd, endKnown := part2.ToBool()
+	outside := (startKnown && !aboveStart) || (endKnown && !belowEnd)
+	if !outside && (!startKnown || !endKnown) {
+		return FromNull(), nil
+	}
+
+	result := !outside
 	if e.Not {
 		result = !result
 	}

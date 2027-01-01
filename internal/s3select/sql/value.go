@@ -300,6 +300,10 @@ func (v Value) IsArray() (ok bool) {
 	return ok
 }
 
+func (v Value) isUnknown() bool {
+	return v.IsNull() || v.IsMissing()
+}
+
 func (v Value) isNumeric() bool {
 	//nolint:gocritic
 	switch v.value.(type) {
@@ -553,6 +557,17 @@ func (v *Value) compareOp(op string, a *Value) (res bool, err error) {
 		return true, nil
 	}
 	return false, errCmpInvalidBoolOperator
+}
+
+func (v *Value) orderOp(op string, a *Value) (*Value, error) {
+	switch op {
+	case opLt, opLte, opGt, opGte:
+		if v.isUnknown() || a.isUnknown() {
+			return FromNull(), nil
+		}
+	}
+	res, err := v.compareOp(op, a)
+	return FromBool(res), err
 }
 
 func inferTypesForCmp(a *Value, b *Value) error {

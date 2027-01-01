@@ -2013,6 +2013,95 @@ func TestCSVInput(t *testing.T) {
 	}
 }
 
+func TestSelectComparesNullValues(t *testing.T) {
+	const jsonLines = `<JSON><Type>LINES</Type></JSON>`
+	const csvHeader = `<CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV>`
+	const records = `{"id":1,"v":10,"name":"ab","ok":true}
+{"id":2}
+{"id":3,"v":null,"name":null,"ok":null}
+{"id":4,"v":30,"name":"cd","ok":false}
+`
+	const columns = "id,v,w\n1,10,5\n2\n3,30,40\n"
+	tests := []struct {
+		name  string
+		input string
+		data  string
+		where string
+		want  string
+	}{
+		{"greater", jsonLines, records, "s.v > 5", "1 4"},
+		{"greater or equal", jsonLines, records, "s.v >= 30", "4"},
+		{"less", jsonLines, records, "s.v < 50 AND s.id > 0", "1 4"},
+		{"less or equal", jsonLines, records, "s.v <= 10", "1"},
+		{"reversed", jsonLines, records, "5 < s.v", "1 4"},
+		{"string", jsonLines, records, "s.name > 'b'", "4"},
+		{"null literal", jsonLines, records, "s.id > NULL", ""},
+		{"not", jsonLines, records, "NOT (s.v > 15)", "1"},
+		{"or with a true side", jsonLines, records, "s.v > 15 OR s.id = 2", "2 4"},
+		{"or with a false side", jsonLines, records, "s.v > 15 OR s.id = 9", "4"},
+		{"not and", jsonLines, records, "NOT (s.v > 15 AND s.id = 3)", "1 2 4"},
+		{"not or", jsonLines, records, "NOT (s.v > 15 OR s.id = 9)", "1"},
+		{"between", jsonLines, records, "s.v BETWEEN 5 AND 50", "1 4"},
+		{"not between", jsonLines, records, "s.v NOT BETWEEN 5 AND 20", "4"},
+		{"between with a null bound", jsonLines, records, "s.id BETWEEN NULL AND 2", ""},
+		{"not between with a null bound", jsonLines, records, "s.id NOT BETWEEN NULL AND 2", "3 4"},
+		{"boolean field", jsonLines, records, "s.ok", "1"},
+		{"not boolean field", jsonLines, records, "NOT s.ok", "4"},
+		{"short row", csvHeader, columns, "s.v > 5", "1 3"},
+		{"two columns", csvHeader, columns, "s.v > s.w", "1"},
+		{"equal columns", csvHeader, columns, "s.v = s.w", "2"},
+		{"equality", jsonLines, records, "s.v = 10", "1"},
+		{"inequality", jsonLines, records, "s.v != 10", "2 3 4"},
+		{"in", jsonLines, records, "s.v IN (10, 20)", "1"},
+		{"is null", jsonLines, records, "s.v IS NULL", "2 3"},
+		{"is missing", jsonLines, records, "s.v IS MISSING", "2"},
+		{"is not null", jsonLines, records, "s.v IS NOT NULL", "1 4"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte("SELECT s.id FROM S3Object s WHERE "+test.where)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization><CSV></CSV></OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), test.input)
+			got, err := evaluateSelectForTest(t, request, []byte(test.data))
+			if err != nil {
+				t.Fatalf("%s: %v", test.where, err)
+			}
+			if ids := strings.Join(strings.Fields(string(got)), " "); ids != test.want {
+				t.Errorf("%s: got ids %q, want %q", test.where, ids, test.want)
+			}
+		})
+	}
+}
+
+func TestSelectRejectsMismatchedComparisons(t *testing.T) {
+	for _, where := range []string{"s.a > s.b", "s.a > 'x'", "s.b LIKE 'x'", "s.n AND s.a", "s.n"} {
+		t.Run(where, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte("SELECT * FROM S3Object s WHERE "+where)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization><JSON><Type>LINES</Type></JSON></InputSerialization>
+    <OutputSerialization><JSON></JSON></OutputSerialization>
+</SelectObjectContentRequest>`, query.String())
+			if got, err := evaluateSelectForTest(t, request, []byte(`{"a":true,"b":false,"n":1}`)); err == nil {
+				t.Fatalf("got %q, want an error", got)
+			}
+		})
+	}
+}
+
 func TestJSONInput(t *testing.T) {
 	testTable := []struct {
 		requestXML     []byte
