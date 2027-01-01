@@ -151,7 +151,7 @@ func loadClusterUsageBucketMetrics(ctx context.Context, m MetricValues, c *metri
 		return nil
 	}
 
-	m.Set(usageSinceLastUpdateSeconds, float64(time.Since(dataUsageInfo.LastUpdate)))
+	m.Set(usageSinceLastUpdateSeconds, time.Since(dataUsageInfo.LastUpdate).Seconds())
 
 	for bucket, usage := range dataUsageInfo.BucketsUsage {
 		quota, err := globalBucketQuotaSys.Get(ctx, bucket)

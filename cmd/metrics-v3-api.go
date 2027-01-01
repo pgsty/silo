@@ -148,9 +148,9 @@ func loadAPIRequestsNetworkMetrics(ctx context.Context, m MetricValues, _ *metri
 // Metric Descriptions for bucket level S3 metrics.
 var (
 	bucketAPITrafficSentBytesMD = NewCounterMD(apiTrafficSentBytes,
-		"Total number of bytes received for a bucket", "bucket", "type")
-	bucketAPITrafficRecvBytesMD = NewCounterMD(apiTrafficRecvBytes,
 		"Total number of bytes sent for a bucket", "bucket", "type")
+	bucketAPITrafficRecvBytesMD = NewCounterMD(apiTrafficRecvBytes,
+		"Total number of bytes received for a bucket", "bucket", "type")
 
 	bucketAPIRequestsInFlightMD = NewGaugeMD(apiRequestsInFlightTotal,
 		"Total number of requests currently in flight for a bucket", "bucket", "name", "type")
@@ -180,11 +180,11 @@ func loadBucketAPIHTTPMetrics(ctx context.Context, m MetricValues, _ *metricsCac
 	for bucket, inOut := range globalBucketConnStats.getBucketS3InOutBytes(buckets) {
 		recvBytes := inOut.In
 		if recvBytes > 0 {
-			m.Set(apiTrafficSentBytes, float64(recvBytes), "bucket", bucket, "type", "s3")
+			m.Set(apiTrafficRecvBytes, float64(recvBytes), "bucket", bucket, "type", "s3")
 		}
 		sentBytes := inOut.Out
 		if sentBytes > 0 {
-			m.Set(apiTrafficRecvBytes, float64(sentBytes), "bucket", bucket, "type", "s3")
+			m.Set(apiTrafficSentBytes, float64(sentBytes), "bucket", bucket, "type", "s3")
 		}
 
 		httpStats := globalBucketHTTPStats.load(bucket)
