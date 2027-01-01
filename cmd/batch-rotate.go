@@ -159,7 +159,7 @@ type BatchKeyRotateFilter struct {
 	CreatedBefore time.Time     `yaml:"createdBefore,omitempty" json:"createdBefore"`
 	Tags          []BatchJobKV  `yaml:"tags,omitempty" json:"tags"`
 	Metadata      []BatchJobKV  `yaml:"metadata,omitempty" json:"metadata"`
-	KMSKeyID      string        `yaml:"kmskeyid" json:"kmskey"`
+	KMSKeyID      string        `yaml:"kmskey" json:"kmskey"`
 }
 
 // BatchKeyRotateNotification success or failure notification endpoint for each job attempts
@@ -565,6 +565,13 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 			return false
 		}
 
+		if r.Flags.Filter.KMSKeyID != "" {
+			keyID := strings.TrimPrefix(kmsKeyIDFromMetadata(info.Metadata), crypto.ARNPrefix)
+			if !crypto.S3KMS.IsEncrypted(info.Metadata) || keyID != strings.TrimPrefix(r.Flags.Filter.KMSKeyID, crypto.ARNPrefix) {
+				return false
+			}
+		}
+
 		if len(r.Flags.Filter.Tags) > 0 {
 			// Only parse object tags if tags filter is specified.
 			tagMap := map[string]string{}
@@ -604,11 +611,6 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 			// None of the provided metadata filters match skip the object.
 			return false
-		}
-		if r.Flags.Filter.KMSKeyID != "" {
-			if v, ok := info.Metadata[xhttp.AmzServerSideEncryptionKmsID]; ok && strings.TrimPrefix(v, crypto.ARNPrefix) != r.Flags.Filter.KMSKeyID {
-				return false
-			}
 		}
 		return true
 	}
