@@ -50,12 +50,17 @@ type aggVal struct {
 	seen bool
 }
 
+// A signed 128-bit sum can hold every prefix of an int64 row count of
+// int64 values, even when only the final total fits back into int64.
 type intSum struct {
 	hi, lo  uint64
 	inexact bool
 }
 
 func (s *intSum) add(v *Value) {
+	if s.inexact {
+		return
+	}
 	i, ok := v.ToInt()
 	if !ok {
 		f, _ := v.ToFloat()
@@ -72,10 +77,11 @@ func (s *intSum) add(v *Value) {
 
 func (s *intSum) total() (*Value, bool) {
 	i := int64(s.lo)
+	// The upper word must be the sign extension of the lower word.
 	if s.inexact || s.hi != uint64(i>>63) {
 		return nil, false
 	}
-	if isExactFloat(i) {
+	if isSafeInteger(i) {
 		return FromFloat(float64(i)), true
 	}
 	return &Value{value: i, floating: true}, true
@@ -168,7 +174,9 @@ func (e *FuncExpr) evalAggregationNode(r Record, tableAlias string) error {
 		if !ok {
 			return fmt.Errorf("Could not convert value %v (%s) to a number", argVal.value, argVal.GetTypeString())
 		}
-		e.aggregate.intSum.add(argVal)
+		if funcName == aggFnSum {
+			e.aggregate.intSum.add(argVal)
+		}
 		argVal.setFloat(f)
 		err = e.aggregate.runningSum.arithOp(opPlus, argVal)
 

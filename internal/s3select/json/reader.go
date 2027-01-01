@@ -103,7 +103,7 @@ func (r *Reader) Close() error {
 func NewReader(readCloser io.ReadCloser, args *ReaderArgs) *Reader {
 	readCloser = &syncReadCloser{rc: readCloser}
 	d := jstream.NewDecoder(io.LimitReader(readCloser, maxDocumentSize), 0).
-		ObjectAsKVS().MaxDepth(100).MaxValues(maxDocumentValues)
+		ObjectAsKVS().PreserveLargeInts().MaxDepth(100).MaxValues(maxDocumentValues)
 	return &Reader{
 		args:       args,
 		decoder:    d,
