@@ -367,6 +367,7 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 			w.Header().Set(xhttp.AmzChecksumType, res.ChecksumType)
 		}
 	}
+	setSSEResponseHeaders(w, r.Header, metadata)
 	encodedSuccessResponse := encodeResponse(response)
 
 	// Write success response.
@@ -789,6 +790,7 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		sseS3 := crypto.S3.IsRequested(r.Header) || crypto.S3.IsEncrypted(mi.UserDefined)
 		partInfo.ETag = tryDecryptETag(objectEncryptionKey[:], partInfo.ETag, sseS3)
 	}
+	setSSEResponseHeaders(w, r.Header, mi.UserDefined)
 
 	response := generateCopyObjectPartResponse(partInfo)
 	encodedSuccessResponse := encodeResponse(response)
@@ -1328,6 +1330,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 	cacheUploadedZIPIndex(ctx, objectAPI, r.Header, &objInfo)
 
 	setPutObjHeaders(w, objInfo, false, r.Header)
+	setSSEResponseHeaders(w, r.Header, objInfo.UserDefined)
 	if dsc := mustReplicate(ctx, bucket, object, objInfo.getMustReplicateOptions(replication.ObjectReplicationType, opts)); dsc.ReplicateAny() {
 		scheduleReplication(ctx, objInfo, objectAPI, dsc, replication.ObjectReplicationType)
 	}

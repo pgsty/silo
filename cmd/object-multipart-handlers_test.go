@@ -20,8 +20,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,7 +32,9 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/config/storageclass"
+	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/kms"
 )
 
 func TestAPIListObjectPartsStorageClass(t *testing.T) {
@@ -72,6 +76,83 @@ func TestAPIListObjectPartsStorageClass(t *testing.T) {
 				if parts.StorageClass != tc.want {
 					t.Errorf("%s: ListParts for %s returned storage class %q, want %q", instanceType, tc.key, parts.StorageClass, tc.want)
 				}
+			}
+		},
+	})
+}
+
+func TestAPIEncryptionResponseHeaders(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObjectPart", "NewMultipart", "CompleteMultipart", "CopyObject", "PutObject"},
+		objAPITest: func(_ ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			const keyID = "reports-key"
+			builtin, err := kms.NewBuiltin(keyID, bytes.Repeat([]byte{1}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldKMS, oldTLS := GlobalKMS, globalIsTLS
+			GlobalKMS, globalIsTLS = builtin, true
+			defer func() { GlobalKMS, globalIsTLS = oldKMS, oldTLS }()
+			putCopyChecksumSource(t, router, cred, bucket, "source", []byte("report"), nil)
+
+			aes := map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionAES}
+			kmsKey := map[string]string{
+				xhttp.AmzServerSideEncryption:           xhttp.AmzEncryptionKMS,
+				xhttp.AmzServerSideEncryptionKmsID:      crypto.ARNPrefix + keyID,
+				xhttp.AmzServerSideEncryptionKmsContext: base64.StdEncoding.EncodeToString([]byte(`{"team":"reports"}`)),
+			}
+			customer := attributesPartsSSECHeaders(bytes.Repeat([]byte{2}, 32))
+			customerReply := maps.Clone(customer)
+			delete(customerReply, xhttp.AmzServerSideEncryptionCustomerKey)
+			for _, tc := range []struct {
+				name                          string
+				request, part, want, complete map[string]string
+			}{
+				{"none", nil, nil, nil, nil},
+				{"SSE-S3", aes, nil, aes, aes},
+				{"SSE-KMS", kmsKey, nil, kmsKey, kmsKey},
+				{"SSE-C", customer, customer, customerReply, nil},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					send := func(operation, method, target string, body []byte, want map[string]string, headers ...map[string]string) []byte {
+						t.Helper()
+						request := make(map[string]string)
+						for _, h := range headers {
+							maps.Copy(request, h)
+						}
+						rec := attributesPartsSignedRequest(t, router, cred, method, target, body, request)
+						if rec.Code != http.StatusOK {
+							t.Fatalf("%s: HTTP %d: %s", operation, rec.Code, rec.Body)
+						}
+						got := make(map[string]string)
+						for name := range rec.Header() {
+							if strings.HasPrefix(name, xhttp.AmzServerSideEncryption) {
+								got[name] = rec.Header().Get(name)
+							}
+						}
+						if !maps.Equal(got, want) {
+							t.Errorf("%s returned encryption headers %v, want %v", operation, got, want)
+						}
+						return rec.Body.Bytes()
+					}
+					copySource := map[string]string{xhttp.AmzCopySource: SlashSeparator + bucket + "/source"}
+					send("CopyObject", http.MethodPut, getCopyObjectURL("", bucket, tc.name+"-copy"), nil, tc.want, copySource, tc.request)
+
+					object := tc.name + "-multipart"
+					var upload InitiateMultipartUploadResponse
+					if err := xml.Unmarshal(send("CreateMultipartUpload", http.MethodPost, getNewMultipartURL("", bucket, object), nil, tc.want, tc.request), &upload); err != nil {
+						t.Fatal(err)
+					}
+					var part CopyObjectPartResponse
+					if err := xml.Unmarshal(send("UploadPartCopy", http.MethodPut, getCopyObjectPartURL("", bucket, object, upload.UploadID, "1"), nil, tc.want, copySource, tc.part), &part); err != nil {
+						t.Fatal(err)
+					}
+					body, err := xml.Marshal(CompleteMultipartUpload{Parts: []CompletePart{{PartNumber: 1, ETag: part.ETag}}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					send("CompleteMultipartUpload", http.MethodPost, getCompleteMultipartUploadURL("", bucket, object, upload.UploadID), body, tc.complete)
+				})
 			}
 		},
 	})
