@@ -156,6 +156,74 @@ func TestNativeAuditDryRunPreservesFaults(t *testing.T) {
 	}
 }
 
+func TestNativeAuditVerificationState(t *testing.T) {
+	parts := func(results ...int) *CheckPartsResp { return &CheckPartsResp{Results: results} }
+	full := parts(checkPartSuccess, checkPartSuccess)
+	for _, scan := range []madmin.HealScanMode{madmin.HealNormalScan, madmin.HealDeepScan} {
+		for _, tc := range []struct {
+			name        string
+			resp        *CheckPartsResp
+			err         error
+			repair      bool
+			noDiskCheck func(*FileInfo)
+			want        string
+		}{
+			{name: "timeout", err: context.DeadlineExceeded, want: madmin.DriveStateUnknown},
+			{name: "volume", err: errVolumeNotFound, want: madmin.DriveStateUnknown},
+			{name: "nil", want: madmin.DriveStateUnknown},
+			{name: "short", resp: parts(checkPartSuccess), want: madmin.DriveStateUnknown},
+			{name: "partial", resp: parts(checkPartSuccess, checkPartUnknown), want: madmin.DriveStateUnknown},
+			{name: "missing", resp: parts(checkPartUnknown, checkPartFileNotFound), want: madmin.DriveStateMissing},
+			{name: "corrupt", resp: parts(checkPartUnknown, checkPartFileCorrupt), want: madmin.DriveStateCorrupt},
+			{name: "repair", repair: true, err: context.DeadlineExceeded, want: madmin.DriveStateOk},
+			{name: "deleted", noDiskCheck: func(fi *FileInfo) { fi.Deleted, fi.Size = true, 0 }, want: madmin.DriveStateOk},
+			{name: "remote", noDiskCheck: func(fi *FileInfo) { fi.TransitionStatus = "complete" }, want: madmin.DriveStateOk},
+			{name: "empty", noDiskCheck: func(fi *FileInfo) {
+				fi.Size, fi.Parts = 0, []ObjectPartInfo{{Number: 1}}
+			}, want: madmin.DriveStateOk},
+		} {
+			t.Run(fmt.Sprintf("%s/scanMode=%d", tc.name, scan), func(t *testing.T) {
+				meta := nativeAuditMetadata()
+				raw := make([]nativeAuditDisk, len(meta))
+				disks := make([]StorageAPI, len(meta))
+				for i, fi := range meta {
+					raw[i].info = fi
+					if tc.noDiskCheck != nil {
+						tc.noDiskCheck(&raw[i].info)
+						disks[i] = &raw[i]
+						continue
+					}
+					disk := &checkPartsResultDisk{StorageAPI: &raw[i], resp: full}
+					if i == 0 {
+						disk.resp, disk.err = tc.resp, tc.err
+					}
+					disks[i] = disk
+				}
+				er := erasureObjects{
+					setDriveCount: len(disks), defaultParityCount: 2,
+					getDisks:     func() []StorageAPI { return disks },
+					getEndpoints: nativeAuditEndpoints,
+				}
+				result, err := er.HealObject(t.Context(), "bucket", "object", "version", madmin.HealOpts{
+					DryRun: !tc.repair, NoLock: true, Remove: true, ScanMode: scan,
+				})
+				if err != nil || len(result.Before.Drives) != len(disks) || !reflect.DeepEqual(result.Before, result.After) {
+					t.Fatalf("unexpected heal result: %+v, err: %v", result, err)
+				}
+				for i, drive := range result.Before.Drives {
+					want := madmin.DriveStateOk
+					if i == 0 {
+						want = tc.want
+					}
+					if drive.State != want || raw[i].deletes.Load() != 0 {
+						t.Errorf("disk %d: got %s, want %s, deletes: %d", i, drive.State, want, raw[i].deletes.Load())
+					}
+				}
+			})
+		}
+	}
+}
+
 // This control proves the missing-metadata fixture reaches dangling deletion.
 func TestNativeAuditNonDryRunStillDeletesDangling(t *testing.T) {
 	meta := nativeAuditMetadata()
