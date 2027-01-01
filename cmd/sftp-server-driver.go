@@ -457,17 +457,29 @@ func (f *sftpDriver) Filelist(r *sftp.Request) (la sftp.ListerAt, err error) {
 			}}, nil
 		}
 
-		objInfo, err := clnt.StatObject(context.Background(), bucket, object, minio.StatObjectOptions{})
+		ctx := r.Context()
+		objInfo, err := clnt.StatObject(ctx, bucket, object, minio.StatObjectOptions{})
 		if err != nil {
-			if minio.ToErrorResponse(err).Code == "NoSuchKey" {
-				// dummy return to satisfy LIST (stat -> list) behavior.
+			if minio.ToErrorResponse(err).Code != "NoSuchKey" {
+				return nil, err
+			}
+			// Either a directory marker or a single descendant establishes a directory.
+			opts := minio.ListObjectsOptions{Prefix: retainSlash(object), Recursive: true, MaxKeys: 1}
+			for entry := range clnt.ListObjectsIter(ctx, bucket, opts) {
+				if entry.Err != nil {
+					return nil, entry.Err
+				}
 				return listerAt{&minioFileInfo{
 					p:     pathClean(object),
 					info:  minio.ObjectInfo{Key: object},
 					isDir: true,
 				}}, nil
 			}
-			return nil, err
+			// ListObjectsIter can stop without yielding an error on cancellation.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, os.ErrNotExist
 		}
 
 		isDir := strings.HasSuffix(objInfo.Key, SlashSeparator)
