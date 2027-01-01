@@ -31,6 +31,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/env"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 )
 
 type promLogger struct{}
@@ -195,8 +196,11 @@ func (h *metricsV3Server) handle(path string, isListingRequest bool, buckets []s
 				if len(buckets) == 0 {
 					continue
 				}
-				unLocker := bmg.LockAndSetBuckets(buckets)
-				defer unLocker()
+				registry := gatherer
+				gatherer = prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+					defer bmg.LockAndSetBuckets(buckets)()
+					return registry.Gather()
+				})
 			}
 			gatherers = append(gatherers, gatherer)
 		}
