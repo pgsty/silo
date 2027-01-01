@@ -41,6 +41,7 @@ func TestErasureSetHealthMetricsReportZero(t *testing.T) {
 		healing int
 		want    values
 	}{
+		{"all offline", 0, 0, values{"overall_health": 0, "health": 0, "read_health": 0, "write_health": 0, "read_tolerance": -2, "write_tolerance": -3, "online_drives_count": 0}},
 		{"all drives online", 4, 0, values{"overall_health": 1, "health": 1, "read_health": 1, "write_health": 1, "read_tolerance": 2, "write_tolerance": 1, "online_drives_count": 4}},
 		{"no tolerance left", 3, 0, values{"overall_health": 1, "health": 1, "read_health": 1, "write_health": 1, "read_tolerance": 1, "write_tolerance": 0, "online_drives_count": 3}},
 		{"write quorum lost", 2, 0, values{"overall_health": 0, "health": 0, "read_health": 1, "write_health": 0, "read_tolerance": 0, "write_tolerance": -1, "online_drives_count": 2}},
