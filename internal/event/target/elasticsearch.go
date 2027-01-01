@@ -506,7 +506,14 @@ func (c *esClientV7) entryExists(ctx context.Context, index string, key string) 
 		return false, err
 	}
 	xhttp.DrainBody(res.Body)
-	return !res.IsError(), nil
+	switch res.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	default:
+		return false, fmt.Errorf("Elasticsearch document existence check returned HTTP %d", res.StatusCode)
+	}
 }
 
 func (c *esClientV7) removeEntry(ctx context.Context, index string, key string) error {

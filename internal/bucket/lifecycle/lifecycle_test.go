@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -274,6 +275,41 @@ func TestExpectedExpiryTime(t *testing.T) {
 			1,
 			time.Date(2020, time.March, 17, 0, 0, 0, 0, time.UTC),
 		},
+		{
+			time.Date(2020, time.March, 15, 23, 59, 59, 999999999, time.FixedZone("", -3600)),
+			1,
+			time.Date(2020, time.March, 18, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			time.Date(2020, time.March, 15, 10, 10, 10, 0, time.UTC),
+			36500,
+			time.Date(2120, time.February, 21, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			time.Date(2020, time.March, 15, 10, 10, 10, 0, time.UTC),
+			106751,
+			time.Date(2312, time.June, 25, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			time.Date(2020, time.March, 15, 10, 10, 10, 0, time.UTC),
+			200000,
+			time.Date(2567, time.October, 15, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			time.Date(9999, time.December, 29, 10, 0, 0, 0, time.UTC),
+			1,
+			time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			time.Date(9999, time.December, 29, 10, 0, 0, 0, time.UTC),
+			2,
+			time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			time.Date(2020, time.March, 15, 10, 10, 10, 0, time.UTC),
+			math.MaxInt32,
+			time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC),
+		},
 	}
 
 	for i, tc := range testCases {
@@ -283,6 +319,57 @@ func TestExpectedExpiryTime(t *testing.T) {
 				t.Fatalf("Expected %v to be equal to %v", got, tc.expected)
 			}
 		})
+	}
+}
+
+func TestEvalLongDays(t *testing.T) {
+	now := time.Date(2026, time.December, 31, 12, 0, 0, 0, time.UTC)
+	modTime := now.Add(-time.Hour)
+	current := ObjectOpts{Name: "obj", ModTime: modTime, IsLatest: true, NumVersions: 1}
+	noncurrent := ObjectOpts{Name: "obj", ModTime: modTime, SuccessorModTime: modTime, VersionID: "v1", NumVersions: 2}
+	marker := ObjectOpts{Name: "obj", ModTime: modTime, VersionID: "v2", IsLatest: true, DeleteMarker: true, NumVersions: 2}
+	soleMarker := marker
+	soleMarker.NumVersions = 1
+
+	for _, tc := range []struct {
+		name   string
+		action string
+		obj    ObjectOpts
+		due    Action
+	}{
+		{"expiration", "<Expiration><Days>%d</Days></Expiration>", current, DeleteAction},
+		{"expire all versions", "<Expiration><Days>%d</Days><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration>", current, DeleteAllVersionsAction},
+		{"sole delete marker", "<Expiration><Days>%d</Days></Expiration>", soleMarker, DeleteVersionAction},
+		{"delete marker", "<DelMarkerExpiration><Days>%d</Days></DelMarkerExpiration>", marker, DelMarkerDeleteAllVersionsAction},
+		{"noncurrent expiration", "<NoncurrentVersionExpiration><NoncurrentDays>%d</NoncurrentDays></NoncurrentVersionExpiration>", noncurrent, DeleteVersionAction},
+		{"transition", "<Transition><Days>%d</Days><StorageClass>TIER</StorageClass></Transition>", current, TransitionAction},
+		{"noncurrent transition", "<NoncurrentVersionTransition><NoncurrentDays>%d</NoncurrentDays><StorageClass>TIER</StorageClass></NoncurrentVersionTransition>", noncurrent, TransitionVersionAction},
+	} {
+		for _, days := range []int{1, 36500, 106750, 106751, 200000, 320255, math.MaxInt32} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, days), func(t *testing.T) {
+				input := "<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter></Filter>" +
+					fmt.Sprintf(tc.action, days) + "</Rule></LifecycleConfiguration>"
+				lc, err := ParseLifecycleConfig(strings.NewReader(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = lc.Validate(lock.Retention{}); err != nil {
+					t.Fatal(err)
+				}
+				if got := lc.eval(tc.obj, now, 0); got.Action != NoneAction {
+					t.Fatalf("one hour old version got %v, due %v", got.Action, got.Due)
+				}
+				got := lc.eval(tc.obj, time.Time{}, 0)
+				if got.Action != tc.due || !got.Due.After(now) || got.Due.Year() > 9999 {
+					t.Fatalf("predicted %v at %v, expected %v after %v", got.Action, got.Due, tc.due, now)
+				}
+				if days == 1 {
+					if got = lc.eval(tc.obj, now.AddDate(0, 0, 2), 0); got.Action != tc.due {
+						t.Fatalf("due version got %v, expected %v", got.Action, tc.due)
+					}
+				}
+			})
+		}
 	}
 }
 

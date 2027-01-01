@@ -3,9 +3,12 @@ package jstream
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 )
 
@@ -131,6 +134,90 @@ func TestDecoderFlat(t *testing.T) {
 
 	if err := decoder.Err(); err != nil {
 		t.Fatalf("decoder error: %s", err)
+	}
+}
+
+func TestDecoderExponents(t *testing.T) {
+	for _, input := range []string{
+		"1e-7", "1e-07", "1.5e-10", "-1.5e-10", "1e+21", "1E+21", "1E-7", "2.5e+3", "6.02214076e+23",
+		"1.7976931348623157e+308", "2.2250738585072014e-308", "0e+0", "1e-0", "1e7", "1.5E10", "0.000001", "-3.25",
+	} {
+		t.Run(input, func(t *testing.T) {
+			want, err := strconv.ParseFloat(input, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoder := NewDecoder(mkReader("["+input+", "+input+"]"), 1)
+			count := 0
+			for mv := range decoder.Stream() {
+				count++
+				if mv.ValueType != Number || mv.Value != want {
+					t.Errorf("got %v (%v), want %v", mv.Value, mv.ValueType, want)
+				}
+			}
+			if err := decoder.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if count != 2 {
+				t.Fatalf("got %d values, want 2", count)
+			}
+		})
+	}
+}
+
+func TestDecoderNumberAtEOF(t *testing.T) {
+	for _, test := range []struct {
+		number string
+		pad    int
+		want   float64
+	}{
+		{"0", 0, 0},
+		{"-1.5", 0, -1.5},
+		{"1e-7", 0, 1e-7},
+		// The first exponent digit starts a new scanner buffer.
+		{"6.02E+23", chunk - len("6.02E+"), 6.02e+23},
+	} {
+		input := strings.Repeat(" ", test.pad) + test.number
+		d := NewDecoder(mkReader(input), 0)
+		count := 0
+		for mv := range d.Stream() {
+			count++
+			if mv.Value != test.want || mv.Offset != test.pad || mv.Length != len(test.number) {
+				t.Errorf("%s: got %+v, want %g at offset %d with length %d", test.number, mv, test.want, test.pad, len(test.number))
+			}
+		}
+		if count != 1 || d.Err() != nil {
+			t.Errorf("%s: got %d values, %v", test.number, count, d.Err())
+		}
+	}
+}
+
+func TestDecoderInterruptedExponent(t *testing.T) {
+	// The prefix could be a valid number, but the read failed before a delimiter.
+	for _, r := range []io.Reader{
+		iotest.TimeoutReader(mkReader("1e-7")),
+		iotest.DataErrReader(iotest.TimeoutReader(mkReader("1e-7"))),
+	} {
+		d := NewDecoder(r, 0)
+		for mv := range d.Stream() {
+			t.Errorf("unexpected partial number: %v", mv.Value)
+		}
+		if err, ok := d.Err().(DecoderError); !ok || err.ReaderErr() != iotest.ErrTimeout {
+			t.Errorf("expected underlying read error, got %v", d.Err())
+		}
+	}
+}
+
+func TestDecoderRejectsEmptyExponents(t *testing.T) {
+	for _, input := range []string{"1e", "1e+", "1e-", "1e-x", "1e+-7"} {
+		t.Run(input, func(t *testing.T) {
+			decoder := NewDecoder(mkReader("["+input+"]"), 1)
+			for range decoder.Stream() {
+			}
+			if decoder.Err() == nil {
+				t.Fatal("want an error")
+			}
+		})
 	}
 }
 

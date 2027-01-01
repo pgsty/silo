@@ -474,6 +474,68 @@ func TestEvaluatePreservesSelectErrorEvents(t *testing.T) {
 	}
 }
 
+func TestSelectSignedExponents(t *testing.T) {
+	const records = `{"id":"a","v":1e-7}
+{"id":"b","v":1.5E-10}
+{"id":"c","v":6.02214076e+23}
+{"id":"d","v":2.5e3}
+`
+	const want = `{"id":"a","v":1e-7}
+{"id":"b","v":1.5e-10}
+{"id":"c","v":6.02214076e+23}
+{"id":"d","v":2500}`
+	tests := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"whole record", "SELECT * FROM S3Object s", want},
+		{"fields", "SELECT s.id, s.v FROM S3Object s", want},
+		{"small value", "SELECT s.id FROM S3Object s WHERE s.v > 0.00000005 AND s.v < 1", `{"id":"a"}`},
+		{"large value", "SELECT s.id FROM S3Object s WHERE s.v > 10000 AND s.v < 1000000000000000000000000", `{"id":"c"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization>%s</OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), `<JSON><Type>LINES</Type></JSON>`, `<JSON></JSON>`)
+			got, err := evaluateSelectForTest(t, request, []byte(records))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
+func TestSelectInvalidExponentWithLimit(t *testing.T) {
+	// A failed decode must not satisfy LIMIT before the reader reports the error.
+	for _, mode := range []string{"LINES", "DOCUMENT"} {
+		request := fmt.Appendf(nil, `<SelectObjectContentRequest>
+    <Expression>SELECT * FROM S3Object LIMIT 1</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization><JSON><Type>%s</Type></JSON></InputSerialization>
+    <OutputSerialization><JSON/></OutputSerialization>
+</SelectObjectContentRequest>`, mode)
+		for _, input := range []string{"1e+", "1E-", "1e+309", `{"v":1e-}`} {
+			got, err := evaluateSelectForTest(t, request, []byte(input))
+			if len(got) != 0 || err == nil || !strings.Contains(err.Error(), "JSONParsingError") {
+				t.Errorf("%s %q: got %q, %v, want no records and JSONParsingError", mode, input, got, err)
+			}
+		}
+	}
+}
+
 func TestJSONQueries(t *testing.T) {
 	input := `{"id": 0,"title": "Test Record","desc": "Some text","synonyms": ["foo", "bar", "whatever"]}
 	{"id": 1,"title": "Second Record","desc": "another text","synonyms": ["some", "synonym", "value"]}
@@ -487,6 +549,14 @@ func TestJSONQueries(t *testing.T) {
 		wantResult string
 		withJSON   string // Override JSON input
 	}{
+		{
+			name:  "like-nul-escape-column",
+			query: `SELECT s.title LIKE s.pat ESCAPE s.esc AS explicit, s.title LIKE s.pat AS implicit FROM S3Object s`,
+			withJSON: `{"title":"_","pat":"\u0000_","esc":"\u0000"}
+{"title":"_","pat":"\u0000_","esc":""}`,
+			wantResult: `{"explicit":true,"implicit":false}
+{"explicit":false,"implicit":false}`,
+		},
 		{
 			name:  "like-escape-underscore",
 			query: `SELECT s.id FROM S3Object s WHERE s.title LIKE 'a!_b' ESCAPE '!'`,
@@ -577,6 +647,11 @@ func TestJSONQueries(t *testing.T) {
 			name:       "in-expression-precedence-2",
 			query:      "select * from s3object s where 'some' in ('somex', s.synonyms[0]) and s.id = 1",
 			wantResult: `{"id":1,"title":"Second Record","desc":"another text","synonyms":["some","synonym","value"]}`,
+		},
+		{
+			name:       "wrapped-aggregate-nullif",
+			query:      `SELECT NULLIF(COUNT(*),4) AS n FROM S3Object s`,
+			wantResult: `{"n":null}`,
 		},
 		{
 			name:       "wrapped-aggregate-like",
@@ -1706,6 +1781,39 @@ func TestCSVOutputFieldDelimiter(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSelectWithoutRows(t *testing.T) {
+	const request = `<SelectObjectContentRequest>
+	<Expression>%s</Expression>
+	<ExpressionType>SQL</ExpressionType>
+	<InputSerialization>%s</InputSerialization>
+	<OutputSerialization><CSV/></OutputSerialization>
+</SelectObjectContentRequest>`
+	const header = `<CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV>`
+	for _, tc := range []struct{ name, serialization, input string }{
+		{"empty CSV", `<CSV/>`, ""},
+		{"empty CSV with header", header, ""},
+		{"CSV header", header, "id,name\n"},
+		{"CSV header without newline", header, "id,name"},
+		{"empty JSON lines", `<JSON><Type>LINES</Type></JSON>`, ""},
+		{"empty JSON document", `<JSON><Type>DOCUMENT</Type></JSON>`, ""},
+	} {
+		for query, want := range map[string]string{
+			"SELECT * FROM S3Object":        "",
+			"SELECT COUNT(*) FROM S3Object": "0\n",
+		} {
+			t.Run(tc.name+"/"+query, func(t *testing.T) {
+				got, err := evaluateSelectForTest(t, []byte(fmt.Sprintf(request, query, tc.serialization)), []byte(tc.input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != want {
+					t.Fatalf("got %q, want %q", got, want)
+				}
+			})
+		}
 	}
 }
 

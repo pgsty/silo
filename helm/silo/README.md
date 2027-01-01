@@ -12,21 +12,22 @@ The chart and server are licensed under AGPL-3.0-or-later.
 
 ## Install
 
-For a new cluster, download the defaults from the public OCI registry with
-Helm 3.8 or later. The default deployment uses 16 replicas. Review replica
+For a new cluster, use Helm 3.8 or later. Before using the versions below,
+confirm that both the chart and its server image are available in the
+[version matrix](https://silo.pgsty.com/compatibility/versions/).
+The default deployment uses 16 replicas. Review replica
 count, drives, storage, resource requests and credentials before installation.
 Use `existingSecret` for an existing Secret with `rootUser` and `rootPassword`.
 
 ```bash
-helm show values oci://ghcr.io/pgsty/charts/silo --version 7.3.6 > silo-values.yaml
+helm show values oci://ghcr.io/pgsty/charts/silo --version 7.3.7 > silo-values.yaml
 # Adjust silo-values.yaml for this cluster before running the next command.
-helm install silo oci://ghcr.io/pgsty/charts/silo --version 7.3.6 \
+helm install silo oci://ghcr.io/pgsty/charts/silo --version 7.3.7 \
   --namespace silo --create-namespace --values silo-values.yaml
 ```
 
-The signed `chart-7.3.6` snapshot and the packaged README still show older
-7.3.5 commands. Verify the [OCI digest and chart SHA-256](https://silo.pgsty.com/compatibility/versions/#helm-736)
-and inspect `helm show chart` and `helm show values` for the package you pulled.
+Check the OCI digest and chart SHA-256 against the version matrix.
+Inspect `helm show chart` and `helm show values` for the package you pulled.
 
 For the source examples below, first provision the `silo` namespace and an
 existing Secret named `silo-root` in it with `rootUser` and `rootPassword`
@@ -81,7 +82,7 @@ names. Export the complete values and render the candidate chart offline:
 ```bash
 umask 077
 helm get values my-release -n my-namespace -a > values.before-silo.yaml
-SILO_TAG='RELEASE.2026-12-26T00-00-00Z'
+SILO_TAG='RELEASE.2027-01-01T00-00-00Z'
 MCLI_TAG='RELEASE.2026-12-16T00-00-00Z'
 
 helm template my-release ./helm/silo \
@@ -112,9 +113,9 @@ Do not run different server versions together. Review the rendered hooks
 before applying the chart. Follow the linked procedure for replacing all
 pods as a group and rolling back a complete revision.
 
-### Upgrading to chart 7.3.6
+### Upgrading to chart 7.3.7
 
-The default server image is `pgsty/silo:RELEASE.2026-12-26T00-00-00Z`.
+The default server image is `pgsty/silo:RELEASE.2027-01-01T00-00-00Z`.
 Initialization jobs retain `pgsty/mc:RELEASE.2026-12-16T00-00-00Z`.
 The separately published 20261226 client does not change that pin.
 
@@ -123,15 +124,17 @@ name, namespace and file with those for your deployment. Include a bucket in
 a separate offline test render to inspect the job image when no jobs are enabled.
 
 ```bash
-helm template my-release oci://ghcr.io/pgsty/charts/silo --version 7.3.6 \
+helm template my-release oci://ghcr.io/pgsty/charts/silo --version 7.3.7 \
   --namespace my-namespace --values reviewed-values.yaml \
   --set-string statefulSetUpdate.updateStrategy=OnDelete \
-  --set-string image.tag=RELEASE.2026-12-26T00-00-00Z \
+  --set-string image.tag=RELEASE.2027-01-01T00-00-00Z \
   --set-string mcImage.tag=RELEASE.2026-12-16T00-00-00Z
 ```
 
 Use the same overrides with `helm upgrade` after review. If you reuse values,
-set both tags explicitly. Follow the [20261226 upgrade checklist](https://silo.pgsty.com/release/silo/20261226/#upgrade).
+set both tags explicitly. Check notification formats, pending events and
+multi-tag replication rules. Keep each notification target ID and queue
+directory. Reconcile previous deliveries and replicas separately.
 Review expiration rules and quotas before starting the new pods. Verify the
 initialization jobs, readiness and signed reads of old and new objects before
 resuming traffic. Rebuild both inventories before resuming mirrors.
@@ -140,6 +143,13 @@ Defer the upgrade if you purge delete markers by exact version across sites.
 A late marker can cause persistent read divergence. Check each site as
 [described in the release notes](https://silo.pgsty.com/release/silo/20261226/#replication).
 A binary rollback may leave the divergence in place.
+
+### Upgrading to chart 7.3.6
+
+See the [20261226 upgrade checklist](https://silo.pgsty.com/release/silo/20261226/#upgrade).
+The signed `chart-7.3.6` snapshot and packaged README show older
+7.3.5 commands. Verify the [7.3.6 OCI digest and chart SHA-256](https://silo.pgsty.com/compatibility/versions/#helm-736)
+and use the version in the package you pulled.
 
 ### Upgrading to chart 7.3.5
 

@@ -45,7 +45,6 @@ func TestNewMultipartUploadConditionalWithReadQuorumFailure(t *testing.T) {
 	defer removeRoots(fsDirs)
 
 	z := obj.(*erasureServerPools)
-	xl := z.serverPools[0].sets[0]
 
 	bucket := "test-bucket"
 	object := "test-object"
@@ -70,18 +69,8 @@ func TestNewMultipartUploadConditionalWithReadQuorumFailure(t *testing.T) {
 	}
 	existingETag := objInfo.ETag
 
-	// Simulate read quorum failure by taking enough disks offline
-	// With 16 disks (EC 8+8), read quorum is 9. Taking 8 disks offline leaves only 8,
-	// which is below read quorum.
-	erasureDisks := xl.getDisks()
-	z.serverPools[0].erasureDisksMu.Lock()
-	xl.getDisks = func() []StorageAPI {
-		for i := range erasureDisks[:8] {
-			erasureDisks[i] = nil
-		}
-		return erasureDisks
-	}
-	z.serverPools[0].erasureDisksMu.Unlock()
+	// Take half the drives offline using the same locked disk view as healing.
+	defer offlineDrives(z, 0, 0, 1, 2, 3, 4, 5, 6, 7)()
 
 	t.Run("if-none-match with read quorum failure", func(t *testing.T) {
 		// Test Case 1: if-none-match (create only if doesn't exist)
@@ -159,7 +148,6 @@ func TestCompleteMultipartUploadConditionalWithReadQuorumFailure(t *testing.T) {
 	defer removeRoots(fsDirs)
 
 	z := obj.(*erasureServerPools)
-	xl := z.serverPools[0].sets[0]
 
 	bucket := "test-bucket"
 	object := "test-object"
@@ -193,16 +181,8 @@ func TestCompleteMultipartUploadConditionalWithReadQuorumFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Now simulate read quorum failure
-	erasureDisks := xl.getDisks()
-	z.serverPools[0].erasureDisksMu.Lock()
-	xl.getDisks = func() []StorageAPI {
-		for i := range erasureDisks[:8] {
-			erasureDisks[i] = nil
-		}
-		return erasureDisks
-	}
-	z.serverPools[0].erasureDisksMu.Unlock()
+	// Take half the drives offline using the same locked disk view as healing.
+	defer offlineDrives(z, 0, 0, 1, 2, 3, 4, 5, 6, 7)()
 
 	t.Run("complete multipart with if-none-match and read quorum failure", func(t *testing.T) {
 		// Try to complete the multipart upload with if-none-match
