@@ -156,6 +156,44 @@ func enableAttributesPartsCompression(t *testing.T) {
 	})
 }
 
+// A requested zero must be distinguishable from an unrequested ObjectSize.
+func TestAPIGetObjectAttributesEmptyObjectSize(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(_ ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			for key, body := range map[string]string{"empty": "", "nonempty": "abc"} {
+				target := getPutObjectURL("", bucket, key)
+				put := attributesPartsSignedRequest(t, router, cred, http.MethodPut, target, []byte(body), nil)
+				if put.Code != http.StatusOK {
+					t.Fatalf("%s: PutObject %s: %d %s", backend, key, put.Code, put.Body)
+				}
+
+				for _, attrs := range []string{"ObjectSize", "ETag"} {
+					headers := map[string]string{xhttp.AmzObjectAttributes: attrs}
+					rec := attributesPartsSignedRequest(t, router, cred, http.MethodGet, target+"?attributes", nil, headers)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s: GetObjectAttributes %s: %d %s", backend, key, rec.Code, rec.Body)
+					}
+					var result struct {
+						ObjectSize *int64
+					}
+					if err := xml.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+						t.Fatal(err)
+					}
+					if attrs == "ObjectSize" {
+						if result.ObjectSize == nil || *result.ObjectSize != int64(len(body)) {
+							t.Errorf("%s: %s: expected ObjectSize %d, got %s", backend, key, len(body), rec.Body)
+						}
+					} else if result.ObjectSize != nil {
+						t.Errorf("%s: %s: ETag-only request returned an ObjectSize", backend, key)
+					}
+				}
+			}
+		},
+	})
+}
+
 // TestAPIGetObjectAttributesMultipartLogicalPartSize asserts that ObjectPart.Size
 // reports the uploaded plaintext length of every part, not the transformed
 // length stored on disk. Compressed parts must report the pre-compression

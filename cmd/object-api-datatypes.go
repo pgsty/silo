@@ -648,7 +648,7 @@ type getObjectAttributesResponse struct {
 	Checksum     *objectAttributesChecksum `xml:",omitempty"`
 	ObjectParts  *objectAttributesParts    `xml:",omitempty"`
 	StorageClass string                    `xml:",omitempty"`
-	ObjectSize   int64                     `xml:",omitempty"`
+	ObjectSize   *int64                    `xml:",omitempty"`
 }
 
 type objectAttributesChecksum struct {

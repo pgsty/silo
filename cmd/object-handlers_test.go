@@ -220,6 +220,53 @@ func testAPIObjectResponseHeaders(obj ObjectLayer, backend, bucket string, route
 	}
 }
 
+func TestAPIEmptyObjectSuffixRange(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"GetObject", "HeadObject"},
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			for key, body := range map[string]string{"empty": "", "nonempty": "ab"} {
+				reader := mustGetPutObjReader(t, strings.NewReader(body), int64(len(body)), "", "")
+				if _, err := obj.PutObject(t.Context(), bucket, key, reader, ObjectOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, tc := range []struct {
+				key, byteRange string
+				status         int
+			}{
+				{"empty", "", http.StatusOK},
+				{"empty", "bytes=0-", http.StatusRequestedRangeNotSatisfiable},
+				{"empty", "bytes=-1", http.StatusRequestedRangeNotSatisfiable},
+				{"nonempty", "bytes=-1", http.StatusPartialContent},
+			} {
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					headers := make(map[string]string)
+					if tc.byteRange != "" {
+						headers[xhttp.Range] = tc.byteRange
+					}
+					req, err := newTestSignedRequestV4(method, getGetObjectURL("", bucket, tc.key), 0, nil, cred.AccessKey, cred.SecretKey, headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					contentRange := rec.Header().Get(xhttp.ContentRange)
+					if rec.Code != tc.status {
+						t.Errorf("%s: %s %s with Range %q returned %d (Content-Range %q), want %d",
+							backend, method, tc.key, tc.byteRange, rec.Code, contentRange, tc.status)
+					}
+					if tc.status == http.StatusPartialContent && contentRange != "bytes 1-1/2" {
+						t.Errorf("%s: %s suffix Content-Range = %q, want bytes 1-1/2", backend, method, contentRange)
+					}
+				}
+			}
+		},
+	})
+}
+
 // Wrapper for calling HeadObject API handler tests for both Erasure multiple disks and FS single drive setup.
 func TestAPIHeadObjectHandler(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPIHeadObjectHandler, endpoints: []string{"HeadObject"}})

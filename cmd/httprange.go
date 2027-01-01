@@ -52,16 +52,17 @@ func (h *HTTPRangeSpec) GetLength(resourceSize int64) (rangeLength int64, err er
 	case h == nil:
 		rangeLength = resourceSize
 
-	case h.IsSuffixLength:
-		specifiedLen := -h.Start
-		rangeLength = min(specifiedLen, resourceSize)
-
-	case h.Start >= resourceSize:
+	// An empty object has no last byte, even for a suffix range.
+	case resourceSize == 0 || h.Start >= resourceSize:
 		return 0, InvalidRange{
 			OffsetBegin:  h.Start,
 			OffsetEnd:    h.End,
 			ResourceSize: resourceSize,
 		}
+
+	case h.IsSuffixLength:
+		specifiedLen := -h.Start
+		rangeLength = min(specifiedLen, resourceSize)
 
 	case h.End > -1:
 		end := h.End
