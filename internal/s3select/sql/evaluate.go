@@ -315,6 +315,12 @@ func (e *In) evalInNode(r Record, lhs *Value, tableAlias string) (*Value, error)
 			}
 			return true
 		}
+		aI, aOK := a.ToInt()
+		bI, bOK := b.ToInt()
+		if aOK && bOK {
+			return aI == bI
+		}
+
 		// Try as numbers
 		aF, aOK := a.ToFloat()
 		bF, bOK := b.ToFloat()
@@ -419,6 +425,11 @@ func (e *UnaryTerm) evalNode(r Record, tableAlias string) (*Value, error) {
 		return e.Primary.evalNode(r, tableAlias)
 	}
 
+	if lit := e.Negated.Term.Value; lit != nil && lit.Int != nil {
+		v := lit.Int.negated
+		return &v, nil
+	}
+
 	v, err := e.Negated.Term.evalNode(r, tableAlias)
 	if err != nil {
 		return nil, err
@@ -438,7 +449,7 @@ func (e *JSONPath) evalNode(r Record, tableAlias string) (*Value, error) {
 		alias = baseTableName
 	}
 	pathExpr := e.StripTableAlias(alias)
-	_, rawVal := r.Raw()
+	format, rawVal := r.Raw()
 	switch rowVal := rawVal.(type) {
 	case jstream.KVS, simdjson.Object:
 		if len(pathExpr) == 0 {
@@ -450,7 +461,7 @@ func (e *JSONPath) evalNode(r Record, tableAlias string) (*Value, error) {
 			return nil, err
 		}
 
-		return jsonToValue(result)
+		return jsonToValue(result, format == SelectFmtJSON)
 	default:
 		if pathExpr[len(pathExpr)-1].Key == nil {
 			return nil, errInvalidKeypath
@@ -460,14 +471,14 @@ func (e *JSONPath) evalNode(r Record, tableAlias string) (*Value, error) {
 }
 
 // jsonToValue will convert the json value to an internal value.
-func jsonToValue(result any) (*Value, error) {
+func jsonToValue(result any, floating bool) (*Value, error) {
 	switch rval := result.(type) {
 	case string:
 		return FromString(rval), nil
 	case float64:
 		return FromFloat(rval), nil
 	case int64:
-		return FromInt(rval), nil
+		return &Value{value: rval, floating: floating}, nil
 	case uint64:
 		if rval <= math.MaxInt64 {
 			return FromInt(int64(rval)), nil
@@ -484,7 +495,7 @@ func jsonToValue(result any) (*Value, error) {
 	case []any:
 		dst := make([]Value, len(rval))
 		for i := range rval {
-			v, err := jsonToValue(rval[i])
+			v, err := jsonToValue(rval[i], floating)
 			if err != nil {
 				return nil, err
 			}
@@ -542,10 +553,8 @@ func (e *FuncExpr) evalNode(r Record, tableAlias string) (res *Value, err error)
 func (e *LitValue) evalNode(_ Record) (res *Value, err error) {
 	switch {
 	case e.Int != nil:
-		if *e.Int < math.MaxInt64 && *e.Int > math.MinInt64 {
-			return FromInt(int64(*e.Int)), nil
-		}
-		return FromFloat(*e.Int), nil
+		v := e.Int.value
+		return &v, nil
 	case e.Float != nil:
 		return FromFloat(*e.Float), nil
 	case e.String != nil:

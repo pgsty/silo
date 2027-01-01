@@ -78,6 +78,7 @@ func (r *Record) Clone(dst sql.Record) sql.Record {
 	}
 	other.KVS = append(other.KVS, r.KVS...)
 	other.fromArray = r.fromArray
+	other.SelectFormat = r.SelectFormat
 	return other
 }
 
@@ -86,10 +87,10 @@ func (r *Record) Set(name string, value *sql.Value) (sql.Record, error) {
 	var v any
 	if b, ok := value.ToBool(); ok {
 		v = b
-	} else if f, ok := value.ToFloat(); ok {
-		v = f
 	} else if i, ok := value.ToInt(); ok {
 		v = i
+	} else if f, ok := value.ToFloat(); ok {
+		v = f
 	} else if t, ok := value.ToTimestamp(); ok {
 		v = sql.FormatSQLTimestamp(t)
 	} else if s, ok := value.ToString(); ok {

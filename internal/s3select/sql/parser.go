@@ -19,6 +19,8 @@ package sql
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/alecthomas/participle"
@@ -47,6 +49,31 @@ func (ls *LiteralString) Capture(values []string) error {
 	// Translate doubled quotes
 	*ls = LiteralString(strings.ReplaceAll(r, "''", "'"))
 	return nil
+}
+
+type literalInt struct {
+	value   Value
+	negated Value
+}
+
+func (i *literalInt) Capture(values []string) (err error) {
+	if i.value, err = parseIntLiteral(values[0]); err != nil {
+		return err
+	}
+	i.negated, err = parseIntLiteral("-" + values[0])
+	return err
+}
+
+func parseIntLiteral(s string) (Value, error) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return Value{}, err
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return Value{value: f}, nil
+	}
+	return Value{value: n, floating: math.Abs(f) >= 1<<63}, nil
 }
 
 // LiteralList is a type for parsed SQL lists literals
@@ -341,7 +368,7 @@ type DateDiffFunc struct {
 // LitValue represents a literal value parsed from the sql
 type LitValue struct {
 	Float   *float64       `parser:"(  @Float"`
-	Int     *float64       `parser:" | @Int"` // To avoid value out of range, use float64 instead
+	Int     *literalInt    `parser:" | @Int"`
 	String  *LiteralString `parser:" | @LitString"`
 	Boolean *Boolean       `parser:" | @(\"TRUE\" | \"FALSE\")"`
 	Null    bool           `parser:" | @\"NULL\""`

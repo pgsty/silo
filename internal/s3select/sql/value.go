@@ -18,6 +18,7 @@
 package sql
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,7 +47,8 @@ var (
 // the type may not be determined yet. In these cases, a byte-slice is
 // used.
 type Value struct {
-	value any
+	value    any
+	floating bool
 }
 
 // Missing is used to indicate a non-existing value.
@@ -316,11 +318,11 @@ func (v Value) isNumeric() bool {
 // setters used internally to mutate values
 
 func (v *Value) setInt(i int64) {
-	v.value = i
+	*v = Value{value: i}
 }
 
 func (v *Value) setFloat(f float64) {
-	v.value = f
+	*v = Value{value: f}
 }
 
 func (v *Value) setString(s string) {
@@ -395,6 +397,10 @@ func (v *Value) negate() {
 	case float64:
 		v.value = -x
 	case int64:
+		if v.floating && x == math.MinInt64 {
+			v.setFloat(-float64(x))
+			return
+		}
 		v.value = -x
 	}
 }
@@ -707,7 +713,7 @@ func (v *Value) arithOp(op string, a *Value) error {
 	intV, ok1i := v.ToInt()
 	intA, ok2i := a.ToInt()
 	switch {
-	case ok1i && ok2i:
+	case ok1i && ok2i && !v.floating && !a.floating:
 		res, err := intArithOp(op, intV, intA)
 		v.setInt(res)
 		return err
@@ -803,13 +809,7 @@ func (v *Value) minmax(a *Value, isMax, isFirstRow bool) error {
 
 	// In case of first row, set v to a.
 	if isFirstRow {
-		intA, okI := a.ToInt()
-		if okI {
-			v.setInt(intA)
-			return nil
-		}
-		floatA, _ := a.ToFloat()
-		v.setFloat(floatA)
+		*v = *a
 		return nil
 	}
 
@@ -826,12 +826,22 @@ func (v *Value) minmax(a *Value, isMax, isFirstRow bool) error {
 				result = intA
 			}
 		}
-		v.setInt(result)
+		*v = Value{value: result, floating: v.floating || a.floating}
 		return nil
 	}
 
 	floatV, _ := v.ToFloat()
 	floatA, _ := a.ToFloat()
+	if ok1i || ok2i {
+		i, f := intV, floatA
+		if ok2i {
+			i, f = intA, floatV
+		}
+		if !isExactFloat(i) && !math.IsNaN(f) && (compareIntFloat(i, f) > 0) == isMax {
+			*v = Value{value: i, floating: true}
+			return nil
+		}
+	}
 	var result float64
 	if !isMax {
 		result = math.Min(floatV, floatA)
@@ -897,6 +907,24 @@ func intCompare(op string, left, right int64) bool {
 	}
 	// This case does not happen
 	return false
+}
+
+func isExactFloat(i int64) bool {
+	return i < 1<<53 && i > -1<<53
+}
+
+func compareIntFloat(i int64, f float64) int {
+	switch {
+	case f >= 1<<63:
+		return -1
+	case f < -1<<63:
+		return 1
+	}
+	whole := math.Trunc(f)
+	if c := cmp.Compare(i, int64(whole)); c != 0 {
+		return c
+	}
+	return cmp.Compare(whole, f)
 }
 
 func floatCompare(op string, left, right float64) bool {
