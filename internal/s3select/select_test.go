@@ -1660,6 +1660,63 @@ func TestCSVQueries2(t *testing.T) {
 	}
 }
 
+func TestSelectNotEqualOperators(t *testing.T) {
+	const jsonLines = `<JSON><Type>LINES</Type></JSON>`
+	const csvHeader = `<CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV>`
+	const records = `{"id":1,"v":10,"name":"ab","ok":true,"at":"2024-01-01T00:00:00Z","list":[1,2]}
+{"id":2,"v":20.5,"name":"cd","ok":false,"at":"2025-01-01T00:00:00Z","list":[3,4]}
+{"id":3,"v":null}
+{"id":4}
+`
+	const rows = "id,v,name\n1,10,ab\n2,20.5,cd\n"
+	tests := []struct {
+		name  string
+		input string
+		data  string
+		where string
+		want  string
+	}{
+		{"integer", jsonLines, records, "s.v %s 10", "2 3 4"},
+		{"float", jsonLines, records, "s.v %s 20.5", "1 3 4"},
+		{"string", jsonLines, records, "s.name %s 'ab'", "2 3 4"},
+		{"boolean", jsonLines, records, "s.ok %s true", "2 3 4"},
+		{"different types", jsonLines, records, "s.name %s 1", "1 2 3 4"},
+		{"null", jsonLines, records, "s.v %s NULL", "1 2 4"},
+		{"list", jsonLines, records, "s.id < 3 AND s.list %s (1, 2)", "2"},
+		{"timestamp", jsonLines, records, "s.id < 3 AND CAST(s.at AS TIMESTAMP) %s CAST('2024-01-01T00:00:00Z' AS TIMESTAMP)", "2"},
+		{"fields", jsonLines, records, "s.id %s s.id", ""},
+		{"negated", jsonLines, records, "NOT (s.v %s 10)", "1"},
+		{"combined", jsonLines, records, "s.v %s 10 AND s.name %[1]s 'x' AND s.id < 3", "2"},
+		{"CSV number", csvHeader, rows, "s.v %s 10", "2"},
+		{"CSV string", csvHeader, rows, "s.name %s 'cd'", "1"},
+	}
+	for _, test := range tests {
+		for _, operator := range []string{"!=", "<>"} {
+			t.Run(test.name+" "+operator, func(t *testing.T) {
+				var query bytes.Buffer
+				where := fmt.Sprintf(test.where, operator)
+				if err := xml.EscapeText(&query, []byte("SELECT s.id FROM S3Object s WHERE "+where)); err != nil {
+					t.Fatal(err)
+				}
+				request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization><CSV></CSV></OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), test.input)
+				got, err := evaluateSelectForTest(t, request, []byte(test.data))
+				if err != nil {
+					t.Fatalf("%s: %v", where, err)
+				}
+				if ids := strings.Join(strings.Fields(string(got)), " "); ids != test.want {
+					t.Errorf("%s: got ids %q, want %q", where, ids, test.want)
+				}
+			})
+		}
+	}
+}
+
 func TestCSVQueries3(t *testing.T) {
 	input := `na.me,qty,CAST
 apple,1,true
