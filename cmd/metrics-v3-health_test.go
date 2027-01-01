@@ -36,14 +36,17 @@ func TestErasureSetHealthMetricsReportZero(t *testing.T) {
 		erasureSetWriteToleranceMD, erasureSetReadHealthMD, erasureSetWriteHealthMD,
 	}
 	for _, tc := range []struct {
-		name   string
-		online int
-		want   values
+		name    string
+		online  int
+		healing int
+		want    values
 	}{
-		{"all drives online", 4, values{"overall_health": 1, "health": 1, "read_health": 1, "write_health": 1, "read_tolerance": 2, "write_tolerance": 1, "online_drives_count": 4}},
-		{"no tolerance left", 3, values{"overall_health": 1, "health": 1, "read_health": 1, "write_health": 1, "read_tolerance": 1, "write_tolerance": 0, "online_drives_count": 3}},
-		{"write quorum lost", 2, values{"overall_health": 0, "health": 0, "read_health": 1, "write_health": 0, "read_tolerance": 0, "write_tolerance": -1, "online_drives_count": 2}},
-		{"read quorum lost", 1, values{"overall_health": 0, "health": 0, "read_health": 0, "write_health": 0, "read_tolerance": -1, "write_tolerance": -2, "online_drives_count": 1}},
+		{"all drives online", 4, 0, values{"overall_health": 1, "health": 1, "read_health": 1, "write_health": 1, "read_tolerance": 2, "write_tolerance": 1, "online_drives_count": 4}},
+		{"no tolerance left", 3, 0, values{"overall_health": 1, "health": 1, "read_health": 1, "write_health": 1, "read_tolerance": 1, "write_tolerance": 0, "online_drives_count": 3}},
+		{"write quorum lost", 2, 0, values{"overall_health": 0, "health": 0, "read_health": 1, "write_health": 0, "read_tolerance": 0, "write_tolerance": -1, "online_drives_count": 2}},
+		{"read quorum lost", 1, 0, values{"overall_health": 0, "health": 0, "read_health": 0, "write_health": 0, "read_tolerance": -1, "write_tolerance": -2, "online_drives_count": 1}},
+		{"write quorum lost while healing", 2, 1, values{"overall_health": 0, "health": 0, "read_health": 1, "write_health": 0, "read_tolerance": 0, "write_tolerance": -1, "online_drives_count": 2, "healing_drives_count": 1}},
+		{"at write quorum while healing", 3, 1, values{"overall_health": 1, "health": 1, "read_health": 1, "write_health": 1, "read_tolerance": 1, "write_tolerance": 0, "online_drives_count": 3, "healing_drives_count": 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &metricsCache{esetHealthResult: cachevalue.NewFromFunc(time.Hour, cachevalue.Opts{},
@@ -56,7 +59,7 @@ func TestErasureSetHealthMetricsReportZero(t *testing.T) {
 						HealthyRead                  bool
 						HealthyDrives, HealingDrives int
 						ReadQuorum, WriteQuorum      int
-					}{Healthy: tc.online >= 3, HealthyRead: tc.online >= 2, HealthyDrives: tc.online, ReadQuorum: 2, WriteQuorum: 3})
+					}{Healthy: tc.online >= 3, HealthyRead: tc.online >= 2, HealthyDrives: tc.online, HealingDrives: tc.healing, ReadQuorum: 2, WriteQuorum: 3})
 					return r, nil
 				})}
 			got := values{}

@@ -107,13 +107,10 @@ func loadClusterErasureSetMetrics(ctx context.Context, m MetricValues, c *metric
 		m.setState(erasureSetReadTolerance, readTolerance, labels...)
 		m.setState(erasureSetReadHealth, b2f(readHealthy), labels...)
 
-		writeHealthy := true
-		writeTolerance := float64(h.HealthyDrives + h.HealingDrives - h.WriteQuorum)
-		if writeTolerance < 0 {
-			writeHealthy = false
-		}
+		// HealthyDrives already includes online drives that are healing.
+		writeTolerance := float64(h.HealthyDrives - h.WriteQuorum)
 		m.setState(erasureSetWriteTolerance, writeTolerance, labels...)
-		m.setState(erasureSetWriteHealth, b2f(writeHealthy), labels...)
+		m.setState(erasureSetWriteHealth, b2f(h.Healthy), labels...)
 	}
 
 	return nil
