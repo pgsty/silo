@@ -52,6 +52,10 @@ func detect(r *bufio.Reader) format {
 			return f.f
 		}
 	}
+	// Zstd skippable frame header.
+	if z[0]&0xf0 == 0x50 && bytes.Equal(z[1:], []byte{0x2a, 0x4d, 0x18}) {
+		return formatZstd
+	}
 	return formatUnknown
 }
 
@@ -78,11 +82,6 @@ var magicHeaders = []struct {
 	{
 		// Zstd default header.
 		header: []byte{0x28, 0xb5, 0x2f, 0xfd},
-		f:      formatZstd,
-	},
-	{
-		// Zstd skippable frame header.
-		header: []byte{0x2a, 0x4d, 0x18},
 		f:      formatZstd,
 	},
 	{
