@@ -210,6 +210,14 @@ func (m *MetricValues) ToPromMetrics(namePrefix string, extraLabels map[string]s
 // Panics if `labels` is not a list of ordered label name and label value pairs
 // or if all labels for the metric are not provided.
 func (m *MetricValues) Set(name MetricName, value float64, labels ...string) {
+	m.set(name, value, value > 0, labels...)
+}
+
+func (m *MetricValues) setState(name MetricName, value float64, labels ...string) {
+	m.set(name, value, true, labels...)
+}
+
+func (m *MetricValues) set(name MetricName, value float64, report bool, labels ...string) {
 	desc, ok := m.descriptors[name]
 	if !ok {
 		panic(fmt.Sprintf("metric has no description: %s", name))
@@ -236,8 +244,7 @@ func (m *MetricValues) Set(name MetricName, value float64, labels ...string) {
 	if !ok {
 		v = make([]metricValue, 0, 1)
 	}
-	// If valid non zero value set the metrics
-	if value > 0 {
+	if report {
 		m.values[name] = append(v, metricValue{
 			Labels: labelMap,
 			Value:  value,
