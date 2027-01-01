@@ -1761,7 +1761,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	objInfo, err := objectAPI.PutObject(ctx, bucket, object, pReader, opts)
+	objInfo, err := putObjectAndReplicate(ctx, objectAPI, bucket, object, pReader, opts)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
