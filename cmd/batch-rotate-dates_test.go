@@ -36,7 +36,7 @@ func TestBatchRotationCreatedDates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := UTCNow()
+	now := UTCNow().Truncate(time.Second)
 	date := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
 	for _, tc := range []struct {
 		name   string
@@ -45,6 +45,8 @@ func TestBatchRotationCreatedDates(t *testing.T) {
 	}{
 		{"after", "createdAfter: " + date(-24*time.Hour), []string{"new"}},
 		{"before", "createdBefore: " + date(-24*time.Hour), []string{"old"}},
+		{"at lower bound", "createdAfter: " + date(-time.Hour), nil},
+		{"at upper bound", "createdBefore: " + date(-48*time.Hour), nil},
 		{"range", "createdAfter: " + date(-72*time.Hour) + "\n      createdBefore: " + date(-24*time.Hour), []string{"old"}},
 		{"both", "createdAfter: " + date(-72*time.Hour), []string{"old", "new"}},
 		{"none", "createdBefore: " + date(-72*time.Hour), nil},
