@@ -159,13 +159,10 @@ func (h *Target) Init(ctx context.Context) error {
 		if err := h.initQueueStoreOnce.DoWithContext(ctx, h.initQueueStore); err != nil {
 			return err
 		}
-		return h.initKafkaOnce.Do(h.init)
+	} else {
+		go h.startKafkaLogger()
 	}
-	if err := h.init(); err != nil {
-		return err
-	}
-	go h.startKafkaLogger()
-	return nil
+	return h.initKafkaOnce.Do(h.init)
 }
 
 func (h *Target) initQueueStore(ctx context.Context) (err error) {

@@ -17,7 +17,9 @@
 package kafka
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/IBM/sarama"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
@@ -106,6 +108,77 @@ func TestKafkaBrokerVersionCompatibility(t *testing.T) {
 			}
 			if !metadata || !produced || (test.sasl && !authenticated) {
 				t.Fatalf("incomplete broker exchange: metadata=%v produce=%v authenticated=%v", metadata, produced, authenticated)
+			}
+		})
+	}
+}
+
+func TestInitSendsAfterFailedStart(t *testing.T) {
+	accepted := sarama.NewMockSaslAuthenticateResponse(t)
+	rejected := sarama.NewMockSaslAuthenticateResponse(t).SetError(sarama.ErrSASLAuthenticationFailed)
+	for _, test := range []struct {
+		name  string
+		login sarama.MockResponse
+		fails bool
+	}{
+		{name: "broker ready at start", login: accepted},
+		{name: "broker ready later", login: sarama.NewMockSequence(rejected, accepted), fails: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			broker := sarama.NewMockBroker(t, 1)
+			defer broker.Close()
+			broker.SetHandlerByMap(map[string]sarama.MockResponse{
+				"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t).SetApiKeys([]sarama.ApiVersionsResponseKey{
+					{ApiKey: 0, MinVersion: 0, MaxVersion: 8},
+					{ApiKey: 3, MinVersion: 0, MaxVersion: 11},
+					{ApiKey: 17, MinVersion: 0, MaxVersion: 1},
+					{ApiKey: 18, MinVersion: 0, MaxVersion: 3},
+					{ApiKey: 36, MinVersion: 0, MaxVersion: 2},
+				}),
+				"MetadataRequest":         sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID()).SetLeader("events", 0, broker.BrokerID()),
+				"ProduceRequest":          sarama.NewMockProduceResponse(t),
+				"SaslHandshakeRequest":    sarama.NewMockSaslHandshakeResponse(t).SetEnabledMechanisms([]string{sarama.SASLTypePlaintext}),
+				"SaslAuthenticateRequest": test.login,
+			})
+			host, err := xnet.ParseHost(broker.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := Config{
+				Enabled: true, Brokers: []xnet.Host{*host}, Topic: "events", QueueSize: 1,
+				LogOnce: func(_ context.Context, err error, _ string, _ ...any) { t.Error(err) },
+			}
+			config.SASL.Enable = true
+			config.SASL.User = "user"
+			config.SASL.Password = "password"
+			target := New(config)
+			defer target.Cancel()
+			if err := target.Init(t.Context()); (err != nil) != test.fails {
+				t.Fatalf("Init: %v", err)
+			}
+			if err := target.Send(t.Context(), "entry"); err != nil {
+				t.Fatal(err)
+			}
+
+			requests := func() (clients, entries int) {
+				for _, exchange := range broker.History() {
+					switch exchange.Request.(type) {
+					case *sarama.MetadataRequest:
+						clients++
+					case *sarama.ProduceRequest:
+						entries++
+					}
+				}
+				return clients, entries
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			clients, entries := requests()
+			for entries == 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+				clients, entries = requests()
+			}
+			if clients != 1 || entries != 1 {
+				t.Fatalf("broker saw %d clients and %d entries, want 1 and 1; stats %+v", clients, entries, target.Stats())
 			}
 		})
 	}
