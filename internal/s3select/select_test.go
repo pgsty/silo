@@ -1868,6 +1868,33 @@ func TestSelectWithoutRows(t *testing.T) {
 	}
 }
 
+func TestJSONNestedObjectCSVOutput(t *testing.T) {
+	const request = `<SelectObjectContentRequest>
+	<Expression>%s</Expression>
+	<ExpressionType>SQL</ExpressionType>
+	<InputSerialization><JSON><Type>%s</Type></JSON></InputSerialization>
+	<OutputSerialization><CSV/></OutputSerialization>
+</SelectObjectContentRequest>`
+	const input = `{"id":1,"owner":{"name":"ann","tags":["a",{"b":2}]}}` + "\n"
+	const nested = `"{""name"":""ann"",""tags"":[""a"",{""b"":2}]}"` + "\n"
+	for _, inputType := range []string{"LINES", "DOCUMENT"} {
+		for _, tc := range []struct{ query, want string }{
+			{"SELECT * FROM S3Object", "1," + nested},
+			{"SELECT s.id, s.owner FROM S3Object s", "1," + nested},
+		} {
+			t.Run(inputType+"/"+tc.query, func(t *testing.T) {
+				got, err := evaluateSelectForTest(t, []byte(fmt.Sprintf(request, tc.query, inputType)), []byte(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != tc.want {
+					t.Fatalf("got %q, want %q", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestCSVInput(t *testing.T) {
 	testTable := []struct {
 		requestXML     []byte
