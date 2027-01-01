@@ -93,7 +93,8 @@ func TestCancelWithQueuedEntries(t *testing.T) {
 }
 
 func TestSendFromStoreAfterCancel(t *testing.T) {
-	_, target := newTargetToCancel(t, t.TempDir(), sarama.NewMockProduceResponse(t))
+	dir := t.TempDir()
+	_, target := newTargetToCancel(t, dir, sarama.NewMockProduceResponse(t))
 	if err := target.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +108,30 @@ func TestSendFromStoreAfterCancel(t *testing.T) {
 	}
 	if got := target.store.Len(); got != 1 {
 		t.Errorf("%d entries left in the queue, want 1", got)
+	}
+
+	// A replacement target must reopen the same file, retain it after a
+	// failed delivery and delete it only after a successful replay.
+	refusal := sarama.NewMockProduceResponse(t).SetError("events", 0, sarama.ErrMessageSizeTooLarge)
+	for _, produce := range []sarama.MockResponse{refusal, sarama.NewMockProduceResponse(t)} {
+		_, next := newTargetToCancel(t, dir, produce)
+		if err := next.Init(t.Context()); err != nil {
+			next.Cancel()
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for next.Stats().TotalMessages == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		next.Cancel()
+		stats := next.Stats()
+		want := int64(0)
+		if produce == refusal {
+			want = 1
+		}
+		if stats.TotalMessages != 1 || stats.FailedMessages != want || int64(next.store.Len()) != want {
+			t.Fatalf("replay stats %+v, %d entries left, want %d", stats, next.store.Len(), want)
+		}
 	}
 }
 

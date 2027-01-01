@@ -582,7 +582,9 @@ func TestQueueStoreQuarantineFailureDoesNotBlockReplay(t *testing.T) {
 	close(keys)
 	target := &recordingTarget{store: q}
 	var logged error
-	sendItems(target, keys, t.Context().Done(), func(_ context.Context, err error, _ string, _ ...any) { logged = err })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sendItems(target, keys, ctx.Done(), func(_ context.Context, err error, _ string, _ ...any) { logged = err })
 	if !errors.Is(logged, errDamagedEntry) || !slices.Equal(target.sent, []TestItem{testItem}) {
 		t.Fatalf("replayed %v with error %v", target.sent, logged)
 	}

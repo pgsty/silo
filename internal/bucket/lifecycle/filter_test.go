@@ -391,7 +391,9 @@ func TestFilterConcurrentTags(t *testing.T) {
 	}
 	// Force spare capacity and check for writes even without -race.
 	sentinel := Tag{Key: "untouched"}
-	backing := append(f.And.Tags, sentinel)
+	backing := make([]Tag, 4)
+	copy(backing, f.And.Tags)
+	backing[3] = sentinel
 	f.And.Tags = backing[:3]
 	var wg sync.WaitGroup
 	for range 4 {
