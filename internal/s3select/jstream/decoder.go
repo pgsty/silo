@@ -117,12 +117,13 @@ func hasNestedValues(values []any) bool {
 // JSON values
 type Decoder struct {
 	*scanner
-	emitDepth     int
-	maxDepth      int
-	maxValues     int
-	emitKV        bool
-	emitRecursive bool
-	objectAsKVS   bool
+	emitDepth         int
+	maxDepth          int
+	maxValues         int
+	emitKV            bool
+	emitRecursive     bool
+	objectAsKVS       bool
+	preserveLargeInts bool
 
 	depth      int
 	valueCount int
@@ -158,6 +159,13 @@ func NewDecoder(r io.Reader, emitDepth int) *Decoder {
 // order please use this option.
 func (d *Decoder) ObjectAsKVS() *Decoder {
 	d.objectAsKVS = true
+	return d
+}
+
+// PreserveLargeInts decodes signed integer tokens of magnitude at least
+// 2^53 as int64 when possible. Other numbers retain the default float64 type.
+func (d *Decoder) PreserveLargeInts() *Decoder {
+	d.preserveLargeInts = true
 	return d
 }
 
@@ -506,7 +514,7 @@ func (d *Decoder) number(negative bool) (any, error) {
 		if n, err = strconv.ParseFloat(sn, 64); err != nil {
 			return 0, err
 		}
-	} else if n >= 1<<53 {
+	} else if d.preserveLargeInts && n >= 1<<53 && len(d.scratch.bytes()) <= 19 {
 		digits := string(d.scratch.bytes())
 		if negative {
 			digits = "-" + digits

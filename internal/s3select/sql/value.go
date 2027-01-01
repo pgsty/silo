@@ -47,7 +47,9 @@ var (
 // the type may not be determined yet. In these cases, a byte-slice is
 // used.
 type Value struct {
-	value    any
+	value any
+	// Keep integers exact for output and comparison even when the source
+	// (e.g. JSON or SUM) requires floating-point arithmetic.
 	floating bool
 }
 
@@ -397,7 +399,8 @@ func (v *Value) negate() {
 	case float64:
 		v.value = -x
 	case int64:
-		if v.floating && x == math.MinInt64 {
+		// Positive 2^63 is exactly representable as a float, but not an int64.
+		if x == math.MinInt64 {
 			v.setFloat(-float64(x))
 			return
 		}
@@ -522,19 +525,8 @@ func (v *Value) compareOp(op string, a *Value) (res bool, err error) {
 		return arrayCompare(op, aArr, vArr)
 	}
 
-	isNumeric := v.isNumeric() && a.isNumeric()
-	if isNumeric {
-		intV, ok1i := v.ToInt()
-		intA, ok2i := a.ToInt()
-		if ok1i && ok2i {
-			return intCompare(op, intV, intA), nil
-		}
-
-		// If both values are numeric, then at least one is
-		// float since we got here, so we convert.
-		flV, _ := v.ToFloat()
-		flA, _ := a.ToFloat()
-		return floatCompare(op, flV, flA), nil
+	if v.isNumeric() && a.isNumeric() {
+		return numericCompare(op, *v, *a), nil
 	}
 
 	strV, ok1s := v.ToString()
@@ -599,21 +591,20 @@ func inferTypesForCmp(a *Value, b *Value) error {
 
 		fA, okAf := a.bytesToFloat()
 		fB, okBf := b.bytesToFloat()
-		if okAf && okBf {
-			a.setFloat(fA)
-			b.setFloat(fB)
-			return nil
-		}
-
-		// Check if they int and float combination.
+		// An integer column can also parse as a float. Prefer its exact value.
 		if okAi && okBf {
 			a.setInt(iA)
-			b.setFloat(fA)
+			b.setFloat(fB)
 			return nil
 		}
 		if okBi && okAf {
 			a.setFloat(fA)
 			b.setInt(iB)
+			return nil
+		}
+		if okAf && okBf {
+			a.setFloat(fA)
+			b.setFloat(fB)
 			return nil
 		}
 
@@ -837,7 +828,9 @@ func (v *Value) minmax(a *Value, isMax, isFirstRow bool) error {
 		if ok2i {
 			i, f = intA, floatV
 		}
-		if !isExactFloat(i) && !math.IsNaN(f) && (compareIntFloat(i, f) > 0) == isMax {
+		// On a tie keep the integer spelling even if both inputs represent
+		// the same number (e.g. -2^63).
+		if c, ok := compareLargeIntFloat(i, f); ok && (c == 0 || (c > 0) == isMax) {
 			*v = Value{value: i, floating: true}
 			return nil
 		}
@@ -909,22 +902,43 @@ func intCompare(op string, left, right int64) bool {
 	return false
 }
 
-func isExactFloat(i int64) bool {
+func numericCompare(op string, left, right Value) bool {
+	li, leftInt := left.ToInt()
+	ri, rightInt := right.ToInt()
+	if leftInt && rightInt {
+		return intCompare(op, li, ri)
+	}
+	lf, _ := left.ToFloat()
+	rf, _ := right.ToFloat()
+	if leftInt {
+		if c, ok := compareLargeIntFloat(li, rf); ok {
+			return intCompare(op, c, 0)
+		}
+	} else if rightInt {
+		if c, ok := compareLargeIntFloat(ri, lf); ok {
+			return intCompare(op, 0, c)
+		}
+	}
+	return floatCompare(op, lf, rf)
+}
+
+func isSafeInteger(i int64) bool {
 	return i < 1<<53 && i > -1<<53
 }
 
-func compareIntFloat(i int64, f float64) int {
+// compareLargeIntFloat avoids rounding i. Leave small integers and NaN to
+// the usual float comparison, including its equality tolerance.
+func compareLargeIntFloat(i int64, f float64) (int64, bool) {
 	switch {
+	case isSafeInteger(i) || math.IsNaN(f):
+		return 0, false
 	case f >= 1<<63:
-		return -1
+		return -1, true
 	case f < -1<<63:
-		return 1
+		return 1, true
 	}
-	whole := math.Trunc(f)
-	if c := cmp.Compare(i, int64(whole)); c != 0 {
-		return c
-	}
-	return cmp.Compare(whole, f)
+	// Floats large enough to tie i have no fractional bits.
+	return int64(cmp.Compare(i, int64(f))), true
 }
 
 func floatCompare(op string, left, right float64) bool {

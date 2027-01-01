@@ -315,18 +315,7 @@ func (e *In) evalInNode(r Record, lhs *Value, tableAlias string) (*Value, error)
 			}
 			return true
 		}
-		aI, aOK := a.ToInt()
-		bI, bOK := b.ToInt()
-		if aOK && bOK {
-			return aI == bI
-		}
-
-		// Try as numbers
-		aF, aOK := a.ToFloat()
-		bF, bOK := b.ToFloat()
-
-		diff := math.Abs(aF - bF)
-		return aOK && bOK && diff < floatCmpTolerance
+		return a.isNumeric() && b.isNumeric() && numericCompare(opEq, a, b)
 	}
 
 	var rhs Value
@@ -425,9 +414,8 @@ func (e *UnaryTerm) evalNode(r Record, tableAlias string) (*Value, error) {
 		return e.Primary.evalNode(r, tableAlias)
 	}
 
-	if lit := e.Negated.Term.Value; lit != nil && lit.Int != nil {
-		v := lit.Int.negated
-		return &v, nil
+	if lit := e.Negated.Term.Value; lit != nil && lit.Int != nil && lit.Int.magnitude == 1<<63 {
+		return &Value{value: int64(math.MinInt64), floating: true}, nil
 	}
 
 	v, err := e.Negated.Term.evalNode(r, tableAlias)
@@ -553,8 +541,12 @@ func (e *FuncExpr) evalNode(r Record, tableAlias string) (res *Value, err error)
 func (e *LitValue) evalNode(_ Record) (res *Value, err error) {
 	switch {
 	case e.Int != nil:
-		v := e.Int.value
-		return &v, nil
+		if e.Int.magnitude > math.MaxInt64 {
+			return FromFloat(e.Int.overflow), nil
+		}
+		// Literals that rounded up to 2^63 historically used float arithmetic.
+		n := int64(e.Int.magnitude)
+		return &Value{value: n, floating: float64(n) >= 1<<63}, nil
 	case e.Float != nil:
 		return FromFloat(*e.Float), nil
 	case e.String != nil:

@@ -243,7 +243,7 @@ func (r *PReader) startReaders() {
 // decode hands off one batch at a time. An unbuffered send keeps each
 // worker from accumulating batches while Read is on an earlier block.
 func (r *PReader) decode(in *queueItem) {
-	d := jstream.NewDecoder(bytes.NewBuffer(in.input), 0).ObjectAsKVS().MaxDepth(100)
+	d := jstream.NewDecoder(bytes.NewBuffer(in.input), 0).ObjectAsKVS().PreserveLargeInts().MaxDepth(100)
 	stream := d.Stream()
 	batch := r.kvDstPool.Get()
 	for mv := range stream {
