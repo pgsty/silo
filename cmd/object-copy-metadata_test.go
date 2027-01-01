@@ -21,9 +21,11 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/base64"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
@@ -750,5 +752,94 @@ func testAPICopyObjectSSECKeyRotationNullVersionWrongKey(obj ObjectLayer, instan
 	if response.Code != http.StatusOK || response.Body.Len() != 0 {
 		t.Fatalf("%s: original object no longer readable: %d with %d bytes: %s",
 			instanceType, response.Code, response.Body.Len(), response.Body.String())
+	}
+}
+
+func TestAPICopyObjectExpires(t *testing.T) {
+	defer DetectTestLeak(t)()
+	for _, versioned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("versioned=%v", versioned), func(t *testing.T) {
+			ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+				t: t, endpoints: []string{"CopyObject", "PutObject", "HeadObject"},
+				makeBucketOptions: MakeBucketOptions{VersioningEnabled: versioned},
+				objAPITest:        testAPICopyObjectExpires,
+			})
+		})
+	}
+}
+
+func testAPICopyObjectExpires(_ ObjectLayer, instanceType, bucketName string,
+	apiRouter http.Handler, credentials auth.Credentials, t *testing.T,
+) {
+	const (
+		stored      = "Wed, 21 Oct 2026 07:28:00 GMT"
+		replacement = "Fri, 01 Jan 2027 00:00:00 GMT"
+	)
+	replace := map[string]string{xhttp.AmzMetadataDirective: "REPLACE"}
+	for _, tc := range []struct {
+		name         string
+		source       map[string]string
+		self         bool
+		headers      map[string]string
+		expires      string
+		cacheControl string
+	}{
+		{
+			name: "default directive", source: map[string]string{xhttp.Expires: stored, xhttp.CacheControl: "max-age=60"},
+			expires: stored, cacheControl: "max-age=60",
+		},
+		{
+			name: "explicit copy", source: map[string]string{xhttp.Expires: stored, xhttp.CacheControl: "max-age=60"},
+			headers: map[string]string{xhttp.AmzMetadataDirective: "COPY"}, expires: stored, cacheControl: "max-age=60",
+		},
+		{
+			name: "copy ignores request metadata", source: map[string]string{xhttp.Expires: stored, xhttp.CacheControl: "max-age=60"},
+			headers: map[string]string{xhttp.Expires: replacement, xhttp.CacheControl: "no-store"}, expires: stored, cacheControl: "max-age=60",
+		},
+		{
+			name: "self copy replacing tags", source: map[string]string{xhttp.Expires: stored}, self: true,
+			headers: map[string]string{xhttp.AmzTagDirective: "REPLACE", xhttp.AmzObjectTagging: "a=b"}, expires: stored,
+		},
+		{
+			name: "self copy changing storage class", source: map[string]string{xhttp.Expires: stored}, self: true,
+			headers: map[string]string{xhttp.AmzStorageClass: "REDUCED_REDUNDANCY"}, expires: stored,
+		},
+		{
+			name: "replace drops", source: map[string]string{xhttp.Expires: stored, xhttp.CacheControl: "max-age=60"},
+			headers: replace,
+		},
+		{
+			name: "self replace drops", source: map[string]string{xhttp.Expires: stored}, self: true, headers: replace,
+		},
+		{
+			name: "replace sets", source: map[string]string{xhttp.Expires: stored},
+			headers: map[string]string{xhttp.AmzMetadataDirective: "REPLACE", xhttp.Expires: replacement}, expires: replacement,
+		},
+		{
+			name: "source without expires", source: map[string]string{xhttp.CacheControl: "max-age=60"}, cacheControl: "max-age=60",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := "copy-expires/" + strings.ReplaceAll(tc.name, " ", "-")
+			destination := source + "-copy"
+			if tc.self {
+				destination = source
+			}
+			putCopyChecksumSource(t, apiRouter, credentials, bucketName, source, []byte("data"), tc.source)
+			if rec := copyChecksumRequest(t, apiRouter, credentials, bucketName, source, destination, tc.headers); rec.Code != http.StatusOK {
+				t.Fatalf("%s: CopyObject returned %d: %s", instanceType, rec.Code, rec.Body)
+			}
+			rec := attributesPartsSignedRequest(t, apiRouter, credentials, http.MethodHead,
+				getHeadObjectURL("", bucketName, destination), nil, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: HeadObject returned %d", instanceType, rec.Code)
+			}
+			if got := rec.Header().Get(xhttp.Expires); got != tc.expires {
+				t.Errorf("%s: Expires = %q, want %q", instanceType, got, tc.expires)
+			}
+			if got := rec.Header().Get(xhttp.CacheControl); got != tc.cacheControl {
+				t.Errorf("%s: Cache-Control = %q, want %q", instanceType, got, tc.cacheControl)
+			}
+		})
 	}
 }
