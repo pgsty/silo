@@ -69,7 +69,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ include "silo.name" . }}
-          image: "{{ tpl .Values.image.repository . }}:{{ tpl (.Values.image.tag | toString) . }}"
+          image: "{{ tpl .Values.image.repository . }}:{{ tpl (.Values.image.tag | default .Chart.AppVersion | toString) . }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - "/bin/sh"
