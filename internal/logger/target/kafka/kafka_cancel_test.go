@@ -69,7 +69,8 @@ func TestCancelWithQueuedEntries(t *testing.T) {
 			if err := target.Init(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			for target.Stats().TotalMessages < 3 {
+			deadline := time.Now().Add(10 * time.Second)
+			for target.Stats().TotalMessages < 3 && time.Now().Before(deadline) {
 				time.Sleep(time.Millisecond)
 			}
 			target.Cancel()
@@ -79,6 +80,10 @@ func TestCancelWithQueuedEntries(t *testing.T) {
 				if _, ok := exchange.Request.(*sarama.ProduceRequest); ok {
 					sent++
 				}
+			}
+			stats := target.Stats()
+			if stats.TotalMessages != queued || test.sendsAll && stats.FailedMessages != 0 || !test.sendsAll && stats.FailedMessages != queued {
+				t.Errorf("lost track of queued entries on shutdown: %+v", stats)
 			}
 			if (sent == queued) != test.sendsAll {
 				t.Errorf("broker got %d of %d queued entries", sent, queued)
@@ -102,5 +107,35 @@ func TestSendFromStoreAfterCancel(t *testing.T) {
 	}
 	if got := target.store.Len(); got != 1 {
 		t.Errorf("%d entries left in the queue, want 1", got)
+	}
+}
+
+func TestImmediateKafkaCancel(t *testing.T) {
+	broker, target := newTargetToCancel(t, "", sarama.NewMockProduceResponse(t))
+	if err := target.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Send(t.Context(), "entry"); err != nil {
+		t.Fatal(err)
+	}
+	target.Cancel()
+	target.Cancel()
+	if target.IsOnline(t.Context()) {
+		t.Fatal("closed target still online")
+	}
+	if err := target.Init(t.Context()); err == nil {
+		t.Fatal("restarted a closed target")
+	}
+	sent := 0
+	for _, exchange := range broker.History() {
+		if _, ok := exchange.Request.(*sarama.ProduceRequest); ok {
+			sent++
+		}
+	}
+	if sent != 1 {
+		t.Fatalf("broker got %d entries, want exactly one", sent)
 	}
 }
