@@ -721,7 +721,7 @@ func (rsc *ObjectReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
 	if rsc.offset < 0 {
 		return rsc.offset, errors.New("seek to invalid negative offset")
 	}
-	if rsc.offset >= rsc.size {
+	if rsc.offset >= rsc.size && rsc.offset > 0 {
 		return rsc.offset, errors.New("seek past end of object")
 	}
 	if rsc.reader != nil {
@@ -733,6 +733,9 @@ func (rsc *ObjectReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
 
 // Read call to implement io.Reader
 func (rsc *ObjectReadSeekCloser) Read(p []byte) (n int, err error) {
+	if rsc.size == 0 {
+		return 0, io.EOF
+	}
 	if rsc.reader == nil {
 		rsc.reader, err = rsc.segmentReader(rsc.offset)
 		if err != nil {

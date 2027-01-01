@@ -1784,6 +1784,39 @@ func TestCSVOutputFieldDelimiter(t *testing.T) {
 	}
 }
 
+func TestSelectWithoutRows(t *testing.T) {
+	const request = `<SelectObjectContentRequest>
+	<Expression>%s</Expression>
+	<ExpressionType>SQL</ExpressionType>
+	<InputSerialization>%s</InputSerialization>
+	<OutputSerialization><CSV/></OutputSerialization>
+</SelectObjectContentRequest>`
+	const header = `<CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV>`
+	for _, tc := range []struct{ name, serialization, input string }{
+		{"empty CSV", `<CSV/>`, ""},
+		{"empty CSV with header", header, ""},
+		{"CSV header", header, "id,name\n"},
+		{"CSV header without newline", header, "id,name"},
+		{"empty JSON lines", `<JSON><Type>LINES</Type></JSON>`, ""},
+		{"empty JSON document", `<JSON><Type>DOCUMENT</Type></JSON>`, ""},
+	} {
+		for query, want := range map[string]string{
+			"SELECT * FROM S3Object":        "",
+			"SELECT COUNT(*) FROM S3Object": "0\n",
+		} {
+			t.Run(tc.name+"/"+query, func(t *testing.T) {
+				got, err := evaluateSelectForTest(t, []byte(fmt.Sprintf(request, query, tc.serialization)), []byte(tc.input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != want {
+					t.Fatalf("got %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestCSVInput(t *testing.T) {
 	testTable := []struct {
 		requestXML     []byte
