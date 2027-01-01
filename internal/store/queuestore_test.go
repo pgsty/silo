@@ -20,6 +20,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -437,6 +438,10 @@ func damagedEntries() []damagedEntry {
 	batch := Key{Name: "damaged", Extension: testItemExt, ItemCount: 2, Compress: true}
 	return []damagedEntry{
 		{name: "empty", key: single},
+		{name: "whitespace", key: single, data: []byte("  \n")},
+		{name: "trailing delimiter", key: single, data: slices.Concat(item, []byte("]"))},
+		{name: "short batch", key: batch, data: s2.Encode(nil, item)},
+		{name: "bad compression", key: batch, data: []byte{0xff}},
 		{name: "truncated", key: single, data: item[:len(item)-9]},
 		{name: "zero filled", key: single, data: make([]byte, len(item))},
 		{name: "truncated batch", key: batch, data: s2.Encode(nil, slices.Concat(item, item[:9]))},
@@ -444,7 +449,7 @@ func damagedEntries() []damagedEntry {
 	}
 }
 
-func TestQueueStoreRemovesDamagedEntry(t *testing.T) {
+func TestQueueStoreQuarantinesDamagedEntry(t *testing.T) {
 	for _, tc := range damagedEntries() {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -456,11 +461,23 @@ func TestQueueStoreRemovesDamagedEntry(t *testing.T) {
 			if err := store.Open(); err != nil {
 				t.Fatal(err)
 			}
-			if items, err := store.GetMultiple(tc.key); err == nil {
-				t.Errorf("read %v from a damaged entry", items)
+			if items, err := store.GetMultiple(tc.key); !errors.Is(err, errDamagedEntry) || len(items) != 0 {
+				t.Errorf("read %v from a damaged entry, error %v", items, err)
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Errorf("damaged file is still there: %v", err)
+			}
+			files, err := os.ReadDir(filepath.Join(dir, "quarantine"))
+			if err != nil || len(files) != 1 {
+				t.Fatalf("expected one quarantined entry: %v, %v", files, err)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "quarantine", files[0].Name()))
+			if err != nil || !bytes.Equal(got, tc.data) {
+				t.Fatalf("damaged bytes not preserved: %v", err)
+			}
+			store = NewQueueStore[TestItem](dir, 1, testItemExt)
+			if err := store.Open(); err != nil || store.Len() != 0 {
+				t.Fatalf("quarantined entry reappeared: %v, %v", store.List(), err)
 			}
 			if _, err := store.Put(testItem); err != nil {
 				t.Errorf("damaged entry still counts against the limit: %v", err)
@@ -538,5 +555,38 @@ func TestStreamItemsContinuesAfterDamagedEntry(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestQueueStoreQuarantineFailureDoesNotBlockReplay(t *testing.T) {
+	dir := t.TempDir()
+	q := NewQueueStore[TestItem](dir, 10, testItemExt)
+	if err := q.Open(); err != nil {
+		t.Fatal(err)
+	}
+	bad, err := q.PutRaw([]byte("{"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := q.Put(testItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prevent creating the quarantine directory without relying on permissions.
+	if err := os.WriteFile(filepath.Join(dir, "quarantine"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys := make(chan Key, 2)
+	keys <- bad
+	keys <- good
+	close(keys)
+	target := &recordingTarget{store: q}
+	var logged error
+	sendItems(target, keys, t.Context().Done(), func(_ context.Context, err error, _ string, _ ...any) { logged = err })
+	if !errors.Is(logged, errDamagedEntry) || !slices.Equal(target.sent, []TestItem{testItem}) {
+		t.Fatalf("replayed %v with error %v", target.sent, logged)
+	}
+	if data, err := q.GetRaw(bad); err != nil || string(data) != "{" || q.Len() != 1 {
+		t.Fatalf("lost the damaged file: %q, %v, queue size %d", data, err, q.Len())
 	}
 }

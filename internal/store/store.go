@@ -154,6 +154,12 @@ func sendItems(target Target, keyCh <-chan Key, doneCh <-chan struct{}, logger l
 				target.Name(),
 			)
 
+			// Move on even if quarantine failed. An entry left in the
+			// store will be retried on the next pass through the list.
+			if errors.Is(err, errDamagedEntry) {
+				break
+			}
+
 			select {
 			// Retrying after 3secs back-off
 			case <-retryTicker.C:
