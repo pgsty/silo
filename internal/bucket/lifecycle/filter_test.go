@@ -21,6 +21,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dustin/go-humanize"
@@ -375,5 +376,36 @@ func TestFilterTagLimit(t *testing.T) {
 	}
 	if allocs := testing.AllocsPerRun(10, func() { filter.TestTags(userTags) }); allocs != 0 {
 		t.Fatalf("expected to skip the stored filter without allocations, got %v", allocs)
+	}
+}
+
+func TestFilterConcurrentTags(t *testing.T) {
+	var f Filter
+	const rule = `<Filter><And><Tag><Key>a</Key><Value>1</Value></Tag>
+		<Tag><Key>b</Key><Value>2</Value></Tag><Tag><Key>c</Key><Value>3</Value></Tag></And></Filter>`
+	if err := xml.Unmarshal([]byte(rule), &f); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// Force spare capacity and check for writes even without -race.
+	sentinel := Tag{Key: "untouched"}
+	backing := append(f.And.Tags, sentinel)
+	f.And.Tags = backing[:3]
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 32 {
+				if !f.TestTags("c=3&b=2&a=1") || f.TestTags("a=1&b=2") || f.TestTags("a=1&b=2&c=4") {
+					t.Error("incorrect lifecycle tag match")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if backing[3] != sentinel {
+		t.Fatal("modified the shared rule while checking tags")
 	}
 }
