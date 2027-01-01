@@ -52,6 +52,55 @@ func testZIPArchive(t *testing.T) *bytes.Buffer {
 	return &archive
 }
 
+func TestAPIArchiveHeadContentType(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			var archive bytes.Buffer
+			zw := zip.NewWriter(&archive)
+			for _, name := range []string{"index.html", "image.png", "empty.html"} {
+				file, err := zw.Create(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name == "empty.html" {
+					continue
+				}
+				if _, err = file.Write([]byte("archive content")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := obj.PutObject(t.Context(), bucket, "site.zip", mustGetPutObjReader(t, bytes.NewReader(archive.Bytes()), int64(archive.Len()), "", ""), ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]string{
+				"index.html": "text/html; charset=utf-8",
+				"image.png":  "image/png",
+				"empty.html": "text/html; charset=utf-8",
+			} {
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					req, err := newTestSignedRequestV4(method, getGetObjectURL("", bucket, "site.zip/"+name), 0, nil, cred.AccessKey, cred.SecretKey, map[string]string{xMinIOExtract: "true"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s %s %s: %d %s", backend, method, name, rec.Code, rec.Body.String())
+					}
+					if got := rec.Header().Get("Content-Type"); got != want {
+						t.Errorf("%s %s %s: Content-Type %q, want %q", backend, method, name, got, want)
+					}
+				}
+			}
+		},
+	})
+}
+
 func TestAPIArchiveReadsDoNotPersistMetadata(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
