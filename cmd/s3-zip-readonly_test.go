@@ -311,6 +311,13 @@ func TestAPICopyArchiveIndexSSEC(t *testing.T) {
 				}
 			}
 
+			rec = attributesPartsSignedRequest(t, router, cred, http.MethodHead, getGetObjectURL("", bucket, dst), nil, headers)
+			tag := multipartConditionResponseETag(rec)
+			if rec.Code != http.StatusOK || tag == "" {
+				t.Fatalf("%s: expected the public archive ETag, got %d %q", backend, rec.Code, tag)
+			}
+			tag = `"` + tag + `"`
+
 			// The customer can still read the archive without a cached index.
 			headers[xMinIOExtract] = "true"
 			entry := getGetObjectURL("", bucket, dst+"/entry.txt")
@@ -321,6 +328,23 @@ func TestAPICopyArchiveIndexSSEC(t *testing.T) {
 			rec = attributesPartsSignedRequest(t, router, cred, http.MethodGet, entry, nil, headers)
 			if rec.Code != http.StatusOK || rec.Body.String() != "archive content" {
 				t.Fatalf("%s: GET entry: %d %s", backend, rec.Code, rec.Body.String())
+			}
+			for _, tc := range []struct {
+				header, value string
+				want          int
+			}{
+				{"If-Match", `"other", ` + tag, http.StatusOK},
+				{"If-None-Match", `"other", ` + tag, http.StatusNotModified},
+				{"If-None-Match", "W/" + tag, http.StatusNotModified},
+			} {
+				h := maps.Clone(headers)
+				h[tc.header] = tc.value
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					rec = attributesPartsSignedRequest(t, router, cred, method, entry, nil, h)
+					if rec.Code != tc.want {
+						t.Errorf("%s: %s entry with %s %s: got %d, want %d", backend, method, tc.header, tc.value, rec.Code, tc.want)
+					}
+				}
 			}
 			rec = attributesPartsSignedRequest(t, router, cred, http.MethodGet, "/"+bucket+"?list-type=2&prefix="+dst+"/", nil, headers)
 			if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("entry.txt")) {

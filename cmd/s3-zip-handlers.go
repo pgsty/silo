@@ -419,6 +419,10 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 			writeErrorResponseHeadersOnly(w, errorCodes.ToAPIErr(s3Error))
 			return true
 		}
+		if _, err := DecryptObjectInfo(&oi, r); err != nil {
+			writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
+			return true
+		}
 		return checkPreconditions(ctx, w, r, oi, opts)
 	}
 
