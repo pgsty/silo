@@ -1958,6 +1958,50 @@ func TestJSONNestedObjectCSVOutput(t *testing.T) {
 	}
 }
 
+func TestSelectListInequality(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+		data  string
+		want  string
+	}{
+		{"longer right", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1],"b":[1,2]}`, `{"id":1}`},
+		{"longer left", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1,2],"b":[1]}`, `{"id":1}`},
+		{"empty right", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1],"b":[]}`, `{"id":1}`},
+		{"empty left", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[],"b":[1]}`, `{"id":1}`},
+		{"nested", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[[1,2]],"b":[[1]]}`, `{"id":1}`},
+		{"literal", "SELECT s.id FROM S3Object s WHERE s.a != (1, 2, 3)", `{"id":1,"a":[1,2]}`, `{"id":1}`},
+		{"is not", "SELECT s.id FROM S3Object s WHERE s.a IS NOT s.b", `{"id":1,"a":[1],"b":[1,2]}`, `{"id":1}`},
+		{"different element", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1,2],"b":[1,3]}`, `{"id":1}`},
+		{"equal lists", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1,2],"b":[1,2]}`, ""},
+		{"both empty", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[],"b":[]}`, ""},
+		{"equality of different lengths", "SELECT s.id FROM S3Object s WHERE s.a = s.b", `{"id":1,"a":[1,2],"b":[1]}`, ""},
+		{"equality of equal lists", "SELECT s.id FROM S3Object s WHERE s.a = s.b", `{"id":1,"a":[1,2],"b":[1,2]}`, `{"id":1}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization>%s</OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), `<JSON><Type>LINES</Type></JSON>`, `<JSON></JSON>`)
+			got, err := evaluateSelectForTest(t, request, []byte(test.data))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
 func TestCSVInput(t *testing.T) {
 	testTable := []struct {
 		requestXML     []byte
