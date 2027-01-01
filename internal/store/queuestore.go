@@ -21,6 +21,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -225,9 +227,10 @@ func (store *QueueStore[I]) PutRaw(b []byte) (Key, error) {
 func (store *QueueStore[I]) GetRaw(key Key) (raw []byte, err error) {
 	store.RLock()
 
+	empty := false
 	defer func(store *QueueStore[I]) {
 		store.RUnlock()
-		if err != nil && !os.IsNotExist(err) {
+		if empty || err != nil && !os.IsNotExist(err) {
 			// Upon error we remove the entry.
 			store.Del(key)
 		}
@@ -239,6 +242,7 @@ func (store *QueueStore[I]) GetRaw(key Key) (raw []byte, err error) {
 	}
 
 	if len(raw) == 0 {
+		empty = true
 		return raw, os.ErrNotExist
 	}
 
@@ -266,15 +270,20 @@ func (store *QueueStore[I]) GetMultiple(key Key) (items []I, err error) {
 	}
 
 	decoder := jsoniter.ConfigCompatibleWithStandardLibrary.NewDecoder(bytes.NewReader(raw))
-	for decoder.More() {
+	for err == nil && decoder.More() {
 		var item I
-		if err := decoder.Decode(&item); err != nil {
-			return nil, err
-		}
+		err = decoder.Decode(&item)
 		items = append(items, item)
 	}
+	if err == nil && len(items) == 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		store.Del(key)
+		return nil, fmt.Errorf("removed unreadable entry %s from the queue: %w", key, err)
+	}
 
-	return items, err
+	return items, nil
 }
 
 // Del - Deletes an entry from the store.
