@@ -20,7 +20,9 @@ package store
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -215,5 +217,92 @@ func TestBatchWithConcurrency(t *testing.T) {
 	}
 	if len(items) != int(limit) {
 		t.Fatalf("expected len(items)=%d; but got %v", limit, len(items))
+	}
+}
+
+func TestBatchCommitSingleItem(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := NewQueueStore[TestItem](t.TempDir(), 100, testItemExt)
+		if err := store.Open(); err != nil {
+			t.Fatal(err)
+		}
+		batch := NewBatch[TestItem](BatchConfig[TestItem]{
+			Limit:         10,
+			Store:         store,
+			CommitTimeout: time.Minute,
+			Log: func(ctx context.Context, err error, id string, errKind ...any) {
+				t.Error(err)
+			},
+		})
+		defer batch.Close()
+
+		stored := 0
+		for i, added := range []int{1, 0, 0, 1, 2, 0, 1} {
+			for range added {
+				if err := batch.Add(testItem); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+
+			if n := batch.Len(); n != 0 {
+				t.Fatalf("commit %d: %d items left in the batch, want 0", i, n)
+			}
+			stored += added
+			got := 0
+			for _, key := range store.List() {
+				got += key.ItemCount
+			}
+			if got != stored {
+				t.Fatalf("commit %d: store has %d items, want %d", i, got, stored)
+			}
+		}
+	})
+}
+
+func TestBatchKeepsItemsOnCommitError(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		synctest.Test(t, func(t *testing.T) {
+			store := NewQueueStore[TestItem](t.TempDir(), 1, testItemExt)
+			if err := store.Open(); err != nil {
+				t.Fatal(err)
+			}
+			blocker, err := store.Put(testItem)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var failed atomic.Int32
+			batch := NewBatch[TestItem](BatchConfig[TestItem]{
+				Limit:         10,
+				Store:         store,
+				CommitTimeout: time.Minute,
+				Log: func(ctx context.Context, err error, id string, errKind ...any) {
+					failed.Add(1)
+				},
+			})
+			defer batch.Close()
+
+			for range count {
+				if err := batch.Add(testItem); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if failed.Load() != 1 || batch.Len() != count {
+				t.Fatalf("after a failed commit: %d errors and %d items in the batch, want 1 and %d", failed.Load(), batch.Len(), count)
+			}
+
+			if err := store.Del(blocker); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			keys := store.List()
+			if len(keys) != 1 || keys[0].ItemCount != count || batch.Len() != 0 {
+				t.Fatalf("after the retry: stored %+v and %d items in the batch, want one entry of %d and 0", keys, batch.Len(), count)
+			}
+		})
 	}
 }
