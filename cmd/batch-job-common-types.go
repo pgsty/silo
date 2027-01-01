@@ -257,11 +257,11 @@ func (sf *BatchJobSizeFilter) UnmarshalYAML(val *yaml.Node) error {
 // - sz < sf.UpperBound, when sf.UpperBound alone is specified
 // - sf.LowerBound < sz < sf.UpperBound when both are specified,
 func (sf BatchJobSizeFilter) InRange(sz int64) bool {
-	if sf.UpperBound > 0 && sz > int64(sf.UpperBound) {
+	if sf.UpperBound > 0 && sz >= int64(sf.UpperBound) {
 		return false
 	}
 
-	if sf.LowerBound > 0 && sz < int64(sf.LowerBound) {
+	if sf.LowerBound > 0 && sz <= int64(sf.LowerBound) {
 		return false
 	}
 	return true
