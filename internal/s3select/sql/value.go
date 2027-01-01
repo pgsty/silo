@@ -18,6 +18,7 @@
 package sql
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +48,9 @@ var (
 // used.
 type Value struct {
 	value any
+	// Keep integers exact for output and comparison even when the source
+	// (e.g. JSON or SUM) requires floating-point arithmetic.
+	floating bool
 }
 
 // Missing is used to indicate a non-existing value.
@@ -316,11 +320,11 @@ func (v Value) isNumeric() bool {
 // setters used internally to mutate values
 
 func (v *Value) setInt(i int64) {
-	v.value = i
+	*v = Value{value: i}
 }
 
 func (v *Value) setFloat(f float64) {
-	v.value = f
+	*v = Value{value: f}
 }
 
 func (v *Value) setString(s string) {
@@ -354,7 +358,11 @@ func (v Value) CSVString() string {
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case float64:
-		return strconv.FormatFloat(x, 'g', -1, 64)
+		format := byte('f')
+		if abs := math.Abs(x); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+			format = 'g'
+		}
+		return strconv.FormatFloat(x, format, -1, 64)
 	case time.Time:
 		return FormatSQLTimestamp(x)
 	case []byte:
@@ -395,6 +403,11 @@ func (v *Value) negate() {
 	case float64:
 		v.value = -x
 	case int64:
+		// Positive 2^63 is exactly representable as a float, but not an int64.
+		if x == math.MinInt64 {
+			v.setFloat(-float64(x))
+			return
+		}
 		v.value = -x
 	}
 }
@@ -412,6 +425,7 @@ const (
 	opGte   = ">="
 	opEq    = "="
 	opIneq  = "!="
+	opNeq   = "<>"
 	opIs    = "IS"
 	opIsNot = "ISNOT"
 )
@@ -488,6 +502,8 @@ func (v *Value) compareOp(op string, a *Value) (res bool, err error) {
 		}
 		// Forward to not equal.
 		op = opIneq
+	case opNeq:
+		op = opIneq
 	default:
 	}
 
@@ -516,19 +532,8 @@ func (v *Value) compareOp(op string, a *Value) (res bool, err error) {
 		return arrayCompare(op, aArr, vArr)
 	}
 
-	isNumeric := v.isNumeric() && a.isNumeric()
-	if isNumeric {
-		intV, ok1i := v.ToInt()
-		intA, ok2i := a.ToInt()
-		if ok1i && ok2i {
-			return intCompare(op, intV, intA), nil
-		}
-
-		// If both values are numeric, then at least one is
-		// float since we got here, so we convert.
-		flV, _ := v.ToFloat()
-		flA, _ := a.ToFloat()
-		return floatCompare(op, flV, flA), nil
+	if v.isNumeric() && a.isNumeric() {
+		return numericCompare(op, *v, *a), nil
 	}
 
 	strV, ok1s := v.ToString()
@@ -593,21 +598,20 @@ func inferTypesForCmp(a *Value, b *Value) error {
 
 		fA, okAf := a.bytesToFloat()
 		fB, okBf := b.bytesToFloat()
-		if okAf && okBf {
-			a.setFloat(fA)
-			b.setFloat(fB)
-			return nil
-		}
-
-		// Check if they int and float combination.
+		// An integer column can also parse as a float. Prefer its exact value.
 		if okAi && okBf {
 			a.setInt(iA)
-			b.setFloat(fA)
+			b.setFloat(fB)
 			return nil
 		}
 		if okBi && okAf {
 			a.setFloat(fA)
 			b.setInt(iB)
+			return nil
+		}
+		if okAf && okBf {
+			a.setFloat(fA)
+			b.setFloat(fB)
 			return nil
 		}
 
@@ -707,7 +711,7 @@ func (v *Value) arithOp(op string, a *Value) error {
 	intV, ok1i := v.ToInt()
 	intA, ok2i := a.ToInt()
 	switch {
-	case ok1i && ok2i:
+	case ok1i && ok2i && !v.floating && !a.floating:
 		res, err := intArithOp(op, intV, intA)
 		v.setInt(res)
 		return err
@@ -803,13 +807,7 @@ func (v *Value) minmax(a *Value, isMax, isFirstRow bool) error {
 
 	// In case of first row, set v to a.
 	if isFirstRow {
-		intA, okI := a.ToInt()
-		if okI {
-			v.setInt(intA)
-			return nil
-		}
-		floatA, _ := a.ToFloat()
-		v.setFloat(floatA)
+		*v = *a
 		return nil
 	}
 
@@ -826,12 +824,24 @@ func (v *Value) minmax(a *Value, isMax, isFirstRow bool) error {
 				result = intA
 			}
 		}
-		v.setInt(result)
+		*v = Value{value: result, floating: v.floating || a.floating}
 		return nil
 	}
 
 	floatV, _ := v.ToFloat()
 	floatA, _ := a.ToFloat()
+	if ok1i || ok2i {
+		i, f := intV, floatA
+		if ok2i {
+			i, f = intA, floatV
+		}
+		// On a tie keep the integer spelling even if both inputs represent
+		// the same number (e.g. -2^63).
+		if c, ok := compareLargeIntFloat(i, f); ok && (c == 0 || (c > 0) == isMax) {
+			*v = Value{value: i, floating: true}
+			return nil
+		}
+	}
 	var result float64
 	if !isMax {
 		result = math.Min(floatV, floatA)
@@ -873,7 +883,7 @@ func inferTypeAsString(v *Value) {
 
 func isValidComparisonOperator(op string) bool {
 	switch op {
-	case opLt, opLte, opGt, opGte, opEq, opIneq, opIs, opIsNot:
+	case opLt, opLte, opGt, opGte, opEq, opIneq, opNeq, opIs, opIsNot:
 	default:
 		return false
 	}
@@ -897,6 +907,45 @@ func intCompare(op string, left, right int64) bool {
 	}
 	// This case does not happen
 	return false
+}
+
+func numericCompare(op string, left, right Value) bool {
+	li, leftInt := left.ToInt()
+	ri, rightInt := right.ToInt()
+	if leftInt && rightInt {
+		return intCompare(op, li, ri)
+	}
+	lf, _ := left.ToFloat()
+	rf, _ := right.ToFloat()
+	if leftInt {
+		if c, ok := compareLargeIntFloat(li, rf); ok {
+			return intCompare(op, c, 0)
+		}
+	} else if rightInt {
+		if c, ok := compareLargeIntFloat(ri, lf); ok {
+			return intCompare(op, 0, c)
+		}
+	}
+	return floatCompare(op, lf, rf)
+}
+
+func isSafeInteger(i int64) bool {
+	return i < 1<<53 && i > -1<<53
+}
+
+// compareLargeIntFloat avoids rounding i. Leave small integers and NaN to
+// the usual float comparison, including its equality tolerance.
+func compareLargeIntFloat(i int64, f float64) (int64, bool) {
+	switch {
+	case isSafeInteger(i) || math.IsNaN(f):
+		return 0, false
+	case f >= 1<<63:
+		return -1, true
+	case f < -1<<63:
+		return 1, true
+	}
+	// Floats large enough to tie i have no fractional bits.
+	return int64(cmp.Compare(i, int64(f))), true
 }
 
 func floatCompare(op string, left, right float64) bool {
@@ -963,6 +1012,9 @@ func arrayCompare(op string, left, right []Value) (bool, error) {
 		}
 		return true, nil
 	case opIneq:
+		if len(left) != len(right) {
+			return true, nil
+		}
 		for i, l := range left {
 			eq, err := l.compareOp(op, &right[i])
 			if eq || err != nil {

@@ -20,6 +20,8 @@ package sql
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 )
 
 // Aggregation Function name constants
@@ -40,11 +42,49 @@ var (
 
 type aggVal struct {
 	runningSum             *Value
+	intSum                 intSum
 	runningCount           int64
 	runningMax, runningMin *Value
 
 	// Stores if at least one record has been seen
 	seen bool
+}
+
+// A signed 128-bit sum can hold every prefix of an int64 row count of
+// int64 values, even when only the final total fits back into int64.
+type intSum struct {
+	hi, lo  uint64
+	inexact bool
+}
+
+func (s *intSum) add(v *Value) {
+	if s.inexact {
+		return
+	}
+	i, ok := v.ToInt()
+	if !ok {
+		f, _ := v.ToFloat()
+		if f != math.Trunc(f) || math.Abs(f) >= 1<<53 {
+			s.inexact = true
+			return
+		}
+		i = int64(f)
+	}
+	var carry uint64
+	s.lo, carry = bits.Add64(s.lo, uint64(i), 0)
+	s.hi, _ = bits.Add64(s.hi, uint64(i>>63), carry)
+}
+
+func (s *intSum) total() (*Value, bool) {
+	i := int64(s.lo)
+	// The upper word must be the sign extension of the lower word.
+	if s.inexact || s.hi != uint64(i>>63) {
+		return nil, false
+	}
+	if isSafeInteger(i) {
+		return FromFloat(float64(i)), true
+	}
+	return &Value{value: i, floating: true}, true
 }
 
 func newAggVal(fn FuncName) *aggVal {
@@ -133,6 +173,9 @@ func (e *FuncExpr) evalAggregationNode(r Record, tableAlias string) error {
 		f, ok := argVal.ToFloat()
 		if !ok {
 			return fmt.Errorf("Could not convert value %v (%s) to a number", argVal.value, argVal.GetTypeString())
+		}
+		if funcName == aggFnSum {
+			e.aggregate.intSum.add(argVal)
 		}
 		argVal.setFloat(f)
 		err = e.aggregate.runningSum.arithOp(opPlus, argVal)
@@ -358,6 +401,9 @@ func (e *FuncExpr) getAggregate() (*Value, error) {
 	case aggFnSum:
 		// TODO: check if returning 0 when no rows were seen
 		// by SUM is expected behavior.
+		if sum, ok := e.aggregate.intSum.total(); ok {
+			return sum, nil
+		}
 		return e.aggregate.runningSum, nil
 
 	default:

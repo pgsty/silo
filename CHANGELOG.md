@@ -26,6 +26,23 @@ Package version `20270101000000.0.0`. Changes since [SILO 20261226](https://gith
   Return listing failures. [#477](https://github.com/pgsty/silo/pull/477)
 - Use calendar arithmetic for lifecycle rules with long retention periods.
   [#492](https://github.com/pgsty/silo/pull/492)
+- Treat a new SFTP upload name as a file unless a directory marker or
+  a child exists. Create the directory first if the destination must be
+  a directory. [#476](https://github.com/pgsty/silo/issues/476)
+
+### Object reads and metadata
+
+- Return the public ETag in encrypted POST responses and redirects.
+  Preserve `Expires` on metadata copies. [#516](https://github.com/pgsty/silo/pull/516), [#514](https://github.com/pgsty/silo/pull/514)
+- Match ETag lists on GET and HEAD. A failed `If-Match` takes precedence
+  over a cache hit. [#478](https://github.com/pgsty/silo/pull/478)
+- Include `ObjectSize` when requested for a zero-byte object. Evaluate
+  read conditions before rejecting a suffix range on that object with 416.
+  [#457](https://github.com/pgsty/silo/pull/457)
+- Count each common prefix once across ZIP listing pages and preserve
+  multibyte delimiters. HEAD now returns the same extension-based content
+  type as GET for files inside ZIP archives.
+  [#483](https://github.com/pgsty/silo/pull/483), [#530](https://github.com/pgsty/silo/pull/530)
 
 ### Multipart uploads
 
@@ -51,6 +68,26 @@ Package version `20270101000000.0.0`. Changes since [SILO 20261226](https://gith
   [#453](https://github.com/pgsty/silo/pull/453), [#454](https://github.com/pgsty/silo/pull/454), [#520](https://github.com/pgsty/silo/pull/520)
 - Decode signed JSON exponents once and reject truncated numbers at EOF.
   [#502](https://github.com/pgsty/silo/pull/502)
+- Handle empty inputs, preserve nested objects in CSV output, skip missing
+  aggregate values and propagate unknown ordering comparisons.
+  [#481](https://github.com/pgsty/silo/pull/481), [#482](https://github.com/pgsty/silo/pull/482), [#503](https://github.com/pgsty/silo/pull/503), [#504](https://github.com/pgsty/silo/pull/504)
+- Preserve signed 64-bit integers in projections, comparisons, extrema and
+  integer sums that fit in 64 bits. JSON arithmetic and `AVG` still use
+  floating point. [#524](https://github.com/pgsty/silo/pull/524)
+- Accept `<>` and check array lengths before comparing elements for
+  inequality. [#506](https://github.com/pgsty/silo/pull/506), [#528](https://github.com/pgsty/silo/pull/528)
+- Write CSV floating-point values in plain decimal form for magnitudes
+  from 1e-6 up to, but excluding, 1e21. Check consumers that compare
+  number strings. [#527](https://github.com/pgsty/silo/pull/527)
+
+### Monitoring and diagnostics
+
+- Correct bucket traffic direction and report usage age in seconds.
+  Keep zero health samples and signed quorum margins. Count healing
+  drives once when reporting write tolerance. Review alerts that rely
+  on missing samples. [#456](https://github.com/pgsty/silo/pull/456), [#508](https://github.com/pgsty/silo/pull/508)
+- Report inconclusive local part checks as `unknown` in normal and deep
+  heal dry runs. [#280](https://github.com/pgsty/silo/pull/280)
 
 ### Distribution
 

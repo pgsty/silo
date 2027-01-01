@@ -284,6 +284,7 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 		count           int
 		isTruncated     bool
 		nextToken       string
+		lastPrefix      string
 		listObjectsInfo ListObjectsV2Info
 	)
 
@@ -292,26 +293,32 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 
 	// Apply the same page limit as the object layer to files and common prefixes.
 	maxKeys = clampListLimit(maxKeys)
+	// Both files and grouped prefixes must sort after the requested cursor.
+	marker := max(startAfter, token)
 	for _, file := range files {
 		objName := zipObjInfo.Name + archiveSeparator + file.Name
-		if objName <= startAfter || objName <= token {
+		if objName <= marker {
 			continue
 		}
 		if strings.HasPrefix(objName, prefix) {
+			var commonPrefix string
+			if delimiter != "" {
+				if i := strings.Index(objName[len(prefix):], delimiter); i >= 0 {
+					commonPrefix = objName[:len(prefix)+i+len(delimiter)]
+				}
+			}
+			if commonPrefix != "" && (commonPrefix == lastPrefix || commonPrefix <= marker) {
+				goto next
+			}
 			if count == maxKeys {
-				isTruncated = true
+				isTruncated = count > 0
 				break
 			}
-			if delimiter != "" {
-				i := strings.Index(objName[len(prefix):], delimiter)
-				if i >= 0 {
-					commonPrefix := objName[:len(prefix)+i+1]
-					if len(listObjectsInfo.Prefixes) == 0 || commonPrefix != listObjectsInfo.Prefixes[len(listObjectsInfo.Prefixes)-1] {
-						listObjectsInfo.Prefixes = append(listObjectsInfo.Prefixes, commonPrefix)
-						count++
-					}
-					goto next
-				}
+			if commonPrefix != "" {
+				listObjectsInfo.Prefixes = append(listObjectsInfo.Prefixes, commonPrefix)
+				lastPrefix = commonPrefix
+				count++
+				goto next
 			}
 			listObjectsInfo.Objects = append(listObjectsInfo.Objects, ObjectInfo{
 				Bucket:  bucket,
@@ -412,6 +419,10 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 			writeErrorResponseHeadersOnly(w, errorCodes.ToAPIErr(s3Error))
 			return true
 		}
+		if _, err := DecryptObjectInfo(&oi, r); err != nil {
+			writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
+			return true
+		}
 		return checkPreconditions(ctx, w, r, oi, opts)
 	}
 
@@ -460,10 +471,11 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 	}
 
 	objInfo := ObjectInfo{
-		Bucket:  bucket,
-		Name:    file.Name,
-		Size:    int64(file.UncompressedSize64),
-		ModTime: zipObjInfo.ModTime,
+		Bucket:      bucket,
+		Name:        file.Name,
+		Size:        int64(file.UncompressedSize64),
+		ModTime:     zipObjInfo.ModTime,
+		ContentType: mime.TypeByExtension(filepath.Ext(object)),
 	}
 
 	opts.Tagging = false

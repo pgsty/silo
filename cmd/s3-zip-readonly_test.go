@@ -25,6 +25,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -49,6 +50,55 @@ func testZIPArchive(t *testing.T) *bytes.Buffer {
 		t.Fatal(err)
 	}
 	return &archive
+}
+
+func TestAPIArchiveHeadContentType(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			var archive bytes.Buffer
+			zw := zip.NewWriter(&archive)
+			for _, name := range []string{"index.html", "image.png", "empty.html"} {
+				file, err := zw.Create(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name == "empty.html" {
+					continue
+				}
+				if _, err = file.Write([]byte("archive content")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := obj.PutObject(t.Context(), bucket, "site.zip", mustGetPutObjReader(t, bytes.NewReader(archive.Bytes()), int64(archive.Len()), "", ""), ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]string{
+				"index.html": "text/html; charset=utf-8",
+				"image.png":  "image/png",
+				"empty.html": "text/html; charset=utf-8",
+			} {
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					req, err := newTestSignedRequestV4(method, getGetObjectURL("", bucket, "site.zip/"+name), 0, nil, cred.AccessKey, cred.SecretKey, map[string]string{xMinIOExtract: "true"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s %s %s: %d %s", backend, method, name, rec.Code, rec.Body.String())
+					}
+					if got := rec.Header().Get("Content-Type"); got != want {
+						t.Errorf("%s %s %s: Content-Type %q, want %q", backend, method, name, got, want)
+					}
+				}
+			}
+		},
+	})
 }
 
 func TestAPIArchiveReadsDoNotPersistMetadata(t *testing.T) {
@@ -261,6 +311,13 @@ func TestAPICopyArchiveIndexSSEC(t *testing.T) {
 				}
 			}
 
+			rec = attributesPartsSignedRequest(t, router, cred, http.MethodHead, getGetObjectURL("", bucket, dst), nil, headers)
+			tag := multipartConditionResponseETag(rec)
+			if rec.Code != http.StatusOK || tag == "" {
+				t.Fatalf("%s: expected the public archive ETag, got %d %q", backend, rec.Code, tag)
+			}
+			tag = `"` + tag + `"`
+
 			// The customer can still read the archive without a cached index.
 			headers[xMinIOExtract] = "true"
 			entry := getGetObjectURL("", bucket, dst+"/entry.txt")
@@ -271,6 +328,23 @@ func TestAPICopyArchiveIndexSSEC(t *testing.T) {
 			rec = attributesPartsSignedRequest(t, router, cred, http.MethodGet, entry, nil, headers)
 			if rec.Code != http.StatusOK || rec.Body.String() != "archive content" {
 				t.Fatalf("%s: GET entry: %d %s", backend, rec.Code, rec.Body.String())
+			}
+			for _, tc := range []struct {
+				header, value string
+				want          int
+			}{
+				{"If-Match", `"other", ` + tag, http.StatusOK},
+				{"If-None-Match", `"other", ` + tag, http.StatusNotModified},
+				{"If-None-Match", "W/" + tag, http.StatusNotModified},
+			} {
+				h := maps.Clone(headers)
+				h[tc.header] = tc.value
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					rec = attributesPartsSignedRequest(t, router, cred, method, entry, nil, h)
+					if rec.Code != tc.want {
+						t.Errorf("%s: %s entry with %s %s: got %d, want %d", backend, method, tc.header, tc.value, rec.Code, tc.want)
+					}
+				}
 			}
 			rec = attributesPartsSignedRequest(t, router, cred, http.MethodGet, "/"+bucket+"?list-type=2&prefix="+dst+"/", nil, headers)
 			if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("entry.txt")) {
@@ -343,7 +417,104 @@ func TestListObjectsV2InArchivePageLimit(t *testing.T) {
 	if !small.IsTruncated || small.NextContinuationToken != small.Objects[0].Name {
 		t.Fatalf("single entry page: truncated=%v, next=%q", small.IsTruncated, small.NextContinuationToken)
 	}
-	if empty := list(0, "", "/"); len(empty.Objects)+len(empty.Prefixes) != 0 {
-		t.Fatal("max-keys=0 returned entries")
+	if empty := list(0, "", "/"); len(empty.Objects)+len(empty.Prefixes) != 0 || empty.IsTruncated || empty.NextContinuationToken != "" {
+		t.Fatal("max-keys=0 returned entries or a continuation")
 	}
+}
+
+func TestListObjectsV2InArchiveCommonPrefixPages(t *testing.T) {
+	const prefix = "archive.zip/"
+	var files zipindex.Files
+	for _, name := range []string{"a/1", "a/2", "a/3", "b.txt", "c/1", "c/2"} {
+		files = append(files, zipindex.File{Name: name})
+	}
+	index, err := files.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := archiveListingLayer{index: string(index)}
+	want := []string{prefix + "a/", prefix + "b.txt", prefix + "c/"}
+
+	for _, after := range []string{prefix + "a/", prefix + "a/1"} {
+		ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{BucketName: "bucket", Cred: globalActiveCred, Owner: true})
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bucket", nil)
+		page, err := listObjectsV2InArchive(ctx, layer, "bucket", prefix, "", "/", 1, after, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Prefixes) != 0 || len(page.Objects) != 1 || page.Objects[0].Name != prefix+"b.txt" || !page.IsTruncated {
+			t.Errorf("start-after=%q: expected b.txt followed by another page, got %+v", after, page)
+		}
+	}
+
+	for maxKeys := 1; maxKeys <= len(want)+1; maxKeys++ {
+		var (
+			got   []string
+			token string
+			pages int
+		)
+		for {
+			ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{BucketName: "bucket", Cred: globalActiveCred, Owner: true})
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bucket", nil)
+			page, err := listObjectsV2InArchive(ctx, layer, "bucket", prefix, token, "/", maxKeys, "", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pages++
+			got = append(got, page.Prefixes...)
+			for _, object := range page.Objects {
+				got = append(got, object.Name)
+			}
+			if !page.IsTruncated {
+				break
+			}
+			if page.NextContinuationToken <= token {
+				t.Fatalf("max-keys=%d: token did not advance from %q to %q", maxKeys, token, page.NextContinuationToken)
+			}
+			token = page.NextContinuationToken
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("max-keys=%d: listed %v, want %v", maxKeys, got, want)
+		}
+		if wantPages := (len(want) + maxKeys - 1) / maxKeys; pages != wantPages {
+			t.Errorf("max-keys=%d: %d pages, want %d", maxKeys, pages, wantPages)
+		}
+	}
+}
+
+func TestListObjectsV2InArchiveUTF8Delimiter(t *testing.T) {
+	const prefix = "a.zip/"
+	// è and é share their first UTF-8 byte. A token for aè0 must not suppress aé.
+	files := zipindex.Files{{Name: "aè0"}, {Name: "aé1"}}
+	index, err := files.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := archiveListingLayer{index: string(index)}
+	checkPage := func(maxKeys int, token string, wantObjects, wantPrefixes []string, wantNext string) string {
+		t.Helper()
+		ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{BucketName: "bucket", Cred: globalActiveCred, Owner: true})
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bucket", nil)
+		page, err := listObjectsV2InArchive(ctx, layer, "bucket", prefix, token, "é", maxKeys, "", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var objects []string
+		for _, obj := range page.Objects {
+			objects = append(objects, obj.Name)
+		}
+		if !slices.Equal(objects, wantObjects) || !slices.Equal(page.Prefixes, wantPrefixes) ||
+			page.IsTruncated != (wantNext != "") || page.NextContinuationToken != wantNext {
+			t.Errorf("max-keys=%d token=%q: objects=%q prefixes=%q truncated=%v next=%q", maxKeys, token,
+				objects, page.Prefixes, page.IsTruncated, page.NextContinuationToken)
+		}
+		return page.NextContinuationToken
+	}
+
+	objects := []string{prefix + "aè0"}
+	prefixes := []string{prefix + "aé"}
+	next := checkPage(1, "", objects, nil, objects[0])
+	checkPage(1, next, nil, prefixes, "")
+	checkPage(2, "", objects, prefixes, "")
 }

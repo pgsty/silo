@@ -451,3 +451,10 @@ func TestParseSelectStatementSyntaxError(t *testing.T) {
 		t.Fatalf("expected an ordinary syntax error, got %v", err)
 	}
 }
+
+func TestIntegerLimitPrecision(t *testing.T) {
+	stmt, err := ParseSelectStatement("SELECT * FROM S3Object LIMIT 9007199254740993")
+	if err != nil || stmt.limitValue != 9007199254740993 {
+		t.Fatalf("got LIMIT %d, %v", stmt.limitValue, err)
+	}
+}

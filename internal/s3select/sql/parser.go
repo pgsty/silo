@@ -19,6 +19,8 @@ package sql
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/alecthomas/participle"
@@ -47,6 +49,20 @@ func (ls *LiteralString) Capture(values []string) error {
 	// Translate doubled quotes
 	*ls = LiteralString(strings.ReplaceAll(r, "''", "'"))
 	return nil
+}
+
+// The sign is a separate token. Magnitude 2^63 fits only when negated.
+type literalInt struct {
+	magnitude uint64
+	overflow  float64
+}
+
+func (i *literalInt) Capture(values []string) (err error) {
+	i.magnitude, err = strconv.ParseUint(values[0], 10, 64)
+	if err != nil || i.magnitude > math.MaxInt64 {
+		i.overflow, err = strconv.ParseFloat(values[0], 64)
+	}
+	return err
 }
 
 // LiteralList is a type for parsed SQL lists literals
@@ -341,7 +357,7 @@ type DateDiffFunc struct {
 // LitValue represents a literal value parsed from the sql
 type LitValue struct {
 	Float   *float64       `parser:"(  @Float"`
-	Int     *float64       `parser:" | @Int"` // To avoid value out of range, use float64 instead
+	Int     *literalInt    `parser:" | @Int"`
 	String  *LiteralString `parser:" | @LitString"`
 	Boolean *Boolean       `parser:" | @(\"TRUE\" | \"FALSE\")"`
 	Null    bool           `parser:" | @\"NULL\""`

@@ -164,7 +164,7 @@ func (m *MetricValues) setDriveBasicMetrics(drive madmin.Disk, labels []string) 
 			health = driveHealthOffline
 		}
 	}
-	m.Set(driveHealth, health, labels...)
+	m.setState(driveHealth, health, labels...)
 }
 
 func (m *MetricValues) setDriveAPIMetrics(disk madmin.Disk, labels []string) {

@@ -42,6 +42,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/minio/internal/auth"
@@ -218,6 +219,92 @@ func testAPIObjectResponseHeaders(obj ObjectLayer, backend, bucket string, route
 			}
 		}
 	}
+}
+
+func TestAPIEmptyObjectSuffixRange(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"GetObject", "HeadObject"},
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			put := func(key, body string) ObjectInfo {
+				t.Helper()
+				reader := mustGetPutObjReader(t, strings.NewReader(body), int64(len(body)), "", "")
+				info, err := obj.PutObject(t.Context(), bucket, key, reader, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return info
+			}
+			empty := put("empty", "")
+			put("nonempty", "ab")
+			etag := strconv.Quote(empty.ETag)
+			modified := empty.ModTime.UTC()
+
+			for _, tc := range []struct {
+				key, byteRange   string
+				condition, value string
+				status           int
+			}{
+				{"empty", "", "", "", http.StatusOK},
+				{"empty", "bytes=0-", "", "", http.StatusRequestedRangeNotSatisfiable},
+				{"empty", "bytes=-1", "", "", http.StatusRequestedRangeNotSatisfiable},
+				{"empty", "bytes=-1", xhttp.IfMatch, etag, http.StatusRequestedRangeNotSatisfiable},
+				{"empty", "bytes=-1", xhttp.IfNoneMatch, etag, http.StatusNotModified},
+				{"empty", "bytes=-1", xhttp.IfModifiedSince, modified.Format(http.TimeFormat), http.StatusNotModified},
+				{"empty", "bytes=-1", xhttp.IfMatch, `"old"`, http.StatusPreconditionFailed},
+				{"empty", "bytes=-1", xhttp.IfUnmodifiedSince, modified.Add(-time.Minute).Format(http.TimeFormat), http.StatusPreconditionFailed},
+				{"nonempty", "bytes=-1", "", "", http.StatusPartialContent},
+			} {
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					headers := make(map[string]string)
+					if tc.byteRange != "" {
+						headers[xhttp.Range] = tc.byteRange
+					}
+					if tc.condition != "" {
+						headers[tc.condition] = tc.value
+					}
+					req, err := newTestSignedRequestV4(method, getGetObjectURL("", bucket, tc.key), 0, nil, cred.AccessKey, cred.SecretKey, headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					contentRange := rec.Header().Get(xhttp.ContentRange)
+					if rec.Code != tc.status {
+						t.Errorf("%s: %s %s with %v returned %d (Content-Range %q), want %d",
+							backend, method, tc.key, headers, rec.Code, contentRange, tc.status)
+						continue
+					}
+					if tc.status == http.StatusRequestedRangeNotSatisfiable && tc.byteRange == "bytes=-1" {
+						desc := rec.Header().Get(xMinIOErrDescHeader)
+						if method == http.MethodGet {
+							e := apiError(t, rec)
+							if e.Code != "InvalidRange" || e.RangeRequested != "-1" || e.ActualObjectSize != "0" {
+								t.Errorf("%s: unexpected suffix error: %s", backend, rec.Body)
+							}
+							desc = e.Message
+						}
+						if !strings.Contains(desc, "'bytes=-1'") {
+							t.Errorf("%s: %s suffix error = %q", backend, method, desc)
+						}
+					}
+					if tc.status == http.StatusPartialContent && contentRange != "bytes 1-1/2" {
+						t.Errorf("%s: %s suffix Content-Range = %q, want bytes 1-1/2", backend, method, contentRange)
+					}
+					if tc.status == http.StatusOK || tc.status == http.StatusPartialContent {
+						wantBody := ""
+						if method == http.MethodGet && tc.status == http.StatusPartialContent {
+							wantBody = "b"
+						}
+						if rec.Body.String() != wantBody {
+							t.Errorf("%s: %s %s body = %q, want %q", backend, method, tc.key, rec.Body, wantBody)
+						}
+					}
+				}
+			}
+		},
+	})
 }
 
 // Wrapper for calling HeadObject API handler tests for both Erasure multiple disks and FS single drive setup.

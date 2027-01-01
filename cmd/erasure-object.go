@@ -304,11 +304,11 @@ func (er erasureObjects) GetObjectNInfo(ctx context.Context, bucket, object stri
 	}
 
 	if objInfo.Size == 0 {
-		if _, _, err := rs.GetOffsetLength(objInfo.Size); err != nil {
-			// Make sure to return object info to provide extra information.
-			return &GetObjectReader{
-				ObjInfo: objInfo,
-			}, err
+		// Keep rejecting absolute ranges immediately. A suffix read must
+		// still run the same preconditions and SSE-C check as a full read.
+		_, _, rangeErr := rs.GetOffsetLength(objInfo.Size)
+		if rangeErr != nil && !rs.IsSuffixLength {
+			return &GetObjectReader{ObjInfo: objInfo}, rangeErr
 		}
 		// Zero byte objects don't even need to further initialize pipes etc.
 		gr, err = NewGetObjectReaderFromReader(bytes.NewReader(nil), objInfo, opts)
@@ -321,6 +321,10 @@ func (er erasureObjects) GetObjectNInfo(ctx context.Context, bucket, object stri
 		if err := checkSSECReadKey(h, objInfo, opts); err != nil {
 			gr.Close()
 			return nil, err
+		}
+		if rangeErr != nil {
+			gr.Close()
+			return &GetObjectReader{ObjInfo: objInfo}, rangeErr
 		}
 		return gr, nil
 	}

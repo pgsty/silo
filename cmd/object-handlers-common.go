@@ -306,11 +306,27 @@ func checkPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	// Evaluate If-Match or, in its absence, If-Unmodified-Since before
+	// either condition that can return 304 (RFC 9110, Section 13.2.2).
+	if match := strings.Join(r.Header.Values(xhttp.IfMatch), ","); match != "" {
+		if !matchesETagList(objInfo.ETag, match, false) {
+			writeHeadersPrecondition(w, objInfo)
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+			return true
+		}
+	} else if since := r.Header.Get(xhttp.IfUnmodifiedSince); since != "" {
+		if givenTime, err := amztime.ParseHeader(since); err == nil && ifModifiedSince(objInfo.ModTime, givenTime) {
+			writeHeadersPrecondition(w, objInfo)
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+			return true
+		}
+	}
+
 	// If-None-Match : Return the object only if its entity tag (ETag) is different from the
 	// one specified otherwise, return a 304 (not modified).
-	ifNoneMatchETagHeader := r.Header.Get(xhttp.IfNoneMatch)
+	ifNoneMatchETagHeader := strings.Join(r.Header.Values(xhttp.IfNoneMatch), ",")
 	if ifNoneMatchETagHeader != "" {
-		if isETagEqual(objInfo.ETag, ifNoneMatchETagHeader) {
+		if matchesETagList(objInfo.ETag, ifNoneMatchETagHeader, true) {
 			// Do not care If-Modified-Since, Because:
 			// 1. If If-Modified-Since condition evaluates to true.
 			//  If both of the If-None-Match and If-Modified-Since headers are present in the request as follows:
@@ -335,32 +351,6 @@ func checkPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				// If the object is not modified since the specified time.
 				writeHeadersPrecondition(w, objInfo)
 				w.WriteHeader(http.StatusNotModified)
-				return true
-			}
-		}
-	}
-
-	// If-Match : Return the object only if its entity tag (ETag) is the same as the one specified;
-	// otherwise return a 412 (precondition failed).
-	ifMatchETagHeader := r.Header.Get(xhttp.IfMatch)
-	if ifMatchETagHeader != "" {
-		if !isETagEqual(objInfo.ETag, ifMatchETagHeader) {
-			// If the object ETag does not match with the specified ETag.
-			writeHeadersPrecondition(w, objInfo)
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
-			return true
-		}
-	}
-
-	// If-Unmodified-Since : Return the object only if it has not been modified since the specified
-	// time, otherwise return a 412 (precondition failed).
-	ifUnmodifiedSinceHeader := r.Header.Get(xhttp.IfUnmodifiedSince)
-	if ifUnmodifiedSinceHeader != "" && ifMatchETagHeader == "" {
-		if givenTime, err := amztime.ParseHeader(ifUnmodifiedSinceHeader); err == nil {
-			if ifModifiedSince(objInfo.ModTime, givenTime) {
-				// If the object is modified since the specified time.
-				writeHeadersPrecondition(w, objInfo)
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
 				return true
 			}
 		}
@@ -412,6 +402,37 @@ func isETagEqual(left, right string) bool {
 		return true
 	}
 	return canonicalizeETag(left) == canonicalizeETag(right)
+}
+
+func matchesETagList(etag, header string, weakComparison bool) bool {
+	if strings.TrimSpace(header) == "*" {
+		return true
+	}
+	etag = canonicalizeETag(etag)
+	for {
+		header = strings.TrimLeft(header, " \t,")
+		if header == "" {
+			return false
+		}
+		value, weak := strings.CutPrefix(header, "W/")
+		var candidate string
+		if quoted, ok := strings.CutPrefix(value, `"`); ok {
+			candidate, header, ok = strings.Cut(quoted, `"`)
+			if !ok {
+				return false
+			}
+			header = strings.TrimLeft(header, " \t")
+			if header != "" && header[0] != ',' {
+				return false
+			}
+		} else {
+			candidate, header, _ = strings.Cut(value, ",")
+			candidate = strings.TrimSpace(candidate)
+		}
+		if candidate == etag && (weakComparison || !weak) {
+			return true
+		}
+	}
 }
 
 // setPutObjHeaders sets all the necessary headers returned back
