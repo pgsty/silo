@@ -204,7 +204,7 @@ func TestBatchFilterListingOnly(t *testing.T) {
 			push.Source.Prefix = BatchJobPrefix{"hidden/"}
 		}
 		rotate := &BatchJobKeyRotateV1{Bucket: f.bucket, Prefix: tc.prefix, Encryption: BatchJobKeyRotateEncryption{Type: sses3}}
-		rotate.Flags.Filter = BatchKeyRotateFilter{Tags: tc.tags, OlderThan: tc.olderThan}
+		rotate.Flags.Filter = BatchKeyRotateFilter{Tags: tc.tags, OlderThan: xtime.Duration(tc.olderThan)}
 		rule := BatchJobExpireFilter{Type: BatchJobExpireObject, Tags: tc.tags, OlderThan: xtime.Duration(tc.olderThan), Purge: BatchJobExpirePurge{RetainVersions: 1}}
 		expire := &BatchJobExpire{Bucket: f.bucket, Prefix: BatchJobPrefix{tc.prefix}, Rules: []BatchJobExpireFilter{rule}}
 		for _, job := range []BatchJobRequest{{Replicate: &push}, {KeyRotate: rotate}, {Expire: expire}} {
