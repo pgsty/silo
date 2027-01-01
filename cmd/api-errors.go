@@ -2547,7 +2547,7 @@ func toAPIError(ctx context.Context, err error) APIError {
 				Description:    e.Error(),
 				HTTPStatusCode: errorCodes[ErrInvalidRange].HTTPStatusCode,
 				ObjectSize:     strconv.FormatInt(e.ResourceSize, 10),
-				RangeRequested: fmt.Sprintf("%d-%d", e.OffsetBegin, e.OffsetEnd),
+				RangeRequested: e.rangeRequested(),
 			}
 		case InvalidArgument:
 			apiErr = APIError{
