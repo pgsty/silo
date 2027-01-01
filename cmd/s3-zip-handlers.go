@@ -293,9 +293,11 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 
 	// Apply the same page limit as the object layer to files and common prefixes.
 	maxKeys = clampListLimit(maxKeys)
+	// Both files and grouped prefixes must sort after the requested cursor.
+	marker := max(startAfter, token)
 	for _, file := range files {
 		objName := zipObjInfo.Name + archiveSeparator + file.Name
-		if objName <= startAfter || objName <= token {
+		if objName <= marker {
 			continue
 		}
 		if strings.HasPrefix(objName, prefix) {
@@ -305,11 +307,11 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 					commonPrefix = objName[:len(prefix)+i+len(delimiter)]
 				}
 			}
-			if commonPrefix != "" && (commonPrefix == lastPrefix || strings.HasPrefix(token, commonPrefix)) {
+			if commonPrefix != "" && (commonPrefix == lastPrefix || commonPrefix <= marker) {
 				goto next
 			}
 			if count == maxKeys {
-				isTruncated = true
+				isTruncated = count > 0
 				break
 			}
 			if commonPrefix != "" {

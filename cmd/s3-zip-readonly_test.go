@@ -393,8 +393,8 @@ func TestListObjectsV2InArchivePageLimit(t *testing.T) {
 	if !small.IsTruncated || small.NextContinuationToken != small.Objects[0].Name {
 		t.Fatalf("single entry page: truncated=%v, next=%q", small.IsTruncated, small.NextContinuationToken)
 	}
-	if empty := list(0, "", "/"); len(empty.Objects)+len(empty.Prefixes) != 0 {
-		t.Fatal("max-keys=0 returned entries")
+	if empty := list(0, "", "/"); len(empty.Objects)+len(empty.Prefixes) != 0 || empty.IsTruncated || empty.NextContinuationToken != "" {
+		t.Fatal("max-keys=0 returned entries or a continuation")
 	}
 }
 
@@ -410,6 +410,18 @@ func TestListObjectsV2InArchiveCommonPrefixPages(t *testing.T) {
 	}
 	layer := archiveListingLayer{index: string(index)}
 	want := []string{prefix + "a/", prefix + "b.txt", prefix + "c/"}
+
+	for _, after := range []string{prefix + "a/", prefix + "a/1"} {
+		ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{BucketName: "bucket", Cred: globalActiveCred, Owner: true})
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bucket", nil)
+		page, err := listObjectsV2InArchive(ctx, layer, "bucket", prefix, "", "/", 1, after, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Prefixes) != 0 || len(page.Objects) != 1 || page.Objects[0].Name != prefix+"b.txt" || !page.IsTruncated {
+			t.Errorf("start-after=%q: expected b.txt followed by another page, got %+v", after, page)
+		}
+	}
 
 	for maxKeys := 1; maxKeys <= len(want)+1; maxKeys++ {
 		var (
