@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -129,6 +130,21 @@ expire: # Expire objects that match a condition
 	}
 	if !slices.Equal(multiPrefixJob.Expire.Prefix.F(), []string{"myprefix", "myprefix1"}) {
 		t.Fatal("Failed to parse batch-job-expire yaml")
+	}
+}
+
+func TestBatchExpireNotifyContentType(t *testing.T) {
+	contentType := make(chan string, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		contentType <- r.Header.Get("Content-Type")
+	}))
+	defer receiver.Close()
+	job := BatchJobExpire{NotificationCfg: BatchJobNotification{Endpoint: receiver.URL}}
+	if err := job.Notify(t.Context(), strings.NewReader("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-contentType; got != "application/json" {
+		t.Errorf("Content-Type of the notification is %q, want application/json", got)
 	}
 }
 
