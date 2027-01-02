@@ -903,11 +903,13 @@ func (h *healSequence) healObject(bucket, object, versionID string, scanMode mad
 		return errHealStopSignalled
 	}
 
+	opts := h.settings
+	opts.ScanMode = scanMode
 	err := h.queueHealTask(healSource{
 		bucket:    bucket,
 		object:    object,
 		versionID: versionID,
-		opts:      &h.settings,
+		opts:      &opts,
 	}, madmin.HealItemObject)
 
 	// Wait and proceed if there are active requests
