@@ -117,6 +117,9 @@ func newESetHealthResultCache() *cachevalue.Cache[HealthResult] {
 }
 
 func getDiffStats(initialStats, currentStats madmin.DiskIOStats) madmin.DiskIOStats {
+	if initialStats == (madmin.DiskIOStats{}) || currentStats == (madmin.DiskIOStats{}) {
+		return madmin.DiskIOStats{}
+	}
 	return madmin.DiskIOStats{
 		ReadIOs:      currentStats.ReadIOs - initialStats.ReadIOs,
 		WriteIOs:     currentStats.WriteIOs - initialStats.WriteIOs,
