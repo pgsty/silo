@@ -177,3 +177,14 @@ func TestMetricValuesSetOmitsZero(t *testing.T) {
 		t.Fatalf("setState kept %d values, expected 3", got)
 	}
 }
+
+func TestDriveDiffStatsWithoutCounters(t *testing.T) {
+	counters := madmin.DiskIOStats{ReadIOs: 500, WriteIOs: 700, TotalTicks: 900}
+	offline := madmin.DiskIOStats{}
+	if got := getDiffStats(counters, offline); got != offline {
+		t.Errorf("drive went offline: %+v", got)
+	}
+	if got := getDiffStats(offline, counters); got != offline {
+		t.Errorf("drive came back: %+v", got)
+	}
+}
