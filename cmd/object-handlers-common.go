@@ -468,6 +468,24 @@ func setPutObjHeadersWithChecksum(w http.ResponseWriter, objInfo ObjectInfo, del
 	hash.AddChecksumHeader(w, cs)
 }
 
+func setSSEResponseHeaders(w http.ResponseWriter, h http.Header, metadata map[string]string) {
+	switch kind, _ := crypto.IsEncrypted(metadata); kind {
+	case crypto.S3:
+		w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+	case crypto.S3KMS:
+		w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+		w.Header().Set(xhttp.AmzServerSideEncryptionKmsID, kmsKeyIDFromMetadata(metadata))
+		if kmsCtx, ok := metadata[crypto.MetaContext]; ok {
+			w.Header().Set(xhttp.AmzServerSideEncryptionKmsContext, kmsCtx)
+		}
+	case crypto.SSEC:
+		if crypto.SSEC.IsRequested(h) {
+			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, h.Get(xhttp.AmzServerSideEncryptionCustomerAlgorithm))
+			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerKeyMD5, h.Get(xhttp.AmzServerSideEncryptionCustomerKeyMD5))
+		}
+	}
+}
+
 func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toDel []ObjectToDelete, lcEvent []lifecycle.Event) {
 	for remaining := toDel; len(remaining) > 0; toDel = remaining {
 		if len(toDel) > maxDeleteList {
