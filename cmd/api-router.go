@@ -117,6 +117,9 @@ func (r rejectedAPI) register(route *mux.Route) {
 var rejectedObjAPIs = []rejectedAPI{
 	{"torrent", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
 	{"acl", []string{http.MethodDelete}},
+	{"annotation", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"encryption", []string{http.MethodPut}},
+	{"renameObject", []string{http.MethodPut}},
 }
 
 var rejectedBucketAPIs = []rejectedAPI{
@@ -135,6 +138,13 @@ var rejectedBucketAPIs = []rejectedAPI{
 	{"ownershipControls", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
 	{"intelligent-tiering", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
 	{"analytics", []string{http.MethodGet, http.MethodPut, http.MethodDelete}},
+	{"metadataTable", []string{http.MethodGet, http.MethodPost, http.MethodDelete}},
+	{"metadataConfiguration", []string{http.MethodGet, http.MethodPost, http.MethodDelete}},
+	{"metadataInventoryTable", []string{http.MethodPut}},
+	{"metadataJournalTable", []string{http.MethodPut}},
+	{"metadataAnnotationTable", []string{http.MethodPut}},
+	{"abac", []string{http.MethodGet, http.MethodPut}},
+	{"default-storage-class", []string{http.MethodGet, http.MethodPut}},
 }
 
 // Set of s3 handler options as bit flags.

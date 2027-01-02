@@ -63,6 +63,37 @@ func TestRejectedAPIsVirtualHost(t *testing.T) {
 	testSubresourceRoutes(t, func(bucket string) string { return "http://" + bucket + ".s3.example.org:9000/" })
 }
 
+func TestRejectedObjectAPIs(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, credentials auth.Credentials, t *testing.T) {
+			const key, data = "object", "original"
+			s := subresourceTest{obj: obj, router: router, credentials: credentials, bucket: bucket}
+			for _, tc := range []struct {
+				name, method, query, body string
+				headers                   map[string]string
+			}{
+				{"ListObjectAnnotations", http.MethodGet, "annotation&annotation-prefix=re", "", nil},
+				{"GetObjectAnnotation", http.MethodGet, "annotation&annotationName=review", "", nil},
+				{"PutObjectAnnotation", http.MethodPut, "annotation&annotationName=review", "checked by team blue", nil},
+				{"DeleteObjectAnnotation", http.MethodDelete, "annotation&annotationName=review", "", nil},
+				{"UpdateObjectEncryption", http.MethodPut, "encryption", "<ObjectEncryption><SSE-KMS><KMSKeyArn>key</KMSKeyArn></SSE-KMS></ObjectEncryption>", nil},
+				{"RenameObject", http.MethodPut, "renameObject", "", map[string]string{"X-Amz-Rename-Source": "/other"}},
+			} {
+				t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
+					if _, err := obj.PutObject(t.Context(), bucket, key,
+						mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""), ObjectOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					rec := s.request(t, tc.method, "/"+bucket+"/"+key+"?"+tc.query, tc.body, tc.headers)
+					assertObjectContents(t, obj, bucket, key, []byte(data))
+					assertAPIErrorResponse(t, rec, http.StatusNotImplemented, "NotImplemented")
+				})
+			}
+		},
+	})
+}
+
 type subresourceTest struct {
 	obj         ObjectLayer
 	router      http.Handler
@@ -127,16 +158,21 @@ var rejectedBucketKeys = map[string][]string{
 	http.MethodGet: {
 		"inventory", "minio-inventory", "metrics", "publicAccessBlock",
 		"ownershipControls", "intelligent-tiering", "analytics",
+		"metadataTable", "metadataConfiguration", "abac", "default-storage-class",
 	},
 	http.MethodPut: {
 		"inventory", "minio-inventory", "metrics", "publicAccessBlock",
 		"ownershipControls", "intelligent-tiering", "analytics",
 		"logging", "accelerate", "requestPayment", "website",
+		"metadataInventoryTable", "metadataJournalTable", "metadataAnnotationTable",
+		"abac", "default-storage-class",
 	},
+	http.MethodPost: {"metadataTable", "metadataConfiguration"},
 	http.MethodDelete: {
 		"inventory", "minio-inventory", "metrics", "publicAccessBlock",
 		"ownershipControls", "intelligent-tiering", "analytics",
 		"logging", "accelerate", "requestPayment", "acl",
+		"metadataTable", "metadataConfiguration",
 	},
 }
 
@@ -330,7 +366,7 @@ func (s subresourceTest) testObjectAPIs(t *testing.T) {
 		})
 	}
 
-	for _, query := range []string{"id=daily-all&inventory=", "minio-inventory=", "metrics=", "metrics=%0A"} {
+	for _, query := range []string{"id=daily-all&inventory=", "minio-inventory=", "metrics=", "metrics=%0A", "metadataTable="} {
 		t.Run("ordinary-object/"+query, func(t *testing.T) {
 			url := target + "?" + query
 			rec := s.request(t, http.MethodPut, url, "replacement", nil)
