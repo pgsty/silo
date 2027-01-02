@@ -21,6 +21,9 @@ spec:
   {{- if and (eq .Values.service.type "ClusterIP") .Values.service.clusterIP }}
   clusterIP: {{ .Values.service.clusterIP }}
   {{- end }}
+  {{- with .Values.service.internalTrafficPolicy }}
+  internalTrafficPolicy: {{ . }}
+  {{- end }}
   {{- if or (eq .Values.service.type "LoadBalancer") (eq .Values.service.type "NodePort") }}
   externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy | quote }}
   {{- end }}
@@ -46,5 +49,4 @@ spec:
     {{- end }}
   {{- end }}
   selector:
-    app: {{ template "silo.name" . }}
-    release: {{ .Release.Name }}
+    {{- include "silo.selectorLabels" . | nindent 4 }}

@@ -14,8 +14,7 @@ metadata:
 spec:
   endpointSelector:
     matchLabels:
-      app: {{ template "silo.name" . }}
-      release: {{ .Release.Name }}
+      {{- include "silo.selectorLabels" . | nindent 6 }}
   ingress:
   - toPorts:
     - ports:
@@ -26,8 +25,7 @@ spec:
     {{- if not .Values.networkPolicy.allowExternal }}
     fromEndpoints:
     - matchLabels:
-        app: {{ template "silo.name" . }}
-        release: {{ .Release.Name }}
+        {{- include "silo.selectorLabels" . | nindent 8 }}
     - matchLabels:
         app: {{ template "silo.name" . }}-job
         release: {{ .Release.Name }}
@@ -38,8 +36,7 @@ spec:
   egress:
   - toEndpoints:
     - matchLabels:
-        app: {{ template "silo.name" . }}
-        release: {{ .Release.Name }}
+        {{- include "silo.selectorLabels" . | nindent 8 }}
     toPorts:
     - ports:
       - port: "{{ .Values.minioAPIPort }}"

@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
@@ -83,4 +84,66 @@ func TestRenderedPolicyJob(t *testing.T) {
 	}
 	standalone := containers(object(at(renderedSpec(t, "worker-security-only"), "template", "spec")))
 	wantFields(t, "standalone worker container security context", standalone["containers:silo-make-bucket"]["securityContext"], "{readOnlyRootFilesystem: true}")
+}
+
+func TestRenderedIdentityOptions(t *testing.T) {
+	dir := os.Getenv("SILO_HELM_RENDER_DIR")
+	if dir == "" {
+		t.Skip("run buildscripts/verify-helm-migration.sh to render the chart fixtures")
+	}
+	resources, err := readResources(filepath.Join(dir, "identity.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := func(key string) map[string]any {
+		t.Helper()
+		r, ok := resources[key]
+		if !ok {
+			t.Fatalf("missing %s in %v", key, sortedKeys(resources))
+		}
+		return object(r.doc["spec"])
+	}
+	selector := "{app.kubernetes.io/instance: objects, app.kubernetes.io/name: objects}"
+
+	sts := spec("StatefulSet//objects")
+	wantFields(t, "StatefulSet selector", sts["selector"], "{matchLabels: "+selector+"}")
+	wantFields(t, "StatefulSet serviceName", sts["serviceName"], "objects-headless")
+	labels := object(at(sts, "template", "metadata", "labels"))
+	wantFields(t, "pod selector labels", map[string]any{
+		"app.kubernetes.io/instance": labels["app.kubernetes.io/instance"],
+		"app.kubernetes.io/name":     labels["app.kubernetes.io/name"],
+		"app":                        labels["app"],
+	}, "{app.kubernetes.io/instance: objects, app.kubernetes.io/name: objects, app: silo}")
+	pod := object(at(sts, "template", "spec"))
+	wantFields(t, "enableServiceLinks", pod["enableServiceLinks"], "false")
+	var claims []any
+	for _, claim := range list(sts["volumeClaimTemplates"]) {
+		claims = append(claims, object(claim)["metadata"])
+	}
+	wantFields(t, "volumeClaimTemplates", claims, `
+- {name: data-0, labels: {app.kubernetes.io/instance: objects}}
+- {name: data-1, labels: {app.kubernetes.io/instance: objects}}`)
+	server := containers(pod)["containers:silo"]
+	var mounts []string
+	for _, mount := range list(server["volumeMounts"]) {
+		if name := text(object(mount)["name"]); strings.HasPrefix(name, "data-") {
+			mounts = append(mounts, name+":"+text(object(mount)["mountPath"]))
+		}
+	}
+	wantFields(t, "drive mounts", mounts, "[data-0:/data-0, data-1:/data-1]")
+	if command := commandText(server); !strings.Contains(command, "http://objects-{0...3}.objects-headless.silo.svc/data-{0...1}") {
+		t.Fatalf("server endpoints do not use the headless Service and claim mounts: %s", command)
+	}
+
+	wantFields(t, "headless Service selector", spec("Service//objects-headless")["selector"], selector)
+	service := spec("Service//objects")
+	wantFields(t, "Service selector", service["selector"], selector)
+	wantFields(t, "Service internalTrafficPolicy", service["internalTrafficPolicy"], "Local")
+	wantFields(t, "PodDisruptionBudget selector", spec("PodDisruptionBudget//objects")["selector"], "{matchLabels: "+selector+"}")
+	policy := spec("NetworkPolicy//objects")
+	wantFields(t, "NetworkPolicy podSelector", policy["podSelector"], "{matchLabels: "+selector+"}")
+	wantFields(t, "NetworkPolicy peer selector", at(object(list(policy["ingress"])[0]), "from"), `
+- podSelector: {matchLabels: `+selector+`}
+- podSelector: {matchLabels: {app: silo-job, release: silo-identity}}
+- podSelector: {matchLabels: {silo-client: "true"}}`)
 }

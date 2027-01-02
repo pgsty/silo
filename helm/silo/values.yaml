@@ -7,6 +7,25 @@ nameOverride: ""
 ##
 fullnameOverride: ""
 
+## Labels that select the Silo server pods in the workload, Service,
+## PodDisruptionBudget and network policy selectors, in place of `app` and
+## `release`. The pods keep `app` and `release` too.
+##
+selectorLabels: {}
+
+## Name of the headless Service of a distributed release, also used as the
+## StatefulSet serviceName and in the server endpoints. The default is
+## `<fullname>-svc`.
+##
+headlessServiceName: ""
+
+## enableServiceLinks of the Silo server pods. Null keeps the Kubernetes default.
+## Service links add a <SERVICE>_* variable set for each Service of the
+## namespace, and distributed servers require the same MINIO_* variables on
+## every peer.
+##
+enableServiceLinks: ~
+
 ## Set the Kubernetes cluster domain where Silo is running.
 ##
 clusterDomain: cluster.local
@@ -150,6 +169,11 @@ persistence:
   enabled: true
   annotations: {}
 
+  ## Name and labels of the StatefulSet volumeClaimTemplates. With
+  ## drivesPerNode > 1 each drive is `<claimTemplateName>-<index>`.
+  claimTemplateName: export
+  claimTemplateLabels: {}
+
   ## A manually managed Persistent Volume and Claim
   ## Requires persistence.enabled: true
   ## If defined, PVC must be created manually before volume will be bound
@@ -198,6 +222,12 @@ service:
   ## ref http://kubernetes.io/docs/tasks/access-application-cluster/create-external-load-balancer/#preserving-the-client-source-ip
   ##
   externalTrafficPolicy: Cluster
+
+  ## service.internalTrafficPolicy of the Silo Service. Empty keeps the
+  ## Kubernetes default (Cluster). Local sends in-cluster clients to the Silo
+  ## pod on their own node.
+  ##
+  internalTrafficPolicy: ""
 
 ## Configure Ingress based on the documentation here: https://kubernetes.io/docs/concepts/services-networking/ingress/
 ##

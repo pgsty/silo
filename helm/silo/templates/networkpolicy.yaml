@@ -14,8 +14,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app: {{ template "silo.name" . }}
-      release: {{ .Release.Name }}
+      {{- include "silo.selectorLabels" . | nindent 6 }}
   ingress:
     - ports:
         - port: {{ .Values.minioAPIPort }}
@@ -26,8 +25,7 @@ spec:
       from:
         - podSelector:
             matchLabels:
-              app: {{ template "silo.name" . }}
-              release: {{ .Release.Name }}
+              {{- include "silo.selectorLabels" . | nindent 14 }}
         - podSelector:
             matchLabels:
               app: {{ template "silo.name" . }}-job

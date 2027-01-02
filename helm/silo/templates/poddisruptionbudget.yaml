@@ -16,5 +16,9 @@ spec:
   maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
   selector:
     matchLabels:
+      {{- if .Values.selectorLabels }}
+      {{- include "silo.selectorLabels" . | nindent 6 }}
+      {{- else }}
       app: {{ template "silo.name" . }}
+      {{- end }}
 {{- end }}

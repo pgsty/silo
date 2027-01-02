@@ -25,6 +25,35 @@ If release name contains chart name it will be used as a full name.
 {{- end -}}
 
 {{/*
+Labels that select the Silo server pods. selectorLabels replaces the default
+app and release pair.
+*/}}
+{{- define "silo.selectorLabels" -}}
+  {{- if .Values.selectorLabels -}}
+    {{- toYaml .Values.selectorLabels -}}
+  {{- else -}}
+app: {{ template "silo.name" . }}
+release: {{ .Release.Name }}
+  {{- end -}}
+{{- end -}}
+
+{{/*
+Labels of the Silo server pod template: the app and release pair plus the
+selector labels.
+*/}}
+{{- define "silo.podSelectorLabels" -}}
+  {{- $labels := dict "app" (include "silo.name" .) "release" .Release.Name -}}
+  {{- toYaml (merge (deepCopy (.Values.selectorLabels | default dict)) $labels) -}}
+{{- end -}}
+
+{{/*
+Name of the headless Service of a distributed StatefulSet.
+*/}}
+{{- define "silo.headlessServiceName" -}}
+  {{- .Values.headlessServiceName | default (printf "%s-svc" (include "silo.fullname" .)) -}}
+{{- end -}}
+
+{{/*
 Create chart name and version as used by the chart label.
 */}}
 {{- define "silo.chart" -}}
