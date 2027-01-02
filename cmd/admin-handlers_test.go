@@ -27,7 +27,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -523,6 +525,79 @@ func TestExtractHealInitParamsLocking(t *testing.T) {
 		if got.hs != want {
 			t.Errorf("NoLock=%t: got %+v, want %+v", noLock, got.hs, want)
 		}
+	}
+}
+
+func TestHealHandlerEscapedPrefix(t *testing.T) {
+	bed, err := prepareAdminErasureTestBed(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bed.TearDown()
+	startTestBackgroundHeal(t, bed.objLayer.(*erasureServerPools))
+	const bucket = "heal-escaped-prefix"
+	if err = bed.objLayer.MakeBucket(t.Context(), bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range []string{"my folder/a+b", "my folder/c", "café/menu", "plain/d"} {
+		if _, err = bed.objLayer.PutObject(t.Context(), bucket, object, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	router := mux.NewRouter().SkipClean(true).UseEncodedPath()
+	registerAdminRouter(router, true)
+	heal := func(t *testing.T, path string, query url.Values, body string, v any) {
+		t.Helper()
+		req, err := buildAdminRequest(query, http.MethodPost, "/heal/"+bucket+"/"+path, int64(len(body)), strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = req.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("heal %s: HTTP %d: %s", path, rec.Code, rec.Body)
+		}
+		if err = json.Unmarshal(rec.Body.Bytes(), v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		path      string
+		recursive bool
+		want      []string
+	}{
+		{"my%20folder", true, []string{"my folder/a+b", "my folder/c"}},
+		{"my%20folder/a+b", false, []string{"my folder/a+b"}},
+		{"caf%C3%A9/", true, []string{"café/menu"}},
+		{"plain/d", false, []string{"plain/d"}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var start madmin.HealStartSuccess
+			heal(t, tc.path, nil, fmt.Sprintf(`{"recursive":%t,"dryRun":true}`, tc.recursive), &start)
+			var got []string
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				var status healSequenceStatus
+				heal(t, tc.path, url.Values{mgmtClientToken: {start.ClientToken}}, "", &status)
+				for _, item := range status.Items {
+					if item.Type == madmin.HealItemObject {
+						got = append(got, item.Object)
+					}
+				}
+				if status.Summary == healFinishedStatus {
+					break
+				}
+				if status.Summary == healStoppedStatus || time.Now().After(deadline) {
+					t.Fatalf("heal did not finish: %s %s", status.Summary, status.FailureDetail)
+				}
+			}
+			sort.Strings(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("heal visited %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

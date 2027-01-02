@@ -1239,7 +1239,12 @@ type healInitParams struct {
 // extractHealInitParams - Validates params for heal init API.
 func extractHealInitParams(vars map[string]string, qParams url.Values, r io.Reader) (hip healInitParams, err APIErrorCode) {
 	hip.bucket = vars[mgmtBucket]
-	hip.objPrefix = vars[mgmtPrefix]
+	objPrefix, uerr := unescapePath(vars[mgmtPrefix])
+	if uerr != nil {
+		err = ErrInvalidObjectName
+		return hip, err
+	}
+	hip.objPrefix = objPrefix
 
 	if hip.bucket == "" {
 		if hip.objPrefix != "" {
