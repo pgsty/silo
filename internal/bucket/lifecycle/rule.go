@@ -196,6 +196,7 @@ func (r Rule) CloneNonTransition() Rule {
 		Filter:                         r.Filter,
 		Prefix:                         r.Prefix,
 		Expiration:                     r.Expiration,
+		DelMarkerExpiration:            r.DelMarkerExpiration,
 		AbortIncompleteMultipartUpload: r.AbortIncompleteMultipartUpload,
 		NoncurrentVersionExpiration:    r.NoncurrentVersionExpiration,
 	}
