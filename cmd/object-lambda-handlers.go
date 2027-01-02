@@ -66,6 +66,9 @@ var getLambdaEventData = func(bucket, object string, cred auth.Credentials, r *h
 	}
 
 	reqParams := url.Values{}
+	if versionID := r.Form.Get(xhttp.VersionID); versionID != "" {
+		reqParams.Set(xhttp.VersionID, versionID)
+	}
 	if partNumberStr := r.Form.Get("partNumber"); partNumberStr != "" {
 		reqParams.Set("partNumber", partNumberStr)
 	}

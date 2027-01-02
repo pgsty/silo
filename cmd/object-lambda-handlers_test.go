@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/minio/minio/internal/config/lambda"
 	levent "github.com/minio/minio/internal/config/lambda/event"
 	xhttp "github.com/minio/minio/internal/http"
+	xnet "github.com/pgsty/silo-pkg/v3/net"
 )
 
 func TestGetObjectLambdaHandler(t *testing.T) {
@@ -76,7 +78,63 @@ func TestGetObjectLambdaHandler(t *testing.T) {
 	}
 }
 
+func TestObjectLambdaInputVersion(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:                 t,
+		endpoints:         []string{"GetObject", "GetBucketLocation"},
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+		objAPITest: func(obj ObjectLayer, _, bucketName string, apiRouter http.Handler, credentials auth.Credentials, t *testing.T) {
+			server := httptest.NewServer(apiRouter)
+			defer server.Close()
+			endpoint, err := xnet.ParseHTTPURL(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func(previous *xnet.URL) { globalMinioEndpointURL = previous }(globalMinioEndpointURL)
+			globalMinioEndpointURL = endpoint
+
+			put := func(body string) string {
+				info, err := obj.PutObject(t.Context(), bucketName, "object", mustGetPutObjReader(t, strings.NewReader(body), int64(len(body)), "", ""), ObjectOptions{Versioned: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return info.VersionID
+			}
+			older := put("older")
+			put("latest")
+
+			for _, tc := range []struct{ query, want string }{
+				{"", "latest"},
+				{"?versionId=" + older, "older"},
+			} {
+				req := httptest.NewRequest(http.MethodGet, "/"+bucketName+"/object"+tc.query, nil)
+				if err := req.ParseForm(); err != nil {
+					t.Fatal(err)
+				}
+				event, err := getLambdaEventData(bucketName, "object", credentials, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := http.Get(event.GetObjectContext.InputS3URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode != http.StatusOK || string(body) != tc.want {
+					t.Errorf("GET object%s: the function reads %d %q, want %q", tc.query, resp.StatusCode, body, tc.want)
+				}
+			}
+		},
+	})
+}
+
 func runObjectLambdaTest(t *testing.T, lambdaStatus int, lambdaBody, contentType string, expectStatus int) {
+	eventData := getLambdaEventData
+	t.Cleanup(func() { getLambdaEventData = eventData })
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t,
 		objAPITest: func(obj ObjectLayer, instanceType, bucketName string, apiRouter http.Handler, credentials auth.Credentials, t *testing.T) {
