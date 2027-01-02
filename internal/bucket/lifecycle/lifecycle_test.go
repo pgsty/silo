@@ -1066,6 +1066,25 @@ func TestSetPredictionHeaders(t *testing.T) {
 	}
 }
 
+func TestSetPredictionHeadersTransitionFirst(t *testing.T) {
+	lc := Lifecycle{Rules: []Rule{{
+		ID:         "archive",
+		Status:     Enabled,
+		Transition: Transition{Days: 45, StorageClass: "TIER-1", set: true},
+		Expiration: Expiration{Days: 365, set: true},
+	}}}
+	w := httptest.NewRecorder()
+	lc.SetPredictionHeaders(w, ObjectOpts{Name: "obj", IsLatest: true, ModTime: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)})
+	for header, want := range map[string]string{
+		xhttp.MinIOTransition: `transition-date="Tue, 16 Feb 2027 00:00:00 GMT", rule-id="archive"`,
+		xhttp.AmzExpiration:   `expiry-date="Sun, 02 Jan 2028 00:00:00 GMT", rule-id="archive"`,
+	} {
+		if got := w.Header()[header]; len(got) != 1 || got[0] != want {
+			t.Errorf("%s is %q, want %q", header, got, want)
+		}
+	}
+}
+
 func TestTransitionTier(t *testing.T) {
 	lc := Lifecycle{
 		Rules: []Rule{
