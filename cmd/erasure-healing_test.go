@@ -1767,3 +1767,91 @@ func TestHealLastDataShard(t *testing.T) {
 		})
 	}
 }
+
+func TestReadRepairsCorruptPart(t *testing.T) {
+	ctx := t.Context()
+	setTestStandardParity(t, 2)
+	obj, dirs, err := prepareErasure(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { removeRoots(dirs) })
+	z := obj.(*erasureServerPools)
+
+	seq := newBgHealSequence()
+	t.Cleanup(seq.cancelCtx)
+	state := globalBackgroundHealState
+	state.Lock()
+	previousSequences := state.healSeqMap
+	state.healSeqMap = map[string]*healSequence{"test": seq}
+	state.Unlock()
+	previousRoutine := globalBackgroundHealRoutine
+	globalBackgroundHealRoutine = &healRoutine{tasks: make(chan healTask)}
+	t.Cleanup(func() {
+		globalBackgroundHealRoutine = previousRoutine
+		state.Lock()
+		state.healSeqMap = previousSequences
+		state.Unlock()
+	})
+	go globalBackgroundHealRoutine.AddWorker(ctx, z, seq)
+
+	const bucket, object = "read-repair", "object"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("silo"), humanize.MiByte)
+	if _, err := z.PutObject(ctx, bucket, object, mustGetPutObjReader(t, bytes.NewReader(data), int64(len(data)), "", ""), ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	disk := shuffleDisks(z.serverPools[0].getHashedSet(object).getDisks(), hashOrder(pathJoin(bucket, object), len(dirs)))[0]
+	fi, err := disk.ReadVersion(ctx, "", bucket, object, "", ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Erasure.Index != 1 || fi.InlineData() {
+		t.Fatalf("shard %d, inline %v, want the first data shard in a part file", fi.Erasure.Index, fi.InlineData())
+	}
+	part := path.Join(disk.Endpoint().Path, bucket, object, fi.DataDir, "part.1")
+	want, err := os.ReadFile(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Clone(want)
+	corrupt[len(corrupt)/2] ^= 0xff
+	if err := os.WriteFile(part, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mrf := newMRFState()
+	hook := func(op PartialOperation) {
+		if op.Bucket == bucket && op.Object == object {
+			mrf.opCh <- op
+		}
+	}
+	previousHook := mrfPartialOpHook.Swap(&hook)
+	t.Cleanup(func() { mrfPartialOpHook.Store(previousHook) })
+	gr, err := z.GetObjectNInfo(ctx, bucket, object, nil, nil, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(gr)
+	gr.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read of an object with one corrupt part: %d bytes, %v", len(got), err)
+	}
+	mrfPartialOpHook.Store(previousHook)
+	close(mrf.opCh)
+	if len(mrf.opCh) != 1 {
+		t.Fatalf("the read queued %d repairs, want 1", len(mrf.opCh))
+	}
+
+	mrf.healRoutine(z)
+	repaired, err := os.ReadFile(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(repaired, want) {
+		t.Error("the repair queued by the read left the corrupt part on the drive")
+	}
+}
