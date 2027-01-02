@@ -815,6 +815,7 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 
 	var (
 		prevObj       ObjectInfo
+		unmatchedObj  string
 		matchedFilter BatchJobExpireFilter
 		versionsCount int
 		toDel         []expireObjInfo
@@ -882,6 +883,7 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 					break
 				}
 				if match == nil {
+					unmatchedObj = result.Item.Name
 					continue
 				}
 
@@ -906,6 +908,8 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 					continue // including latest version in toDel suffices, skipping other versions
 				}
 				versionsCount++
+			} else if unmatchedObj == result.Item.Name {
+				continue
 			} else {
 				// switch the object
 				pushToExpire()

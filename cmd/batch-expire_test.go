@@ -23,12 +23,15 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/minio/minio/internal/bucket/replication"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/kms"
+	"github.com/minio/minio/internal/logger"
+	"github.com/minio/minio/internal/logger/target/testlogger"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -273,5 +276,33 @@ func TestBatchExpireInvalidSizeStopsRuleSelection(t *testing.T) {
 		if rule, err := job.matchRule(t.Context(), nil, obj, time.Now()); rule != nil || err == nil {
 			t.Fatalf("actual size %q: rule=%v, error=%v", actual, rule, err)
 		}
+	}
+}
+
+type expireLogCapture struct {
+	testing.TB
+	lines atomic.Int32
+}
+
+func (c *expireLogCapture) Logf(format string, args ...any) {
+	if strings.Contains(fmt.Sprintf(format, args...), "no latest version found") {
+		c.lines.Add(1)
+	}
+}
+
+func TestBatchExpireUnmatchedVersionsLog(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	f.putVersions(t, "kept")
+	capture := &expireLogCapture{TB: t}
+	defer testlogger.T.SetLogTB(capture)()
+	disabled := logger.DisableLog.Swap(false)
+	defer logger.DisableLog.Store(disabled)
+	job := BatchJobRequest{
+		ID: "expire-unmatched" + getKeySeparator() + "0", Started: UTCNow(), Submitter: batchRootSubmitter(t),
+		Expire: &BatchJobExpire{Bucket: f.bucket, Rules: []BatchJobExpireFilter{{Type: BatchJobExpireObject, Name: "*.tmp"}}},
+	}
+	mustIAM(t, job.Expire.Start(f.ctx, f.obj, job))
+	if lines := capture.lines.Load(); lines != 0 {
+		t.Errorf("the job logged %d older versions of an object that no rule matches", lines)
 	}
 }
