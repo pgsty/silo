@@ -23,12 +23,14 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/minio/minio/internal/bucket/lifecycle"
+	"github.com/minio/minio/internal/bucket/replication"
 )
 
 func TestListObjectsVersionedFolders(t *testing.T) {
@@ -2056,4 +2058,108 @@ func testListObjectsWithILM(obj ObjectLayer, instanceType string, t1 TestErrHand
 			}
 		}
 	}
+}
+
+func TestListObjectsPendingPurge(t *testing.T) {
+	ExecObjectLayerTest(t, testListObjectsPendingPurge)
+}
+
+func testListObjectsPendingPurge(obj ObjectLayer, instanceType string, t1 TestErrHandler) {
+	t, _ := t1.(*testing.T)
+	const bucket = "test-list-pending-purge"
+	if err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(name string, mtime time.Time) ObjectInfo {
+		t.Helper()
+		oi, err := obj.PutObject(t.Context(), bucket, name, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{Versioned: true, MTime: mtime})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return oi
+	}
+	for _, name := range []string{"a", "c0", "c1", "c2", "e"} {
+		put(name, UTCNow())
+	}
+	for i := range 6 {
+		oi := put(fmt.Sprintf("b%d", i), UTCNow())
+		if _, err := obj.DeleteObject(t.Context(), bucket, oi.Name, ObjectOptions{
+			Versioned: true,
+			VersionID: oi.VersionID,
+			DeleteReplication: ReplicationState{
+				VersionPurgeStatusInternal: "arn1=PENDING;",
+				PurgeTargets:               map[string]VersionPurgeStatusType{"arn1": replication.VersionPurgePending},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type page struct {
+		objects               []ObjectInfo
+		truncated             bool
+		marker, versionMarker string
+	}
+	check := func(name string, want []string, list func(from page, delimiter string, maxKeys int) (page, error)) {
+		for _, delimiter := range []string{"", SlashSeparator} {
+			for _, maxKeys := range []int{1, 2, 3, 100} {
+				t.Run(fmt.Sprintf("%s/%s/%q/%d", instanceType, name, delimiter, maxKeys), func(t *testing.T) {
+					var got []string
+					var p page
+					for range 10 {
+						var err error
+						if p, err = list(p, delimiter, maxKeys); err != nil {
+							t.Fatal(err)
+						}
+						got = append(got, objInfoNames(p.objects)...)
+						if len(p.objects) == 0 || !p.truncated {
+							break
+						}
+					}
+					if p.truncated || !slices.Equal(got, want) {
+						t.Fatalf("listed %q, truncated %t, want %q", got, p.truncated, want)
+					}
+				})
+			}
+		}
+	}
+	v1 := func(from page, delimiter string, maxKeys int) (page, error) {
+		l, err := obj.ListObjects(t.Context(), bucket, "", from.marker, delimiter, maxKeys)
+		return page{l.Objects, l.IsTruncated, l.NextMarker, ""}, err
+	}
+	v2 := func(from page, delimiter string, maxKeys int) (page, error) {
+		l, err := obj.ListObjectsV2(t.Context(), bucket, "", from.marker, delimiter, maxKeys, false, "")
+		return page{l.Objects, l.IsTruncated, l.NextContinuationToken, ""}, err
+	}
+	versions := func(from page, delimiter string, maxKeys int) (page, error) {
+		l, err := obj.ListObjectVersions(t.Context(), bucket, "", from.marker, from.versionMarker, delimiter, maxKeys)
+		return page{l.Objects, l.IsTruncated, l.NextMarker, l.NextVersionIDMarker}, err
+	}
+	check("v1", []string{"a", "c0", "c1", "c2", "e"}, v1)
+	check("v2", []string{"a", "c0", "c1", "c2", "e"}, v2)
+	check("versions", []string{"a", "c0", "c1", "c2", "e"}, versions)
+
+	l, err := obj.ListObjectsV2(t.Context(), bucket, "b", "", "", 2, false, "")
+	if err != nil || l.IsTruncated || len(l.Objects) != 0 {
+		t.Fatalf("prefix without visible objects: listed %q, truncated %t (%v)", objInfoNames(l.Objects), l.IsTruncated, err)
+	}
+
+	put("d", UTCNow().AddDate(0, 0, -7))
+	lc, err := lifecycle.ParseLifecycleConfig(strings.NewReader("<LifecycleConfiguration><Rule><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := globalBucketMetadataSys.Get(bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata.lifecycleConfig = lc
+	globalBucketMetadataSys.Set(bucket, metadata)
+	defer globalBucketMetadataSys.Remove(bucket)
+	prev := globalExpiryState
+	globalExpiryState = &expiryState{}
+	defer func() { globalExpiryState = prev }()
+	check("v1-lifecycle", []string{"a", "c0", "c1", "c2", "d", "e"}, v1)
+	check("v2-lifecycle", []string{"a", "c0", "c1", "c2", "e"}, v2)
+	check("versions-lifecycle", []string{"a", "c0", "c1", "c2", "d", "e"}, versions)
 }
