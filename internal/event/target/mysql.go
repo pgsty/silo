@@ -207,13 +207,17 @@ func (target *MySQLTarget) Save(eventData event.Event) error {
 // send - sends an event to the mysql.
 func (target *MySQLTarget) send(eventData event.Event) error {
 	if target.args.Format == event.NamespaceFormat {
+		if eventData.EventName == event.ObjectRemovedNoOP {
+			return nil
+		}
+
 		objectName, err := url.QueryUnescape(eventData.S3.Object.Key)
 		if err != nil {
 			return err
 		}
 		key := eventData.S3.Bucket.Name + "/" + objectName
 
-		if eventData.EventName == event.ObjectRemovedDelete {
+		if removesObject(eventData.EventName) {
 			_, err = target.deleteStmt.Exec(key)
 		} else {
 			var data []byte
