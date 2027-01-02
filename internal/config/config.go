@@ -27,6 +27,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7/pkg/set"
@@ -919,11 +921,9 @@ func GetSubSys(s string) (subSys string, inputs []string, tgt string, e error) {
 func kvFields(input string, keys []string) []string {
 	valueIndexes := make([]int, 0, len(keys))
 	for _, key := range keys {
-		loc := regexp.MustCompile(`(^|\s)` + regexp.QuoteMeta(key+KvSeparator)).FindStringIndex(input)
-		if loc == nil {
-			continue
+		if i := keyIndex(input, key+KvSeparator); i != -1 {
+			valueIndexes = append(valueIndexes, i)
 		}
-		valueIndexes = append(valueIndexes, loc[0])
 	}
 
 	sort.Ints(valueIndexes)
@@ -937,6 +937,20 @@ func kvFields(input string, keys []string) []string {
 		}
 	}
 	return fields
+}
+
+func keyIndex(input, key string) int {
+	for from := 0; ; {
+		i := strings.Index(input[from:], key)
+		if i == -1 {
+			return -1
+		}
+		from += i
+		if r, _ := utf8.DecodeLastRuneInString(input[:from]); from == 0 || unicode.IsSpace(r) {
+			return from
+		}
+		from += len(key)
+	}
 }
 
 // SetKVS - set specific key values per sub-system.

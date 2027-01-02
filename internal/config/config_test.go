@@ -104,6 +104,16 @@ func TestKVFields(t *testing.T) {
 			},
 		},
 		{
+			input: "cors_allow_origin=*\u00a0requests_max=100\u2003disable_odirect=on\vodirect=off",
+			keys:  []string{"cors_allow_origin", "disable_odirect", "odirect", "requests_max"},
+			expectedFields: map[string]struct{}{
+				`cors_allow_origin=*`: {},
+				`requests_max=100`:    {},
+				`disable_odirect=on`:  {},
+				`odirect=off`:         {},
+			},
+		},
+		{
 			input: `endpoint=https://example.com/hook?auth_token=abc queue_limit=10 auth_token=def`,
 			keys:  []string{"endpoint", "auth_token", "queue_limit"},
 			expectedFields: map[string]struct{}{
