@@ -178,6 +178,67 @@ func TestBatchPullS3SourceMetadata(t *testing.T) {
 	}
 }
 
+func TestBatchPullS3SourceChangedWhileReadingTags(t *testing.T) {
+	for _, versioned := range []bool{false, true} {
+		for _, filtered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("versioned=%t/filtered=%t", versioned, filtered), func(t *testing.T) {
+				f := newBatchAuthzFixture(t)
+				var overwritten atomic.Bool
+				modified := UTCNow().Add(-time.Hour)
+				remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					q := r.URL.Query()
+					color, team, version, at := "green", "web", "v1", modified
+					if overwritten.Load() {
+						color, team, version, at = "blue", "app", "v2", modified.Add(time.Minute)
+					}
+					switch {
+					case q.Has("location"):
+						io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+					case q.Has("list-type"):
+						io.WriteString(w, "<ListBucketResult><Contents><Key>one</Key><ETag>etag</ETag><Size>1</Size></Contents></ListBucketResult>")
+					case q.Has("versionId"):
+						w.WriteHeader(http.StatusForbidden)
+					case q.Has("tagging"):
+						fmt.Fprintf(w, "<Tagging><TagSet><Tag><Key>kind</Key><Value>page</Value></Tag><Tag><Key>team</Key><Value>%s</Value></Tag></TagSet></Tagging>", team)
+						overwritten.Store(true)
+					default:
+						if versioned {
+							w.Header().Set("X-Amz-Version-Id", version)
+						}
+						w.Header().Set("ETag", `"etag"`)
+						w.Header().Set("Last-Modified", at.Format(http.TimeFormat))
+						w.Header().Set("Content-Length", "1")
+						w.Header().Set("X-Amz-Meta-Color", color)
+						w.Header().Set("X-Amz-Tagging-Count", "2")
+						io.WriteString(w, "x")
+						if r.Method == http.MethodHead {
+							overwritten.Store(true)
+						}
+					}
+				}))
+				defer remote.Close()
+				pull := batchPullJob(f.bucket)
+				pull.Source.Type, pull.Source.Endpoint, pull.Source.Path = BatchJobReplicateResourceS3, remote.URL, "on"
+				pull.Source.Creds = BatchJobReplicateCredentials{AccessKey: "ak", SecretKey: "sk"}
+				pull.Flags.Retry = BatchJobRetry{Attempts: 3, Delay: time.Millisecond}
+				if filtered {
+					pull.Flags.Filter.Tags = []BatchJobKV{{Key: "kind", Value: "page"}}
+				}
+				job := BatchJobRequest{
+					ID: "replicate-changed" + getKeySeparator() + "0", Started: UTCNow(),
+					Submitter: batchRootSubmitter(t), Replicate: &pull,
+				}
+				mustIAM(t, pull.StartFromSource(f.ctx, f.obj, job))
+				info, err := f.obj.GetObjectInfo(f.ctx, f.bucket, "one", ObjectOptions{})
+				mustIAM(t, err)
+				if color := info.UserDefined["X-Amz-Meta-Color"]; color != "blue" || info.UserTags != "kind=page&team=app" {
+					t.Errorf("copied metadata %q of one version with tags %q of another", color, info.UserTags)
+				}
+			})
+		}
+	}
+}
+
 func TestBatchReplicationRemoteListingDenied(t *testing.T) {
 	fixture := newBatchAuthzFixture(t)
 	previousTransport := remoteInstanceTransport

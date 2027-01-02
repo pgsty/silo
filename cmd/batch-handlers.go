@@ -947,10 +947,17 @@ func (r *BatchJobReplicateV1) readSourceMetadata(ctx context.Context, c *minio.C
 	info := toObjectInfo(r.Source.Bucket, oi.Name, stat)
 	maps.Copy(oi.UserDefined, info.UserDefined)
 	oi.Expires = info.Expires
-	if oi.UserTags == "" && stat.UserTagCount > 0 {
+	if stat.UserTagCount > 0 {
 		tags, err := c.GetObjectTagging(ctx, r.Source.Bucket, oi.Name, minio.GetObjectTaggingOptions{})
 		if err != nil {
 			return ErrorRespToObjectError(err, r.Source.Bucket, oi.Name)
+		}
+		after, err := c.StatObject(ctx, r.Source.Bucket, oi.Name, minio.StatObjectOptions{})
+		if err != nil {
+			return ErrorRespToObjectError(err, r.Source.Bucket, oi.Name)
+		}
+		if after.VersionID != stat.VersionID || !after.LastModified.Equal(stat.LastModified) {
+			return PreConditionFailed{}
 		}
 		oi.UserTags = tags.String()
 	}
