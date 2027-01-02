@@ -4750,6 +4750,9 @@ func (c *SiteReplicationSys) healBucketILMExpiry(ctx context.Context, objAPI Obj
 			latestExpLCConfig = ss.meta.ExpiryLCConfig
 		}
 	}
+	if lastUpdate.IsZero() {
+		return nil
+	}
 	latestPeerName = info.Sites[latestID].Name
 	var err error
 	if latestExpLCConfig != nil {
