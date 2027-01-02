@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -367,6 +368,115 @@ func TestPoolsBulkDeleteNullBeforeMarker(t *testing.T) {
 				t.Errorf("UUID history changed: %q", body)
 			}
 		})
+	}
+}
+
+func TestPoolsBulkDeleteCreatesOneMarker(t *testing.T) {
+	for _, n := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("pools=%d", n), func(t *testing.T) {
+			z, bucket := bulkDeletePools(t, n)
+			ctx := t.Context()
+			base := UTCNow().Add(-time.Hour)
+			for p := range n {
+				opts := ObjectOptions{Versioned: true, MTime: base.Add(time.Duration(p) * time.Minute)}
+				putConsistencyObject(t, z, bucket, "split", p, fmt.Sprintf("version %d", p), opts)
+				putConsistencyObject(t, z, bucket, "suspended", p, "null", ObjectOptions{MTime: opts.MTime})
+			}
+			putConsistencyObject(t, z, bucket, "last pool", n-1, "only version", ObjectOptions{Versioned: true, MTime: base})
+			markers := func(object string) (ids []string) {
+				for _, pool := range z.serverPools {
+					if oi, _ := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); oi.DeleteMarker {
+						ids = append(ids, oi.VersionID)
+					}
+				}
+				return ids
+			}
+
+			objects := []ObjectToDelete{
+				{ObjectV: ObjectV{ObjectName: "split"}},
+				{ObjectV: ObjectV{ObjectName: "missing"}},
+				{ObjectV: ObjectV{ObjectName: "last pool"}},
+			}
+			deleted, errs := z.DeleteObjects(ctx, bucket, objects, ObjectOptions{Versioned: true})
+			if errs[0] != nil || !isErrObjectNotFound(errs[1]) || errs[2] != nil {
+				t.Fatalf("bulk delete: %v", errs)
+			}
+			for i, want := range []string{fmt.Sprintf("version %d", n-1), "", "only version"} {
+				if want == "" {
+					continue
+				}
+				object, marker := objects[i].ObjectName, deleted[i].DeleteMarkerVersionID
+				if ids := markers(object); len(ids) != 1 || ids[0] != marker {
+					t.Errorf("%s: delete markers %v, want only the returned %s", object, ids, marker)
+				}
+				if _, err := z.DeleteObject(ctx, bucket, object, ObjectOptions{Versioned: true, VersionID: marker}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); err != nil {
+					t.Errorf("%s: not readable after its delete marker was removed: %v", object, err)
+				} else if got := bulkDeleteBody(t, z, bucket, object, ""); got != want {
+					t.Errorf("%s: got %q, want %q", object, got, want)
+				}
+			}
+
+			_, errs = z.DeleteObjects(ctx, bucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: "suspended"}}}, ObjectOptions{VersionSuspended: true})
+			if errs[0] != nil {
+				t.Fatal(errs[0])
+			}
+			if ids := markers("suspended"); len(ids) != n {
+				t.Errorf("null markers replaced the null version in %d of %d pools", len(ids), n)
+			}
+		})
+	}
+}
+
+func TestPoolsBulkDeleteMarksLegacyObject(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		for _, suspended := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pools=%d/suspended=%t", n, suspended), func(t *testing.T) {
+				z, bucket := bulkDeletePools(t, n)
+				ctx := t.Context()
+				const object = "parent/legacy"
+				base := UTCNow().Add(-time.Hour)
+				putConsistencyObject(t, z, bucket, object, 0, "old format", ObjectOptions{MTime: base})
+				for _, d := range z.serverPools[0].getHashedSet(object).getDisks() {
+					fi, err := d.ReadVersion(ctx, "", bucket, object, "", ReadOptions{ReadData: true})
+					mustIAM(t, err)
+					meta, err := json.Marshal(xlMetaV1Object{
+						Version: xlMetaVersion101, Format: xlMetaFormat,
+						Stat:    StatInfo{Size: fi.Size, ModTime: fi.ModTime},
+						Erasure: fi.Erasure, Meta: fi.Metadata, Parts: fi.Parts,
+					})
+					mustIAM(t, err)
+					mustIAM(t, d.Delete(ctx, bucket, pathJoin(object, xlStorageFormatFile), DeleteOptions{}))
+					mustIAM(t, d.WriteAll(ctx, bucket, pathJoin(object, xlStorageFormatFileV1), meta))
+					mustIAM(t, d.WriteAll(ctx, bucket, pathJoin(object, "part.1"), fi.Data))
+					xl := d.(*xlStorageDiskIDCheck).storage
+					xl.Lock()
+					xl.formatLegacy = true
+					xl.Unlock()
+				}
+				if oi, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); err != nil || !oi.Legacy {
+					t.Fatalf("legacy=%t, %v", oi.Legacy, err)
+				}
+				if n > 1 {
+					putConsistencyObject(t, z, bucket, object, n-1, "live", ObjectOptions{Versioned: true, MTime: base.Add(time.Minute)})
+				}
+
+				deleted, errs := z.DeleteObjects(ctx, bucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: object}}}, ObjectOptions{Versioned: !suspended, VersionSuspended: suspended})
+				mustIAM(t, errs[0])
+				want := deleted[0].DeleteMarkerVersionID
+				for p, pool := range z.serverPools {
+					oi, err := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{})
+					if marked := p == 0 || suspended; marked != oi.DeleteMarker || marked && oi.VersionID != want {
+						t.Errorf("pool %d: delete marker %t, version %q, %v; the response has %q", p, oi.DeleteMarker, oi.VersionID, err, want)
+					}
+				}
+				if oi, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) || !oi.DeleteMarker {
+					t.Errorf("the deleted object is still there: version %q, %v", oi.VersionID, err)
+				}
+			})
+		}
 	}
 }
 

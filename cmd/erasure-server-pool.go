@@ -2101,40 +2101,38 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 		}
 	}
 
-	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
-	dErrsByPool := make([][]error, len(z.serverPools))
-
-	if len(batch) > 0 {
-		eg := errgroup.WithNErrs(len(z.serverPools)).WithConcurrency(len(z.serverPools))
-		for i, pool := range z.serverPools {
-			pool := pool
-			eg.Go(func() error {
-				dObjectsByPool[i], dErrsByPool[i] = pool.DeleteObjects(ctx, bucket, batch, opts)
-				return nil
-			}, i)
-		}
-		eg.Wait() // wait to check all the pools.
-	}
-
-	for j := range batch {
-		i := j
-		if batchIdx != nil {
-			i = batchIdx[j]
-		}
-		// Iterate over pools
-		for pool := range z.serverPools {
-			if dErrsByPool[pool][j] == nil && dObjectsByPool[pool][j].found {
-				// A fast exit when the object is found and removed
-				dobjects[i] = dObjectsByPool[pool][j]
-				derrs[i] = nil
-				break
+	found := make([]bool, len(batch))
+	for _, pool := range z.serverPools {
+		pending := make([]ObjectToDelete, 0, len(batch))
+		pendingIdx := make([]int, 0, len(batch))
+		for j, obj := range batch {
+			if found[j] {
+				versioned := opts.Versioned
+				if opts.PrefixEnabledFn != nil {
+					versioned = opts.PrefixEnabledFn(obj.ObjectName)
+				}
+				if versioned {
+					continue
+				}
 			}
-			if derrs[i] == nil {
-				// No error related to this object is found, assign this pool result
-				// whether it is nil because there is no object found or because of
-				// some other errors such erasure quorum errors.
-				dobjects[i] = dObjectsByPool[pool][j]
-				derrs[i] = dErrsByPool[pool][j]
+			pending = append(pending, obj)
+			pendingIdx = append(pendingIdx, j)
+		}
+		if len(pending) == 0 {
+			break
+		}
+		deleted, errs := pool.DeleteObjects(ctx, bucket, pending, opts)
+		for k, j := range pendingIdx {
+			if found[j] {
+				continue
+			}
+			i := j
+			if batchIdx != nil {
+				i = batchIdx[j]
+			}
+			found[j] = errs[k] == nil && deleted[k].found
+			if found[j] || derrs[i] == nil {
+				dobjects[i], derrs[i] = deleted[k], errs[k]
 			}
 		}
 	}
