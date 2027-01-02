@@ -1160,7 +1160,13 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	if legacyJSON {
 		// Delete the meta file, if there are no more versions the
 		// top level parent is automatically removed.
-		return s.deleteLegacyObject(ctx, volumeDir, path, buf)
+		if err := s.deleteLegacyObject(ctx, volumeDir, path, buf); err != nil {
+			return err
+		}
+		if i := slices.IndexFunc(fis, func(fi FileInfo) bool { return fi.Deleted }); i != -1 {
+			return s.writeMetadata(ctx, "", volume, path, fis[i])
+		}
+		return nil
 	}
 
 	var xlMeta xlMetaV2

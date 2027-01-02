@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -426,6 +427,56 @@ func TestPoolsBulkDeleteCreatesOneMarker(t *testing.T) {
 				t.Errorf("null markers replaced the null version in %d of %d pools", len(ids), n)
 			}
 		})
+	}
+}
+
+func TestPoolsBulkDeleteMarksLegacyObject(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		for _, suspended := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pools=%d/suspended=%t", n, suspended), func(t *testing.T) {
+				z, bucket := bulkDeletePools(t, n)
+				ctx := t.Context()
+				const object = "parent/legacy"
+				base := UTCNow().Add(-time.Hour)
+				putConsistencyObject(t, z, bucket, object, 0, "old format", ObjectOptions{MTime: base})
+				for _, d := range z.serverPools[0].getHashedSet(object).getDisks() {
+					fi, err := d.ReadVersion(ctx, "", bucket, object, "", ReadOptions{ReadData: true})
+					mustIAM(t, err)
+					meta, err := json.Marshal(xlMetaV1Object{
+						Version: xlMetaVersion101, Format: xlMetaFormat,
+						Stat:    StatInfo{Size: fi.Size, ModTime: fi.ModTime},
+						Erasure: fi.Erasure, Meta: fi.Metadata, Parts: fi.Parts,
+					})
+					mustIAM(t, err)
+					mustIAM(t, d.Delete(ctx, bucket, pathJoin(object, xlStorageFormatFile), DeleteOptions{}))
+					mustIAM(t, d.WriteAll(ctx, bucket, pathJoin(object, xlStorageFormatFileV1), meta))
+					mustIAM(t, d.WriteAll(ctx, bucket, pathJoin(object, "part.1"), fi.Data))
+					xl := d.(*xlStorageDiskIDCheck).storage
+					xl.Lock()
+					xl.formatLegacy = true
+					xl.Unlock()
+				}
+				if oi, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); err != nil || !oi.Legacy {
+					t.Fatalf("legacy=%t, %v", oi.Legacy, err)
+				}
+				if n > 1 {
+					putConsistencyObject(t, z, bucket, object, n-1, "live", ObjectOptions{Versioned: true, MTime: base.Add(time.Minute)})
+				}
+
+				deleted, errs := z.DeleteObjects(ctx, bucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: object}}}, ObjectOptions{Versioned: !suspended, VersionSuspended: suspended})
+				mustIAM(t, errs[0])
+				want := deleted[0].DeleteMarkerVersionID
+				for p, pool := range z.serverPools {
+					oi, err := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{})
+					if marked := p == 0 || suspended; marked != oi.DeleteMarker || marked && oi.VersionID != want {
+						t.Errorf("pool %d: delete marker %t, version %q, %v; the response has %q", p, oi.DeleteMarker, oi.VersionID, err, want)
+					}
+				}
+				if oi, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) || !oi.DeleteMarker {
+					t.Errorf("the deleted object is still there: version %q, %v", oi.VersionID, err)
+				}
+			})
+		}
 	}
 }
 
