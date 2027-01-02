@@ -42,10 +42,9 @@ type HTTPConsoleLoggerSys struct {
 	failedMessages int64
 
 	sync.RWMutex
-	pubsub   *pubsub.PubSub[log.Info, madmin.LogMask]
-	console  *console.Target
-	nodeName string
-	logBuf   *ring.Ring
+	pubsub  *pubsub.PubSub[log.Info, madmin.LogMask]
+	console *console.Target
+	logBuf  *ring.Ring
 }
 
 // NewConsoleLogger - creates new HTTPConsoleLoggerSys with all nodes subscribed to
@@ -63,19 +62,15 @@ func (sys *HTTPConsoleLoggerSys) IsOnline(_ context.Context) bool {
 	return true
 }
 
-// SetNodeName - sets the node name if any after distributed setup has initialized
-func (sys *HTTPConsoleLoggerSys) SetNodeName(nodeName string) {
+func consoleNodeName() string {
 	if !globalIsDistErasure {
-		sys.nodeName = ""
-		return
+		return ""
 	}
-
 	host, err := xnet.ParseHost(globalLocalNodeName)
 	if err != nil {
-		logger.FatalIf(err, "Unable to start console logging subsystem")
+		return ""
 	}
-
-	sys.nodeName = host.Name
+	return host.Name
 }
 
 // HasLogListeners returns true if console log listeners are registered
@@ -185,9 +180,9 @@ func (sys *HTTPConsoleLoggerSys) Send(ctx context.Context, entry any) error {
 	var lg log.Info
 	switch e := entry.(type) {
 	case log.Entry:
-		lg = log.Info{Entry: e, NodeName: sys.nodeName}
+		lg = log.Info{Entry: e, NodeName: consoleNodeName()}
 	case string:
-		lg = log.Info{ConsoleMsg: e, NodeName: sys.nodeName}
+		lg = log.Info{ConsoleMsg: e, NodeName: consoleNodeName()}
 	}
 	atomic.AddInt64(&sys.totalMessages, 1)
 

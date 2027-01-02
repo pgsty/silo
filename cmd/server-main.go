@@ -781,9 +781,6 @@ func serverMain(ctx *cli.Context) {
 			globalConsoleSys = NewConsoleLogger(GlobalContext, os.Stderr)
 		}
 		logger.AddSystemTarget(GlobalContext, globalConsoleSys)
-
-		// Set node name, only set for distributed setup.
-		globalConsoleSys.SetNodeName(globalLocalNodeName)
 		if err != nil {
 			// We can only log here since we need globalConsoleSys initialized
 			logger.Fatal(err, "invalid --logrorate-dir option")
