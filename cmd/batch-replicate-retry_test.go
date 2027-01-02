@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,6 +128,56 @@ func (observer batchReplicationWriteObserver) PutObject(ctx context.Context, buc
 	return info, err
 }
 
+func TestBatchPullS3SourceMetadata(t *testing.T) {
+	const expires = "Wed, 01 Jan 2031 00:00:00 GMT"
+	for _, filtered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("filtered=%t", filtered), func(t *testing.T) {
+			f := newBatchAuthzFixture(t)
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch {
+				case q.Has("location"):
+					io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+				case q.Has("list-type"):
+					io.WriteString(w, "<ListBucketResult><Contents><Key>one</Key><ETag>etag</ETag><Size>1</Size></Contents></ListBucketResult>")
+				case q.Has("tagging"):
+					io.WriteString(w, "<Tagging><TagSet><Tag><Key>team</Key><Value>web</Value></Tag></TagSet></Tagging>")
+				default:
+					w.Header().Set("ETag", `"etag"`)
+					w.Header().Set("Last-Modified", UTCNow().Format(http.TimeFormat))
+					w.Header().Set("Content-Length", "1")
+					w.Header().Set("Content-Type", "text/css")
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("Expires", expires)
+					w.Header().Set("X-Amz-Meta-Color", "green")
+					w.Header().Set("X-Amz-Tagging-Count", "1")
+					io.WriteString(w, "x")
+				}
+			}))
+			defer remote.Close()
+			pull := batchPullJob(f.bucket)
+			pull.Source.Type, pull.Source.Endpoint, pull.Source.Path = BatchJobReplicateResourceS3, remote.URL, "on"
+			pull.Source.Creds = BatchJobReplicateCredentials{AccessKey: "ak", SecretKey: "sk"}
+			if filtered {
+				pull.Flags.Filter.Metadata = []BatchJobKV{{Key: "x-amz-meta-color", Value: "green"}}
+			}
+			job := BatchJobRequest{
+				ID: "replicate-metadata" + getKeySeparator() + "0", Started: UTCNow(),
+				Submitter: batchRootSubmitter(t), Replicate: &pull,
+			}
+			mustIAM(t, pull.StartFromSource(f.ctx, f.obj, job))
+			info, err := f.obj.GetObjectInfo(f.ctx, f.bucket, "one", ObjectOptions{})
+			mustIAM(t, err)
+			got := []string{info.ContentType, info.ContentEncoding, info.CacheControl, info.ExpiresStr(), info.UserDefined["X-Amz-Meta-Color"], info.UserTags}
+			want := []string{"text/css", "gzip", "no-cache", expires, "green", "team=web"}
+			if !slices.Equal(got, want) {
+				t.Errorf("copied metadata = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestBatchReplicationRemoteListingDenied(t *testing.T) {
 	fixture := newBatchAuthzFixture(t)
 	previousTransport := remoteInstanceTransport
@@ -188,7 +239,7 @@ func TestBatchReplicationRemoteListingPrefix(t *testing.T) {
 					io.WriteString(w, "<ListBucketResult/>")
 				case !tc.marker && q.Has("list-type"):
 					fmt.Fprintf(w, "<ListBucketResult><Contents><Key>%s</Key><ETag>etag</ETag><Size>1</Size></Contents></ListBucketResult>", key)
-				case !tc.refused && r.Method == http.MethodGet && r.URL.Path == "/remote/"+key:
+				case !tc.refused && r.URL.Path == "/remote/"+key:
 					w.Header().Set("ETag", `"etag"`)
 					w.Header().Set("Last-Modified", UTCNow().Format(http.TimeFormat))
 					io.WriteString(w, "x")
