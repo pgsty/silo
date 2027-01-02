@@ -17,10 +17,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	xldap "github.com/pgsty/silo-pkg/v3/ldap"
+	"github.com/pkg/sftp"
 	ftp "goftp.io/server/v2"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestFTPTraceRedactsPassword(t *testing.T) {
@@ -48,6 +51,50 @@ func TestFTPTraceRedactsPassword(t *testing.T) {
 			}
 			if bytes.Contains(data, []byte(password)) {
 				t.Error("serialized trace contains the password")
+			}
+		})
+	}
+}
+
+func TestFTPTraceRecordsErrors(t *testing.T) {
+	traces := make(chan madmin.TraceInfo, 1)
+	done := make(chan struct{})
+	defer close(done)
+	if err := globalTrace.Subscribe(madmin.TraceFTP, traces, done, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	ftpDrv := &ftpDriver{}
+	ctx := &ftp.Context{Sess: &ftp.Session{}}
+	sftpDrv := &sftpDriver{
+		endpoint:    "127.0.0.1:9000",
+		permissions: &ssh.Permissions{CriticalOptions: map[string]string{"AccessKey": "test-user", "SecretKey": "test-secret"}},
+	}
+	for _, test := range []struct {
+		name string
+		call func() error
+	}{
+		{"FTP download", func() error { _, _, err := ftpDrv.GetFile(ctx, "/", 0); return err }},
+		{"FTP upload", func() error { _, err := ftpDrv.PutFile(ctx, "/", nil, -1); return err }},
+		{"FTP delete", func() error { return ftpDrv.DeleteFile(ctx, "/") }},
+		{"FTP rmdir", func() error { return ftpDrv.DeleteDir(ctx, "/") }},
+		{"FTP mkdir", func() error { return ftpDrv.MakeDir(ctx, "/") }},
+		{"SFTP download", func() error { _, err := sftpDrv.Fileread(sftp.NewRequest("Get", "/bucket/object")); return err }},
+		{"SFTP rename", func() error { return sftpDrv.Filecmd(sftp.NewRequest("Rename", "/bucket/object")) }},
+		{"SFTP rmdir", func() error { return sftpDrv.Filecmd(sftp.NewRequest("Rmdir", "/")) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.call()
+			if err == nil || err.Error() == "" {
+				t.Fatalf("unexpected request error: %v", err)
+			}
+			select {
+			case trace := <-traces:
+				if trace.Error != err.Error() {
+					t.Errorf("trace error = %q, want %q", trace.Error, err)
+				}
+			default:
+				t.Fatal("request was not traced")
 			}
 		})
 	}

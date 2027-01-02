@@ -149,7 +149,7 @@ func (m *ftpMetrics) log(s *ftp.Context, paths ...string) func(sz int64, err err
 // Stat implements ftpDriver
 func (driver *ftpDriver) Stat(ctx *ftp.Context, objPath string) (fi os.FileInfo, err error) {
 	stopFn := globalFtpMetrics.log(ctx, objPath)
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	if objPath == SlashSeparator {
 		return &minioFileInfo{
@@ -207,7 +207,7 @@ func (driver *ftpDriver) Stat(ctx *ftp.Context, objPath string) (fi os.FileInfo,
 // ListDir implements ftpDriver
 func (driver *ftpDriver) ListDir(ctx *ftp.Context, objPath string, callback func(os.FileInfo) error) (err error) {
 	stopFn := globalFtpMetrics.log(ctx, objPath)
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	clnt, err := driver.getMinIOClient(ctx)
 	if err != nil {
@@ -313,7 +313,7 @@ type ftpLogin struct {
 
 func (driver *ftpDriver) CheckPasswd(c *ftp.Context, username, password string) (ok bool, err error) {
 	stopFn := globalFtpMetrics.log(c, username)
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	directory := ftpLoginDirectory{&globalIAMSys.LDAPConfig, c.Sess.RemoteAddr}
 	return checkFTPPasswd(c.Sess, username, password, directory)
@@ -463,7 +463,7 @@ func (driver *ftpDriver) getMinIOClient(ctx *ftp.Context) (*minio.Client, error)
 // DeleteDir implements ftpDriver
 func (driver *ftpDriver) DeleteDir(ctx *ftp.Context, objPath string) (err error) {
 	stopFn := globalFtpMetrics.log(ctx, objPath)
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	bucket, prefix := path2BucketObject(objPath)
 	if bucket == "" {
@@ -552,7 +552,7 @@ func drainFTPRemoveErrors(results <-chan minio.RemoveObjectError, cancelList con
 // DeleteFile implements ftpDriver
 func (driver *ftpDriver) DeleteFile(ctx *ftp.Context, objPath string) (err error) {
 	stopFn := globalFtpMetrics.log(ctx, objPath)
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	bucket, object := path2BucketObject(objPath)
 	if bucket == "" {
@@ -570,7 +570,7 @@ func (driver *ftpDriver) DeleteFile(ctx *ftp.Context, objPath string) (err error
 // Rename implements ftpDriver
 func (driver *ftpDriver) Rename(ctx *ftp.Context, fromObjPath string, toObjPath string) (err error) {
 	stopFn := globalFtpMetrics.log(ctx, fromObjPath, toObjPath)
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	return NotImplemented{}
 }
@@ -578,7 +578,7 @@ func (driver *ftpDriver) Rename(ctx *ftp.Context, fromObjPath string, toObjPath 
 // MakeDir implements ftpDriver
 func (driver *ftpDriver) MakeDir(ctx *ftp.Context, objPath string) (err error) {
 	stopFn := globalFtpMetrics.log(ctx, objPath)
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	bucket, prefix := path2BucketObject(objPath)
 	if bucket == "" {
@@ -605,7 +605,7 @@ func (driver *ftpDriver) MakeDir(ctx *ftp.Context, objPath string) (err error) {
 // GetFile implements ftpDriver
 func (driver *ftpDriver) GetFile(ctx *ftp.Context, objPath string, offset int64) (n int64, rc io.ReadCloser, err error) {
 	stopFn := globalFtpMetrics.log(ctx, objPath)
-	defer stopFn(n, err)
+	defer func() { stopFn(n, err) }()
 
 	bucket, object := path2BucketObject(objPath)
 	if bucket == "" {
@@ -644,7 +644,7 @@ func (driver *ftpDriver) GetFile(ctx *ftp.Context, objPath string, offset int64)
 // PutFile implements ftpDriver
 func (driver *ftpDriver) PutFile(ctx *ftp.Context, objPath string, data io.Reader, offset int64) (n int64, err error) {
 	stopFn := globalFtpMetrics.log(ctx, objPath)
-	defer stopFn(n, err)
+	defer func() { stopFn(n, err) }()
 
 	bucket, object := path2BucketObject(objPath)
 	if bucket == "" {
