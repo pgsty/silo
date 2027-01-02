@@ -64,7 +64,6 @@ func newUnsignedV4ChunkedReader(req *http.Request, trailer bool) (io.ReadCloser,
 	return &s3UnsignedChunkedReader{
 		trailers: req.Trailer,
 		reader:   bufio.NewReader(req.Body),
-		buffer:   make([]byte, 64*1024),
 	}, ErrNone
 }
 
@@ -74,10 +73,9 @@ type s3UnsignedChunkedReader struct {
 	reader   *bufio.Reader
 	trailers http.Header
 
-	buffer []byte
-	offset int
-	err    error
-	debug  bool
+	chunkLeft int64
+	err       error
+	debug     bool
 }
 
 func (cr *s3UnsignedChunkedReader) Close() (err error) {
@@ -90,53 +88,79 @@ func (cr *s3UnsignedChunkedReader) Read(buf []byte) (n int, err error) {
 	if cr.err != nil {
 		return 0, cr.err
 	}
-	// First, if there is any unread data, copy it to the client
-	// provided buffer.
-	if cr.offset > 0 {
-		n = copy(buf, cr.buffer[cr.offset:])
-		if n == len(buf) {
-			cr.offset += n
-			return n, nil
-		}
-		cr.offset = 0
-		buf = buf[n:]
+	if len(buf) == 0 {
+		return 0, nil
 	}
-	// mustRead reads from input and compares against provided slice.
-	mustRead := func(b ...byte) error {
-		for _, want := range b {
-			got, err := cr.reader.ReadByte()
-			if err == io.EOF {
-				return io.ErrUnexpectedEOF
+	if cr.chunkLeft == 0 {
+		cr.chunkLeft, cr.err = cr.readChunkSize()
+		if cr.err != nil {
+			return 0, cr.err
+		}
+		// If the chunk size is zero we return io.EOF. As specified by AWS,
+		// only the last chunk is zero-sized.
+		if cr.chunkLeft == 0 {
+			if cr.debug {
+				fmt.Println("EOF")
 			}
-			if got != want {
+			if cr.trailers != nil {
+				err = cr.readTrailers()
 				if cr.debug {
-					fmt.Printf("mustread: want: %q got: %q\n", string(want), string(got))
+					fmt.Println("trailer returned:", err)
 				}
-				return errMalformedEncoding
+				if err != nil {
+					cr.err = err
+					return 0, err
+				}
 			}
-			if err != nil {
-				return err
-			}
+			cr.err = io.EOF
+			return 0, cr.err
 		}
-		return nil
 	}
-	var size int
+
+	n, err = cr.reader.Read(buf[:min(int64(len(buf)), cr.chunkLeft)])
+	cr.chunkLeft -= int64(n)
+	if err == nil && cr.chunkLeft == 0 {
+		// read final terminator.
+		err = cr.mustRead('\r', '\n')
+	}
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	cr.err = err
+	return n, err
+}
+
+// mustRead reads from input and compares against provided slice.
+func (cr *s3UnsignedChunkedReader) mustRead(b ...byte) error {
+	for _, want := range b {
+		got, err := cr.reader.ReadByte()
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		if got != want {
+			if cr.debug {
+				fmt.Printf("mustread: want: %q got: %q\n", string(want), string(got))
+			}
+			return errMalformedEncoding
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (cr *s3UnsignedChunkedReader) readChunkSize() (size int64, err error) {
 	for {
 		b, err := cr.reader.ReadByte()
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}
 		if err != nil {
-			cr.err = err
-			return n, cr.err
+			return 0, err
 		}
 		if b == '\r' { // \r\n denotes end of size.
-			err := mustRead('\n')
-			if err != nil {
-				cr.err = err
-				return n, cr.err
-			}
-			break
+			return size, cr.mustRead('\n')
 		}
 
 		// Manually deserialize the size since AWS specified
@@ -145,69 +169,21 @@ func (cr *s3UnsignedChunkedReader) Read(buf []byte) (n int, err error) {
 		// is `10000`.
 		switch {
 		case b >= '0' && b <= '9':
-			size = size<<4 | int(b-'0')
+			size = size<<4 | int64(b-'0')
 		case b >= 'a' && b <= 'f':
-			size = size<<4 | int(b-('a'-10))
+			size = size<<4 | int64(b-('a'-10))
 		case b >= 'A' && b <= 'F':
-			size = size<<4 | int(b-('A'-10))
+			size = size<<4 | int64(b-('A'-10))
 		default:
 			if cr.debug {
 				fmt.Printf("err size: %v\n", string(b))
 			}
-			cr.err = errMalformedEncoding
-			return n, cr.err
+			return 0, errMalformedEncoding
 		}
-		if size > maxChunkSize {
-			cr.err = errChunkTooBig
-			return n, cr.err
+		if size > globalMaxObjectSize {
+			return 0, errMalformedEncoding
 		}
 	}
-
-	if cap(cr.buffer) < size {
-		cr.buffer = make([]byte, size)
-	} else {
-		cr.buffer = cr.buffer[:size]
-	}
-
-	// Now, we read the payload.
-	_, err = io.ReadFull(cr.reader, cr.buffer)
-	if err == io.EOF && size != 0 {
-		err = io.ErrUnexpectedEOF
-	}
-	if err != nil && err != io.EOF {
-		cr.err = err
-		return n, cr.err
-	}
-
-	// If the chunk size is zero we return io.EOF. As specified by AWS,
-	// only the last chunk is zero-sized.
-	if len(cr.buffer) == 0 {
-		if cr.debug {
-			fmt.Println("EOF")
-		}
-		if cr.trailers != nil {
-			err = cr.readTrailers()
-			if cr.debug {
-				fmt.Println("trailer returned:", err)
-			}
-			if err != nil {
-				cr.err = err
-				return 0, err
-			}
-		}
-		cr.err = io.EOF
-		return n, cr.err
-	}
-	// read final terminator.
-	err = mustRead('\r', '\n')
-	if err != nil && err != io.EOF {
-		cr.err = err
-		return n, cr.err
-	}
-
-	cr.offset = copy(buf, cr.buffer)
-	n += cr.offset
-	return n, err
 }
 
 // readTrailers will read all trailers and populate cr.trailers with actual values.

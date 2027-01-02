@@ -26,6 +26,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
+
+	"github.com/minio/minio/internal/auth"
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestUnsignedChunkedTrailerCompletion(t *testing.T) {
@@ -69,6 +73,98 @@ func TestUnsignedChunkedTrailerCompletion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUnsignedChunkedReaderChunkSizes(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), maxChunkSize/16+1)
+	chunk := func(b []byte) string { return fmt.Sprintf("%x\r\n%s\r\n", len(b), b) }
+	const end = "0\r\n\r\n"
+	for _, tc := range []struct {
+		name string
+		body string
+		data []byte
+		want string
+	}{
+		{"one chunk above 16 MiB", chunk(data) + end, data, ""},
+		{"chunks of different sizes", chunk(data[:1]) + chunk(data[1:70000]) + chunk(data[70000:70016]) + end, data[:70016], ""},
+		{"5 GiB chunk cut off", fmt.Sprintf("%x\r\nabc", 5<<30), []byte("abc"), "IncompleteBody"},
+		{"cut off before the line break", "3\r\nabc", []byte("abc"), "IncompleteBody"},
+		{"data longer than the chunk", "3\r\nabcd\r\n" + end, []byte("abcd"), "BadRequest"},
+		{"chunk above the object size limit", fmt.Sprintf("%x\r\nabc\r\n", globalMaxObjectSize+1) + end, []byte("abc"), "BadRequest"},
+		{"chunk size above 64 bits", "10000000000000003\r\nabc\r\n" + end, []byte("abc"), "BadRequest"},
+	} {
+		for source, wrap := range map[string]func(io.Reader) io.Reader{
+			"plain":         func(r io.Reader) io.Reader { return r },
+			"half reads":    iotest.HalfReader,
+			"data with EOF": iotest.DataErrReader,
+		} {
+			t.Run(tc.name+"/"+source, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPut, "/", wrap(strings.NewReader(tc.body)))
+				rd, code := newUnsignedV4ChunkedReader(req, true)
+				if code != ErrNone {
+					t.Fatal(code)
+				}
+				defer rd.Close()
+
+				got, err := io.ReadAll(mustGetPutObjReader(t, rd, int64(len(tc.data)), getMD5Hash(tc.data), ""))
+				if tc.want == "" {
+					if err != nil || !bytes.Equal(got, tc.data) {
+						t.Fatalf("read %d bytes, %v, want %d bytes", len(got), err, len(tc.data))
+					}
+				} else if err == nil || toAPIError(t.Context(), err).Code != tc.want {
+					t.Fatalf("error = %v, want %s", err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestUnsignedTrailerUploadInOneChunk(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"PutObjectPart", "PutObject"},
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			data := bytes.Repeat([]byte("0123456789abcdef"), maxChunkSize/16+1)
+			body := fmt.Sprintf("%x\r\n%s\r\n0\r\nx-amz-checksum-crc32:%s\r\n\r\n", len(data), data, crc32Base64(data))
+			send := func(url string) string {
+				req, err := newStreamingUnsignedTrailerRequest(http.MethodPut, url, data, UTCNow())
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Body, req.ContentLength = io.NopCloser(strings.NewReader(body)), int64(len(body))
+				if err := signRequestV4(req, cred.AccessKey, cred.SecretKey); err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s %s: status %d, body %s", backend, url, rec.Code, rec.Body.String())
+				}
+				return canonicalizeETag(rec.Header()[xhttp.ETag][0])
+			}
+
+			send(getPutObjectURL("", bucket, "object"))
+			upload, err := obj.NewMultipartUpload(t.Context(), bucket, "parts", ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			part := CompletePart{PartNumber: 1, ETag: send(getPutObjectPartURL("", bucket, "parts", upload.UploadID, "1"))}
+			if _, err := obj.CompleteMultipartUpload(t.Context(), bucket, "parts", upload.UploadID, []CompletePart{part}, ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for _, object := range []string{"object", "parts"} {
+				rd, err := obj.GetObjectNInfo(t.Context(), bucket, object, nil, http.Header{}, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(rd)
+				rd.Close()
+				if err != nil || !bytes.Equal(got, data) {
+					t.Errorf("%s %s: read %d bytes, %v, want %d bytes", backend, object, len(got), err, len(data))
+				}
+			}
+		},
+	})
 }
 
 // Test read chunk line.
