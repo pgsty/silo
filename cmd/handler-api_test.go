@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/minio/minio/internal/config/api"
+	"github.com/minio/minio/internal/config/ilm"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -195,5 +197,28 @@ func TestRequestPoolCapacity(t *testing.T) {
 		if a, p := cfg.getRequestPools(); a != all || p != preAuth {
 			t.Fatal("unchanged limit replaced request pools")
 		}
+	}
+}
+
+func TestAPIConfigTransitionWorkers(t *testing.T) {
+	prevState, prevILM := globalTransitionState, globalILMConfig.cfg
+	defer func() {
+		globalTransitionState = prevState
+		globalILMConfig.update(prevILM)
+	}()
+	globalILMConfig.update(ilm.Config{TransitionWorkers: 10, ExpirationWorkers: 100})
+	globalTransitionState = newTransitionState(t.Context())
+
+	var cfg apiConfig
+	cfg.init(api.Config{RequestsMax: 10, TransitionWorkers: 100}, []int{4}, false)
+	globalTransitionState.Init(&erasureServerPools{})
+
+	cfg.init(api.Config{RequestsMax: 20, TransitionWorkers: 100}, []int{4}, false)
+	if got := globalTransitionState.numWorkers; got != 10 {
+		t.Errorf("requests_max changed: got %d transition workers, want 10", got)
+	}
+	cfg.init(api.Config{RequestsMax: 20, TransitionWorkers: 50}, []int{4}, false)
+	if got := globalTransitionState.numWorkers; got != 50 {
+		t.Errorf("transition_workers changed: got %d transition workers, want 50", got)
 	}
 }
