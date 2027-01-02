@@ -18,6 +18,8 @@
 package cmd
 
 import (
+	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -211,5 +213,42 @@ func TestGetHistogramMetrics_Values(t *testing.T) {
 	}
 	if value := lowerCopyObjects[2].Value; value != 3 {
 		t.Errorf("Expected le='+Inf' api=copyobject value to be 3 but got '%v'", value)
+	}
+}
+
+func TestBucketProxiedFailureMetrics(t *testing.T) {
+	obj, dir, err := prepareFS(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeRoots([]string{dir})
+
+	previousObj, previousStats := newObjectLayerFn(), globalReplicationStats.Load()
+	setObjectLayer(obj)
+	globalReplicationStats.Store(&ReplicationStats{})
+	defer func() {
+		setObjectLayer(previousObj)
+		globalReplicationStats.Store(previousStats)
+	}()
+
+	usage, err := json.Marshal(DataUsageInfo{
+		LastUpdate:   time.Now(),
+		BucketsUsage: map[string]BucketUsageInfo{"first": {}, "second": {}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = saveConfig(t.Context(), obj, dataUsageObjNamePath, usage); err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[string]int{}
+	for _, metric := range getBucketUsageMetrics(MetricsGroupOpts{}).Get() {
+		if strings.HasSuffix(string(metric.Description.Name), "_requests_failures") {
+			got[metric.VariableLabels["bucket"]]++
+		}
+	}
+	if want := map[string]int{"first": 5, "second": 5}; !maps.Equal(got, want) {
+		t.Errorf("failure metrics by bucket: %v, want %v", got, want)
 	}
 }

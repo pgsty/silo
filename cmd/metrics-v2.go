@@ -3398,24 +3398,29 @@ func getBucketUsageMetrics(opts MetricsGroupOpts) *MetricsGroupV2 {
 						VariableLabels: map[string]string{"bucket": bucket},
 					})
 					metrics = append(metrics, MetricV2{
-						Description: getClusterReplProxiedGetFailedOperationsMD(bucketMetricNamespace),
-						Value:       float64(s.ProxyStats.GetFailedTotal),
+						Description:    getClusterReplProxiedGetFailedOperationsMD(bucketMetricNamespace),
+						Value:          float64(s.ProxyStats.GetFailedTotal),
+						VariableLabels: map[string]string{"bucket": bucket},
 					})
 					metrics = append(metrics, MetricV2{
-						Description: getClusterReplProxiedHeadFailedOperationsMD(bucketMetricNamespace),
-						Value:       float64(s.ProxyStats.HeadFailedTotal),
+						Description:    getClusterReplProxiedHeadFailedOperationsMD(bucketMetricNamespace),
+						Value:          float64(s.ProxyStats.HeadFailedTotal),
+						VariableLabels: map[string]string{"bucket": bucket},
 					})
 					metrics = append(metrics, MetricV2{
-						Description: getClusterReplProxiedPutTaggingFailedOperationsMD(bucketMetricNamespace),
-						Value:       float64(s.ProxyStats.PutTagFailedTotal),
+						Description:    getClusterReplProxiedPutTaggingFailedOperationsMD(bucketMetricNamespace),
+						Value:          float64(s.ProxyStats.PutTagFailedTotal),
+						VariableLabels: map[string]string{"bucket": bucket},
 					})
 					metrics = append(metrics, MetricV2{
-						Description: getClusterReplProxiedGetTaggingFailedOperationsMD(bucketMetricNamespace),
-						Value:       float64(s.ProxyStats.GetTagFailedTotal),
+						Description:    getClusterReplProxiedGetTaggingFailedOperationsMD(bucketMetricNamespace),
+						Value:          float64(s.ProxyStats.GetTagFailedTotal),
+						VariableLabels: map[string]string{"bucket": bucket},
 					})
 					metrics = append(metrics, MetricV2{
-						Description: getClusterReplProxiedRmvTaggingFailedOperationsMD(bucketMetricNamespace),
-						Value:       float64(s.ProxyStats.RmvTagFailedTotal),
+						Description:    getClusterReplProxiedRmvTaggingFailedOperationsMD(bucketMetricNamespace),
+						Value:          float64(s.ProxyStats.RmvTagFailedTotal),
+						VariableLabels: map[string]string{"bucket": bucket},
 					})
 				}
 				if stats.hasReplicationUsage() {

@@ -3097,10 +3097,10 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "exemplar": true,
-          "expr": "minio_bucket_replication_proxied_head_requests_failures{job=~\"$scrape_jobs\"}",
+          "expr": "sum by (bucket) (minio_bucket_replication_proxied_head_requests_failures{job=~\"$scrape_jobs\"})",
           "interval": "1m",
           "intervalFactor": 2,
-          "legendFormat": "{{instance}}",
+          "legendFormat": "{{bucket}}",
           "refId": "A"
         }
       ],
@@ -3353,10 +3353,10 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "exemplar": true,
-          "expr": "minio_bucket_replication_proxied_put_tagging_requests_failures{job=~\"$scrape_jobs\"}",
+          "expr": "sum by (bucket) (minio_bucket_replication_proxied_put_tagging_requests_failures{job=~\"$scrape_jobs\"})",
           "interval": "1m",
           "intervalFactor": 2,
-          "legendFormat": "{{instance}}",
+          "legendFormat": "{{bucket}}",
           "refId": "A"
         }
       ],
@@ -3609,10 +3609,10 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "exemplar": true,
-          "expr": "minio_bucket_replication_proxied_get_tagging_requests_failures{job=~\"$scrape_jobs\"}",
+          "expr": "sum by (bucket) (minio_bucket_replication_proxied_get_tagging_requests_failures{job=~\"$scrape_jobs\"})",
           "interval": "1m",
           "intervalFactor": 2,
-          "legendFormat": "{{instance}}",
+          "legendFormat": "{{bucket}}",
           "refId": "A"
         }
       ],
@@ -3865,10 +3865,10 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "exemplar": true,
-          "expr": "minio_bucket_replication_proxied_delete_tagging_requests_failures{job=~\"$scrape_jobs\"}",
+          "expr": "sum by (bucket) (minio_bucket_replication_proxied_delete_tagging_requests_failures{job=~\"$scrape_jobs\"})",
           "interval": "1m",
           "intervalFactor": 2,
-          "legendFormat": "{{instance}}",
+          "legendFormat": "{{bucket}}",
           "refId": "A"
         }
       ],
@@ -4121,10 +4121,10 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "exemplar": true,
-          "expr": "minio_bucket_replication_proxied_get_requests_failures{job=~\"$scrape_jobs\"}",
+          "expr": "sum by (bucket) (minio_bucket_replication_proxied_get_requests_failures{job=~\"$scrape_jobs\"})",
           "interval": "1m",
           "intervalFactor": 2,
-          "legendFormat": "{{instance}}",
+          "legendFormat": "{{bucket}}",
           "refId": "A"
         }
       ],
