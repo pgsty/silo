@@ -422,7 +422,7 @@ func (f *folderScanner) scanFolder(ctx context.Context, folder cachedFolder, int
 		}
 
 		// If there are lifecycle rules for the prefix.
-		_, prefix := path2BucketObjectWithBasePath(f.root, folder.name)
+		bucket, prefix := path2BucketObjectWithBasePath(f.root, folder.name)
 		var activeLifeCycle *lifecycle.Lifecycle
 		if f.oldCache.Info.lifeCycle != nil && f.oldCache.Info.lifeCycle.HasActiveRules(prefix) {
 			if f.dataUsageScannerDebug {
@@ -581,10 +581,10 @@ func (f *folderScanner) scanFolder(ctx context.Context, folder cachedFolder, int
 			len(existingFolders)+len(newFolders) >= dataScannerForceCompactAtFolders
 
 		if totalFolders := len(existingFolders) + len(newFolders); totalFolders > int(scannerExcessFolders.Load()) {
-			prefixName := strings.TrimSuffix(folder.name, "/") + "/"
+			prefixName := retainSlash(prefix)
 			sendEvent(eventArgs{
 				EventName:  event.PrefixManyFolders,
-				BucketName: f.root,
+				BucketName: bucket,
 				Object: ObjectInfo{
 					Name: prefixName,
 					Size: int64(totalFolders),
@@ -595,7 +595,7 @@ func (f *folderScanner) scanFolder(ctx context.Context, folder cachedFolder, int
 			auditLogInternal(context.Background(), AuditLogOptions{
 				Event:   "scanner:manyprefixes",
 				APIName: "Scanner",
-				Bucket:  f.root,
+				Bucket:  bucket,
 				Object:  prefixName,
 				Tags: map[string]string{
 					"x-minio-prefixes-total": strconv.Itoa(totalFolders),

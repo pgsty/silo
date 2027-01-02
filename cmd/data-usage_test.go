@@ -26,11 +26,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/cachevalue"
+	"github.com/minio/minio/internal/event"
+	"github.com/minio/minio/internal/pubsub"
 )
 
 type usageTestFile struct {
@@ -723,5 +726,59 @@ func TestScannerCountsObjectsBelowStoredParent(t *testing.T) {
 		if sum == nil || sum.Objects != 3 || sum.Size != 15 {
 			t.Fatalf("scanner totals: %+v", sum)
 		}
+	}
+}
+
+func TestScannerReportsBigPrefixInItsBucket(t *testing.T) {
+	base := t.TempDir()
+	const bucket = "big-prefix"
+	createUsageTestFiles(t, base, bucket, []usageTestFile{
+		{name: "few/1/file"},
+		{name: "few/2/file"},
+		{name: "logs/2026/file"},
+		{name: "logs/2027/file"},
+		{name: "logs/old ones/1/file"},
+		{name: "logs/old ones/2/file"},
+		{name: "logs/old ones/3/file"},
+		{name: "third/file"},
+	})
+	xls := xlStorage{drivePath: base, diskInfoCache: cachevalue.New[DiskInfo]()}
+	xls.diskInfoCache.InitOnce(time.Second, cachevalue.Opts{}, func(context.Context) (DiskInfo, error) {
+		return DiskInfo{Total: 1 << 40, Free: 1 << 40}, nil
+	})
+	notifier, limit := globalEventNotifier, scannerExcessFolders.Swap(2)
+	globalEventNotifier = NewEventNotifier(t.Context())
+	defer func() {
+		globalEventNotifier = notifier
+		scannerExcessFolders.Store(limit)
+	}()
+	events := make(chan event.Event, 10)
+	done := make(chan struct{})
+	defer close(done)
+	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.PrefixManyFolders), events, done, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := dataUsageCache{Info: dataUsageCacheInfo{Name: bucket, SkipHealing: true}}
+	_, err := scanDataFolder(t.Context(), nil, &xls, cache, func(scannerItem) (sizeSummary, error) {
+		return sizeSummary{}, errSkipFile
+	}, 0, func() bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	for len(events) > 0 {
+		e := <-events
+		got = append(got, fmt.Sprintf("%s: %s, %d folders", e.S3.Bucket.Name, e.S3.Object.Key, e.S3.Object.Size))
+	}
+	slices.Sort(got)
+	want := []string{
+		"big-prefix: , 3 folders",
+		"big-prefix: logs/, 3 folders",
+		"big-prefix: logs/old ones/, 3 folders",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("big prefix events:\n got %q\nwant %q", got, want)
 	}
 }
