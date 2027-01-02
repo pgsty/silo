@@ -41,9 +41,6 @@ type Filter struct {
 
 	Tag    Tag
 	tagSet bool
-
-	// Caching tags, only once
-	cachedTags map[string]string
 }
 
 // MarshalXML - produces the xml representation of the Filter struct
@@ -220,18 +217,7 @@ func (f Filter) TestTags(userTags string) bool {
 		return false
 	}
 
-	if f.cachedTags == nil {
-		cache := make(map[string]string)
-		for _, t := range append(f.And.Tags, f.Tag) {
-			if !t.IsEmpty() {
-				cache[t.Key] = t.Value
-			}
-		}
-		f.cachedTags = cache
-	}
-
-	// This filter does not have any tags, always return true
-	if len(f.cachedTags) == 0 {
+	if f.Tag.IsEmpty() && len(f.And.Tags) == 0 {
 		return true
 	}
 
@@ -239,22 +225,19 @@ func (f Filter) TestTags(userTags string) bool {
 	if err != nil {
 		return false
 	}
+
 	tagsMap := parsedTags.ToMap()
-
-	// Not enough tags on object to satisfy the rule filter's tags
-	if len(tagsMap) < len(f.cachedTags) {
-		return false
+	matches := func(tag Tag) bool {
+		v, ok := tagsMap[tag.Key]
+		return ok && v == tag.Value
 	}
-
-	var mismatch bool
-	for k, cv := range f.cachedTags {
-		v, ok := tagsMap[k]
-		if !ok || v != cv {
-			mismatch = true
-			break
+	// Rule copies share the backing array of And.Tags. Never append to it.
+	for _, tag := range f.And.Tags {
+		if !matches(tag) {
+			return false
 		}
 	}
-	return !mismatch
+	return f.Tag.IsEmpty() || matches(f.Tag)
 }
 
 // BySize returns true if sz satisfies one of ObjectSizeGreaterThan,

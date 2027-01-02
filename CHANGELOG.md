@@ -10,6 +10,10 @@ Package version `20270101000000.0.0`. Changes since [SILO 20261226](https://gith
   A late marker can hide the current object at one site. Keep version IDs and
   compare current and historical reads at every site. A rollback may leave
   the divergence in place. [#217](https://github.com/pgsty/silo/issues/217)
+- Stop affected batch expiration and key rotation jobs before upgrading.
+  Check the original YAML before resuming. Older jobs may have lost an
+  explicit zero size bound or a `kmskey` filter when saved. Recreate those
+  jobs with verified filters. The server cannot reconstruct omitted values.
 - Preserve volumes, configuration, keys, notification target IDs and queues.
   Check event table schemas and reconcile old replicas. Drain writes and
   mirrors, then stop, upgrade and start all nodes together.
@@ -25,7 +29,37 @@ Package version `20270101000000.0.0`. Changes since [SILO 20261226](https://gith
 - Limit FTP and SFTP directory removal to the directory marker and its subtree.
   Return listing failures. [#477](https://github.com/pgsty/silo/pull/477)
 - Use calendar arithmetic for lifecycle rules with long retention periods.
+  Evaluate multi-tag filters without writing to the shared rule.
   [#492](https://github.com/pgsty/silo/pull/492)
+- Match batch expiration rules against the size returned by HEAD, including
+  compressed and encrypted multipart objects. Both bounds are strict.
+  Omit unused limits. Explicit limits must be positive and fit in int64.
+  A matching latest version can trigger removal of the whole version history.
+  [#546](https://github.com/pgsty/silo/pull/546)
+- Apply `kmskey` and the legacy `kmskeyid` to the source key during batch
+  rotation. Omit unused filters. Empty or conflicting key IDs are rejected.
+  `createdAfter` and `createdBefore` exclude the boundary timestamps.
+  [#548](https://github.com/pgsty/silo/pull/548), [#549](https://github.com/pgsty/silo/pull/549)
+- Treat a new SFTP upload name as a file unless a directory marker or
+  a child exists. Create the directory first if the destination must be
+  a directory. [#476](https://github.com/pgsty/silo/issues/476)
+
+### Object reads and metadata
+
+- Return the public ETag in encrypted POST responses, redirects and event
+  notifications, including fan-out uploads. Preserve `Expires` on metadata
+  copies, pool decommissioning and rebalancing.
+  [#516](https://github.com/pgsty/silo/pull/516), [#514](https://github.com/pgsty/silo/pull/514)
+- Match ETag lists on GET and HEAD. A failed `If-Match` takes precedence
+  over a cache hit. [#478](https://github.com/pgsty/silo/pull/478)
+- Include `ObjectSize` when requested for a zero-byte object. Evaluate
+  read conditions before rejecting a suffix range on that object with 416.
+  [#457](https://github.com/pgsty/silo/pull/457)
+- Count each common prefix once across ZIP listing pages and preserve
+  multibyte delimiters. HEAD now returns the same extension-based content
+  type as GET for files inside ZIP archives. Conditional HEAD requests for
+  encrypted ZIP entries use the public ETag.
+  [#483](https://github.com/pgsty/silo/pull/483), [#530](https://github.com/pgsty/silo/pull/530)
 
 ### Multipart uploads
 
@@ -43,14 +77,46 @@ Package version `20270101000000.0.0`. Changes since [SILO 20261226](https://gith
   Elasticsearch. Report blank formats on the affected target. Retain queued
   Elasticsearch deletes on failed document checks.
   [#480](https://github.com/pgsty/silo/pull/480), [#519](https://github.com/pgsty/silo/pull/519)
+- Preserve damaged queue files in `quarantine/` under the queue directory
+  and continue replaying later entries. Inspect these files manually.
+  Flush a single queued item only once.
+  [#541](https://github.com/pgsty/silo/pull/541), [#544](https://github.com/pgsty/silo/pull/544)
+- Resume Kafka audit delivery when the broker recovers after startup.
+  Wait for senders before closing the producer on reload. If delivery fails
+  during shutdown, remaining in-memory entries are counted as failed and
+  discarded. Configure a disk queue to retain undelivered entries.
+  [#542](https://github.com/pgsty/silo/pull/542), [#543](https://github.com/pgsty/silo/pull/543)
 
 ### S3 Select
 
+- Report a query error when JSON DOCUMENT input exceeds 10 MiB or a read
+  fails between records. JSON LINES remains available for larger streams
+  of newline-delimited records.
 - Fix NULLIF, LIKE escapes and retries, aggregates inside scalar functions
   and DATE_DIFF over long intervals.
   [#453](https://github.com/pgsty/silo/pull/453), [#454](https://github.com/pgsty/silo/pull/454), [#520](https://github.com/pgsty/silo/pull/520)
 - Decode signed JSON exponents once and reject truncated numbers at EOF.
   [#502](https://github.com/pgsty/silo/pull/502)
+- Handle empty inputs, preserve nested objects in CSV output, skip missing
+  aggregate values and propagate unknown ordering comparisons.
+  [#481](https://github.com/pgsty/silo/pull/481), [#482](https://github.com/pgsty/silo/pull/482), [#503](https://github.com/pgsty/silo/pull/503), [#504](https://github.com/pgsty/silo/pull/504)
+- Preserve signed 64-bit integers in projections, comparisons, extrema and
+  integer sums that fit in 64 bits. JSON arithmetic and `AVG` still use
+  floating point. [#524](https://github.com/pgsty/silo/pull/524)
+- Accept `<>` and check array lengths before comparing elements for
+  inequality. [#506](https://github.com/pgsty/silo/pull/506), [#528](https://github.com/pgsty/silo/pull/528)
+- Write CSV floating-point values in plain decimal form for magnitudes
+  from 1e-6 up to, but excluding, 1e21. Check consumers that compare
+  number strings. [#527](https://github.com/pgsty/silo/pull/527)
+
+### Monitoring and diagnostics
+
+- Correct bucket traffic direction and report usage age in seconds.
+  Keep zero health and online drive samples and signed quorum margins. Count healing
+  drives once when reporting write tolerance. Review alerts that rely
+  on missing samples. [#456](https://github.com/pgsty/silo/pull/456), [#508](https://github.com/pgsty/silo/pull/508)
+- Report inconclusive local part checks as `unknown` in normal and deep
+  heal dry runs. [#280](https://github.com/pgsty/silo/pull/280)
 
 ### Distribution
 

@@ -21,6 +21,7 @@ import (
 	"io"
 	"sync"
 
+	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/minio/internal/s3select/jstream"
 	"github.com/minio/minio/internal/s3select/sql"
 )
@@ -54,7 +55,11 @@ func (r *Reader) Read(dst sql.Record) (sql.Record, error) {
 		v, ok := <-r.valueCh
 		if !ok {
 			if err := r.decoder.Err(); err != nil {
-				return nil, errJSONParsingError(err)
+				parseErr := errJSONParsingError(err)
+				if de, ok := err.(jstream.DecoderError); ok && de.ReaderErr() == xioutil.ErrOverread {
+					parseErr.message = "JSON DOCUMENT input exceeds the 10 MiB limit."
+				}
+				return nil, parseErr
 			}
 			return nil, io.EOF
 		}
@@ -102,8 +107,8 @@ func (r *Reader) Close() error {
 // NewReader - creates new JSON reader using readCloser.
 func NewReader(readCloser io.ReadCloser, args *ReaderArgs) *Reader {
 	readCloser = &syncReadCloser{rc: readCloser}
-	d := jstream.NewDecoder(io.LimitReader(readCloser, maxDocumentSize), 0).
-		ObjectAsKVS().MaxDepth(100).MaxValues(maxDocumentValues)
+	d := jstream.NewDecoder(xioutil.HardLimitReader(readCloser, maxDocumentSize), 0).
+		ObjectAsKVS().PreserveLargeInts().MaxDepth(100).MaxValues(maxDocumentValues)
 	return &Reader{
 		args:       args,
 		decoder:    d,

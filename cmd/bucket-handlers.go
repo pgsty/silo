@@ -1699,9 +1699,10 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 					continue
 				}
 
+				objInfo.ETag = getDecryptedETag(formValues, objInfo, false)
 				fanOutResp = append(fanOutResp, minio.PutObjectFanOutResponse{
 					Key:          objInfo.Name,
-					ETag:         getDecryptedETag(formValues, objInfo, false),
+					ETag:         objInfo.ETag,
 					VersionID:    objInfo.VersionID,
 					LastModified: &objInfo.ModTime,
 				})
@@ -1766,12 +1767,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	etag := getDecryptedETag(formValues, objInfo, false)
+	objInfo.ETag = getDecryptedETag(formValues, objInfo, false)
 
 	// We must not use the http.Header().Set method here because some (broken)
 	// clients expect the ETag header key to be literally "ETag" - not "Etag" (case-sensitive).
 	// Therefore, we have to set the ETag directly as map entry.
-	w.Header()[xhttp.ETag] = []string{`"` + etag + `"`}
+	w.Header()[xhttp.ETag] = []string{`"` + objInfo.ETag + `"`}
 
 	// Set the relevant version ID as part of the response header.
 	if objInfo.VersionID != "" && objInfo.VersionID != nullVersionID {
@@ -1818,7 +1819,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		v := redirectURL.Query()
 		v.Add("bucket", objInfo.Bucket)
 		v.Add("key", objInfo.Name)
-		v.Add("etag", "\""+etag+"\"")
+		v.Add("etag", "\""+objInfo.ETag+"\"")
 		redirectURL.RawQuery = v.Encode()
 		writeRedirectSeeOther(w, redirectURL.String())
 		return
@@ -1835,7 +1836,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		resp := encodeResponse(PostResponse{
 			Bucket:   objInfo.Bucket,
 			Key:      objInfo.Name,
-			ETag:     `"` + etag + `"`,
+			ETag:     `"` + objInfo.ETag + `"`,
 			Location: w.Header().Get(xhttp.Location),
 		})
 		writeResponse(w, http.StatusCreated, resp, mimeXML)

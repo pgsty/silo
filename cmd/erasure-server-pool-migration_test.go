@@ -530,6 +530,36 @@ func TestPoolsMigrationVersionHistory(t *testing.T) {
 	}
 }
 
+func TestPoolsMigrationPreservesExpires(t *testing.T) {
+	z, bucket := migrationTestPools(t)
+	for _, kind := range []string{"decommission", "rebalance"} {
+		for _, multi := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/multi=%v", kind, multi), func(t *testing.T) {
+				move := migrationTestMover(t, z, 0, kind)
+				parts := []string{"tail"}
+				if multi {
+					parts = []string{strings.Repeat("a", 5<<20), "tail"}
+				}
+				const expires = "Wed, 21 Oct 2037 07:28:00 GMT"
+				oi := migrationTestObject(t, z, bucket, t.Name(), 0, multi, parts, ObjectOptions{Versioned: true, UserDefined: map[string]string{"expires": expires, "x-amz-meta-k": "v"}})
+				if oi.ExpiresStr() != expires {
+					t.Fatalf("source expiry %q", oi.ExpiresStr())
+				}
+				if err := move(t.Context(), 0, bucket, migrationTestReader(t, z, 0, oi)); err != nil {
+					t.Fatal(err)
+				}
+				got := migrationTestPersistedInfo(t, z, 1, oi)
+				if got.ETag != oi.ETag || got.UserDefined["x-amz-meta-k"] != "v" {
+					t.Fatal("control metadata or ETag lost")
+				}
+				if got.ExpiresStr() != expires {
+					t.Errorf("Expires before=%q after=%q", oi.ExpiresStr(), got.ExpiresStr())
+				}
+			})
+		}
+	}
+}
+
 func TestPoolsMigrationMultipartParts(t *testing.T) {
 	z, bucket := migrationTestPools(t)
 	parts := []string{strings.Repeat("a", 5<<20), "tail-with-tags"}

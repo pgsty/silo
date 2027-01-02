@@ -751,7 +751,8 @@ func (api objectAPIHandlers) getObjectAttributesHandler(ctx context.Context, obj
 	}
 
 	if _, ok := opts.ObjectAttributes[xhttp.ObjectSize]; ok {
-		OA.ObjectSize, _ = objInfo.GetActualSize()
+		size, _ := objInfo.GetActualSize()
+		OA.ObjectSize = &size
 	}
 
 	if _, ok := opts.ObjectAttributes[xhttp.StorageClass]; ok {

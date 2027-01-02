@@ -518,7 +518,8 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 			}
 
 			daily := makePolicy(prefix + "/")
-			t.Run("events for successful entries", func(t *testing.T) {
+			checkEvents := func(t *testing.T, encrypted bool) {
+				t.Helper()
 				until := now.Add(24 * time.Hour)
 				entries := []minio.PutObjectFanOutEntry{
 					{Key: prefix + "/start.txt"},
@@ -578,6 +579,15 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 					}
 					select {
 					case ev := <-events:
+						if ev.S3.Object.ETag != resp.ETag {
+							t.Errorf("POST event ETag %q, want response ETag %q", ev.S3.Object.ETag, resp.ETag)
+						}
+						if encrypted {
+							stored, err := obj.GetObjectInfo(t.Context(), bucket, entry.Key, ObjectOptions{})
+							if err != nil || !crypto.S3.IsEncrypted(stored.UserDefined) || len(resp.ETag) != 32 {
+								t.Fatalf("expected an encrypted object with a public ETag: %v", err)
+							}
+						}
 						if ev.S3.Bucket.Name != bucket || ev.S3.Object.Key != entry.Key {
 							t.Errorf("POST event for %q/%q, want %q/%q", ev.S3.Bucket.Name, ev.S3.Object.Key, bucket, entry.Key)
 						}
@@ -588,6 +598,16 @@ func TestPostPolicyFanOutUpload(t *testing.T) {
 				if len(events) != 0 {
 					t.Errorf("got %d extra POST events", len(events))
 				}
+			}
+			t.Run("events for successful entries", func(t *testing.T) {
+				checkEvents(t, false)
+			})
+			t.Run("events for encrypted entries", func(t *testing.T) {
+				oldKMS, oldTLS := GlobalKMS, globalIsTLS
+				GlobalKMS, globalIsTLS = kms.NewStub("fan-out"), true
+				t.Cleanup(func() { GlobalKMS, globalIsTLS = oldKMS, oldTLS })
+				setPostDefaultEncryption(t, bucket)
+				checkEvents(t, true)
 			})
 
 			const first = `{"key":"reports/daily/first.txt"}`
@@ -1682,6 +1702,19 @@ func newPostRequestV4(endPoint, bucketName, objectName string, objData []byte, a
 	return newPostRequestV4Generic(endPoint, bucketName, objectName, objData, accessKey, secretKey, region, t, policy, nil, false, false, false)
 }
 
+func setPostDefaultEncryption(t *testing.T, bucket string) {
+	t.Helper()
+	const config = `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`
+	if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketSSEConfig, []byte(config)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := globalBucketMetadataSys.Delete(context.WithoutCancel(t.Context()), bucket, bucketSSEConfig); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 func TestPostPolicyEncryptedUploadETag(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
 		t: t, endpoints: []string{"PostPolicy", "HeadObject"},
@@ -1749,10 +1782,7 @@ func testPostPolicyEncryptedUploadETag(_ ObjectLayer, instanceType, bucketName s
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.bucketDefault {
-				const config = `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`
-				if _, err := globalBucketMetadataSys.Update(t.Context(), bucketName, bucketSSEConfig, []byte(config)); err != nil {
-					t.Fatal(err)
-				}
+				setPostDefaultEncryption(t, bucketName)
 			}
 
 			fields := maps.Clone(tc.fields)
@@ -1760,6 +1790,18 @@ func testPostPolicyEncryptedUploadETag(_ ObjectLayer, instanceType, bucketName s
 				fields = make(map[string]string)
 			}
 			fields["success_action_status"] = "201"
+			events := subscribePostEvents(t, bucketName)
+			checkEvent := func(want string) {
+				t.Helper()
+				select {
+				case ev := <-events:
+					if ev.S3.Object.ETag != strings.Trim(want, "\"") {
+						t.Errorf("POST event ETag %q does not match HEAD %s", ev.S3.Object.ETag, want)
+					}
+				default:
+					t.Fatal("missing POST event")
+				}
+			}
 			prefix := "created-" + tc.name
 			rec := upload(t, prefix, fields)
 			if rec.Code != http.StatusCreated {
@@ -1770,6 +1812,7 @@ func testPostPolicyEncryptedUploadETag(_ ObjectLayer, instanceType, bucketName s
 				t.Fatal(err)
 			}
 			want := headETag(t, prefix, tc.headHeaders)
+			checkEvent(want)
 			if got := rec.Header()[xhttp.ETag][0]; got != want {
 				t.Errorf("%s: ETag header = %s, want %s", instanceType, got, want)
 			}
@@ -1792,7 +1835,9 @@ func testPostPolicyEncryptedUploadETag(_ ObjectLayer, instanceType, bucketName s
 				t.Fatal(err)
 			}
 			query := location.Query()
-			if got, want := query.Get("etag"), headETag(t, prefix, tc.headHeaders); got != want {
+			want = headETag(t, prefix, tc.headHeaders)
+			checkEvent(want)
+			if got := query.Get("etag"); got != want {
 				t.Errorf("%s: redirect etag = %s, want %s", instanceType, got, want)
 			}
 			if query.Get("from") != "form" || query.Get("bucket") != bucketName || query.Get("key") != prefix+"/upload.txt" {

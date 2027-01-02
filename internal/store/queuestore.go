@@ -21,6 +21,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -221,32 +223,53 @@ func (store *QueueStore[I]) PutRaw(b []byte) (Key, error) {
 	return key, store.writeBytes(key, b)
 }
 
-// GetRaw - gets an item from the store.
-func (store *QueueStore[I]) GetRaw(key Key) (raw []byte, err error) {
-	store.RLock()
+var errDamagedEntry = errors.New("damaged queue entry")
 
-	defer func(store *QueueStore[I]) {
-		store.RUnlock()
-		if err != nil && !os.IsNotExist(err) {
-			// Upon error we remove the entry.
-			store.Del(key)
-		}
-	}(store)
+// quarantine preserves the original bytes (including compressed batches)
+// for inspection. Open ignores directories, so they will not be replayed.
+func (store *QueueStore[_]) quarantine(key Key, cause error) error {
+	store.Lock()
+	defer store.Unlock()
 
-	raw, err = os.ReadFile(filepath.Join(store.directory, key.String()))
+	name := key.String()
+	dir := filepath.Join(store.directory, "quarantine")
+	dst := filepath.Join(dir, name+"."+uuid.NewString())
+	err := os.MkdirAll(dir, 0o700)
+	if err == nil {
+		err = os.Rename(filepath.Join(store.directory, name), dst)
+	}
 	if err != nil {
-		return raw, err
+		// Leave the file and its slot intact for a later retry.
+		return fmt.Errorf("%w %s (%v), quarantine failed: %w", errDamagedEntry, name, cause, err)
 	}
+	delete(store.entries, name)
+	return fmt.Errorf("%w moved to %s: %w", errDamagedEntry, dst, cause)
+}
 
-	if len(raw) == 0 {
-		return raw, os.ErrNotExist
+// GetRaw - gets an item from the store.
+func (store *QueueStore[I]) GetRaw(key Key) ([]byte, error) {
+	store.RLock()
+	raw, err := os.ReadFile(filepath.Join(store.directory, key.String()))
+	store.RUnlock()
+	if err != nil {
+		// A read error alone is not evidence of corrupt contents.
+		if os.IsNotExist(err) {
+			store.Lock()
+			delete(store.entries, key.String())
+			store.Unlock()
+		}
+		return nil, err
 	}
-
 	if key.Compress {
 		raw, err = s2.Decode(nil, raw)
+		if err != nil {
+			return nil, store.quarantine(key, err)
+		}
 	}
-
-	return raw, err
+	if len(raw) == 0 {
+		return nil, store.quarantine(key, io.ErrUnexpectedEOF)
+	}
+	return raw, nil
 }
 
 // Get - gets an item from the store.
@@ -265,16 +288,24 @@ func (store *QueueStore[I]) GetMultiple(key Key) (items []I, err error) {
 		return nil, err
 	}
 
-	decoder := jsoniter.ConfigCompatibleWithStandardLibrary.NewDecoder(bytes.NewReader(raw))
-	for decoder.More() {
+	// Decode the entire stream. More is for array elements and can mistake
+	// a stray closing delimiter for the end of a complete batch.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	for {
 		var item I
-		if err := decoder.Decode(&item); err != nil {
-			return nil, err
+		err := decoder.Decode(&item)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, store.quarantine(key, err)
 		}
 		items = append(items, item)
 	}
-
-	return items, err
+	if len(items) == 0 || (key.ItemCount > 0 && len(items) != key.ItemCount) {
+		return nil, store.quarantine(key, fmt.Errorf("decoded %d items, expected %d", len(items), key.ItemCount))
+	}
+	return items, nil
 }
 
 // Del - Deletes an entry from the store.

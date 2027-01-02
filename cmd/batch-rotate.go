@@ -42,6 +42,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 	"github.com/pgsty/silo-pkg/v3/workers"
 	"github.com/pgsty/silo-pkg/v3/xtime"
+	"go.yaml.in/yaml/v3"
 )
 
 // keyrotate:
@@ -152,7 +153,7 @@ func (e BatchJobKeyRotateEncryption) parseContext() (kms.Context, error) {
 	return batchKeyRotateContext(e.Context)
 }
 
-// BatchKeyRotateFilter holds all the filters currently supported for batch replication
+// BatchKeyRotateFilter holds filters for batch key rotation.
 type BatchKeyRotateFilter struct {
 	NewerThan     xtime.Duration `yaml:"newerThan,omitempty" json:"newerThan"`
 	OlderThan     xtime.Duration `yaml:"olderThan,omitempty" json:"olderThan"`
@@ -160,7 +161,45 @@ type BatchKeyRotateFilter struct {
 	CreatedBefore time.Time      `yaml:"createdBefore,omitempty" json:"createdBefore"`
 	Tags          []BatchJobKV   `yaml:"tags,omitempty" json:"tags"`
 	Metadata      []BatchJobKV   `yaml:"metadata,omitempty" json:"metadata"`
-	KMSKeyID      string         `yaml:"kmskeyid" json:"kmskey"`
+	KMSKeyID      string         `yaml:"kmskey,omitempty" json:"kmskey"`
+}
+
+// UnmarshalYAML accepts the original kmskeyid spelling as well as the
+// documented kmskey. Both map to the same field in existing job manifests.
+func (f *BatchKeyRotateFilter) UnmarshalYAML(node *yaml.Node) error {
+	if err := checkBatchFilterValues(node, "kmskey", "kmskeyid"); err != nil {
+		return err
+	}
+	type filter BatchKeyRotateFilter
+	var raw struct {
+		Filter filter `yaml:",inline"`
+		Legacy string `yaml:"kmskeyid"`
+	}
+	if err := node.Decode(&raw); err != nil {
+		return err
+	}
+	key := raw.Filter.KMSKeyID
+	if key == "" {
+		key = raw.Legacy
+	} else if raw.Legacy != "" && strings.TrimPrefix(key, crypto.ARNPrefix) != strings.TrimPrefix(raw.Legacy, crypto.ARNPrefix) {
+		return BatchJobYamlErr{line: node.Line, col: node.Column, msg: "conflicting kmskey and kmskeyid filters"}
+	}
+	*f = BatchKeyRotateFilter(raw.Filter)
+	f.KMSKeyID = key
+	return nil
+}
+
+func (f *BatchKeyRotateFilter) matchesKey(metadata map[string]string) bool {
+	if f.KMSKeyID == "" {
+		return true
+	}
+	id := strings.TrimPrefix(kmsKeyIDFromMetadata(metadata), crypto.ARNPrefix)
+	return id != "" && crypto.S3KMS.IsEncrypted(metadata) && id == strings.TrimPrefix(f.KMSKeyID, crypto.ARNPrefix)
+}
+
+func (f *BatchKeyRotateFilter) matchesDate(modTime time.Time) bool {
+	return (f.CreatedAfter.IsZero() || modTime.After(f.CreatedAfter)) &&
+		(f.CreatedBefore.IsZero() || modTime.Before(f.CreatedBefore))
 }
 
 // BatchKeyRotateNotification success or failure notification endpoint for each job attempts
@@ -318,6 +357,11 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 			}
 		}
 	}
+	// Another rotation can change the source key between the walk and this
+	// lock without changing the version ID. Skip that version on retry too.
+	if !r.Flags.Filter.matchesKey(obj.UserDefined) || !r.Flags.Filter.matchesDate(obj.ModTime) {
+		return errBatchRotationFilterChanged
+	}
 	if enforceRetentionForDeletion(ctx, logical) {
 		return ObjectLocked{Bucket: r.Bucket, Object: obj.Name, VersionID: obj.VersionID}
 	}
@@ -454,6 +498,8 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	return err
 }
 
+var errBatchRotationFilterChanged = errors.New("version no longer matches the rotation filter")
+
 // errBatchRotateMoving: the version is read from a pool that a decommission
 // or a rebalance is moving.
 var errBatchRotateMoving = errors.New("the version is being moved to another pool; rotate it once the move is done")
@@ -551,18 +597,16 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 			return false
 		}
 
-		if !r.Flags.Filter.CreatedAfter.IsZero() && r.Flags.Filter.CreatedAfter.Before(info.ModTime) {
-			// skip all objects that are created before the specified time.
-			return false
-		}
-
-		if !r.Flags.Filter.CreatedBefore.IsZero() && r.Flags.Filter.CreatedBefore.After(info.ModTime) {
-			// skip all objects that are created after the specified time.
+		if !r.Flags.Filter.matchesDate(info.ModTime) {
 			return false
 		}
 
 		if err := reads.authorizeFile(ctx, job.Submitter, r.Bucket, &info); err != nil {
 			refuse(err)
+			return false
+		}
+
+		if !r.Flags.Filter.matchesKey(info.Metadata) {
 			return false
 		}
 
@@ -605,11 +649,6 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 			// None of the provided metadata filters match skip the object.
 			return false
-		}
-		if r.Flags.Filter.KMSKeyID != "" {
-			if v, ok := info.Metadata[xhttp.AmzServerSideEncryptionKmsID]; ok && strings.TrimPrefix(v, crypto.ARNPrefix) != r.Flags.Filter.KMSKeyID {
-				return false
-			}
 		}
 		return true
 	}
@@ -679,6 +718,9 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 				if isBatchJobStopped(err) {
 					refuse(err)
 					return
+				}
+				if errors.Is(err, errBatchRotationFilterChanged) {
+					break
 				}
 				if isErrObjectLocked(err) {
 					// Left as it is, not retried and not a failure.

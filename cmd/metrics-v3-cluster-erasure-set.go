@@ -82,9 +82,12 @@ func b2f(v bool) float64 {
 // set metrics.
 func loadClusterErasureSetMetrics(ctx context.Context, m MetricValues, c *metricsCache) error {
 	result, _ := c.esetHealthResult.Get()
+	if len(result.ESHealth) == 0 {
+		return nil
+	}
 
 	m.Set(erasureSetOverallWriteQuorum, float64(result.WriteQuorum))
-	m.Set(erasureSetOverallHealth, b2f(result.Healthy))
+	m.setState(erasureSetOverallHealth, b2f(result.Healthy))
 
 	for _, h := range result.ESHealth {
 		poolLV := strconv.Itoa(h.PoolID)
@@ -92,25 +95,22 @@ func loadClusterErasureSetMetrics(ctx context.Context, m MetricValues, c *metric
 		labels := []string{poolIDL, poolLV, setIDL, setLV}
 		m.Set(erasureSetReadQuorum, float64(h.ReadQuorum), labels...)
 		m.Set(erasureSetWriteQuorum, float64(h.WriteQuorum), labels...)
-		m.Set(erasureSetOnlineDrivesCount, float64(h.HealthyDrives), labels...)
+		m.setState(erasureSetOnlineDrivesCount, float64(h.HealthyDrives), labels...)
 		m.Set(erasureSetHealingDrivesCount, float64(h.HealingDrives), labels...)
-		m.Set(erasureSetHealth, b2f(h.Healthy), labels...)
+		m.setState(erasureSetHealth, b2f(h.Healthy), labels...)
 
 		readHealthy := true
 		readTolerance := float64(h.HealthyDrives - h.ReadQuorum)
 		if readTolerance < 0 {
 			readHealthy = false
 		}
-		m.Set(erasureSetReadTolerance, readTolerance, labels...)
-		m.Set(erasureSetReadHealth, b2f(readHealthy), labels...)
+		m.setState(erasureSetReadTolerance, readTolerance, labels...)
+		m.setState(erasureSetReadHealth, b2f(readHealthy), labels...)
 
-		writeHealthy := true
-		writeTolerance := float64(h.HealthyDrives + h.HealingDrives - h.WriteQuorum)
-		if writeTolerance < 0 {
-			writeHealthy = false
-		}
-		m.Set(erasureSetWriteTolerance, writeTolerance, labels...)
-		m.Set(erasureSetWriteHealth, b2f(writeHealthy), labels...)
+		// HealthyDrives already includes online drives that are healing.
+		writeTolerance := float64(h.HealthyDrives - h.WriteQuorum)
+		m.setState(erasureSetWriteTolerance, writeTolerance, labels...)
+		m.setState(erasureSetWriteHealth, b2f(h.Healthy), labels...)
 	}
 
 	return nil

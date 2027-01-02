@@ -71,6 +71,34 @@ func TestBatchJobSizeInRange(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			objSize: 10 << 20,
+			sizeFilter: BatchJobSizeFilter{
+				UpperBound: 10 << 20,
+			},
+			want: false,
+		},
+		{
+			objSize: 10<<20 - 1,
+			sizeFilter: BatchJobSizeFilter{
+				UpperBound: 10 << 20,
+			},
+			want: true,
+		},
+		{
+			objSize: 1 << 20,
+			sizeFilter: BatchJobSizeFilter{
+				LowerBound: 1 << 20,
+			},
+			want: false,
+		},
+		{
+			objSize: 1<<20 + 1,
+			sizeFilter: BatchJobSizeFilter{
+				LowerBound: 1 << 20,
+			},
+			want: true,
+		},
 	}
 
 	for i, test := range tests {

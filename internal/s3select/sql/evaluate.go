@@ -315,12 +315,7 @@ func (e *In) evalInNode(r Record, lhs *Value, tableAlias string) (*Value, error)
 			}
 			return true
 		}
-		// Try as numbers
-		aF, aOK := a.ToFloat()
-		bF, bOK := b.ToFloat()
-
-		diff := math.Abs(aF - bF)
-		return aOK && bOK && diff < floatCmpTolerance
+		return a.isNumeric() && b.isNumeric() && numericCompare(opEq, a, b)
 	}
 
 	var rhs Value
@@ -419,6 +414,10 @@ func (e *UnaryTerm) evalNode(r Record, tableAlias string) (*Value, error) {
 		return e.Primary.evalNode(r, tableAlias)
 	}
 
+	if lit := e.Negated.Term.Value; lit != nil && lit.Int != nil && lit.Int.magnitude == 1<<63 {
+		return &Value{value: int64(math.MinInt64), floating: true}, nil
+	}
+
 	v, err := e.Negated.Term.evalNode(r, tableAlias)
 	if err != nil {
 		return nil, err
@@ -438,7 +437,7 @@ func (e *JSONPath) evalNode(r Record, tableAlias string) (*Value, error) {
 		alias = baseTableName
 	}
 	pathExpr := e.StripTableAlias(alias)
-	_, rawVal := r.Raw()
+	format, rawVal := r.Raw()
 	switch rowVal := rawVal.(type) {
 	case jstream.KVS, simdjson.Object:
 		if len(pathExpr) == 0 {
@@ -450,7 +449,7 @@ func (e *JSONPath) evalNode(r Record, tableAlias string) (*Value, error) {
 			return nil, err
 		}
 
-		return jsonToValue(result)
+		return jsonToValue(result, format == SelectFmtJSON)
 	default:
 		if pathExpr[len(pathExpr)-1].Key == nil {
 			return nil, errInvalidKeypath
@@ -460,14 +459,14 @@ func (e *JSONPath) evalNode(r Record, tableAlias string) (*Value, error) {
 }
 
 // jsonToValue will convert the json value to an internal value.
-func jsonToValue(result any) (*Value, error) {
+func jsonToValue(result any, floating bool) (*Value, error) {
 	switch rval := result.(type) {
 	case string:
 		return FromString(rval), nil
 	case float64:
 		return FromFloat(rval), nil
 	case int64:
-		return FromInt(rval), nil
+		return &Value{value: rval, floating: floating}, nil
 	case uint64:
 		if rval <= math.MaxInt64 {
 			return FromInt(int64(rval)), nil
@@ -484,7 +483,7 @@ func jsonToValue(result any) (*Value, error) {
 	case []any:
 		dst := make([]Value, len(rval))
 		for i := range rval {
-			v, err := jsonToValue(rval[i])
+			v, err := jsonToValue(rval[i], floating)
 			if err != nil {
 				return nil, err
 			}
@@ -542,10 +541,12 @@ func (e *FuncExpr) evalNode(r Record, tableAlias string) (res *Value, err error)
 func (e *LitValue) evalNode(_ Record) (res *Value, err error) {
 	switch {
 	case e.Int != nil:
-		if *e.Int < math.MaxInt64 && *e.Int > math.MinInt64 {
-			return FromInt(int64(*e.Int)), nil
+		if e.Int.magnitude > math.MaxInt64 {
+			return FromFloat(e.Int.overflow), nil
 		}
-		return FromFloat(*e.Int), nil
+		// Literals that rounded up to 2^63 historically used float arithmetic.
+		n := int64(e.Int.magnitude)
+		return &Value{value: n, floating: float64(n) >= 1<<63}, nil
 	case e.Float != nil:
 		return FromFloat(*e.Float), nil
 	case e.String != nil:

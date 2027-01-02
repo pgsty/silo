@@ -23,14 +23,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 
+	parquetgo "github.com/fraugster/parquet-go"
+	"github.com/fraugster/parquet-go/parquetschema"
 	"github.com/klauspost/cpuid/v2"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/s3select/sql"
@@ -1332,6 +1336,200 @@ func TestJSONQueries(t *testing.T) {
 	}
 }
 
+func TestSelectLargeIntegers(t *testing.T) {
+	const jsonLines = `<JSON><Type>LINES</Type></JSON>`
+	const jsonDocument = `<JSON><Type>DOCUMENT</Type></JSON>`
+	const csvRows = `<CSV></CSV>`
+	const records = `{"id":1234567890123456789,"n":5}
+{"id":1234567890123456790,"n":-3}
+{"id":-9007199254740993,"n":2.5}
+`
+	const rows = "1234567890123456789,a\n1234567890123456790,b\n"
+	const bounds = `{"id":-9223372036854775808,"k":"min"}
+{"id":-9223372036854775807,"k":"next"}
+{"id":9223372036854775807,"k":"max"}
+`
+	runSelectTests(t, []selectTest{
+		{"whole record", "SELECT * FROM S3Object s", jsonLines, "JSON", records, strings.TrimSpace(records)},
+		{"document", "SELECT * FROM S3Object s", jsonDocument, "JSON", records, strings.TrimSpace(records)},
+		{"whole record as CSV", "SELECT * FROM S3Object s", jsonLines, "CSV", records, "1234567890123456789,5\n1234567890123456790,-3\n-9007199254740993,2.5"},
+		{"field", "SELECT s.id FROM S3Object s LIMIT 1", jsonLines, "JSON", records, `{"id":1234567890123456789}`},
+		{"field as CSV", "SELECT s.id FROM S3Object s", jsonLines, "CSV", records, "1234567890123456789\n1234567890123456790\n-9007199254740993"},
+		{"nested", "SELECT s.a FROM S3Object s", jsonLines, "JSON", `{"a":{"ids":[9223372036854775807,-9223372036854775808]}}`, `{"a":{"ids":[9223372036854775807,-9223372036854775808]}}`},
+		{"equal literal", "SELECT s.n FROM S3Object s WHERE s.id = 1234567890123456789", jsonLines, "JSON", records, `{"n":5}`},
+		{"unequal literal", "SELECT s.n FROM S3Object s WHERE s.id > 1234567890123456789", jsonLines, "JSON", records, `{"n":-3}`},
+		{"negative literal", "SELECT s.n FROM S3Object s WHERE s.id = -9007199254740993", jsonLines, "JSON", records, `{"n":2.5}`},
+		{"mixed comparison", "SELECT s.i = s.f, s.f < s.i, s.i IN (s.f, 0), s.i BETWEEN 0 AND s.f FROM S3Object s", jsonLines, "CSV", `{"i":9007199254740993,"f":9007199254740992.0}`, "false,true,false,false"},
+		{"mixed bounds", "SELECT s.k FROM S3Object s WHERE s.id > -9223372036854775808.0 AND s.id < 9223372036854775808.0", jsonLines, "CSV", bounds, "next\nmax"},
+		{"mixed CSV columns", "SELECT _1 > _2, _2 < _1, _1 != _2 FROM S3Object", csvRows, "CSV", "9007199254740993,9007199254740992.0\n", "true,true,true"},
+		{"in", "SELECT s.n FROM S3Object s WHERE s.id IN (1, 1234567890123456790)", jsonLines, "JSON", records, `{"n":-3}`},
+		{"maximum", "SELECT MAX(s.id) FROM S3Object s", jsonLines, "JSON", records, `{"_1":1234567890123456790}`},
+		{"literal", "SELECT 9223372036854775807 AS a, 9007199254740993 AS b FROM S3Object LIMIT 1", jsonLines, "JSON", records, `{"a":9223372036854775807,"b":9007199254740993}`},
+		{"literal arithmetic", "SELECT 9223372036854775807 * 2 > 0, -9223372036854775808 * 2 < 0, 9007199254740993 % 2 FROM S3Object", jsonLines, "CSV", "{}", "true,true,1"},
+		{"mixed tolerance", "SELECT 1 = 1.0000001, 1 IN (1.0000001, 2), 1 < 1.0000001 FROM S3Object", jsonLines, "CSV", "{}", "true,true,true"},
+		{"cast", "SELECT CAST(_1 AS INT) AS id FROM S3Object LIMIT 1", csvRows, "JSON", rows, `{"id":1234567890123456789}`},
+		{"CSV column", "SELECT _2 FROM S3Object WHERE _1 = 1234567890123456789", csvRows, "CSV", rows, "a"},
+		{"CSV cast", "SELECT _2 FROM S3Object WHERE CAST(_1 AS INT) = 1234567890123456790", csvRows, "CSV", rows, "b"},
+		{"division keeps fractions", "SELECT s.n / 2 AS h FROM S3Object s", jsonLines, "JSON", records, `{"h":2.5}
+{"h":-1.5}
+{"h":1.25}`},
+		{"arithmetic", "SELECT s.id / 1000000000 AS d, s.id * 10 AS m, 2 * s.id AS t FROM S3Object s LIMIT 1", jsonLines, "JSON", records, `{"d":1234567890.1234567,"m":12345678901234567000,"t":2469135780246913500}`},
+		{"outside the integer range", "SELECT s.id, 18446744073709551616 AS b FROM S3Object s", jsonLines, "JSON", `{"id":100000000000000000000}`, `{"id":100000000000000000000,"b":18446744073709552000}`},
+		{"lowest value", "SELECT s.k FROM S3Object s WHERE s.id = -9223372036854775808", jsonLines, "JSON", bounds, `{"k":"min"}`},
+		{"value above the lowest", "SELECT s.k FROM S3Object s WHERE s.id = -9223372036854775807", jsonLines, "JSON", bounds, `{"k":"next"}`},
+		{"not the lowest value", "SELECT s.k FROM S3Object s WHERE s.id != -9223372036854775808", jsonLines, "JSON", bounds, "{\"k\":\"next\"}\n{\"k\":\"max\"}"},
+		{"in with the lowest value", "SELECT s.k FROM S3Object s WHERE s.id IN (-9223372036854775808, 0)", jsonLines, "JSON", bounds, `{"k":"min"}`},
+		{"in with a single value", "SELECT s.k FROM S3Object s WHERE s.id IN (-9223372036854775807)", jsonLines, "JSON", bounds, `{"k":"next"}`},
+		{"between", "SELECT s.k FROM S3Object s WHERE s.id BETWEEN -9223372036854775807 AND 0", jsonLines, "JSON", bounds, `{"k":"next"}`},
+		{"lowest literal", "SELECT -9223372036854775808 AS a FROM S3Object s LIMIT 1", jsonLines, "JSON", bounds, `{"a":-9223372036854775808}`},
+		{"negate document bounds", "SELECT -s._1 > 0, -s._1 = 9223372036854775807 FROM S3Object[*] s", jsonDocument, "CSV", "[-9223372036854775808,-9223372036854775807]", "true,false\ntrue,true"},
+		{"negate CSV minimum", "SELECT -_1 > 0, -CAST(_1 AS INT) > 0 FROM S3Object", csvRows, "CSV", "-9223372036854775808\n", "true,true"},
+		{"document arithmetic", "SELECT s.v/2, 1/s.v, CAST(s.v AS INT)/2, s.f FROM S3Object[*].rows[*] s", jsonDocument, "CSV", `{"rows":[{"v":5,"f":-1.25e+2}]}`, "2.5,0.2,2,-125"},
+		{"document aggregates", "SELECT SUM(s._1)/2, AVG(s._1), MAX(s._1)/2 FROM S3Object[*] s", jsonDocument, "CSV", "[5,2]", "3.5,3.5,2.5"},
+		{"CSV lowest value", "SELECT _2 FROM S3Object WHERE CAST(_1 AS INT) = -9223372036854775808", csvRows, "CSV", "-9223372036854775808,min\n-9223372036854775807,next\n", "min"},
+		{"array element", "SELECT s.k FROM S3Object s WHERE 9007199254740993 IN s.ids[*]", jsonLines, "JSON", "{\"k\":1,\"ids\":[9007199254740992]}\n{\"k\":2,\"ids\":[7,9007199254740993]}", `{"k":2}`},
+		{"nested rows", "SELECT s.id, s.id / 2 AS h FROM S3Object[*].rows[*] s WHERE s.id = 9007199254740995", jsonLines, "JSON", `{"rows":[{"id":9007199254740995},{"id":9007199254740997}]}`, `{"id":9007199254740995,"h":4503599627370498}`},
+	})
+}
+
+func TestSelectLargeIntegerAggregates(t *testing.T) {
+	const jsonLines = `<JSON><Type>LINES</Type></JSON>`
+	const csvRows = `<CSV></CSV>`
+	var tests []selectTest
+	for _, test := range []struct {
+		name   string
+		query  string
+		values []string
+		want   string
+	}{
+		{"maximum of mixed sizes", "MAX(%s)", []string{"1", "9007199254740993"}, "9007199254740993"},
+		{"minimum of mixed sizes", "MIN(%s)", []string{"1", "-9007199254740993"}, "-9007199254740993"},
+		{"small minimum", "MIN(%s)", []string{"1", "9007199254740993"}, "1"},
+		{"small maximum", "MAX(%s)", []string{"1", "-9007199254740993"}, "1"},
+		{"maximum with a fraction", "MAX(%s)", []string{"0.5", "9007199254740993"}, "9007199254740993"},
+		{"minimum with a fraction", "MIN(%s)", []string{"0.5", "9007199254740993"}, "0.5"},
+		{"maximum of large values", "MAX(%s)", []string{"9007199254740993", "9007199254740992"}, "9007199254740993"},
+		{"bounds", "MIN(%s)", []string{"-9223372036854775808", "-9223372036854775807"}, "-9223372036854775808"},
+		{"maximum tied with float", "MAX(%s)", []string{"-9223372036854775808", "-9223372036854775808.0"}, "-9223372036854775808"},
+		{"minimum below rounded float", "MIN(%s)", []string{"9223372036854775807", "9223372036854775808.0"}, "9223372036854775807"},
+		{"sum of mixed sizes", "SUM(%s)", []string{"1", "9007199254740993"}, "9007199254740994"},
+		{"sum of large values", "SUM(%s)", []string{"1234567890123456789", "1234567890123456790"}, "2469135780246913579"},
+		{"sum with an intermediate overflow", "SUM(%s)", []string{"9223372036854775807", "9223372036854775807", "-9223372036854775807"}, "9223372036854775807"},
+		{"sum with an intermediate underflow", "SUM(%s)", []string{"-9223372036854775808", "-1", "9223372036854775807"}, "-2"},
+		{"sum outside the integer range", "SUM(%s)", []string{"9223372036854775807", "9223372036854775807"}, "18446744073709552000"},
+		{"sum with a fraction", "SUM(%s)", []string{"1", "2.5"}, "3.5"},
+		{"half of the maximum", "MAX(%s) / 2", []string{"5", "2.5"}, "2.5"},
+		{"half of the sum", "SUM(%s) / 2", []string{"5", "2"}, "3.5"},
+	} {
+		reversed := slices.Clone(test.values)
+		slices.Reverse(reversed)
+		for order, values := range map[string][]string{"ascending": test.values, "reversed": reversed} {
+			var records strings.Builder
+			for _, value := range values {
+				fmt.Fprintf(&records, "{\"v\":%s}\n", value)
+			}
+			name := test.name + " " + order
+			want := fmt.Sprintf(`{"_1":%s}`, test.want)
+			tests = append(
+				tests,
+				selectTest{name + " JSON", "SELECT " + fmt.Sprintf(test.query, "s.v") + " FROM S3Object s", jsonLines, "JSON", records.String(), want},
+				selectTest{name + " CSV", "SELECT " + fmt.Sprintf(test.query, "_1") + " FROM S3Object", csvRows, "JSON", strings.Join(values, "\n") + "\n", want},
+			)
+		}
+	}
+	runSelectTests(t, tests)
+}
+
+func TestSelectParquetIntegers(t *testing.T) {
+	saved := parquetSupport
+	defer func() {
+		parquetSupport = saved
+	}()
+	parquetSupport = true
+
+	schema, err := parquetschema.ParseSchemaDefinition("message test { required int64 n; required int32 i; }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(rows ...map[string]any) string {
+		var data bytes.Buffer
+		w := parquetgo.NewFileWriter(&data, parquetgo.WithSchemaDefinition(schema))
+		for _, row := range rows {
+			if err := w.AddData(row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return data.String()
+	}
+
+	const input = `<Parquet></Parquet>`
+	row := write(map[string]any{"n": int64(9007199254740993), "i": int32(5)})
+	bounds := write(
+		map[string]any{"n": int64(math.MinInt64), "i": int32(1)},
+		map[string]any{"n": int64(math.MinInt64 + 1), "i": int32(2)},
+	)
+	runSelectTests(t, []selectTest{
+		{"modulo and division", "SELECT s.n % 2, s.i / 2 FROM S3Object s", input, "CSV", row, "1,2"},
+		{"arithmetic", "SELECT s.n + 2, s.n - 1, s.n * 3, -s.n FROM S3Object s", input, "CSV", row, "9007199254740995,9007199254740992,27021597764222979,-9007199254740993"},
+		{"float operand", "SELECT s.i / 2.0 FROM S3Object s", input, "CSV", row, "2.5"},
+		{"aggregates", "SELECT MAX(s.n) % 2, MIN(s.i) / 2, SUM(s.i) / 2 FROM S3Object s", input, "CSV", row, "1,2,2.5"},
+		{"whole record", "SELECT * FROM S3Object s", input, "JSON", row, `{"n":9007199254740993,"i":5}`},
+		{"field", "SELECT s.n, s.i FROM S3Object s", input, "JSON", row, `{"n":9007199254740993,"i":5}`},
+		{"equal literal", "SELECT s.i FROM S3Object s WHERE s.n = 9007199254740993", input, "CSV", row, "5"},
+		{"unequal literal", "SELECT s.i FROM S3Object s WHERE s.n = 9007199254740992", input, "CSV", row, ""},
+		{"lowest value", "SELECT s.i FROM S3Object s WHERE s.n = -9223372036854775808", input, "CSV", bounds, "1"},
+		{"negate minimum", "SELECT -s.n > 0 FROM S3Object s", input, "CSV", bounds, "true\ntrue"},
+		{"in", "SELECT s.i FROM S3Object s WHERE s.n IN (-9223372036854775807, 0)", input, "CSV", bounds, "2"},
+	})
+}
+
+type selectTest struct {
+	name   string
+	query  string
+	input  string
+	output string
+	data   string
+	want   string
+}
+
+func runSelectTests(t *testing.T, tests []selectTest) {
+	t.Helper()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization><%[3]s></%[3]s></OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), test.input, test.output)
+			got, err := evaluateSelectForTest(t, request, []byte(test.data))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
+func TestSelectLargeIntegerLimit(t *testing.T) {
+	for limit, valid := range map[string]bool{"0": true, "10": true, "9223372036854775807": true, "9223372036854775808": false, "1.5": false, "-1": false} {
+		_, err := sql.ParseSelectStatement("SELECT * FROM S3Object LIMIT " + limit)
+		if (err == nil) != valid {
+			t.Errorf("LIMIT %s: got error %v, want valid %t", limit, err, valid)
+		}
+	}
+}
+
 func TestCSVQueries(t *testing.T) {
 	input := `index,ID,CaseNumber,Date,Day,Month,Year,Block,IUCR,PrimaryType,Description,LocationDescription,Arrest,Domestic,Beat,District,Ward,CommunityArea,FBI Code,XCoordinate,YCoordinate,UpdatedOn,Latitude,Longitude,Location
 2700763,7732229,,2010-05-26 00:00:00,26,May,2010,113XX S HALSTED ST,1150,,CREDIT CARD FRAUD,,False,False,2233,22.0,34.0,,11,,,,41.688043288,-87.6422444,"(41.688043288, -87.6422444)"`
@@ -1660,6 +1858,69 @@ func TestCSVQueries2(t *testing.T) {
 	}
 }
 
+func TestSelectNotEqualOperators(t *testing.T) {
+	const jsonLines = `<JSON><Type>LINES</Type></JSON>`
+	const csvHeader = `<CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV>`
+	const records = `{"id":1,"v":10,"name":"ab","ok":true,"at":"2024-01-01T00:00:00Z","list":[1,2]}
+{"id":2,"v":20.5,"name":"cd","ok":false,"at":"2025-01-01T00:00:00Z","list":[3,4]}
+{"id":3,"v":null}
+{"id":4}
+`
+	const listPairs = `{"id":1,"a":[1,2],"b":[1]}
+{"id":2,"a":[1],"b":[]}
+{"id":3,"a":[],"b":[]}
+`
+	const rows = "id,v,name\n1,10,ab\n2,20.5,cd\n"
+	tests := []struct {
+		name  string
+		input string
+		data  string
+		where string
+		want  string
+	}{
+		{"integer", jsonLines, records, "s.v %s 10", "2 3 4"},
+		{"float", jsonLines, records, "s.v %s 20.5", "1 3 4"},
+		{"string", jsonLines, records, "s.name %s 'ab'", "2 3 4"},
+		{"boolean", jsonLines, records, "s.ok %s true", "2 3 4"},
+		{"different types", jsonLines, records, "s.name %s 1", "1 2 3 4"},
+		{"null", jsonLines, records, "s.v %s NULL", "1 2 4"},
+		{"list", jsonLines, records, "s.id < 3 AND s.list %s (1, 2)", "2"},
+		{"longer list on left", jsonLines, listPairs, "s.a %s s.b", "1 2"},
+		{"longer list on right", jsonLines, listPairs, "s.b %s s.a", "1 2"},
+		{"timestamp", jsonLines, records, "s.id < 3 AND CAST(s.at AS TIMESTAMP) %s CAST('2024-01-01T00:00:00Z' AS TIMESTAMP)", "2"},
+		{"fields", jsonLines, records, "s.id %s s.id", ""},
+		{"negated", jsonLines, records, "NOT (s.v %s 10)", "1"},
+		{"combined", jsonLines, records, "s.v %s 10 AND s.name %[1]s 'x' AND s.id < 3", "2"},
+		{"CSV number", csvHeader, rows, "s.v %s 10", "2"},
+		{"CSV string", csvHeader, rows, "s.name %s 'cd'", "1"},
+	}
+	for _, test := range tests {
+		for _, operator := range []string{"!=", "<>"} {
+			t.Run(test.name+" "+operator, func(t *testing.T) {
+				var query bytes.Buffer
+				where := fmt.Sprintf(test.where, operator)
+				if err := xml.EscapeText(&query, []byte("SELECT s.id FROM S3Object s WHERE "+where)); err != nil {
+					t.Fatal(err)
+				}
+				request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization><CSV></CSV></OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), test.input)
+				got, err := evaluateSelectForTest(t, request, []byte(test.data))
+				if err != nil {
+					t.Fatalf("%s: %v", where, err)
+				}
+				if ids := strings.Join(strings.Fields(string(got)), " "); ids != test.want {
+					t.Errorf("%s: got ids %q, want %q", where, ids, test.want)
+				}
+			})
+		}
+	}
+}
+
 func TestCSVQueries3(t *testing.T) {
 	input := `na.me,qty,CAST
 apple,1,true
@@ -1804,6 +2065,56 @@ true`,
 	}
 }
 
+func TestCSVOutputFloat(t *testing.T) {
+	const csvInput = `<CSV></CSV>`
+	const jsonInput = `<JSON><Type>LINES</Type></JSON>`
+	const inventory = `"DOC-EXAMPLE-BUCKET","example-folder/","0"
+"DOC-EXAMPLE-BUCKET","example-folder/object1","2011267"
+"DOC-EXAMPLE-BUCKET","example-folder/object2","1570024"
+`
+	tests := []struct {
+		name  string
+		query string
+		input string
+		data  string
+		want  string
+	}{
+		{"sum of sizes", "SELECT SUM(CAST(_3 as INT)) FROM s3object s WHERE _2 LIKE 'example-folder/%' AND _2 != 'example-folder/'", csvInput, inventory, "3581291"},
+		{"average", "SELECT AVG(CAST(_3 as INT)) FROM s3object s WHERE CAST(_3 as INT) > 0", csvInput, inventory, "1790645.5"},
+		{"arithmetic", "SELECT CAST(_3 AS FLOAT) * 2 FROM s3object s WHERE _3 = 1570024", csvInput, inventory, "3140048"},
+		{"field", "SELECT s.p FROM S3Object s", jsonInput, `{"p":1234567.5}`, "1234567.5"},
+		{"whole record", "SELECT * FROM S3Object s", jsonInput, `{"p":1234567.5}`, "1234567.5"},
+		{"negative", "SELECT s.p FROM S3Object s", jsonInput, `{"p":-20000000}`, "-20000000"},
+		{"below the old limit", "SELECT s.p FROM S3Object s", jsonInput, `{"p":999999.25}`, "999999.25"},
+		{"small", "SELECT s.p FROM S3Object s", jsonInput, `{"p":0.00001}`, "0.00001"},
+		{"zero", "SELECT s.p FROM S3Object s", jsonInput, `{"p":0}`, "0"},
+		{"exponent for large values", "SELECT s.p FROM S3Object s", jsonInput, `{"p":1e21}`, "1e+21"},
+		{"exponent for small values", "SELECT s.p FROM S3Object s", jsonInput, `{"p":1.5e-10}`, "1.5e-10"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization>%s</OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), test.input, `<CSV></CSV>`)
+			got, err := evaluateSelectForTest(t, request, []byte(test.data))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
+	}
+}
+
 func TestCSVOutputFieldDelimiter(t *testing.T) {
 	const request = `<SelectObjectContentRequest>
 	<Expression>SELECT * FROM S3Object</Expression>
@@ -1892,6 +2203,50 @@ func TestJSONNestedObjectCSVOutput(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSelectListInequality(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+		data  string
+		want  string
+	}{
+		{"longer right", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1],"b":[1,2]}`, `{"id":1}`},
+		{"longer left", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1,2],"b":[1]}`, `{"id":1}`},
+		{"empty right", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1],"b":[]}`, `{"id":1}`},
+		{"empty left", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[],"b":[1]}`, `{"id":1}`},
+		{"nested", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[[1,2]],"b":[[1]]}`, `{"id":1}`},
+		{"literal", "SELECT s.id FROM S3Object s WHERE s.a != (1, 2, 3)", `{"id":1,"a":[1,2]}`, `{"id":1}`},
+		{"is not", "SELECT s.id FROM S3Object s WHERE s.a IS NOT s.b", `{"id":1,"a":[1],"b":[1,2]}`, `{"id":1}`},
+		{"different element", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1,2],"b":[1,3]}`, `{"id":1}`},
+		{"equal lists", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[1,2],"b":[1,2]}`, ""},
+		{"both empty", "SELECT s.id FROM S3Object s WHERE s.a != s.b", `{"id":1,"a":[],"b":[]}`, ""},
+		{"equality of different lengths", "SELECT s.id FROM S3Object s WHERE s.a = s.b", `{"id":1,"a":[1,2],"b":[1]}`, ""},
+		{"equality of equal lists", "SELECT s.id FROM S3Object s WHERE s.a = s.b", `{"id":1,"a":[1,2],"b":[1,2]}`, `{"id":1}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query bytes.Buffer
+			if err := xml.EscapeText(&query, []byte(test.query)); err != nil {
+				t.Fatal(err)
+			}
+			request := fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>%s</InputSerialization>
+    <OutputSerialization>%s</OutputSerialization>
+</SelectObjectContentRequest>`, query.String(), `<JSON><Type>LINES</Type></JSON>`, `<JSON></JSON>`)
+			got, err := evaluateSelectForTest(t, request, []byte(test.data))
+			if err != nil {
+				t.Fatalf("%s: %v", test.query, err)
+			}
+			if result := strings.TrimSpace(string(got)); result != test.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", test.query, result, test.want)
+			}
+		})
 	}
 }
 
@@ -2867,6 +3222,43 @@ func TestParquetInputSchemaCSV(t *testing.T) {
 			gotS := strings.TrimSpace(string(got))
 			if !reflect.DeepEqual(gotS, testCase.wantResult) {
 				t.Errorf("received response does not match with expected reply. Query: %s\ngot: %s\nwant:%s", testCase.requestXML, gotS, testCase.wantResult)
+			}
+		})
+	}
+}
+
+func TestJSONDocumentSizeLimit(t *testing.T) {
+	const request = `<SelectObjectContentRequest>
+		<Expression>SELECT COUNT(*) FROM S3Object</Expression><ExpressionType>SQL</ExpressionType>
+		<InputSerialization><JSON><Type>%s</Type></JSON></InputSerialization>
+		<OutputSerialization><CSV/></OutputSerialization>
+	</SelectObjectContentRequest>`
+	// The limit falls exactly between complete values. Truncating the
+	// stream here used to produce a successful but incorrect COUNT.
+	row := []byte(`{"a":"` + strings.Repeat("a", 1015) + "\"}\n")
+	if len(row) != 1024 {
+		t.Fatal("expected 1 KiB test row")
+	}
+	rows := bytes.Repeat(row, 12288)
+	for _, tc := range []struct {
+		name, mode string
+		input      []byte
+		want       string
+	}{
+		{"at limit", "DOCUMENT", rows[:10<<20], "10240\n"},
+		{"one extra byte", "DOCUMENT", rows[:10<<20+1], ""},
+		{"between rows", "DOCUMENT", rows, ""},
+		{"single object", "DOCUMENT", []byte(strings.Repeat(" ", 10<<20) + "{}"), ""},
+		{"lines", "LINES", rows, "12288\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := evaluateSelectForTest(t, fmt.Appendf(nil, request, tc.mode), tc.input)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "10 MiB") || len(got) != 0 {
+					t.Fatalf("got %q, %v, want a document size error with no count", got, err)
+				}
+			} else if err != nil || string(got) != tc.want {
+				t.Fatalf("got %q, %v, want %q", got, err, tc.want)
 			}
 		})
 	}

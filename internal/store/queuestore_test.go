@@ -19,13 +19,19 @@ package store
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	jsoniter "github.com/json-iterator/go"
+	"github.com/klauspost/compress/s2"
 	"github.com/valyala/bytebufferpool"
 )
 
@@ -417,5 +423,172 @@ func TestMixedPutGets(t *testing.T) {
 	keys = store.List()
 	if len(keys) > 0 || err != nil {
 		t.Fatalf("Expected List() to return empty list and no error, got %v err: %v", keys, err)
+	}
+}
+
+type damagedEntry struct {
+	name string
+	key  Key
+	data []byte
+}
+
+func damagedEntries() []damagedEntry {
+	item := []byte(`{"Name":"test-item","property":"property"}`)
+	single := Key{Name: "damaged", Extension: testItemExt, ItemCount: 1}
+	batch := Key{Name: "damaged", Extension: testItemExt, ItemCount: 2, Compress: true}
+	return []damagedEntry{
+		{name: "empty", key: single},
+		{name: "whitespace", key: single, data: []byte("  \n")},
+		{name: "trailing delimiter", key: single, data: slices.Concat(item, []byte("]"))},
+		{name: "short batch", key: batch, data: s2.Encode(nil, item)},
+		{name: "bad compression", key: batch, data: []byte{0xff}},
+		{name: "truncated", key: single, data: item[:len(item)-9]},
+		{name: "zero filled", key: single, data: make([]byte, len(item))},
+		{name: "truncated batch", key: batch, data: s2.Encode(nil, slices.Concat(item, item[:9]))},
+		{name: "zero filled batch", key: batch, data: make([]byte, len(item))},
+	}
+}
+
+func TestQueueStoreQuarantinesDamagedEntry(t *testing.T) {
+	for _, tc := range damagedEntries() {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tc.key.String())
+			if err := os.WriteFile(path, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := NewQueueStore[TestItem](dir, 1, testItemExt)
+			if err := store.Open(); err != nil {
+				t.Fatal(err)
+			}
+			if items, err := store.GetMultiple(tc.key); !errors.Is(err, errDamagedEntry) || len(items) != 0 {
+				t.Errorf("read %v from a damaged entry, error %v", items, err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("damaged file is still there: %v", err)
+			}
+			files, err := os.ReadDir(filepath.Join(dir, "quarantine"))
+			if err != nil || len(files) != 1 {
+				t.Fatalf("expected one quarantined entry: %v, %v", files, err)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "quarantine", files[0].Name()))
+			if err != nil || !bytes.Equal(got, tc.data) {
+				t.Fatalf("damaged bytes not preserved: %v", err)
+			}
+			store = NewQueueStore[TestItem](dir, 1, testItemExt)
+			if err := store.Open(); err != nil || store.Len() != 0 {
+				t.Fatalf("quarantined entry reappeared: %v, %v", store.List(), err)
+			}
+			if _, err := store.Put(testItem); err != nil {
+				t.Errorf("damaged entry still counts against the limit: %v", err)
+			}
+		})
+	}
+}
+
+type recordingTarget struct {
+	store Store[TestItem]
+	sent  []TestItem
+}
+
+func (r *recordingTarget) Name() string { return "recorder" }
+
+func (r *recordingTarget) SendFromStore(key Key) error {
+	var items []TestItem
+	var err error
+	if key.ItemCount == 1 {
+		items = make([]TestItem, 1)
+		items[0], err = r.store.Get(key)
+	} else {
+		items, err = r.store.GetMultiple(key)
+	}
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	r.sent = append(r.sent, items...)
+	return r.store.Del(key)
+}
+
+func TestStreamItemsContinuesAfterDamagedEntry(t *testing.T) {
+	for _, tc := range damagedEntries() {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tc.key.String())
+			if err := os.WriteFile(path, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			oldest := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(path, oldest, oldest); err != nil {
+				t.Fatal(err)
+			}
+			writer := NewQueueStore[TestItem](dir, 10, testItemExt)
+			if err := writer.Open(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Put(testItem); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.PutMultiple([]TestItem{testItem, testItem}); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				store := NewQueueStore[TestItem](dir, 10, testItemExt)
+				if err := store.Open(); err != nil {
+					t.Fatal(err)
+				}
+				target := &recordingTarget{store: store}
+				done := make(chan struct{})
+				StreamItems(store, target, done, func(_ context.Context, err error, _ string, _ ...any) {
+					t.Log(err)
+				})
+				time.Sleep(time.Minute)
+				close(done)
+				synctest.Wait()
+				if want := []TestItem{testItem, testItem, testItem}; !slices.Equal(target.sent, want) {
+					t.Errorf("sent %v, want %v", target.sent, want)
+				}
+				if left := store.Len(); left != 0 {
+					t.Errorf("%d entries left in the queue", left)
+				}
+			})
+		})
+	}
+}
+
+func TestQueueStoreQuarantineFailureDoesNotBlockReplay(t *testing.T) {
+	dir := t.TempDir()
+	q := NewQueueStore[TestItem](dir, 10, testItemExt)
+	if err := q.Open(); err != nil {
+		t.Fatal(err)
+	}
+	bad, err := q.PutRaw([]byte("{"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := q.Put(testItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prevent creating the quarantine directory without relying on permissions.
+	if err := os.WriteFile(filepath.Join(dir, "quarantine"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys := make(chan Key, 2)
+	keys <- bad
+	keys <- good
+	close(keys)
+	target := &recordingTarget{store: q}
+	var logged error
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sendItems(target, keys, ctx.Done(), func(_ context.Context, err error, _ string, _ ...any) { logged = err })
+	if !errors.Is(logged, errDamagedEntry) || !slices.Equal(target.sent, []TestItem{testItem}) {
+		t.Fatalf("replayed %v with error %v", target.sent, logged)
+	}
+	if data, err := q.GetRaw(bad); err != nil || string(data) != "{" || q.Len() != 1 {
+		t.Fatalf("lost the damaged file: %q, %v, queue size %d", data, err, q.Len())
 	}
 }

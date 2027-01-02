@@ -98,8 +98,8 @@ type Target struct {
 	store          store.Store[any]
 	storeCtxCancel context.CancelFunc
 
-	initKafkaOnce      once.Init
-	initQueueStoreOnce once.Init
+	initKafkaOnce once.Init
+	senderStarted bool
 
 	client   sarama.Client
 	producer sarama.SyncProducer
@@ -155,17 +155,30 @@ func (h *Target) Init(ctx context.Context) error {
 	if err := h.validate(); err != nil {
 		return err
 	}
-	if h.kconfig.QueueDir != "" {
-		if err := h.initQueueStoreOnce.DoWithContext(ctx, h.initQueueStore); err != nil {
-			return err
+	// Register all users of the producer before Cancel can begin waiting.
+	// Starting the receiver inside the goroutine can lose queued messages
+	// when a configuration is replaced immediately after Init.
+	h.logChMu.Lock()
+	if h.logCh == nil {
+		h.logChMu.Unlock()
+		return errors.New("Kafka audit target is closed")
+	}
+	if !h.senderStarted {
+		if h.kconfig.QueueDir != "" {
+			if err := h.initQueueStore(ctx); err != nil {
+				h.logChMu.Unlock()
+				return err
+			}
+		} else {
+			logCh := h.logCh
+			h.wg.Go(func() { h.startKafkaLogger(logCh) })
 		}
-		return h.initKafkaOnce.Do(h.init)
+		h.senderStarted = true
 	}
-	if err := h.init(); err != nil {
-		return err
-	}
-	go h.startKafkaLogger()
-	return nil
+	h.wg.Add(1)
+	h.logChMu.Unlock()
+	defer h.wg.Done()
+	return h.initKafkaOnce.Do(h.init)
 }
 
 func (h *Target) initQueueStore(ctx context.Context) (err error) {
@@ -181,33 +194,33 @@ func (h *Target) initQueueStore(ctx context.Context) (err error) {
 	return err
 }
 
-func (h *Target) startKafkaLogger() {
-	h.logChMu.RLock()
-	logCh := h.logCh
-	if logCh != nil {
-		// We are not allowed to add when logCh is nil
-		h.wg.Add(1)
-		defer h.wg.Done()
-	}
-	h.logChMu.RUnlock()
-
-	if logCh == nil {
-		return
-	}
-
-	// Create a routine which sends json logs received
-	// from an internal channel.
+func (h *Target) startKafkaLogger(logCh <-chan any) {
 	for entry := range logCh {
-		h.logEntry(entry)
+		if err := h.logEntry(entry); err != nil && h.isClosing() {
+			// The channel is closed. Account for the unsent remainder
+			// without waiting for a broker timeout on every entry.
+			dropped := int64(len(logCh))
+			h.totalMessages.Add(dropped)
+			h.failedMessages.Add(dropped)
+			return
+		}
 	}
 }
 
-func (h *Target) logEntry(entry any) {
+func (h *Target) isClosing() bool {
+	h.logChMu.RLock()
+	defer h.logChMu.RUnlock()
+	return h.logCh == nil
+}
+
+func (h *Target) logEntry(entry any) error {
 	h.totalMessages.Add(1)
-	if err := h.send(entry); err != nil {
+	err := h.send(entry)
+	if err != nil {
 		h.failedMessages.Add(1)
 		h.kconfig.LogOnce(context.Background(), err, h.kconfig.Topic)
 	}
+	return err
 }
 
 func (h *Target) send(entry any) error {
@@ -294,6 +307,7 @@ func (h *Target) init() error {
 
 	producer, err := sarama.NewSyncProducerFromClient(client)
 	if err != nil {
+		_ = client.Close()
 		return err
 	}
 	h.client = client
@@ -315,13 +329,13 @@ func (h *Target) IsOnline(_ context.Context) bool {
 // Send stores or queues an entry even if the request has ended.
 // The in-memory queue never waits for space.
 func (h *Target) Send(_ context.Context, entry any) error {
+	h.logChMu.RLock()
+	defer h.logChMu.RUnlock()
 	if h.store != nil {
 		// save the entry to the queue store which will be replayed to the target.
 		_, err := h.store.Put(entry)
 		return err
 	}
-	h.logChMu.RLock()
-	defer h.logChMu.RUnlock()
 	if h.logCh == nil {
 		// We are closing...
 		return nil
@@ -341,6 +355,15 @@ func (h *Target) Send(_ context.Context, entry any) error {
 
 // SendFromStore - reads the log from store and sends it to kafka.
 func (h *Target) SendFromStore(key store.Key) (err error) {
+	h.logChMu.RLock()
+	if h.logCh == nil {
+		h.logChMu.RUnlock()
+		return nil
+	}
+	h.wg.Add(1)
+	defer h.wg.Done()
+	h.logChMu.RUnlock()
+
 	auditEntry, err := h.store.Get(key)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -360,28 +383,26 @@ func (h *Target) SendFromStore(key store.Key) (err error) {
 
 // Cancel - cancels the target
 func (h *Target) Cancel() {
-	// If queuestore is configured, cancel it's context to
-	// stop the replay go-routine.
-	if h.store != nil {
+	h.logChMu.Lock()
+	if h.logCh == nil {
+		h.logChMu.Unlock()
+		return
+	}
+	if h.storeCtxCancel != nil {
 		h.storeCtxCancel()
 	}
-
-	// Set logch to nil and close it.
-	// This will block all Send operations,
-	// and finish the existing ones.
-	// All future ones will be discarded.
-	h.logChMu.Lock()
 	xioutil.SafeClose(h.logCh)
 	h.logCh = nil
 	h.logChMu.Unlock()
+
+	// Wait for messages to be sent...
+	h.wg.Wait()
 
 	if h.producer != nil {
 		h.producer.Close()
 		h.client.Close()
 	}
-
-	// Wait for messages to be sent...
-	h.wg.Wait()
+	atomic.StoreInt32(&h.status, statusClosed)
 }
 
 // New initializes a new logger target which

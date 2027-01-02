@@ -117,12 +117,13 @@ func hasNestedValues(values []any) bool {
 // JSON values
 type Decoder struct {
 	*scanner
-	emitDepth     int
-	maxDepth      int
-	maxValues     int
-	emitKV        bool
-	emitRecursive bool
-	objectAsKVS   bool
+	emitDepth         int
+	maxDepth          int
+	maxValues         int
+	emitKV            bool
+	emitRecursive     bool
+	objectAsKVS       bool
+	preserveLargeInts bool
 
 	depth      int
 	valueCount int
@@ -158,6 +159,13 @@ func NewDecoder(r io.Reader, emitDepth int) *Decoder {
 // order please use this option.
 func (d *Decoder) ObjectAsKVS() *Decoder {
 	d.objectAsKVS = true
+	return d
+}
+
+// PreserveLargeInts decodes signed integer tokens of magnitude at least
+// 2^53 as int64 when possible. Other numbers retain the default float64 type.
+func (d *Decoder) PreserveLargeInts() *Decoder {
+	d.preserveLargeInts = true
 	return d
 }
 
@@ -237,6 +245,10 @@ func (d *Decoder) decode() {
 		}
 		d.skipSpaces()
 	}
+	// skipSpaces may reach a read failure immediately after a complete value.
+	if d.err == nil && d.eof && d.readerErr != nil {
+		d.err = d.mkError(ErrUnexpectedEOF)
+	}
 }
 
 func (d *Decoder) emitAny() (any, error) {
@@ -283,17 +295,17 @@ func (d *Decoder) any() (any, ValueType, error) {
 		i, err := d.string()
 		return i, String, err
 	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		i, err := d.number()
+		i, err := d.number(false)
 		return i, Number, err
 	case '-':
 		if c = d.next(); c < '0' || c > '9' {
 			return nil, Unknown, d.mkError(ErrSyntax, "in negative numeric literal")
 		}
-		n, err := d.number()
+		n, err := d.number(true)
 		if err != nil {
 			return nil, Unknown, err
 		}
-		return -n, Number, nil
+		return n, Number, nil
 	case 'f':
 		if d.remaining() < 4 {
 			return nil, Unknown, d.mkError(ErrUnexpectedEOF)
@@ -435,7 +447,7 @@ func (d *Decoder) u4() rune {
 }
 
 // number called by `any` after reading number between 0 to 9
-func (d *Decoder) number() (float64, error) {
+func (d *Decoder) number(negative bool) (any, error) {
 	d.scratch.reset()
 
 	var (
@@ -506,9 +518,21 @@ func (d *Decoder) number() (float64, error) {
 		if n, err = strconv.ParseFloat(sn, 64); err != nil {
 			return 0, err
 		}
+	} else if d.preserveLargeInts && n >= 1<<53 && len(d.scratch.bytes()) <= 19 {
+		digits := string(d.scratch.bytes())
+		if negative {
+			digits = "-" + digits
+		}
+		if i, err := strconv.ParseInt(digits, 10, 64); err == nil {
+			d.back()
+			return i, nil
+		}
 	}
 
 	d.back()
+	if negative {
+		n = -n
+	}
 	return n, nil
 }
 

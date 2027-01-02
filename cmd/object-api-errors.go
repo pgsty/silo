@@ -594,8 +594,16 @@ type InvalidRange struct {
 	ResourceSize int64
 }
 
+func (e InvalidRange) rangeRequested() string {
+	// A suffix stores the negated length in the start offset.
+	if e.OffsetBegin < 0 && e.OffsetEnd == -1 {
+		return fmt.Sprint(e.OffsetBegin)
+	}
+	return fmt.Sprintf("%d-%d", e.OffsetBegin, e.OffsetEnd)
+}
+
 func (e InvalidRange) Error() string {
-	return fmt.Sprintf("The requested range 'bytes=%d-%d' is not satisfiable", e.OffsetBegin, e.OffsetEnd)
+	return fmt.Sprintf("The requested range 'bytes=%s' is not satisfiable", e.rangeRequested())
 }
 
 // ObjectTooLarge error returned when the size of the object > max object size allowed (5G) per request.

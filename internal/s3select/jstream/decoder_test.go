@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -137,6 +138,19 @@ func TestDecoderFlat(t *testing.T) {
 	}
 }
 
+func TestDecoderPreserveLargeInts(t *testing.T) {
+	const numbers = "9007199254740991 9007199254740992 -9007199254740993 2.0 -1e+2 9223372036854775807 -9223372036854775808"
+	d := NewDecoder(mkReader(numbers), 0).PreserveLargeInts()
+	var got []any
+	for mv := range d.Stream() {
+		got = append(got, mv.Value)
+	}
+	want := []any{9007199254740991.0, int64(1 << 53), int64(-9007199254740993), 2.0, -100.0, int64(math.MaxInt64), int64(math.MinInt64)}
+	if d.Err() != nil || !slices.Equal(got, want) {
+		t.Fatalf("got %#v (%v), want %#v", got, d.Err(), want)
+	}
+}
+
 func TestDecoderExponents(t *testing.T) {
 	for _, input := range []string{
 		"1e-7", "1e-07", "1.5e-10", "-1.5e-10", "1e+21", "1E+21", "1E-7", "2.5e+3", "6.02214076e+23",
@@ -172,6 +186,7 @@ func TestDecoderNumberAtEOF(t *testing.T) {
 		want   float64
 	}{
 		{"0", 0, 0},
+		{"9007199254740993", 0, 1 << 53},
 		{"-1.5", 0, -1.5},
 		{"1e-7", 0, 1e-7},
 		// The first exponent digit starts a new scanner buffer.
@@ -459,5 +474,21 @@ func TestKVSMarshalJSONAllocations(t *testing.T) {
 	}
 	if base, got := allocs(flat), allocs(nested); got > base+levels/2 {
 		t.Fatalf("nested object used %.0f allocations, flat object used %.0f", got, base)
+	}
+}
+
+func TestDecoderReadErrorBetweenValues(t *testing.T) {
+	for _, r := range []io.Reader{
+		iotest.TimeoutReader(mkReader("{}\n")),
+		iotest.DataErrReader(iotest.TimeoutReader(mkReader("{}\n"))),
+	} {
+		d := NewDecoder(r, 0)
+		n := 0
+		for range d.Stream() {
+			n++
+		}
+		if err, ok := d.Err().(DecoderError); n != 1 || !ok || err.ReaderErr() != iotest.ErrTimeout {
+			t.Errorf("got %d values and %v, want one complete value followed by the read error", n, d.Err())
+		}
 	}
 }
