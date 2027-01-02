@@ -220,7 +220,7 @@ func loadDriveMetrics(ctx context.Context, m MetricValues, c *metricsCache) erro
 		}
 
 		m.setDriveBasicMetrics(disk, labels)
-		if dm, found := driveMetrics.ioStats[disk.DrivePath]; found {
+		if dm, found := driveMetrics.ioStats[disk.Endpoint]; found {
 			m.setDriveIOStatMetrics(dm, labels)
 		}
 		m.setDriveAPIMetrics(disk, labels)
