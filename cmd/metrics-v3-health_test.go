@@ -124,6 +124,43 @@ func TestDriveHealthMetricReportsOffline(t *testing.T) {
 	}
 }
 
+type drivesObjectLayer struct {
+	ObjectLayer
+	drives []madmin.Disk
+}
+
+func (l drivesObjectLayer) LocalStorageInfo(context.Context, bool) StorageInfo {
+	return StorageInfo{Disks: l.drives}
+}
+
+func TestDriveIOStatMetricsWithURLEndpoint(t *testing.T) {
+	drives := []madmin.Disk{{Endpoint: "http://127.0.0.1:9000/d0", DrivePath: "/d0", State: madmin.DriveStateOk}}
+	previous := newObjectLayerFn()
+	setObjectLayer(drivesObjectLayer{drives: drives})
+	defer setObjectLayer(previous)
+
+	c := &metricsCache{driveMetrics: cachevalue.NewFromFunc(time.Hour, cachevalue.Opts{},
+		func(context.Context) (storageMetrics, error) {
+			ioStats := map[string]driveIOStatMetrics{}
+			for d := range getCurrentDriveIOStats() {
+				ioStats[d] = driveIOStatMetrics{writesPerSec: 5}
+			}
+			return storageMetrics{storageInfo: StorageInfo{Disks: drives}, ioStats: ioStats}, nil
+		})}
+	descriptors := []MetricDescriptor{
+		driveUsedBytesMD, driveFreeBytesMD, driveTotalBytesMD, driveUsedInodesMD, driveFreeInodesMD, driveTotalInodesMD,
+		driveHealthMD, driveOfflineCountMD, driveOnlineCountMD, driveCountMD,
+		driveReadsPerSecMD, driveReadsKBPerSecMD, driveReadsAwaitMD,
+		driveWritesPerSecMD, driveWritesKBPerSecMD, driveWritesAwaitMD, drivePercUtilMD,
+	}
+	for _, mf := range gatherMetricsGroupForTest(t, NewMetricsGroup(systemDriveCollectorPath, descriptors, loadDriveMetrics), c) {
+		if strings.HasSuffix(mf.GetName(), driveWritesPerSec) {
+			return
+		}
+	}
+	t.Error("no I/O statistics for a drive with a URL endpoint")
+}
+
 func TestMetricValuesSetOmitsZero(t *testing.T) {
 	m := newMetricValues(map[MetricName]MetricDescriptor{
 		"plain": NewGaugeMD("plain", ""),
