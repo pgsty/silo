@@ -19,6 +19,7 @@ package event
 
 import (
 	"encoding/xml"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -1033,5 +1034,110 @@ func TestParseConfig(t *testing.T) {
 		if expectErr != testCase.expectErr {
 			t.Fatalf("test %v: error: expected: %v, got: %v", i+1, testCase.expectErr, expectErr)
 		}
+	}
+}
+
+func TestParseConfigFilterRuleValue(t *testing.T) {
+	targetList := NewTargetList(t.Context())
+	if err := targetList.Add(&ExampleTarget{TargetID{"1", "webhook"}, false, false}); err != nil {
+		t.Fatal(err)
+	}
+
+	makeXML := func(ruleName, value string) string {
+		return `<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+   <QueueConfiguration>
+      <Id>rule-1</Id>
+      <Filter>
+         <S3Key>
+            <FilterRule>
+               <Name>` + ruleName + `</Name>
+               <Value>` + value + `</Value>
+            </FilterRule>
+         </S3Key>
+      </Filter>
+      <Queue>arn:minio:sqs:us-east-1:1:webhook</Queue>
+      <Event>s3:ObjectCreated:Put</Event>
+   </QueueConfiguration>
+</NotificationConfiguration>`
+	}
+
+	testCases := []struct {
+		name      string
+		ruleName  string
+		value     string
+		expectErr bool
+	}{
+		{"valid-prefix", "prefix", "images/2026/", false},
+		{"valid-suffix", "suffix", ".jpg", false},
+		{"valid-unicode", "prefix", "Hello/世界", false},
+		{"empty-value", "prefix", "", false},
+		{"parent-segment-prefix", "prefix", "../foo", true},
+		{"dot-segment-prefix", "prefix", "foo/.", true},
+		{"dot-only", "prefix", ".", true},
+		{"dotdot-only", "suffix", "..", true},
+		{"backslash-prefix", "prefix", `foo\bar`, true},
+		{"backslash-suffix", "suffix", `\.jpg`, true},
+		{"too-long", "prefix", strings.Repeat("a", 1025), true},
+		{"max-len-1024", "prefix", strings.Repeat("a", 1024), false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseConfig(strings.NewReader(makeXML(tc.ruleName, tc.value)), "us-east-1", targetList)
+			if tc.expectErr {
+				if err == nil {
+					t.Fatalf("expected error for %s=%q, got nil", tc.ruleName, tc.value)
+				}
+				var invalidErr *ErrInvalidFilterValue
+				if !errors.As(err, &invalidErr) {
+					t.Fatalf("expected *ErrInvalidFilterValue, got %T: %v", err, err)
+				}
+				if invalidErr.FilterValue != tc.value {
+					t.Fatalf("ErrInvalidFilterValue.FilterValue = %q, want %q", invalidErr.FilterValue, tc.value)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %s=%q: %v", tc.ruleName, tc.value, err)
+			}
+			if len(cfg.QueueList) != 1 || len(cfg.QueueList[0].Filter.RuleList.Rules) != 1 {
+				t.Fatalf("unexpected decoded config: %+v", cfg)
+			}
+			if got := cfg.QueueList[0].Filter.RuleList.Rules[0].Value; got != tc.value {
+				t.Fatalf("decoded value = %q, want %q", got, tc.value)
+			}
+		})
+	}
+}
+
+func TestFilterRuleUnmarshalXMLLegacyValue(t *testing.T) {
+	// Persisted bucket metadata decodes via xml.Unmarshal directly rather than
+	// ParseConfig; legacy configs with values now rejected by ParseConfig must
+	// remain readable so operators can inspect, replace, or clear them.
+	raw := `<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+   <QueueConfiguration>
+      <Id>legacy-rule</Id>
+      <Filter>
+         <S3Key>
+            <FilterRule>
+               <Name>prefix</Name>
+               <Value>legacy\path/..</Value>
+            </FilterRule>
+         </S3Key>
+      </Filter>
+      <Queue>arn:minio:sqs:us-east-1:1:webhook</Queue>
+      <Event>s3:ObjectCreated:Put</Event>
+   </QueueConfiguration>
+</NotificationConfiguration>`
+
+	var cfg Config
+	if err := xml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("xml.Unmarshal failed on legacy filter value: %v", err)
+	}
+	if len(cfg.QueueList) != 1 || len(cfg.QueueList[0].Filter.RuleList.Rules) != 1 {
+		t.Fatalf("unexpected decoded config: %+v", cfg)
+	}
+	if got := cfg.QueueList[0].Filter.RuleList.Rules[0].Value; got != `legacy\path/..` {
+		t.Fatalf("decoded legacy value = %q, want %q", got, `legacy\path/..`)
 	}
 }
