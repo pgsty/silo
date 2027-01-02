@@ -496,11 +496,11 @@ func SetNotifyNATS(s config.Config, natsName string, cfg target.NATSArgs) error 
 		},
 		config.KV{
 			Key:   target.NATSTLS,
-			Value: config.FormatBool(cfg.Secure),
+			Value: config.FormatBool(cfg.Secure || cfg.TLS),
 		},
 		config.KV{
 			Key:   target.NATSTLSSkipVerify,
-			Value: config.FormatBool(cfg.Secure),
+			Value: config.FormatBool(cfg.TLSSkipVerify),
 		},
 		config.KV{
 			Key:   target.NATSTLSHandshakeFirst,

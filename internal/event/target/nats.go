@@ -189,10 +189,11 @@ func (n NATSArgs) connectNats() (*nats.Conn, error) {
 		}
 		connOpts = append(connOpts, nkeyOpt)
 	}
-	if n.Secure || n.TLS && n.TLSSkipVerify {
-		connOpts = append(connOpts, nats.Secure(nil))
-	} else if n.TLS {
-		connOpts = append(connOpts, nats.Secure(&tls.Config{RootCAs: n.RootCAs}))
+	if n.Secure || n.TLS {
+		connOpts = append(connOpts, nats.Secure(&tls.Config{
+			RootCAs:            n.RootCAs,
+			InsecureSkipVerify: n.TLSSkipVerify,
+		}))
 	}
 	if n.TLSHandshakeFirst {
 		connOpts = append(connOpts, nats.TLSHandshakeFirst())

@@ -94,6 +94,35 @@ func TestSetNotifyNATSRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSetNotifyNATSKeepsTLSSettings(t *testing.T) {
+	addr, err := xnet.ParseHost(testNATSAddr)
+	if err != nil {
+		t.Fatalf("ParseHost: %v", err)
+	}
+	for _, args := range []target.NATSArgs{
+		{},
+		{Secure: true},
+		{TLS: true},
+		{Secure: true, TLSSkipVerify: true},
+		{TLS: true, TLSSkipVerify: true},
+	} {
+		args.Enable, args.Address, args.Subject = true, *addr, testNATSSubj
+		s := config.Config{config.NotifyNATSSubSys: map[string]config.KVS{}}
+		if err := SetNotifyNATS(s, testTargetName, args); err != nil {
+			t.Fatalf("SetNotifyNATS: %v", err)
+		}
+		targets, err := GetNotifyNATS(s[config.NotifyNATSSubSys], nil)
+		if err != nil {
+			t.Fatalf("GetNotifyNATS: %v", err)
+		}
+		got := targets[testTargetName]
+		if got.TLS != (args.Secure || args.TLS) || got.TLSSkipVerify != args.TLSSkipVerify {
+			t.Errorf("secure=%t tls=%t tlsSkipVerify=%t: migrated to tls=%t tls_skip_verify=%t",
+				args.Secure, args.TLS, args.TLSSkipVerify, got.TLS, got.TLSSkipVerify)
+		}
+	}
+}
+
 // T5 (AMQP): the migration mapped cfg.Immediate onto the `internal` key and
 // dropped cfg.Internal entirely, so a migrated target came back with both
 // fields wrong.

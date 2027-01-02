@@ -72,6 +72,33 @@ func TestNatsConnTLSCustomCAHandshakeFirst(t *testing.T) {
 	defer con.Close()
 }
 
+func TestNatsConnTLSSkipVerify(t *testing.T) {
+	s, opts := natsserver.RunServerWithConfig(filepath.Join("testdata", "contrib", "nats_tls.conf"))
+	defer s.Shutdown()
+
+	for _, skipVerify := range []bool{false, true} {
+		clientConfig := &NATSArgs{
+			Enable: true,
+			Address: xnet.Host{
+				Name:      "localhost",
+				Port:      xnet.Port(opts.Port),
+				IsPortSet: true,
+			},
+			Subject:       "test",
+			TLS:           true,
+			TLSSkipVerify: skipVerify,
+		}
+
+		con, err := clientConfig.connectNats()
+		if err == nil {
+			con.Close()
+		}
+		if connected := err == nil; connected != skipVerify {
+			t.Errorf("TLSSkipVerify=%t: connected=%t, error: %v", skipVerify, connected, err)
+		}
+	}
+}
+
 func TestNatsConnTLSClientAuthorization(t *testing.T) {
 	s, opts := natsserver.RunServerWithConfig(filepath.Join("testdata", "contrib", "nats_tls_client_cert.conf"))
 	defer s.Shutdown()
