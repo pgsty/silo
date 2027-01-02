@@ -54,6 +54,15 @@ func TestGetAndValidateAttributesOpts(t *testing.T) {
 			},
 		},
 		{
+			name: "spaces around the commas",
+			headers: http.Header{
+				xhttp.AmzObjectAttributes: []string{"test1, test2 ,test3", "test4, "},
+			},
+			wantObjectAttrs: map[string]struct{}{
+				"test1": {}, "test2": {}, "test3": {}, "test4": {},
+			},
+		},
+		{
 			name: "multiple header lines with some duplicates",
 			headers: http.Header{
 				xhttp.AmzObjectAttributes: []string{"test1,test2", "test3,test4", "test4,test3"},
