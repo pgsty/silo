@@ -370,6 +370,65 @@ func TestPoolsBulkDeleteNullBeforeMarker(t *testing.T) {
 	}
 }
 
+func TestPoolsBulkDeleteCreatesOneMarker(t *testing.T) {
+	for _, n := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("pools=%d", n), func(t *testing.T) {
+			z, bucket := bulkDeletePools(t, n)
+			ctx := t.Context()
+			base := UTCNow().Add(-time.Hour)
+			for p := range n {
+				opts := ObjectOptions{Versioned: true, MTime: base.Add(time.Duration(p) * time.Minute)}
+				putConsistencyObject(t, z, bucket, "split", p, fmt.Sprintf("version %d", p), opts)
+				putConsistencyObject(t, z, bucket, "suspended", p, "null", ObjectOptions{MTime: opts.MTime})
+			}
+			putConsistencyObject(t, z, bucket, "last pool", n-1, "only version", ObjectOptions{Versioned: true, MTime: base})
+			markers := func(object string) (ids []string) {
+				for _, pool := range z.serverPools {
+					if oi, _ := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); oi.DeleteMarker {
+						ids = append(ids, oi.VersionID)
+					}
+				}
+				return ids
+			}
+
+			objects := []ObjectToDelete{
+				{ObjectV: ObjectV{ObjectName: "split"}},
+				{ObjectV: ObjectV{ObjectName: "missing"}},
+				{ObjectV: ObjectV{ObjectName: "last pool"}},
+			}
+			deleted, errs := z.DeleteObjects(ctx, bucket, objects, ObjectOptions{Versioned: true})
+			if errs[0] != nil || !isErrObjectNotFound(errs[1]) || errs[2] != nil {
+				t.Fatalf("bulk delete: %v", errs)
+			}
+			for i, want := range []string{fmt.Sprintf("version %d", n-1), "", "only version"} {
+				if want == "" {
+					continue
+				}
+				object, marker := objects[i].ObjectName, deleted[i].DeleteMarkerVersionID
+				if ids := markers(object); len(ids) != 1 || ids[0] != marker {
+					t.Errorf("%s: delete markers %v, want only the returned %s", object, ids, marker)
+				}
+				if _, err := z.DeleteObject(ctx, bucket, object, ObjectOptions{Versioned: true, VersionID: marker}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := z.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); err != nil {
+					t.Errorf("%s: not readable after its delete marker was removed: %v", object, err)
+				} else if got := bulkDeleteBody(t, z, bucket, object, ""); got != want {
+					t.Errorf("%s: got %q, want %q", object, got, want)
+				}
+			}
+
+			_, errs = z.DeleteObjects(ctx, bucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: "suspended"}}}, ObjectOptions{VersionSuspended: true})
+			if errs[0] != nil {
+				t.Fatal(errs[0])
+			}
+			if ids := markers("suspended"); len(ids) != n {
+				t.Errorf("null markers replaced the null version in %d of %d pools", len(ids), n)
+			}
+		})
+	}
+}
+
 // An explicit null DELETE must remove the marker even if versioning was
 // re-enabled. Recreating a historical marker would hide the newest data.
 func TestPoolsPurgeNullMarkerAfterEnable(t *testing.T) {
