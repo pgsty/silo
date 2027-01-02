@@ -641,7 +641,7 @@ func testAPISSECReplicaRetransmitOverExistingVersion(obj ObjectLayer, instanceTy
 			t.Fatal(err)
 		}
 		// The client-visible ETag is the decrypted one, which the handler derives
-		// with the customer key through DecryptObjectInfo; compute it the same way.
+		// through getDecryptedETag; compute it the same way.
 		keyHeader := http.Header{}
 		for k, v := range sseHeaders {
 			keyHeader.Set(k, v)

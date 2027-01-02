@@ -214,6 +214,8 @@ func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.R
 		return false
 	}
 
+	objInfo.ETag = getDecryptedETag(r.Header, objInfo, false)
+
 	if match := r.Header.Get(xhttp.IfMatch); match != "" && !isETagEqual(objInfo.ETag, match) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
 		return true
