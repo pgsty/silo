@@ -2374,7 +2374,10 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 	// set bucket metadata in opts
 	opts.setBucketMeta(ctx)
 
-	merged, err := z.listPath(ctx, &opts)
+	keyMarker := opts.Marker
+	merged, objects, err := z.listVisible(ctx, &opts, func(entries *metaCacheEntriesSorted) []ObjectInfo {
+		return entries.fileInfoVersions(bucket, prefix, delimiter, keyMarker, versionMarker)
+	})
 	if err != nil && err != io.EOF {
 		if !isErrBucketNotFound(err) {
 			storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
@@ -2387,7 +2390,6 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		return ListObjectVersionsInfo{}, ctx.Err()
 	}
 
-	objects := merged.fileInfoVersions(bucket, prefix, delimiter, opts.Marker, versionMarker)
 	loi.IsTruncated = err == nil && len(objects) > 0
 	if maxKeys > 0 && len(objects) > maxKeys {
 		objects = objects[:maxKeys]
@@ -2428,6 +2430,25 @@ func clampListLimit(maxKeys int) int {
 	return maxKeys
 }
 
+func (z *erasureServerPools) listVisible(ctx context.Context, opts *listPathOptions, infos func(*metaCacheEntriesSorted) []ObjectInfo) (merged metaCacheEntriesSorted, objects []ObjectInfo, err error) {
+	for {
+		page := *opts
+		merged, err = z.listPath(ctx, &page)
+		if err == nil || err == io.EOF {
+			objects = infos(&merged)
+		}
+		if err != nil || len(objects) > 0 || merged.len() == 0 {
+			*opts = page
+			return merged, objects, err
+		}
+		opts.Marker = page.encodeMarker(merged.o[merged.len()-1].name)
+		opts.ID, opts.Create, opts.markerInclusive = "", false, false
+		opts.parseMarker()
+		opts.Limit = maxObjectList
+		merged.truncate(0)
+	}
+}
+
 func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1 bool, startAfter string) (loi ListObjectsInfo, err error) {
 	opts := listPathOptions{
 		V1:          v1,
@@ -2451,7 +2472,9 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 	// A stored parent, including a deleted S3A _SUCCESS marker, cannot
 	// establish whether a prefix has visible children. Use the same walk
 	// for directory probes and ordinary listings.
-	merged, err := z.listPath(ctx, &opts)
+	merged, objects, err := z.listVisible(ctx, &opts, func(entries *metaCacheEntriesSorted) []ObjectInfo {
+		return entries.fileInfos(bucket, prefix, delimiter)
+	})
 	if err != nil && err != io.EOF {
 		if !isErrBucketNotFound(err) {
 			storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
@@ -2465,11 +2488,11 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 	}
 
 	// Default is recursive, if delimiter is set then list non recursive.
-	objects := merged.fileInfos(bucket, prefix, delimiter)
 	loi.IsTruncated = err == nil && len(objects) > 0
 	if maxKeys > 0 && len(objects) > maxKeys {
 		objects = objects[:maxKeys]
 		loi.IsTruncated = true
+		merged.lastSkippedEntry = ""
 	}
 	for _, obj := range objects {
 		if obj.IsDir && obj.ModTime.IsZero() && delimiter != "" {
