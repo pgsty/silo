@@ -451,10 +451,13 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	}
 
 	userDefined := cloneMSS(srcObjInfo.UserDefined)
+	if !srcObjInfo.Expires.IsZero() {
+		userDefined["expires"] = srcObjInfo.ExpiresStr()
+	}
 	// The remote listing carries tags separately from user metadata.
 	// Use the same tags for the destination checks and both write paths.
 	if srcObjInfo.UserTags != "" {
-		maps.DeleteFunc(userDefined, func(k, _ string) bool { return strings.EqualFold(k, xhttp.AmzObjectTagging) })
+		maps.DeleteFunc(userDefined, func(k, _ string) bool { return equals(k, xhttp.AmzObjectTagging, xhttp.AmzTagCount) })
 		userDefined[xhttp.AmzObjectTagging] = srcObjInfo.UserTags
 	}
 	retention, legalHold, err := batchPullObjectLock(tgtBucket, userDefined)
@@ -826,6 +829,7 @@ func (r *BatchJobReplicateV1) StartFromSource(jobCtx context.Context, api Object
 				continue
 			}
 			oi := toObjectInfo(r.Source.Bucket, obj.Key, obj.ObjectInfo)
+			hasMetadata := minioSrc || obj.UserMetadata != nil
 			if !minioSrc {
 				needTags := hasTags
 				// Check if metadata filter was requested and it is expected to have
@@ -838,6 +842,7 @@ func (r *BatchJobReplicateV1) StartFromSource(jobCtx context.Context, api Object
 						// this version when replacing a tagged listing with HEAD.
 						needTags = needTags || oi.UserTags != "" || oi2.UserTagCount > 0
 						oi = toObjectInfo(r.Source.Bucket, obj.Key, oi2)
+						hasMetadata = true
 					} else {
 						lookupFailed(err, obj.Key)
 						continue
@@ -872,7 +877,14 @@ func (r *BatchJobReplicateV1) StartFromSource(jobCtx context.Context, api Object
 				defer wk.Give()
 				stopFn := globalBatchJobsMetrics.trace(batchJobMetricReplication, job.ID, attempts)
 				success := true
-				if err := r.ReplicateFromSource(ctx, api, core, oi, retry, job.Submitter); err != nil {
+				var err error
+				if !hasMetadata {
+					err = r.readSourceMetadata(ctx, c, &oi)
+				}
+				if err == nil {
+					err = r.ReplicateFromSource(ctx, api, core, oi, retry, job.Submitter)
+				}
+				if err != nil {
 					if isBatchJobStopped(err) {
 						stop(err)
 						return
@@ -924,6 +936,31 @@ func (r *BatchJobReplicateV1) StartFromSource(jobCtx context.Context, api Object
 		retry = true
 	}
 
+	return nil
+}
+
+func (r *BatchJobReplicateV1) readSourceMetadata(ctx context.Context, c *minio.Client, oi *ObjectInfo) error {
+	stat, err := c.StatObject(ctx, r.Source.Bucket, oi.Name, minio.StatObjectOptions{})
+	if err != nil {
+		return ErrorRespToObjectError(err, r.Source.Bucket, oi.Name)
+	}
+	info := toObjectInfo(r.Source.Bucket, oi.Name, stat)
+	maps.Copy(oi.UserDefined, info.UserDefined)
+	oi.Expires = info.Expires
+	if stat.UserTagCount > 0 {
+		tags, err := c.GetObjectTagging(ctx, r.Source.Bucket, oi.Name, minio.GetObjectTaggingOptions{})
+		if err != nil {
+			return ErrorRespToObjectError(err, r.Source.Bucket, oi.Name)
+		}
+		after, err := c.StatObject(ctx, r.Source.Bucket, oi.Name, minio.StatObjectOptions{})
+		if err != nil {
+			return ErrorRespToObjectError(err, r.Source.Bucket, oi.Name)
+		}
+		if after.VersionID != stat.VersionID || !after.LastModified.Equal(stat.LastModified) {
+			return PreConditionFailed{}
+		}
+		oi.UserTags = tags.String()
+	}
 	return nil
 }
 
@@ -1026,6 +1063,9 @@ func toObjectInfo(bucket, object string, objInfo minio.ObjectInfo) ObjectInfo {
 				oi.StorageClass = v[0]
 			}
 			continue
+		}
+		if isStandardHeader(k) {
+			k = strings.ToLower(k)
 		}
 		oi.UserDefined[k] = v[0]
 	}
