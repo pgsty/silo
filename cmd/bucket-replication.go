@@ -3975,6 +3975,10 @@ func (p *ReplicationPool) saveMRFEntries(ctx context.Context, entries map[string
 
 // load mrf entries from disk
 func (p *ReplicationPool) loadMRF() (mrfRec MRFReplicateEntries, err error) {
+	return p.readMRF(true)
+}
+
+func (p *ReplicationPool) readMRF(remove bool) (mrfRec MRFReplicateEntries, err error) {
 	loadMRF := func(rc io.ReadCloser) (re MRFReplicateEntries, err error) {
 		defer rc.Close()
 
@@ -4024,7 +4028,9 @@ func (p *ReplicationPool) loadMRF() (mrfRec MRFReplicateEntries, err error) {
 		}
 
 		// finally delete the file after processing mrf entries
-		localDrive.Delete(p.ctx, minioMetaBucket, pathJoin(replicationMRFDir, globalLocalNodeNameHex+".bin"), DeleteOptions{})
+		if remove {
+			localDrive.Delete(p.ctx, minioMetaBucket, pathJoin(replicationMRFDir, globalLocalNodeNameHex+".bin"), DeleteOptions{})
+		}
 		break
 	}
 
@@ -4110,7 +4116,7 @@ func (p *ReplicationPool) initialized() bool {
 
 // getMRF returns MRF entries for this node.
 func (p *ReplicationPool) getMRF(ctx context.Context, bucket string) (ch <-chan madmin.ReplicationMRF, err error) {
-	mrfRec, err := p.loadMRF()
+	mrfRec, err := p.readMRF(false)
 	if err != nil {
 		return nil, err
 	}

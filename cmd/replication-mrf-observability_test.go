@@ -6,9 +6,12 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/replication"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -93,6 +96,55 @@ func TestReplicationMRFDropsVisible(t *testing.T) {
 			t.Errorf("v3 registry does not expose %s", name)
 		}
 	}
+}
+
+func TestReplicationBacklogListingKeepsQueue(t *testing.T) {
+	runMarkerReplicationTest(t, func(f markerReplicationFixture) {
+		oi, err := f.obj.PutObject(f.ctx, f.bucket, "failed", mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{
+			Versioned:   true,
+			UserDefined: map[string]string{ReservedMetadataPrefixLower + ReplicationStatus: f.target.arn + "=FAILED;"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.pool.saveMRFEntries(f.ctx, map[string]MRFReplicateEntry{
+			oi.VersionID: {Bucket: f.bucket, Object: oi.Name, RetryCount: 1},
+		})
+		list := func(bucket string) (entries []madmin.ReplicationMRF) {
+			t.Helper()
+			ch, err := f.pool.getMRF(f.ctx, bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for entry := range ch {
+				entries = append(entries, entry)
+			}
+			return entries
+		}
+
+		if entries := list("another-bucket"); len(entries) != 0 {
+			t.Errorf("another bucket lists %+v", entries)
+		}
+		for i := range 2 {
+			if entries := list(f.bucket); len(entries) != 1 || entries[0].Object != oi.Name || entries[0].VersionID != oi.VersionID {
+				t.Errorf("listing %d returned %+v, want version %s of %s", i+1, entries, oi.VersionID, oi.Name)
+			}
+		}
+		if err := f.pool.queueMRFHeal(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case op := <-f.pool.workers[0]:
+			if got, ok := op.(ReplicateObjectInfo); !ok || got.VersionID != oi.VersionID || got.RetryCount != 1 {
+				t.Errorf("unexpected retry %+v", op)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("the listed version was not retried")
+		}
+		if entries := list(f.bucket); len(entries) != 0 {
+			t.Errorf("the queue still lists %+v after the retry", entries)
+		}
+	})
 }
 
 type replicationMRFTestObjectLayer struct{ ObjectLayer }
