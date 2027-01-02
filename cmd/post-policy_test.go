@@ -38,6 +38,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/bucket/replication"
 	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
@@ -1029,6 +1030,99 @@ func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 				t.Fatalf("cleartext HTTP SSE-C form returned %d, want 400: %s", rec.Code, rec.Body.String())
 			}
 			globalIsTLS = true
+		},
+	})
+}
+
+func TestPostPolicyUploadReplication(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig, enabledBucketVersioningConfig); err != nil {
+				t.Fatal(err)
+			}
+			queue, cleanup := r5ReplicationFixture(t, obj, bucket, nil)
+			defer cleanup()
+			meta, err := globalBucketMetadataSys.Get(bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rule := configs[0].Rules[0]
+			rule.Filter.And = replication.And{Prefix: "reports/", Tags: []replication.Tag{{Key: "team", Value: "blue"}}}
+			meta.replicationConfig = &replication.Config{RoleArn: meta.replicationConfig.RoleArn, Rules: []replication.Rule{rule}}
+			globalBucketMetadataSys.Set(bucket, meta)
+
+			const prefix = "reports"
+			const tagging = "<Tagging><TagSet><Tag><Key>team</Key><Value>%s</Value></Tag></TagSet></Tagging>"
+			blue, red := fmt.Sprintf(tagging, "blue"), fmt.Sprintf(tagging, "red")
+			for _, tc := range []struct {
+				name, field, value string
+				condition          []string
+				want               map[string]replication.StatusType
+			}{
+				{
+					"form", postPolicyBucketTagging, blue,
+					[]string{"eq", "$" + postPolicyBucketTagging, blue},
+					map[string]replication.StatusType{prefix + "/upload.txt": replication.Pending},
+				},
+				{
+					"form outside the rule", postPolicyBucketTagging, red,
+					[]string{"eq", "$" + postPolicyBucketTagging, red},
+					map[string]replication.StatusType{prefix + "/upload.txt": ""},
+				},
+				{
+					"fan-out", postPolicyFanOutList,
+					`{"key":"reports/a","tags":{"team":"blue"}} {"key":"reports/b","tags":{"team":"red"}} {"key":"drafts/c","tags":{"team":"blue"}}`,
+					[]string{"starts-with", "$" + postPolicyFanOutList, ""},
+					map[string]replication.StatusType{"reports/a": replication.Pending, "reports/b": "", "drafts/c": ""},
+				},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					now, region := UTCNow(), globalMinioDefaultRegion
+					var form struct {
+						Expiration string     `json:"expiration"`
+						Conditions [][]string `json:"conditions"`
+					}
+					if err := json.Unmarshal(buildGenericPolicy(now, cred.AccessKey, region, bucket, prefix, false), &form); err != nil {
+						t.Fatal(err)
+					}
+					for _, cond := range form.Conditions {
+						if cond[1] == "$key" {
+							cond[0], cond[2] = "starts-with", ""
+						}
+					}
+					form.Conditions = append(form.Conditions, tc.condition)
+					doc, err := json.Marshal(form)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"), cred.AccessKey, cred.SecretKey,
+						region, now, doc, map[string]string{tc.field: tc.value}, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK && rec.Code != http.StatusNoContent {
+						t.Fatalf("POST status %d: %s", rec.Code, rec.Body)
+					}
+
+					queued := make(map[string]bool)
+					for len(queue) > 0 {
+						queued[(<-queue).(ReplicateObjectInfo).Name] = true
+					}
+					for key, want := range tc.want {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if info.ReplicationStatus != want || queued[key] != (want != "") {
+							t.Errorf("%s: replication status %q, queued %v, want status %q", key, info.ReplicationStatus, queued[key], want)
+						}
+					}
+				})
+			}
 		},
 	})
 }

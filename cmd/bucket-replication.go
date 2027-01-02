@@ -2641,6 +2641,19 @@ func proxyHeadToRepTarget(ctx context.Context, bucket, object string, opts Objec
 	return nil, oi, proxy
 }
 
+func putObjectAndReplicate(ctx context.Context, objectAPI ObjectLayer, bucket, object string, reader *PutObjReader, opts ObjectOptions) (ObjectInfo, error) {
+	dsc := mustReplicate(ctx, bucket, object, getMustReplicateOptions(opts.UserDefined, "", "", replication.ObjectReplicationType, opts))
+	if dsc.ReplicateAny() {
+		opts.UserDefined[ReservedMetadataPrefixLower+ReplicationTimestamp] = UTCNow().Format(time.RFC3339Nano)
+		opts.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
+	}
+	objInfo, err := objectAPI.PutObject(ctx, bucket, object, reader, opts)
+	if err == nil && dsc.ReplicateAny() {
+		scheduleReplication(ctx, objInfo, objectAPI, dsc, replication.ObjectReplicationType)
+	}
+	return objInfo, err
+}
+
 func scheduleReplication(ctx context.Context, oi ObjectInfo, o ObjectLayer, dsc ReplicateDecision, opType replication.Type) {
 	tgtStatuses := replicationStatusesMap(oi.ReplicationStatusInternal)
 	purgeStatuses := versionPurgeStatusesMap(oi.VersionPurgeStatusInternal)

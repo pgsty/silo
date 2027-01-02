@@ -191,7 +191,7 @@ func fanOutPutObject(lockReq *http.Request, bucket string, objectAPI ObjectLayer
 				}
 			}
 
-			objInfo, err := objectAPI.PutObject(ctx, bucket, req.Key, reader, ObjectOptions{
+			objInfo, err := putObjectAndReplicate(ctx, objectAPI, bucket, req.Key, reader, ObjectOptions{
 				Versioned:        globalBucketVersioningSys.PrefixEnabled(bucket, req.Key),
 				VersionSuspended: globalBucketVersioningSys.PrefixSuspended(bucket, req.Key),
 				UserDefined:      userDefined,
