@@ -562,6 +562,8 @@ func (lc Lifecycle) SetPredictionHeaders(w http.ResponseWriter, obj ObjectOpts) 
 		w.Header()[xhttp.MinIOTransition] = []string{
 			fmt.Sprintf(`transition-date="%s", rule-id="%s"`, event.Due.Format(http.TimeFormat), event.RuleID),
 		}
+		obj.TransitionStatus = TransitionComplete
+		lc.SetPredictionHeaders(w, obj)
 	}
 }
 
