@@ -435,6 +435,18 @@ func matchesETagList(etag, header string, weakComparison bool) bool {
 	}
 }
 
+func setCopySourceVersionID(w http.ResponseWriter, versionID string, srcInfo ObjectInfo) {
+	if versionID == "" {
+		versionID = srcInfo.VersionID
+	}
+	// We must not use the http.Header().Set method here because some (broken)
+	// clients expect the x-amz-copy-source-version-id header key to be literally
+	// "x-amz-copy-source-version-id"- not in canonicalized form, preserve it.
+	if versionID != "" {
+		w.Header()[strings.ToLower(xhttp.AmzCopySourceVersionID)] = []string{versionID}
+	}
+}
+
 // setPutObjHeaders sets all the necessary headers returned back
 // upon a success Put/Copy/CompleteMultipart/Delete requests
 // to activate delete only headers set delete as true

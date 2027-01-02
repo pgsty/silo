@@ -2364,12 +2364,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	setPutObjHeadersWithChecksum(w, objInfo, false, checksums)
-	// We must not use the http.Header().Set method here because some (broken)
-	// clients expect the x-amz-copy-source-version-id header key to be literally
-	// "x-amz-copy-source-version-id"- not in canonicalized form, preserve it.
-	if srcOpts.VersionID != "" {
-		w.Header()[strings.ToLower(xhttp.AmzCopySourceVersionID)] = []string{srcOpts.VersionID}
-	}
+	setCopySourceVersionID(w, srcOpts.VersionID, srcInfo)
 
 	// Write success response.
 	writeSuccessResponseXML(w, encodedSuccessResponse)
