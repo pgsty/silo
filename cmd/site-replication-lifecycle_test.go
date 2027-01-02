@@ -20,6 +20,7 @@ package cmd
 import (
 	"encoding/base64"
 	"encoding/xml"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,9 @@ func TestMergeExpiryKeepsDelMarkerExpiration(t *testing.T) {
 	)
 	config := func(id, actions string) string {
 		return "<LifecycleConfiguration><Rule><ID>" + id + "</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter>" + actions + "</Rule></LifecycleConfiguration>"
+	}
+	join := func(a, b string) string {
+		return strings.TrimSuffix(a, "</LifecycleConfiguration>") + strings.TrimPrefix(b, "<LifecycleConfiguration>")
 	}
 	update := time.Date(2026, time.December, 31, 10, 0, 0, 123, time.UTC)
 	updated := func(config string, at time.Time) string {
@@ -60,6 +64,8 @@ func TestMergeExpiryKeepsDelMarkerExpiration(t *testing.T) {
 		{"removed marker rule", config("a", marker), "", update, 0, 0, ""},
 		{"same update from an older version", updated(config("a", noncurrent+marker), update), config("a", noncurrent), update, 1, 7, ""},
 		{"same update without the marker rule", updated(config("a", marker), update), "", update, 1, 7, ""},
+		{"same update with another marker rule", updated(join(config("a", transition+marker), config("b", noncurrent+marker)), update), config("b", noncurrent+marker), update, 2, 7, "WARM"},
+		{"later update with another marker rule", updated(join(config("a", transition+marker), config("b", noncurrent+marker)), update.Add(-time.Second)), config("b", noncurrent+marker), update, 2, 0, "WARM"},
 		{"no update time", config("a", transition+marker), "", time.Time{}, 1, 7, "WARM"},
 		{"later update without the action", updated(config("a", noncurrent+marker), update.Add(-time.Second)), config("a", noncurrent), update, 1, 0, ""},
 	} {
@@ -100,10 +106,11 @@ func TestMergeExpiryKeepsDelMarkerExpiration(t *testing.T) {
 			if len(got.Rules) != tc.wantRules {
 				t.Fatalf("got %d rules, want %d: %s", len(got.Rules), tc.wantRules, merged)
 			}
-			if days := got.Rules[0].DelMarkerExpiration.Days; days != tc.markerDays {
+			rule := got.Rules[slices.IndexFunc(got.Rules, func(rule lifecycle.Rule) bool { return rule.ID == "a" })]
+			if days := rule.DelMarkerExpiration.Days; days != tc.markerDays {
 				t.Errorf("delete marker expiration is %d days, want %d: %s", days, tc.markerDays, merged)
 			}
-			if tier := got.Rules[0].Transition.StorageClass; tier != tc.wantTier {
+			if tier := rule.Transition.StorageClass; tier != tc.wantTier {
 				t.Errorf("transition tier is %q, want %q", tier, tc.wantTier)
 			}
 		})

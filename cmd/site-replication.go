@@ -5783,8 +5783,12 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 		xmlName = cfg.XMLName
 	}
 
-	if currentUpdate.Equal(updatedAt) && hasDelMarkerExpiration(rMap) && !hasDelMarkerExpiration(newRMap) {
-		return meta.LifecycleConfigXML, nil
+	if currentUpdate.Equal(updatedAt) {
+		for id, rl := range rMap {
+			if !rl.DelMarkerExpiration.Empty() && newRMap[id].DelMarkerExpiration.Empty() {
+				newRMap[id] = rl
+			}
+		}
 	}
 
 	// check if current expiry rules are there in new one. if not remove the expiration
@@ -5857,15 +5861,6 @@ func mergeExpiryWithLCConfig(bucket string, meta BucketMetadata, expLCCfg *strin
 	}
 
 	return finalConfigData, nil
-}
-
-func hasDelMarkerExpiration(rules map[string]lifecycle.Rule) bool {
-	for _, rl := range rules {
-		if !rl.DelMarkerExpiration.Empty() {
-			return true
-		}
-	}
-	return false
 }
 
 func ilmExpiryReplicationEnabled(sites map[string]madmin.PeerInfo) bool {
