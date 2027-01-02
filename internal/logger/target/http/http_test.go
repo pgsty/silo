@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/store"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 )
@@ -191,6 +192,36 @@ func TestWebhookDiskQueueSurvivesCancel(t *testing.T) {
 	}
 	if _, err := reopened.GetRaw(key); err == nil {
 		t.Fatal("acknowledged entry remains in queue")
+	}
+}
+
+func TestWebhookStoredBatchCount(t *testing.T) {
+	counts := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		counts <- r.Header.Get(xhttp.WebhookEventPayloadCount)
+	}))
+	defer srv.Close()
+	endpoint, err := xnet.ParseURL(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := New(Config{Endpoint: endpoint, HTTPTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := store.NewQueueStore[any](t.TempDir(), 1, httpLoggerExtension)
+	if err := queue.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PutMultiple([]any{"first", "second", "third"}); err != nil {
+		t.Fatal(err)
+	}
+	target.store = queue
+	if err := target.SendFromStore(queue.List()[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-counts; got != "3" {
+		t.Errorf("payload count %s for a batch of 3 entries", got)
 	}
 }
 
