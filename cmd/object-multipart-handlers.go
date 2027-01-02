@@ -646,6 +646,7 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 			ChecksumCRC64NVME: partInfo.ChecksumCRC64NVME,
 		})
 		encodedSuccessResponse := encodeResponse(response)
+		setCopySourceVersionID(w, vid, srcInfo)
 
 		// Write success response.
 		writeSuccessResponseXML(w, encodedSuccessResponse)
@@ -792,6 +793,7 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 
 	response := generateCopyObjectPartResponse(partInfo)
 	encodedSuccessResponse := encodeResponse(response)
+	setCopySourceVersionID(w, vid, srcInfo)
 
 	// Write success response.
 	writeSuccessResponseXML(w, encodedSuccessResponse)

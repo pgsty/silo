@@ -3043,6 +3043,50 @@ func testAPICopyObjectHandler(obj ObjectLayer, instanceType, bucketName string, 
 	ExecObjectLayerAPINilTest(t, nilBucket, nilObject, instanceType, apiRouter, nilReq)
 }
 
+func TestAPICopySourceVersionID(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, objAPITest: testAPICopySourceVersionID,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+	})
+}
+
+func testAPICopySourceVersionID(obj ObjectLayer, instanceType, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+	var versions []string
+	for _, data := range []string{"older", "latest"} {
+		info, err := obj.PutObject(t.Context(), bucket, "source", mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""), ObjectOptions{Versioned: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions = append(versions, info.VersionID)
+	}
+	upload, err := obj.NewMultipartUpload(t.Context(), bucket, "parts", ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for operation, target := range map[string]string{
+		"CopyObject":     getCopyObjectURL("", bucket, "copy"),
+		"UploadPartCopy": getCopyObjectPartURL("", bucket, "parts", upload.UploadID, "1"),
+	} {
+		for query, want := range map[string]string{"": versions[1], "?versionId=" + versions[0]: versions[0]} {
+			req, err := newTestSignedRequestV4(http.MethodPut, target, 0, nil, cred.AccessKey, cred.SecretKey, map[string]string{
+				xhttp.AmzCopySource: "/" + bucket + "/source" + query,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s%s: got HTTP %d: %s", instanceType, operation, query, rec.Code, rec.Body)
+			}
+			if got := rec.Header()["x-amz-copy-source-version-id"]; len(got) != 1 || got[0] != want {
+				t.Errorf("%s %s%s: x-amz-copy-source-version-id is %q, want %q", instanceType, operation, query, got, want)
+			}
+		}
+	}
+}
+
 // Wrapper for calling NewMultipartUpload tests for both Erasure multiple disks and single node setup.
 // First register the HTTP handler for NewMultipartUpload, then a HTTP request for NewMultipart upload is made.
 // The UploadID from the response body is parsed and its existence is asserted with an attempt to ListParts using it.
