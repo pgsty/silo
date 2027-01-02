@@ -32,6 +32,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	parquetgo "github.com/fraugster/parquet-go"
 	"github.com/fraugster/parquet-go/parquetschema"
@@ -1484,6 +1485,53 @@ func TestSelectParquetIntegers(t *testing.T) {
 		{"negate minimum", "SELECT -s.n > 0 FROM S3Object s", input, "CSV", bounds, "true\ntrue"},
 		{"in", "SELECT s.i FROM S3Object s WHERE s.n IN (-9223372036854775807, 0)", input, "CSV", bounds, "2"},
 	})
+}
+
+func TestSelectParquetTimestamps(t *testing.T) {
+	saved := parquetSupport
+	defer func() {
+		parquetSupport = saved
+	}()
+	parquetSupport = true
+
+	write := func(annotation string, value int64) string {
+		schema, err := parquetschema.ParseSchemaDefinition("message test { required int64 t (" + annotation + "); }")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data bytes.Buffer
+		w := parquetgo.NewFileWriter(&data, parquetgo.WithSchemaDefinition(schema))
+		if err := w.AddData(map[string]any{"t": value}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return data.String()
+	}
+
+	var tests []selectTest
+	for want, at := range map[string]time.Time{
+		"2020-01-02T03:04:05Z": time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC),
+		"9999-12-31T23:59:59Z": time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+		"1600-01-01T00:00:01Z": time.Date(1600, 1, 1, 0, 0, 1, 0, time.UTC),
+	} {
+		for annotation, value := range map[string]int64{
+			"TIMESTAMP_MILLIS":       at.UnixMilli(),
+			"TIMESTAMP_MICROS":       at.UnixMicro(),
+			"TIMESTAMP(MILLIS,true)": at.UnixMilli(),
+			"TIMESTAMP(MICROS,true)": at.UnixMicro(),
+		} {
+			tests = append(tests, selectTest{annotation + " " + want, "SELECT * FROM S3Object", "<Parquet></Parquet>", "JSON", write(annotation, value), fmt.Sprintf(`{"t":%q}`, want)})
+		}
+	}
+	tests = append(
+		tests,
+		selectTest{"nanoseconds", "SELECT * FROM S3Object", "<Parquet></Parquet>", "JSON", write("TIMESTAMP(NANOS,true)", 1577934245000000006), `{"t":"2020-01-02T03:04:05.000000006Z"}`},
+		selectTest{"local time", "SELECT * FROM S3Object", "<Parquet></Parquet>", "JSON", write("TIMESTAMP(MILLIS,false)", 1577934245000), `{"t":1577934245000}`},
+		selectTest{"year", "SELECT EXTRACT(YEAR FROM CAST(s.t AS TIMESTAMP)) FROM S3Object s", "<Parquet></Parquet>", "CSV", write("TIMESTAMP_MILLIS", 1577934245000), "2020"},
+	)
+	runSelectTests(t, tests)
 }
 
 type selectTest struct {

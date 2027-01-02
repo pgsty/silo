@@ -109,29 +109,23 @@ func convertFromAnnotation(se *parquettypes.SchemaElement, v any) (any, error) {
 	case int64:
 		value = val
 		if logicalType := se.GetLogicalType(); logicalType != nil {
-			if ts := logicalType.GetTIMESTAMP(); ts != nil {
-				var duration time.Duration
-				// Only support UTC normalized timestamps.
-				if ts.IsAdjustedToUTC {
-					switch {
-					case ts.Unit.IsSetNANOS():
-						duration = time.Duration(val) * time.Nanosecond
-					case ts.Unit.IsSetMILLIS():
-						duration = time.Duration(val) * time.Millisecond
-					case ts.Unit.IsSetMICROS():
-						duration = time.Duration(val) * time.Microsecond
-					default:
-						return nil, errors.New("Invalid LogicalType annotation found")
-					}
-					value = sql.FormatSQLTimestamp(time.Unix(0, 0).Add(duration))
+			// Only support UTC normalized timestamps.
+			if ts := logicalType.GetTIMESTAMP(); ts != nil && ts.IsAdjustedToUTC {
+				switch {
+				case ts.Unit.IsSetNANOS():
+					value = sql.FormatSQLTimestamp(time.Unix(0, val).UTC())
+				case ts.Unit.IsSetMILLIS():
+					value = sql.FormatSQLTimestamp(time.UnixMilli(val).UTC())
+				case ts.Unit.IsSetMICROS():
+					value = sql.FormatSQLTimestamp(time.UnixMicro(val).UTC())
+				default:
+					return nil, errors.New("Invalid LogicalType annotation found")
 				}
-			} else if se.GetConvertedType() == parquettypes.ConvertedType_TIMESTAMP_MILLIS {
-				duration := time.Duration(val) * time.Millisecond
-				value = sql.FormatSQLTimestamp(time.Unix(0, 0).Add(duration))
-			} else if se.GetConvertedType() == parquettypes.ConvertedType_TIMESTAMP_MICROS {
-				duration := time.Duration(val) * time.Microsecond
-				value = sql.FormatSQLTimestamp(time.Unix(0, 0).Add(duration))
 			}
+		} else if se.GetConvertedType() == parquettypes.ConvertedType_TIMESTAMP_MILLIS {
+			value = sql.FormatSQLTimestamp(time.UnixMilli(val).UTC())
+		} else if se.GetConvertedType() == parquettypes.ConvertedType_TIMESTAMP_MICROS {
+			value = sql.FormatSQLTimestamp(time.UnixMicro(val).UTC())
 		}
 	case float32:
 		value = float64(val)
