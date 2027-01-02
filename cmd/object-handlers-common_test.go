@@ -19,11 +19,16 @@ package cmd
 
 import (
 	"bytes"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/xml"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/minio/minio/internal/auth"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -282,6 +287,76 @@ func TestCheckPreconditionsPUT(t *testing.T) {
 				t.Errorf("unexpected response before write: %d %v %s", rec.Code, rec.Header(), rec.Body)
 			}
 		})
+	}
+}
+
+func TestAPIConditionalWriteOtherEncryption(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPIConditionalWriteOtherEncryption})
+}
+
+func testAPIConditionalWriteOtherEncryption(_ ObjectLayer, instanceType, bucket string, router http.Handler,
+	_ auth.Credentials, t *testing.T,
+) {
+	previousTLS := globalIsTLS
+	globalIsTLS = true
+	defer func() { globalIsTLS = previousTLS }()
+
+	key := bytes.Repeat([]byte{0x11}, 32)
+	keyMD5 := md5.Sum(key)
+	plain := map[string]string{}
+	ssec := map[string]string{
+		xhttp.AmzServerSideEncryptionCustomerAlgorithm: xhttp.AmzEncryptionAES,
+		xhttp.AmzServerSideEncryptionCustomerKey:       base64.StdEncoding.EncodeToString(key),
+		xhttp.AmzServerSideEncryptionCustomerKeyMD5:    base64.StdEncoding.EncodeToString(keyMD5[:]),
+	}
+	with := func(headers map[string]string, name, value string) map[string]string {
+		headers = maps.Clone(headers)
+		headers[name] = value
+		return headers
+	}
+	send := func(t *testing.T, method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := multipartConditionRequest(t, router, method, target, body, headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s returned %d: %s", method, target, rec.Code, rec.Body)
+		}
+		return rec
+	}
+	send(t, http.MethodPut, getPutObjectURL("", bucket, "source"), "source", plain)
+
+	for _, tc := range []struct {
+		name            string
+		stored, written map[string]string
+	}{
+		{"plain over SSE-C", ssec, plain},
+		{"SSE-C over plain", plain, ssec},
+	} {
+		for _, api := range []string{"PutObject", "CopyObject", "CreateMultipartUpload", "CompleteMultipartUpload"} {
+			t.Run(instanceType+"/"+tc.name+"/"+api, func(t *testing.T) {
+				method, target, body, headers := http.MethodPut, getPutObjectURL("", bucket, api), "written", tc.written
+				etag := multipartConditionResponseETag(send(t, method, target, "stored", tc.stored))
+
+				switch api {
+				case "CopyObject":
+					body, headers = "", with(headers, xhttp.AmzCopySource, pathJoin(bucket, "source"))
+				case "CreateMultipartUpload":
+					method, target, body = http.MethodPost, getNewMultipartURL("", bucket, api), ""
+				case "CompleteMultipartUpload":
+					var upload InitiateMultipartUploadResponse
+					rec := send(t, http.MethodPost, getNewMultipartURL("", bucket, api), "", headers)
+					if err := xml.Unmarshal(rec.Body.Bytes(), &upload); err != nil {
+						t.Fatal(err)
+					}
+					rec = send(t, http.MethodPut, getPutObjectPartURL("", bucket, api, upload.UploadID, "1"), body, headers)
+					method, target = http.MethodPost, getCompleteMultipartUploadURL("", bucket, api, upload.UploadID)
+					body = multipartConditionCompleteBody([]CompletePart{{PartNumber: 1, ETag: multipartConditionResponseETag(rec)}})
+				}
+
+				checkWritePreconditionFailed(t, multipartConditionRequest(t, router, method, target, body, with(headers, xhttp.IfNoneMatch, "*")))
+				send(t, method, target, body, with(headers, xhttp.IfMatch, `"`+etag+`"`))
+			})
+		}
 	}
 }
 
