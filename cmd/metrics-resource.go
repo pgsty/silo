@@ -191,6 +191,12 @@ func updateResourceMetrics(subSys MetricSubsystem, name MetricName, val float64,
 			Name:   name,
 			Labels: labels,
 		}
+		if isCumulative {
+			metric.Cumulative = val
+			subsysMetrics[key] = metric
+			resourceMetricsMap[subSys] = subsysMetrics
+			return
+		}
 	}
 
 	if isCumulative {
@@ -201,7 +207,7 @@ func updateResourceMetrics(subSys MetricSubsystem, name MetricName, val float64,
 	}
 
 	if metric.Current > metric.Max {
-		metric.Max = val
+		metric.Max = metric.Current
 	}
 
 	metric.Sum += metric.Current
