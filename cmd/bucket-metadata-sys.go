@@ -381,7 +381,7 @@ func lifecycleDeleteConfig(current []byte) ([]byte, error) {
 			return nil, err
 		}
 		for _, rl := range lcCfg.Rules {
-			if !rl.Expiration.IsNull() || !rl.NoncurrentVersionExpiration.IsNull() {
+			if rl.HasExpiry() {
 				expiryRuleRemoved = true
 				break
 			}
