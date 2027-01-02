@@ -3720,7 +3720,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	writeSuccessNoContent(w)
 
 	eventName := event.ObjectRemovedDelete
-	if objInfo.DeleteMarker {
+	if objInfo.DeleteMarker && (requestVersionID == "" || opts.DeleteMarker) {
 		eventName = event.ObjectRemovedDeleteMarkerCreated
 	}
 
