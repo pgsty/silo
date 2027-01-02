@@ -27,7 +27,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -580,16 +579,7 @@ func (h *Target) SendFromStore(key store.Key) (err error) {
 		return err
 	}
 
-	count := 1
-	v := strings.Split(key.Name, ":")
-	if len(v) == 2 {
-		count, err = strconv.Atoi(v[0])
-		if err != nil {
-			return err
-		}
-	}
-
-	if err := h.send(context.Background(), eventData, count, h.payloadType, h.httpTimeout); err != nil {
+	if err := h.send(context.Background(), eventData, key.ItemCount, h.payloadType, h.httpTimeout); err != nil {
 		return err
 	}
 
