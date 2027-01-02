@@ -3226,3 +3226,40 @@ func TestParquetInputSchemaCSV(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONDocumentSizeLimit(t *testing.T) {
+	const request = `<SelectObjectContentRequest>
+		<Expression>SELECT COUNT(*) FROM S3Object</Expression><ExpressionType>SQL</ExpressionType>
+		<InputSerialization><JSON><Type>%s</Type></JSON></InputSerialization>
+		<OutputSerialization><CSV/></OutputSerialization>
+	</SelectObjectContentRequest>`
+	// The limit falls exactly between complete values. Truncating the
+	// stream here used to produce a successful but incorrect COUNT.
+	row := []byte(`{"a":"` + strings.Repeat("a", 1015) + "\"}\n")
+	if len(row) != 1024 {
+		t.Fatal("expected 1 KiB test row")
+	}
+	rows := bytes.Repeat(row, 12288)
+	for _, tc := range []struct {
+		name, mode string
+		input      []byte
+		want       string
+	}{
+		{"at limit", "DOCUMENT", rows[:10<<20], "10240\n"},
+		{"one extra byte", "DOCUMENT", rows[:10<<20+1], ""},
+		{"between rows", "DOCUMENT", rows, ""},
+		{"single object", "DOCUMENT", []byte(strings.Repeat(" ", 10<<20) + "{}"), ""},
+		{"lines", "LINES", rows, "12288\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := evaluateSelectForTest(t, fmt.Appendf(nil, request, tc.mode), tc.input)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "10 MiB") || len(got) != 0 {
+					t.Fatalf("got %q, %v, want a document size error with no count", got, err)
+				}
+			} else if err != nil || string(got) != tc.want {
+				t.Fatalf("got %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}

@@ -95,7 +95,7 @@ func loadClusterErasureSetMetrics(ctx context.Context, m MetricValues, c *metric
 		labels := []string{poolIDL, poolLV, setIDL, setLV}
 		m.Set(erasureSetReadQuorum, float64(h.ReadQuorum), labels...)
 		m.Set(erasureSetWriteQuorum, float64(h.WriteQuorum), labels...)
-		m.Set(erasureSetOnlineDrivesCount, float64(h.HealthyDrives), labels...)
+		m.setState(erasureSetOnlineDrivesCount, float64(h.HealthyDrives), labels...)
 		m.Set(erasureSetHealingDrivesCount, float64(h.HealingDrives), labels...)
 		m.setState(erasureSetHealth, b2f(h.Healthy), labels...)
 

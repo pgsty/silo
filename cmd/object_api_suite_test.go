@@ -597,6 +597,9 @@ func resetCompressEncryption() {
 func execExtended(t *testing.T, fn func(t *testing.T, init func(), bucketOptions MakeBucketOptions)) {
 	// Exec with default settings...
 	resetCompressEncryption()
+	// The last subtest enables encryption. Leave subsequent tests at the
+	// same defaults even when no other encryption tests run in this shard.
+	t.Cleanup(resetCompressEncryption)
 	t.Run("default", func(t *testing.T) {
 		fn(t, nil, MakeBucketOptions{})
 	})

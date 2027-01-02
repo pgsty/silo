@@ -78,16 +78,16 @@ func (b *Batch[_]) isFull() bool {
 	return len(b.items) >= int(b.limit)
 }
 
-func (b *Batch[I]) commit() error {
+func (b *Batch[I]) commit() (err error) {
 	switch len(b.items) {
 	case 0:
 		return nil
 	case 1:
-		_, err := b.store.Put(b.items[0])
-		return err
+		_, err = b.store.Put(b.items[0])
 	default:
+		_, err = b.store.PutMultiple(b.items)
 	}
-	if _, err := b.store.PutMultiple(b.items); err != nil {
+	if err != nil {
 		return err
 	}
 	b.items = make([]I, 0, b.limit)

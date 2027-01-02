@@ -476,3 +476,19 @@ func TestKVSMarshalJSONAllocations(t *testing.T) {
 		t.Fatalf("nested object used %.0f allocations, flat object used %.0f", got, base)
 	}
 }
+
+func TestDecoderReadErrorBetweenValues(t *testing.T) {
+	for _, r := range []io.Reader{
+		iotest.TimeoutReader(mkReader("{}\n")),
+		iotest.DataErrReader(iotest.TimeoutReader(mkReader("{}\n"))),
+	} {
+		d := NewDecoder(r, 0)
+		n := 0
+		for range d.Stream() {
+			n++
+		}
+		if err, ok := d.Err().(DecoderError); n != 1 || !ok || err.ReaderErr() != iotest.ErrTimeout {
+			t.Errorf("got %d values and %v, want one complete value followed by the read error", n, d.Err())
+		}
+	}
+}

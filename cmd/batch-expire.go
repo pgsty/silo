@@ -123,7 +123,7 @@ type BatchJobExpireFilter struct {
 	CreatedBefore *time.Time          `yaml:"createdBefore,omitempty" json:"createdBefore"`
 	Tags          []BatchJobKV        `yaml:"tags,omitempty" json:"tags"`
 	Metadata      []BatchJobKV        `yaml:"metadata,omitempty" json:"metadata"`
-	Size          BatchJobSizeFilter  `yaml:"size" json:"size"`
+	Size          BatchJobSizeFilter  `yaml:"size,omitempty" json:"size"`
 	Type          string              `yaml:"type" json:"type"`
 	Name          string              `yaml:"name" json:"name"`
 	Purge         BatchJobExpirePurge `yaml:"purge" json:"purge"`
@@ -134,6 +134,9 @@ var _ yaml.Unmarshaler = &BatchJobExpireFilter{}
 // UnmarshalYAML - BatchJobExpireFilter extends unmarshal to extract line, col
 // information
 func (ef *BatchJobExpireFilter) UnmarshalYAML(value *yaml.Node) error {
+	if err := checkBatchFilterValues(value, "size"); err != nil {
+		return err
+	}
 	type expFilter BatchJobExpireFilter
 	var tmp expFilter
 	err := value.Decode(&tmp)
@@ -147,38 +150,55 @@ func (ef *BatchJobExpireFilter) UnmarshalYAML(value *yaml.Node) error {
 
 // Matches returns true if obj matches the filter conditions specified in ef.
 func (ef BatchJobExpireFilter) Matches(obj ObjectInfo, now time.Time) bool {
-	return ef.matchesListing(obj, now) && ef.matchesMetadata(obj)
+	ok, err := ef.matchesListing(obj, now)
+	return err == nil && ok && ef.matchesMetadata(obj)
 }
 
-func (ef BatchJobExpireFilter) matchesListing(obj ObjectInfo, now time.Time) bool {
+func (ef BatchJobExpireFilter) matchesListing(obj ObjectInfo, now time.Time) (bool, error) {
 	switch ef.Type {
 	case BatchJobExpireObject:
 		if obj.DeleteMarker {
-			return false
+			return false, nil
 		}
 	case BatchJobExpireDeleted:
 		// A version being purged can appear as a marker without deleting the key.
 		if !obj.DeleteMarker || !obj.VersionPurgeStatus.Empty() {
-			return false
+			return false, nil
 		}
 	default:
 		// we should never come here, Validate should have caught this.
 		batchLogOnceIf(context.Background(), fmt.Errorf("invalid filter type: %s", ef.Type), ef.Type)
-		return false
+		return false, nil
 	}
 
 	if len(ef.Name) > 0 && !wildcard.Match(ef.Name, obj.Name) {
-		return false
+		return false, nil
 	}
 	if ef.OlderThan > 0 && now.Sub(obj.ModTime) <= ef.OlderThan.D() {
-		return false
+		return false, nil
 	}
 
 	if ef.CreatedBefore != nil && !obj.ModTime.Before(*ef.CreatedBefore) {
-		return false
+		return false, nil
 	}
 
-	return ef.Size.InRange(obj.Size)
+	if ef.Size.UpperBound == 0 && ef.Size.LowerBound == 0 {
+		return true, nil
+	}
+	// A walk exposes the stored length. Match the size reported by HEAD,
+	// including for compressed and encrypted versions. A failed lookup
+	// must not fall through to a less restrictive rule.
+	if err := ef.Size.Validate(); err != nil {
+		return false, err
+	}
+	size, err := obj.GetActualSize()
+	if err != nil {
+		return false, fmt.Errorf("cannot determine object size for expiration: %w", err)
+	}
+	if size < 0 {
+		return false, errors.New("invalid object size for expiration")
+	}
+	return ef.Size.InRange(size), nil
 }
 
 func (ef BatchJobExpireFilter) matchesMetadata(obj ObjectInfo) bool {
@@ -241,7 +261,11 @@ func (r *BatchJobExpire) matchRule(ctx context.Context, sub *batchJobSubmitter, 
 	var candidates []*BatchJobExpireFilter
 	for i := range r.Rules {
 		rule := &r.Rules[i]
-		if !rule.matchesListing(obj, now) {
+		match, err := rule.matchesListing(obj, now)
+		if err != nil {
+			return nil, err
+		}
+		if !match {
 			continue
 		}
 		if obj.DeleteMarker || len(rule.Tags) == 0 && len(rule.Metadata) == 0 {

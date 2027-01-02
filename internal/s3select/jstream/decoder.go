@@ -245,6 +245,10 @@ func (d *Decoder) decode() {
 		}
 		d.skipSpaces()
 	}
+	// skipSpaces may reach a read failure immediately after a complete value.
+	if d.err == nil && d.eof && d.readerErr != nil {
+		d.err = d.mkError(ErrUnexpectedEOF)
+	}
 }
 
 func (d *Decoder) emitAny() (any, error) {

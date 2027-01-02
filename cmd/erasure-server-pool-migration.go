@@ -169,11 +169,14 @@ func (z *erasureServerPools) checkMigrationAbsence(ctx context.Context, bucket, 
 	return z.serverPools[source].getHashedSet(object).checkMigrationAbsence(lkctx.Context(), bucket, object, absent, requireAll)
 }
 
-// migrationObjectMetadata restores tags removed from the read representation
+// migrationObjectMetadata restores tags and Expires from the read representation
 // without modifying the reader's metadata map.
 func migrationObjectMetadata(oi ObjectInfo) map[string]string {
 	metadata := cloneMSS(oi.UserDefined)
 	delete(metadata, xhttp.AmzObjectTagging)
+	if !oi.Expires.IsZero() {
+		metadata["expires"] = oi.ExpiresStr()
+	}
 	if oi.UserTags != "" {
 		metadata[xhttp.AmzObjectTagging] = oi.UserTags
 	}
