@@ -111,3 +111,56 @@ func TestMultipartListingConfigPersistence(t *testing.T) {
 		t.Fatalf("targeted reset changed unrelated config or restored retired key: %v", kvs)
 	}
 }
+
+func TestODirectConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		odirect, disable       string
+		envODirect, envDisable string
+		want                   bool
+	}{
+		{name: "default", want: true},
+		{name: "stored on", odirect: "on", want: true},
+		{name: "stored off", odirect: "off"},
+		{name: "stored legacy disable", disable: "on"},
+		{name: "stored legacy enable", disable: "off", want: true},
+		{name: "stored off with legacy enable", odirect: "off", disable: "off"},
+		{name: "environment on", envODirect: "on", want: true},
+		{name: "environment off", envODirect: "off"},
+		{name: "environment on over stored off", odirect: "off", envODirect: "on", want: true},
+		{name: "environment off over stored on", odirect: "on", envODirect: "off"},
+		{name: "legacy environment disable", envDisable: "on"},
+		{name: "legacy environment enable over stored disable", disable: "on", envDisable: "off", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvAPIODirect, tc.envODirect)
+			t.Setenv(EnvAPIDisableODirect, tc.envDisable)
+			kvs := DefaultKVS.Clone()
+			if tc.odirect != "" {
+				kvs.Set(apiODirect, tc.odirect)
+			}
+			if tc.disable != "" {
+				kvs.Set(apiDisableODirect, tc.disable)
+			}
+			cfg, err := LookupConfig(kvs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.EnableODirect != tc.want {
+				t.Fatalf("EnableODirect = %v, expected %v", cfg.EnableODirect, tc.want)
+			}
+		})
+	}
+
+	t.Run("no stored settings", func(t *testing.T) {
+		t.Setenv(EnvAPIODirect, "")
+		t.Setenv(EnvAPIDisableODirect, "")
+		cfg, err := LookupConfig(config.KVS{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.EnableODirect {
+			t.Fatal("O_DIRECT must stay enabled when the settings are absent")
+		}
+	})
+}
