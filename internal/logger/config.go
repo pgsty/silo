@@ -312,6 +312,18 @@ func getCfgVal(envName, key, defaultValue string) string {
 	return env.Get(envName, defaultValue)
 }
 
+func legacyWebhookConfig(name string, endpoint *xnet.URL) http.Config {
+	return http.Config{
+		Enabled:     true,
+		Name:        name,
+		Endpoint:    endpoint,
+		BatchSize:   1,
+		QueueSize:   100000,
+		RetryIntvl:  3 * time.Second,
+		HTTPTimeout: 5 * time.Second,
+	}
+}
+
 func lookupLegacyConfigForSubSys(ctx context.Context, subSys string) Config {
 	cfg := NewConfig()
 	switch subSys {
@@ -337,10 +349,7 @@ func lookupLegacyConfigForSubSys(ctx context.Context, subSys string) Config {
 				LogOnceIf(ctx, "logging", err, "logger-webhook-"+endpoint)
 				continue
 			}
-			cfg.HTTP[target] = http.Config{
-				Enabled:  true,
-				Endpoint: url,
-			}
+			cfg.HTTP[target] = legacyWebhookConfig(loggerTargetNamePrefix+target, url)
 		}
 
 	case config.AuditWebhookSubSys:
@@ -365,10 +374,7 @@ func lookupLegacyConfigForSubSys(ctx context.Context, subSys string) Config {
 				LogOnceIf(ctx, "logging", err, "audit-webhook-"+endpoint)
 				continue
 			}
-			cfg.AuditWebhook[target] = http.Config{
-				Enabled:  true,
-				Endpoint: url,
-			}
+			cfg.AuditWebhook[target] = legacyWebhookConfig(auditTargetNamePrefix+target, url)
 		}
 	}
 	return cfg
